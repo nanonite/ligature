@@ -78,3 +78,14 @@ manual mode) and is configured in the project descriptor that `init` writes.
 - [`docs/trust-and-compatibility-boundaries.md`](docs/trust-and-compatibility-boundaries.md): read/write authority
 - [`plan.md`](plan.md): full design rationale
 - `vendor/concept-to-code`: the concept/contract skill that covers layers 1–2 (git submodule)
+
+## License
+
+Ligature is source-available for noncommercial use. The software uses
+[PolyForm Noncommercial 1.0.0](LICENSES/PolyForm-Noncommercial-1.0.0.txt).
+Original documentation and other content use
+[CC BY-NC 4.0](LICENSES/CC-BY-NC-4.0.txt).
+
+See [LICENSE](LICENSE) for coverage and exceptions, or
+[request a commercial license](COMMERCIAL-LICENSING.md).
+Third-party materials, including `vendor/concept-to-code`, retain their own terms.

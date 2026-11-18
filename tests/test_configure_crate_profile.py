@@ -16,7 +16,9 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import configure_crate_profile  # noqa: E402
 import pipeline  # noqa: E402
+from project_descriptor import load_project_descriptor  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
 ISSUE = 125
@@ -150,15 +152,36 @@ class CrateProfileFixture:
         assert code == 0, err
         return json.loads(out)["grant_id"]
 
-    def configure(self, *args, issue=ISSUE, crate="demo-core", env=None):
+    def configure(self, *args, issue=ISSUE, crate="demo-core", env=None, profile="cargo-verus"):
         environment = {"PATH": f"{self.bin_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
         if env:
             environment.update(env)
         with patch.dict(os.environ, environment):
             return self.run(
                 "configure-crate", "--issue", str(issue), "--crate", crate,
-                "--profile", "cargo-verus", *args, "--json",
+                "--profile", profile, *args, "--json",
             )
+
+    def declare_toolchain(self, verifier, matrix_entry, *, project_root="."):
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["toolchains"] = [{
+            "project_root": project_root,
+            "verifier": verifier,
+            "matrix_entry": matrix_entry,
+        }]
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+
+    def protect_build_files(self):
+        descriptor = json.loads(self.descriptor_path.read_text())
+        protected = descriptor["write_set"]["protected_roots"]
+        for pattern in (
+            "rust/*/rust-toolchain.toml",
+            "rust/*/.cargo/config.toml",
+            "rust/*/Cargo.lock",
+        ):
+            if pattern not in protected:
+                protected.append(pattern)
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
 
 
 @pytest.fixture
@@ -467,9 +490,8 @@ def test_existing_vstd_features_and_cfg_lints_are_preserved(workspace):
 
 def test_verus_toolchain_repin_is_explicit_and_hash_audited(workspace):
     grant = workspace.grant()
-    code, initial, err = workspace.configure("--grant-id", grant)
+    code, _initial, err = workspace.configure("--grant-id", grant)
     assert code == 0, err
-    first = json.loads(initial)
     original = workspace.manifest.read_bytes()
     new_version = "0.2025.11.0"
     workspace.install_fake_toolchain(vstd_version=new_version)
@@ -483,3 +505,147 @@ def test_verus_toolchain_repin_is_explicit_and_hash_audited(workspace):
     assert record["before_hash"] == "sha256:" + hashlib.sha256(original).hexdigest()
     assert record["after_hash"] == "sha256:" + hashlib.sha256(workspace.manifest.read_bytes()).hexdigest()
     assert tomllib.loads(workspace.manifest.read_text())["dependencies"]["vstd"]["version"] == f"={new_version}"
+
+
+CREUSOT_ENTRY = "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux"
+KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
+
+
+def _profile_schema():
+    return json.loads((ROOT / "docs/crate-profile-audit-schema.json").read_text())
+
+
+def test_creusot_profile_writes_dependency_toolchain_config_and_cfg(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    std_dir = fixture.workspace / "creusot-std-source"
+    std_dir.mkdir()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.grant(path=f"{CRATE_DIR}/.cargo/config.toml")
+    lock_before = fixture.lock.read_bytes()
+
+    code, output, err = fixture.configure(
+        "--grant-id", manifest_grant,
+        "--creusot-std-path", str(std_dir),
+        profile="cargo-creusot",
+    )
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert not list(make_validator(_profile_schema()).iter_errors(record))
+    parsed = tomllib.loads(fixture.manifest.read_text())
+    assert parsed["dependencies"]["creusot-std"] == {"version": "=0.12.0-dev"}
+    assert parsed["lints"]["rust"]["unexpected_cfgs"]["check-cfg"] == ["cfg(creusot)"]
+    toolchain = tomllib.loads((fixture.crate / "rust-toolchain.toml").read_text())
+    assert toolchain == {"toolchain": {"channel": "nightly-2026-04-21"}}
+    config = tomllib.loads((fixture.crate / ".cargo/config.toml").read_text())
+    assert config["patch"]["crates-io"]["creusot-std"]["path"] == str(std_dir.resolve())
+    assert fixture.lock.read_bytes() == lock_before
+    assert record["profile"] == "cargo-creusot"
+    assert record["matrix_entry"] == CREUSOT_ENTRY
+    assert record["creusot_std_version"] == "0.12.0-dev"
+    assert record["verifier_version"] == "0.12.0-dev"
+    assert record["rust_toolchain"] == "nightly-2026-04-21"
+    assert record["creusot_std_patch_path"] == str(std_dir.resolve())
+    assert {item["role"] for item in record["build_files"]} == {
+        "manifest", "rust-toolchain", "cargo-config", "cargo-lock",
+    }
+    assert record["cargo_lock_hashes"]["result"] == "preserved"
+    assert len(events(fixture.ledger)) == 4
+
+
+def test_kani_profile_adds_only_cfg_and_pinned_toolchain(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    before = fixture.manifest.read_text()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert not list(make_validator(_profile_schema()).iter_errors(record))
+    parsed = tomllib.loads(fixture.manifest.read_text())
+    assert "creusot-std" not in parsed["dependencies"]
+    assert "vstd" not in parsed["dependencies"]
+    assert parsed["lints"]["rust"]["unexpected_cfgs"]["check-cfg"] == ["cfg(kani)"]
+    assert "creusot-std" not in before
+    toolchain = tomllib.loads((fixture.crate / "rust-toolchain.toml").read_text())
+    assert toolchain == {"toolchain": {"channel": "1.95.0"}}
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert record["profile"] == "cargo-kani"
+    assert record["matrix_entry"] == KANI_ENTRY
+    assert record["rust_toolchain"] == "1.95.0"
+    assert record["validation"]["kani_version"] == "cargo kani --version passed"
+
+
+def test_grant_authorized_lockfile_change_is_kept(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    lock_grant = fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    lock_rows = [item for item in record["build_files"] if item["role"] == "cargo-lock"]
+    assert lock_rows[0]["grant_id"] == lock_grant
+
+
+def test_verifier_profile_without_a_descriptor_selection_refuses(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    before = fixture.manifest.read_bytes()
+    fixture.grant()
+
+    code, output, _ = fixture.configure(profile="cargo-kani")
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "missing-toolchain-selection"
+    assert fixture.manifest.read_bytes() == before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+
+
+def test_configured_profile_detects_build_file_and_selection_drift(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    code, output, err = fixture.configure("--grant-id", grant, profile="cargo-kani")
+    assert code == 0, output + err
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+    (fixture.crate / "rust-toolchain.toml").write_text('[toolchain]\nchannel = "1.94.0"\n')
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+    assert any("rust-toolchain.toml no longer matches" in error for error in errors)
+
+
+def test_creusot_profile_refuses_an_unapproved_toolchain_channel_repin(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    (fixture.crate / "rust-toolchain.toml").write_text(
+        '[toolchain]\nchannel = "nightly-2026-01-01"\n'
+    )
+    before = fixture.manifest.read_bytes()
+    fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+
+    code, output, _ = fixture.configure(profile="cargo-creusot")
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "conflicting-rust-toolchain"
+    assert fixture.manifest.read_bytes() == before
+    assert "nightly-2026-01-01" in (fixture.crate / "rust-toolchain.toml").read_text()

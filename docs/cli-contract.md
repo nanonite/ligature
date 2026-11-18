@@ -37,7 +37,9 @@ ligature check [--json] [next]               # #56 -- consolidated gate run + ne
 ligature write-set-check [--json] [--issue N]  # #77, #103, #114 -- read-only write-set conformance
 ligature authorize-write --issue N --path P --op K --issuer <name>  # #114 -- record one issue-scoped capability for a sanctioned protected-root write
 ligature scaffold-crate --issue N --crate <name>  # #115 -- deterministic Cargo.toml + canonical src skeleton for a missing declared crate of a port-mode project
-ligature configure-crate --issue N --crate <name> --profile cargo-verus  # #125 -- configure an existing declared crate's Verus Cargo profile
+ligature configure-crate --issue N --crate <name> --profile cargo-verus   # #125 -- configure an existing declared crate's Verus Cargo profile
+ligature configure-crate --issue N --crate <name> --profile cargo-creusot # #212 -- Creusot build profile from the descriptor's tested selection
+ligature configure-crate --issue N --crate <name> --profile cargo-kani    # #212 -- Kani build profile from the descriptor's tested selection
 ligature configure-cargo-profile --issue N --profile <name> [typed settings...]  # merge authorized Cargo profile settings into the workspace-root manifest
 ligature generate-work-package --plan <path> --issue N --toolchain <value> --target <triple> [--feature <name> ...] [--regenerate] [--adopt-existing]  # #122/#164 -- derive and authorize ci/manifest/WP-*.json from validated workspace authority; --regenerate atomically updates this package's own existing generated manifest
 ligature accept-policy --reviewer <name> [--version <name>@<major>.<minor>]  # #78, #113 -- record a reviewed governance change
@@ -168,23 +170,34 @@ authorization/profile/validation event in
 diff, history, and rollback; Ligature does not copy those into its audit. A
 one-shot grant cannot authorize a second changed profile operation.
 
-`configure-crate --profile cargo-verus` updates the existing `Cargo.toml` of
-one descriptor-declared crate in a port workspace. It requires an active
-exact-path `write` grant for that crate manifest. The typed profile pins the
-exact `vstd` version shipped with the selected Verus toolchain, opts the crate
-into Verus verification, and declares `cfg(verus_only)` for Rust's cfg lint.
+`configure-crate` updates the existing build configuration of one
+descriptor-declared crate in a port workspace. Every profile requires an active
+exact-path `write` grant for that crate manifest; a changed non-manifest build
+file needs its own exact-path grant or must already be under `allowed_roots`.
+`--profile cargo-verus` pins the exact `vstd` version shipped with the selected
+Verus toolchain, opts the crate into Verus verification, and declares
+`cfg(verus_only)` for Rust's cfg lint.
+`--profile cargo-creusot` and `--profile cargo-kani` resolve the descriptor's
+`toolchains[]` selection that covers the crate's `crate_dir`. `cargo-creusot`
+pins the selected pair's exact `creusot-std`, writes the selected Rust channel
+to `rust-toolchain.toml`, optionally adds a `[patch.crates-io]` `creusot-std`
+path to the selected matrix wrapper's `share/creusot-std` (override with
+`--creusot-std-path`), and declares `cfg(creusot)`. `cargo-kani` adds no
+verifier dependency, writes the selected Rust channel, and declares `cfg(kani)`.
 The selected package is matched to the descriptor's `crate_dir`; Cargo's
 workspace root may be any ancestor of that crate inside the Ligature project,
 including the project root or the nested crate directory. A standalone nested
 crate does not need a project-root `Cargo.toml`.
-It preserves unrelated TOML values and other declared crate manifests, restores
-the original `Cargo.lock` after validation, and runs Cargo metadata/check,
-`cargo verus verify`, `cargo verus build`, and `cargo test`. It prints the
-selected crate before each Verus command on stderr. Its strict audit
-event records before/after hashes for the selected manifest, workspace and
-other declared crate manifests, plus `Cargo.lock`, and validation outcomes; the
-normal diff is printed for review, while Git retains durable history and
-rollback.
+It preserves unrelated TOML values and other declared crate manifests, runs
+Cargo metadata/check and `cargo test`, and for Verus additionally runs
+`cargo verus verify` and `cargo verus build` (printing the selected crate
+before each), for Creusot runs `cargo creusot --version`, and for Kani runs
+`cargo kani --version`. An unauthorized `Cargo.lock` change is restored after
+validation; a grant-authorized change is kept and recorded. Its strict audit
+event records the toolchain selection, before/after hashes for the selected
+manifest, workspace and other declared crate manifests, profile build files and
+`Cargo.lock`, and validation outcomes; the normal diff is printed for review,
+while Git retains durable history and rollback.
 Toolchain version changes require an explicit transition from the last
 successful profile event. Verus version discovery accepts the CLI's version
 and toolchain fields either at the JSON top level or nested under `verus`.
@@ -1513,7 +1526,7 @@ every append to its own capability trail is a boundary breach.
 | `scaffold-crate` | consumes the record covering this manifest and writes it | writes nothing, exit 2, one line naming the issuing command |
 | `generate-work-package` | consumes an active exact-path `write` grant and records the write | writes no manifest |
 | `configure-cargo-profile` | consumes an active exact-path `write` grant for root `Cargo.toml`, validates the typed profile merge with Cargo, and records the authorization/profile/validation event | writes no profile setting |
-| `configure-crate` | consumes an active exact-path `write` grant for the declared crate's `Cargo.toml`, validates the cargo-verus profile and records manifest hashes | writes no profile setting |
+| `configure-crate` | consumes an active exact-path `write` grant for the declared crate's `Cargo.toml` (and one per changed non-manifest build file), validates the selected `cargo-verus`, `cargo-creusot` or `cargo-kani` profile and records build-file hashes | writes no profile setting |
 
 `--issue` is the same flag with the same meaning on every write-authorization
 surface, so
@@ -1885,6 +1898,8 @@ status --json is a cheap read-only query by default. It checks recorded Kani sou
 | record-assurance with --kani-crate / --kani-harness | resolves the feature-selected harness and runs one exact Kani harness; minutes and several GB per harness are possible |
 | check-bridges | invokes each configured bridge verifier once per generated harness; runtime and memory depend on that verifier |
 | configure-crate --profile cargo-verus | invokes Cargo and Verus validation for the selected crate; Verus verify/build each print per-crate progress to stderr |
+| configure-crate --profile cargo-creusot | invokes Cargo check/test and `cargo creusot --version` for the selected crate; it prints the crate before the Creusot query |
+| configure-crate --profile cargo-kani | invokes Cargo check/test and `cargo kani --version` for the selected crate; it prints the crate before the Kani query |
 
 Every Kani rerun prints the obligation and harness being checked to stderr before invoking the verifier. A recorded status does not assert that Kani was rerun in this invocation; source and harness freshness is shown separately.
 
@@ -1921,7 +1936,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `scaffold-crate` | stable; writes a MISSING crate's `Cargo.toml` and canonical `src/lib.rs`, deterministically and from the project descriptor alone, in a Mode P (`port`) workspace -- the generator half of `authorize-write`'s capability record (§8, #115). Exactly two files: the manifest, which is a protected-root write and requires an active issue-scoped `write` grant at exactly that path (read through the same `write_authorization` reader `write-set-check` consumes), and the skeleton, which is inside `allowed_roots`, needs no capability record, and is never overwritten once it exists. There is no flag for manifest content and no flag naming a target: both files are pure functions of the descriptor's declared `crate_dir`, and the command accepts only a descriptor-declared crate name. Refused, writing nothing, for a crate no `crates[]` declares (or one two of them declare alike), an absolute/escaping/glob name, a non-`port` mode, a target inside a canonical pipeline artifact location, a declared crate's `specs/` tree or the pinned upstream checkout, a manifest no `protected_roots` pattern covers or `allowed_roots` already permits, no active grant (with the status that stopped each nearby record named), a `--grant-id` mismatch, or an existing manifest whose bytes differ. Idempotent by hash: identical bytes are `unchanged` and nothing is written. Emits a versioned receipt (`docs/scaffold-receipt-schema.json`) recording the issue, the grant consumed, both generated paths with before/after hashes, and the result of every named check -- including offline Cargo workspace membership and `write_set.check_write_set`'s OWN verdict on the write just made. Exits 0/1/2 per docs/exit-code-contract.md |
 | `generate-work-package` | stable; reads a JSON/YAML Stage 7 plan and descriptor-backed canonical promotion, boundary, interaction and bridge inputs; closure profile is optional for manifest-first scheduling and constrains package/dependency membership when present. Derives the manifest with scripts/work_package_manifest.py, and writes only `ci/manifest/<work_package>.json` after the derived document passes `validate-work-package` and an active exact-path `write` grant for the same issue/path is verified (#122/#134). The issue must match the plan; toolchain/target/features are explicit and selected interaction configuration is checked. Refused, writing nothing, for an invalid/mismatched plan, invalid authoritative inputs, missing/expired/wrong-issue/wrong-operation/wrong-path/replayed grant, a conflicting target, a symlink/escaping target or invalid audit history. Identical bytes are `unchanged`. `--regenerate` (#164) permits an atomic in-place replacement when the derived candidate differs, but only of this package's own existing generated `work-package-manifest/1.0` whose existing bytes match the latest grant-backed generation event (hand-edited, foreign, rolled-back, orphaned or deleted content is refused, the old bytes are kept on every refusal, and a grant that already authorized a change to the path cannot authorize another). Explicit `--adopt-existing` records provenance for an exact validated legacy candidate under a fresh grant without rewriting it. Each successful run appends a strict event with issue, grant id, path, before/after hashes, `result` (`created`/`unchanged`/`regenerated`/`adopted`) and command result to `ci/results/protected-writes.jsonl`; this event is ignored by the grant reader and binds existing bytes to the latest grant-backed write, preventing replay, hand edits and rollback. After profile approval, G14 checks exact membership against manifests tied to the accepted cluster promotion receipt. `--json` emits that event or a structured error with stable code, message and required inputs; exits 0/2 per docs/exit-code-contract.md |
 | `configure-cargo-profile` | stable; merges only typed profile keys named by the caller into the workspace-root `[profile.<name>]` table in `Cargo.toml`. Requires an active exact-path `write` grant for issue N and `Cargo.toml`; invalid fields, wrong-issue or pattern grants, invalid TOML, and Cargo metadata failures are refused. Failed Cargo validation restores the original file. Unrelated TOML text and values are preserved. Successful and unchanged runs append a strict event (`docs/cargo-profile-audit-schema.json`) recording issuer, issue, profile, typed values, result, and validator status. The event contains no Git diff, commit history, or rollback copy; those remain Git's job. A one-shot grant authorizes at most one changed profile operation. Exits 0/2 per docs/exit-code-contract.md |
-| `configure-crate` | stable; `--crate` selects one existing descriptor-declared crate and `--profile cargo-verus` applies the typed Verus configuration to only that crate's `Cargo.toml` in a port workspace. Requires an active exact-path grant for the same issue and manifest. Derives an exact `vstd` pin from the Verus distribution and refuses a Rust toolchain mismatch, foreign dependency source, or unapproved repin. Preserves unrelated manifest values and sibling crate manifests, restores `Cargo.lock`, and validates with Cargo metadata/check, Verus verify/build, and Cargo test. Successful and unchanged events validate against `docs/cargo-verus-profile-audit-schema.json`, recording authorization, profile transition, before/after manifest hashes and validator status; Git retains the printed diff, history and rollback. Exits 0/2 per docs/exit-code-contract.md (#125) |
+| `configure-crate` | stable; `--crate` selects one existing descriptor-declared crate and `--profile` applies one typed `cargo-verus`, `cargo-creusot` or `cargo-kani` configuration in a port workspace. Requires an active exact-path grant for the same issue and manifest, plus one for each changed non-manifest build file unless `allowed_roots` already permits it. `cargo-verus` derives an exact `vstd` pin from the installed Verus distribution and refuses a Rust toolchain mismatch, foreign dependency source, or unapproved repin. `cargo-creusot`/`cargo-kani` derive the Rust channel, exact `creusot-std` pair member and wrapper patch from the descriptor's tested `toolchains[]` selection; they refuse a missing selection, an unapproved channel/repo repin, or a conflicting patch. Preserves unrelated manifest values and sibling crate manifests, restores an unauthorized `Cargo.lock` change (and keeps a grant-authorized one), and validates with Cargo metadata/check/test plus the profile's verifier query or Verus verify/build. Successful and unchanged events validate against `docs/cargo-verus-profile-audit-schema.json` or `docs/crate-profile-audit-schema.json`, recording authorization, profile transition, before/after hashes and validator status; Git retains the printed diff, history and rollback. Exits 0/2 per docs/exit-code-contract.md (#125, #212) |
 | `validate` | alias → `validate boundary` |
 | `validate-interaction` | alias → `validate interaction` |
 | `validate-exemption` | alias → `validate exemption` |

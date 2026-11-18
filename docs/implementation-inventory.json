@@ -811,7 +811,7 @@
       "path": "scripts/configure_crate_profile.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #125: applies the typed cargo-verus profile to one existing descriptor-declared crate in a port workspace. Reuses #115 crate resolution and exact protected-write grants, pins the installed Verus distribution's vstd version after checking the Rust toolchain, updates only the declared profile fields, and validates with Cargo and Verus. Hashes the selected manifest before/after and verifies sibling crate manifests plus Cargo.lock are preserved; failed validation restores the manifest and lockfile."
+      "summary": "chainlink #125/#212: applies a typed cargo-verus, cargo-creusot or cargo-kani profile to one existing descriptor-declared crate in a port workspace. Reuses #115 crate resolution and exact protected-write grants. cargo-verus derives the exact vstd pin from the installed Verus distribution after checking the Rust toolchain. cargo-creusot and cargo-kani derive the exact creusot-std pin, Rust channel and wrapper patch from the descriptor's tested toolchain selection; cargo-creusot writes the creusot-std dependency and cfg(creusot) lint, optionally the [patch.crates-io] creusot-std path, and cargo-kani writes only cfg(kani). Both write rust-toolchain.toml and may keep a grant-authorized Cargo.lock update. Each file is authorized by its own exact-path grant (or an allowed root), hashed before/after, and restored on validation failure; sibling crate manifests and unmodified files are checked for byte preservation."
     },
     {
       "path": "scripts/work_package_manifest.py",
@@ -998,6 +998,11 @@
       "path": "docs/cargo-verus-profile-audit-schema.json",
       "disposition": "runtime-required",
       "summary": "chainlink #125: strict schema for configure-crate's cargo-verus event in ci/results/protected-writes.jsonl, including exact grant provenance, profile transition, selected crate/path, before/after hashes for the workspace and all existing declared crate manifests plus Cargo.lock, toolchain/vstd versions, and passing Cargo/Verus plus preservation checks. The event does not duplicate Git diff/history/rollback."
+    },
+    {
+      "path": "docs/crate-profile-audit-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #212: strict schema for configure-crate's cargo-creusot and cargo-kani events. Records the descriptor toolchain selection and matrix entry the profile was derived from, exact write grants consumed per build file, before/after hashes for Cargo.toml, rust-toolchain.toml, .cargo/config.toml and Cargo.lock, the selected Rust channel and verifier/creusot-std versions, and the profile-specific validators. The cargo-verus event keeps its original schema and event name."
     },
     {
       "path": "docs/witness-result-schema.json",
@@ -1640,14 +1645,14 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 114,
+      "runtime-required": 115,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
       "test-only": 83,
       "vendored-runtime": 1
     },
-    "total_entries": 218,
+    "total_entries": 219,
     "test_count": 69,
     "registered_cli_command_count": 54
   },

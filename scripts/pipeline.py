@@ -1171,6 +1171,7 @@ def cmd_configure_crate(args: argparse.Namespace) -> int:
             profile=args.profile,
             descriptor_path=args.descriptor,
             grant_id=args.grant_id,
+            creusot_std_path=args.creusot_std_path,
         )
     except configure_crate_profile.CrateProfileError as error:
         if args.json:
@@ -3322,6 +3323,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     print(f"  error: {error}")
                 return 1
             print("  toolchains: ok")
+    print("Crate build profiles:")
+    if descriptor is None:
+        print("  not checked -- no valid project descriptor")
+    else:
+        try:
+            profile_events = configure_crate_profile.profile_audit_events(args.workspace)
+            if not profile_events:
+                print("  none recorded")
+            else:
+                latest = {}
+                for row in profile_events:
+                    latest[(row.get("crate"), row.get("profile"))] = row
+                for (crate, profile), row in sorted(latest.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))):
+                    print(f"  {crate}: {profile} -> {row.get('matrix_entry', 'cargo-verus')}")
+                errors = configure_crate_profile.profile_build_file_errors(args.workspace, descriptor)
+                if errors:
+                    for error in errors:
+                        print(f"  error: {error}")
+                    return 1
+                print("  build files: ok")
+        except configure_crate_profile.CrateProfileError as exc:
+            print(f"  error: {exc}")
+            return 1
     if info.get("verifier_matrix_error") or info.get("matrix_evidence_errors"):
         return 1
     if info["kind"] == "zipapp" and not adjudicator.identity_ok(info):
@@ -4573,15 +4597,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="existing crate declared in project-descriptor.json (crate_dir or unique basename)",
     )
     configure_crate_p.add_argument(
-        "--profile", required=True, choices=["cargo-verus"], metavar="PROFILE",
+        "--profile", required=True, choices=sorted(configure_crate_profile.PROFILES), metavar="PROFILE",
         help=(
-            "versioned typed profile to apply; v1 supports cargo-verus, which runs "
-            "cargo verus verify/build and prints per-crate progress to stderr"
+            "versioned typed profile to apply; cargo-verus, cargo-creusot and cargo-kani are "
+            "derived from the descriptor's tested toolchain selection; Verus prints per-crate "
+            "verify/build progress to stderr"
         ),
     )
     configure_crate_p.add_argument(
         "--grant-id", default=None, metavar="GW-ID",
-        help="require this exact active issue/path write-grant id",
+        help="require this exact active issue/path write-grant id for the crate manifest",
+    )
+    configure_crate_p.add_argument(
+        "--creusot-std-path", default=None, metavar="PATH",
+        help=(
+            "for cargo-creusot, use this creusot-std source directory for the "
+            "[patch.crates-io] entry instead of the selected matrix wrapper's share/creusot-std"
+        ),
     )
     configure_crate_p.add_argument(
         "--json", action="store_true",

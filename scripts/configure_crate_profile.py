@@ -1,11 +1,24 @@
 #!/usr/bin/env python3
-"""Configure the declared Cargo-Verus profile of an existing crate.
+"""Configure the declared build profile of an existing crate.
 
-The profile owns three Cargo fields only: the exact crates.io `vstd` version,
-`package.metadata.verus.verify`, and the `cfg(verus_only)` check-cfg entry.
-Everything else in the crate manifest is preserved byte-for-byte. Version
-updates are an explicit transition from the last successful Ligature profile
-event, never a guess from an arbitrary Cargo requirement.
+Three closed profiles exist, one per selectable verifier in the compatibility
+matrix:
+
+* ``cargo-verus`` owns the exact crates.io ``vstd`` version,
+  ``package.metadata.verus.verify`` and the ``cfg(verus_only)`` check-cfg entry.
+* ``cargo-creusot`` owns the exact ``creusot-std`` version, the
+  ``cfg(creusot)`` entry, the selected Rust channel in ``rust-toolchain.toml``
+  and an optional ``[patch.crates-io]`` ``creusot-std`` path.
+* ``cargo-kani`` owns the ``cfg(kani)`` entry and the selected Rust channel.
+
+``cargo-creusot``/``cargo-kani`` derive their exact versions and channel from
+the descriptor's tested ``toolchains[]`` selection for the crate's project
+root; they never guess from an ambient toolchain. Everything outside the
+selected profile fields is preserved byte-for-byte. Version and channel
+updates are explicit transitions from the last successful audit event, never a
+guess from an arbitrary Cargo requirement. Every changed protected build file
+consumes its own exact-path write grant, and failed validation restores every
+original file.
 """
 from __future__ import annotations
 
@@ -37,15 +50,56 @@ import configure_cargo_profile as toml_text  # noqa: E402
 import ligature_install  # noqa: E402
 import resources  # noqa: E402
 import scaffold_crate  # noqa: E402
+import toolchain as toolchain_selection  # noqa: E402
+import verifier_matrix  # noqa: E402
 import write_authorization  # noqa: E402
 from project_descriptor import ProjectDescriptorError, load_project_descriptor  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
-AUDIT_EVENT = "cargo-verus-profile-configuration"
+#: The crate-profile audit event.  ``cargo-verus`` events written before this
+#: module grew the other selectable profiles use the legacy name below; both
+#: are read so a previously configured Verus crate keeps its profile history.
+AUDIT_EVENT = "crate-profile-configuration"
+LEGACY_VERUS_AUDIT_EVENT = "cargo-verus-profile-configuration"
 AUDIT_SCHEMA_VERSION = "1.0"
 PROFILE = "cargo-verus"
 PROFILE_VERSION = "1.0"
 VERUS_ONLY_CFG = "cfg(verus_only)"
+
+PROFILE_VERUS = "cargo-verus"
+PROFILE_CREUSOT = "cargo-creusot"
+PROFILE_KANI = "cargo-kani"
+
+#: Every profile a caller may select, with the verifier it is derived from and
+#: the Cargo cfg it declares.  The mapping is deliberately closed: a new
+#: selectable verifier in the compatibility matrix must get an explicit entry
+#: here rather than silently inheriting the Verus fields.
+PROFILES: dict[str, dict[str, Any]] = {
+    PROFILE_VERUS: {
+        "verifier": "verus",
+        "cfg": VERUS_ONLY_CFG,
+        "dependency": "vstd",
+    },
+    PROFILE_CREUSOT: {
+        "verifier": "creusot",
+        "cfg": "cfg(creusot)",
+        "dependency": "creusot-std",
+    },
+    PROFILE_KANI: {
+        "verifier": "kani",
+        "cfg": "cfg(kani)",
+        "dependency": None,
+    },
+}
+
+#: Profile-specific validator labels.  The labels are stable audit keys, not
+#: prose, so a later doctor can compare a record without parsing messages.
+VALIDATION_CARGO_METADATA = "cargo metadata --no-deps --format-version 1 passed"
+VALIDATION_CARGO_CHECK = "cargo check passed"
+VALIDATION_CARGO_TEST = "cargo test passed"
+VALIDATION_VERUS_VERIFY = "cargo verus verify passed"
+VALIDATION_VERUS_BUILD = "cargo verus build passed"
+
 _VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){2,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _TABLE_HEADER_RE = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$")
 _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*=")
@@ -260,7 +314,7 @@ def _dependency_data(document: dict[str, Any]) -> dict[str, Any]:
     return dependencies
 
 
-def _target_specific_vstd(document: dict[str, Any]) -> bool:
+def _target_specific_dependency(document: dict[str, Any], dependency: str) -> bool:
     targets = document.get("target", {})
     if not isinstance(targets, dict):
         return False
@@ -269,84 +323,122 @@ def _target_specific_vstd(document: dict[str, Any]) -> bool:
             continue
         for kind in ("dependencies", "dev-dependencies", "build-dependencies"):
             section = target.get(kind, {})
-            if isinstance(section, dict) and "vstd" in section:
+            if isinstance(section, dict) and dependency in section:
                 return True
     return False
 
 
-def _vstd_setting(document: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+def _dependency_setting(document: dict[str, Any], dependency: str) -> tuple[str | None, dict[str, Any] | None]:
     dependencies = _dependency_data(document)
-    value = dependencies.get("vstd")
+    value = dependencies.get(dependency)
     if value is None:
         return None, None
     if isinstance(value, str):
         return value, None
     if not isinstance(value, dict):
-        raise CrateProfileError("unsupported-vstd-dependency", "the existing `vstd` dependency is not a supported version or inline dependency table")
+        raise CrateProfileError(
+            f"unsupported-{dependency}-dependency",
+            f"the existing `{dependency}` dependency is not a supported version or inline dependency table",
+        )
     if value.get("workspace") is True:
-        raise CrateProfileError("workspace-vstd-dependency", "`vstd` is inherited from `[workspace.dependencies]`; configure the workspace dependency through its own explicitly authorized path")
+        raise CrateProfileError(
+            f"workspace-{dependency}-dependency",
+            f"`{dependency}` is inherited from `[workspace.dependencies]`; configure the workspace dependency through its own explicitly authorized path",
+        )
     unsupported = sorted(key for key in ("git", "path", "registry", "branch", "tag", "rev") if key in value)
     if unsupported:
-        raise CrateProfileError("conflicting-vstd-source", "the existing `vstd` dependency uses unsupported source field(s): " + ", ".join(unsupported))
-    if value.get("package", "vstd") != "vstd":
-        raise CrateProfileError("conflicting-vstd-package", "the `vstd` dependency key is renamed to a different package")
+        raise CrateProfileError(
+            f"conflicting-{dependency}-source",
+            f"the existing `{dependency}` dependency uses unsupported source field(s): " + ", ".join(unsupported),
+        )
+    if value.get("package", dependency) != dependency:
+        raise CrateProfileError(
+            f"conflicting-{dependency}-package",
+            f"the `{dependency}` dependency key is renamed to a different package",
+        )
     version = value.get("version")
     if version is not None and not isinstance(version, str):
-        raise CrateProfileError("unsupported-vstd-version", "the existing `vstd.version` is not a string")
+        raise CrateProfileError(f"unsupported-{dependency}-version", f"the existing `{dependency}.version` is not a string")
     return version, value
 
 
-def _replace_vstd_version(text: str, current: str | None, desired: str) -> str:
-    """Set only `dependencies.vstd.version`, preserving all other dependency data."""
+def _replace_dependency_version(text: str, dependency: str, desired: str) -> str:
+    """Set only ``dependencies.<dependency>.version``, preserving other data."""
     document = _toml_load(text, "Cargo.toml")
     dependencies = _dependency_data(document)
-    value = dependencies.get("vstd")
+    value = dependencies.get(dependency)
     if value is None:
-        return _add_to_table(text, ("dependencies",), [f'vstd = {{ version = "{desired}" }}'])
+        return _add_to_table(text, ("dependencies",), [f'{dependency} = {{ version = "{desired}" }}'])
 
     if isinstance(value, str):
         span = _table_span(text, ("dependencies",))
         if span is None:
-            raise CrateProfileError("unsupported-vstd-dependency", "dotted or inline `dependencies.vstd` syntax cannot be updated safely")
+            raise CrateProfileError(
+                f"unsupported-{dependency}-dependency",
+                f"dotted or inline `dependencies.{dependency}` syntax cannot be updated safely",
+            )
         lines, start, end = span
-        matches = _assignment_indexes(lines, start, end, "vstd")
+        matches = _assignment_indexes(lines, start, end, dependency)
         if len(matches) != 1:
-            raise CrateProfileError("unsupported-vstd-dependency", "cannot locate the existing `vstd` dependency assignment")
-        lines[matches[0]] = toml_text._replace_scalar_assignment(lines[matches[0]], "vstd", desired)
+            raise CrateProfileError(
+                f"unsupported-{dependency}-dependency",
+                f"cannot locate the existing `{dependency}` dependency assignment",
+            )
+        lines[matches[0]] = toml_text._replace_scalar_assignment(lines[matches[0]], dependency, desired)
         return "".join(lines)
 
-    table_span = _table_span(text, ("dependencies", "vstd"))
+    table_span = _table_span(text, ("dependencies", dependency))
     if table_span is not None:
         lines, start, end = table_span
         matches = _assignment_indexes(lines, start, end, "version")
         if len(matches) > 1:
-            raise CrateProfileError("duplicate-vstd-version", "Cargo.toml declares `vstd.version` more than once")
+            raise CrateProfileError(
+                f"duplicate-{dependency}-version",
+                f"Cargo.toml declares `{dependency}.version` more than once",
+            )
         if matches:
             lines[matches[0]] = toml_text._replace_scalar_assignment(lines[matches[0]], "version", desired)
             return "".join(lines)
-        return _add_to_table(text, ("dependencies", "vstd"), [f'version = "{desired}"'])
+        return _add_to_table(text, ("dependencies", dependency), [f'version = "{desired}"'])
 
     span = _table_span(text, ("dependencies",))
     if span is None:
-        raise CrateProfileError("unsupported-vstd-dependency", "dotted or inline `dependencies.vstd` syntax cannot be updated safely")
+        raise CrateProfileError(
+            f"unsupported-{dependency}-dependency",
+            f"dotted or inline `dependencies.{dependency}` syntax cannot be updated safely",
+        )
     lines, start, end = span
-    matches = _assignment_indexes(lines, start, end, "vstd")
+    matches = _assignment_indexes(lines, start, end, dependency)
     if len(matches) != 1:
-        raise CrateProfileError("unsupported-vstd-dependency", "cannot locate the existing `vstd` dependency assignment")
+        raise CrateProfileError(
+            f"unsupported-{dependency}-dependency",
+            f"cannot locate the existing `{dependency}` dependency assignment",
+        )
     line = lines[matches[0]]
     equal = line.find("=")
     rhs = line[equal + 1:].strip()
     comment = toml_text._find_unquoted_comment(rhs)
     rhs = rhs[:comment].rstrip() if comment is not None else rhs
     if "\n" in rhs or "\r" in rhs or '"""' in rhs or "'''" in rhs:
-        raise CrateProfileError("unsupported-vstd-dependency", "a multiline `vstd` dependency table cannot be updated safely")
-    loc = _inline_member(rhs, "version")
-    if loc is None:
-        replacement = _replace_inline_member(rhs, "version", json.dumps(desired))
-    else:
-        replacement = _replace_inline_member(rhs, "version", json.dumps(desired))
-    lines[matches[0]] = _replace_assignment_rhs(line, "vstd", replacement)
+        raise CrateProfileError(
+            f"unsupported-{dependency}-dependency",
+            f"a multiline `{dependency}` dependency table cannot be updated safely",
+        )
+    replacement = _replace_inline_member(rhs, "version", json.dumps(desired))
+    lines[matches[0]] = _replace_assignment_rhs(line, dependency, replacement)
     return "".join(lines)
+
+
+def _target_specific_vstd(document: dict[str, Any]) -> bool:
+    return _target_specific_dependency(document, "vstd")
+
+
+def _vstd_setting(document: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
+    return _dependency_setting(document, "vstd")
+
+
+def _replace_vstd_version(text: str, current: str | None, desired: str) -> str:
+    return _replace_dependency_version(text, "vstd", desired)
 
 
 def _get_path(document: dict[str, Any], path: tuple[str, ...]) -> Any:
@@ -368,17 +460,17 @@ def _set_nested(document: dict[str, Any], path: tuple[str, ...], value: Any) -> 
     node[path[-1]] = value
 
 
-def _add_cfg_entry(text: str) -> str:
+def _add_cfg_entry(text: str, cfg: str = VERUS_ONLY_CFG) -> str:
     document = _toml_load(text, "Cargo.toml")
     unexpected = _get_path(document, ("lints", "rust", "unexpected_cfgs"))
     if unexpected is None:
         return _add_to_table(
             text,
             ("lints", "rust"),
-            ["unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(verus_only)'] }"],
+            [f"unexpected_cfgs = {{ level = \"warn\", check-cfg = ['{cfg}'] }}"],
         )
     if isinstance(unexpected, str):
-        return _replace_cfg_lint_scalar(text, unexpected)
+        return _replace_cfg_lint_scalar(text, unexpected, cfg)
     if not isinstance(unexpected, dict):
         raise CrateProfileError("unsupported-cfg-lint", "`lints.rust.unexpected_cfgs` must be a Cargo lint level or table")
     checks = unexpected.get("check-cfg")
@@ -386,7 +478,7 @@ def _add_cfg_entry(text: str) -> str:
         raise CrateProfileError("unsupported-cfg-lint", "`unexpected_cfgs.check-cfg` must be an array")
     if checks is not None and any(not isinstance(item, str) for item in checks):
         raise CrateProfileError("unsupported-cfg-lint", "`unexpected_cfgs.check-cfg` contains a non-string value")
-    if VERUS_ONLY_CFG in (checks or []):
+    if cfg in (checks or []):
         return text
 
     lint_table = _table_span(text, ("lints", "rust"))
@@ -409,7 +501,7 @@ def _add_cfg_entry(text: str) -> str:
         rhs_value = rhs[:comment].rstrip() if comment is not None else rhs
         if not rhs_value.startswith("{"):
             raise CrateProfileError("unsupported-cfg-lint", "the existing `unexpected_cfgs` source is not an inline Cargo lint table")
-        replacement = _replace_inline_member(rhs_value, "check-cfg", "['cfg(verus_only)']")
+        replacement = _replace_inline_member(rhs_value, "check-cfg", f"['{cfg}']")
         if checks:
             array = _inline_member(rhs_value, "check-cfg")
             if array is None:
@@ -425,18 +517,18 @@ def _add_cfg_entry(text: str) -> str:
                     trimmed += ","
                 trimmed += " "
             body = trimmed
-            new_array = body + "'cfg(verus_only)']"
+            new_array = body + f"'{cfg}']"
             replacement = rhs_value[:start_value] + new_array + rhs_value[end_value:]
         lines[line_index] = _replace_assignment_rhs(line, "unexpected_cfgs", replacement)
         return "".join(lines)
 
     nested_table = _table_span(text, ("lints", "rust", "unexpected_cfgs"))
     if nested_table is not None:
-        return _add_to_table(text, ("lints", "rust", "unexpected_cfgs"), ["check-cfg = ['cfg(verus_only)']"])
+        return _add_to_table(text, ("lints", "rust", "unexpected_cfgs"), [f"check-cfg = ['{cfg}']"])
     raise CrateProfileError("unsupported-cfg-lint", "cannot locate the declared `unexpected_cfgs` setting")
 
 
-def _replace_cfg_lint_scalar(text: str, level: str) -> str:
+def _replace_cfg_lint_scalar(text: str, level: str, cfg: str = VERUS_ONLY_CFG) -> str:
     if level not in {"allow", "warn", "deny", "forbid"}:
         raise CrateProfileError("unsupported-cfg-lint", f"unsupported `unexpected_cfgs` level {level!r}")
     lint_table = _table_span(text, ("lints", "rust"))
@@ -448,24 +540,29 @@ def _replace_cfg_lint_scalar(text: str, level: str) -> str:
         raise CrateProfileError("duplicate-cfg-lint", "Cargo.toml declares `unexpected_cfgs` more than once")
     lines[matches[0]] = _replace_assignment_rhs(
         lines[matches[0]], "unexpected_cfgs",
-        "{ level = " + json.dumps(level) + ", check-cfg = ['cfg(verus_only)'] }",
+        "{ level = " + json.dumps(level) + f", check-cfg = ['{cfg}'] }}",
     )
     return "".join(lines)
 
 
-def _ensure_cfg_lint(text: str, document: dict[str, Any], workspace_data: dict[str, Any]) -> str:
+def _ensure_cfg_lint(
+    text: str,
+    document: dict[str, Any],
+    workspace_data: dict[str, Any],
+    cfg: str = VERUS_ONLY_CFG,
+) -> str:
     package_lints = document.get("lints", {})
     if not isinstance(package_lints, dict):
         raise CrateProfileError("unsupported-cargo-table", "Cargo.toml `[lints]` is not a table")
     if package_lints.get("workspace") is True:
         workspace_cfgs = _get_path(workspace_data, ("workspace", "lints", "rust", "unexpected_cfgs", "check-cfg"))
-        if isinstance(workspace_cfgs, list) and VERUS_ONLY_CFG in workspace_cfgs:
+        if isinstance(workspace_cfgs, list) and cfg in workspace_cfgs:
             return text
         raise CrateProfileError(
             "workspace-cfg-lint-missing",
-            "this crate inherits workspace lints, but the workspace root does not declare cfg(verus_only); configure that root through its separately authorized manifest operation",
+            f"this crate inherits workspace lints, but the workspace root does not declare {cfg}; configure that root through its separately authorized manifest operation",
         )
-    return _add_cfg_entry(text)
+    return _add_cfg_entry(text, cfg)
 
 
 def _candidate_manifest(
@@ -588,6 +685,192 @@ def _candidate_manifest(
         transition = "unchanged"
     elif not prior_event:
         transition = "initial"
+    return candidate, expected_data, fields, transition
+
+
+def _cfg_declared(document: dict[str, Any], workspace_data: dict[str, Any], cfg: str) -> bool:
+    package_cfgs = _get_path(document, ("lints", "rust", "unexpected_cfgs", "check-cfg"))
+    inherits_lints = _get_path(document, ("lints", "workspace")) is True
+    workspace_cfgs = _get_path(workspace_data, ("workspace", "lints", "rust", "unexpected_cfgs", "check-cfg"))
+    return (isinstance(package_cfgs, list) and cfg in package_cfgs) or (
+        inherits_lints and isinstance(workspace_cfgs, list) and cfg in workspace_cfgs
+    )
+
+
+def _apply_expected_cfg(
+    expected_data: dict[str, Any],
+    original_data: dict[str, Any],
+    workspace_data: dict[str, Any],
+    cfg: str,
+) -> None:
+    workspace_cfgs = _get_path(workspace_data, ("workspace", "lints", "rust", "unexpected_cfgs", "check-cfg"))
+    if (
+        _get_path(original_data, ("lints", "workspace")) is True
+        and isinstance(workspace_cfgs, list)
+        and cfg in workspace_cfgs
+    ):
+        return
+    cfgs = _get_path(expected_data, ("lints", "rust", "unexpected_cfgs", "check-cfg"))
+    if cfgs is None:
+        current_lint = _get_path(expected_data, ("lints", "rust", "unexpected_cfgs"))
+        if isinstance(current_lint, str):
+            _set_nested(expected_data, ("lints", "rust", "unexpected_cfgs"), {"level": current_lint, "check-cfg": [cfg]})
+        elif current_lint is None:
+            _set_nested(expected_data, ("lints", "rust", "unexpected_cfgs"), {"level": "warn", "check-cfg": [cfg]})
+        elif isinstance(current_lint, dict):
+            current_lint["check-cfg"] = [cfg]
+    elif isinstance(cfgs, list) and cfg not in cfgs:
+        cfgs.append(cfg)
+
+
+def _cfg_transition_fields(
+    before_data: dict[str, Any],
+    after_data: dict[str, Any],
+) -> list[dict[str, Any]]:
+    old = _get_path(before_data, ("lints", "rust", "unexpected_cfgs", "check-cfg"))
+    new = _get_path(after_data, ("lints", "rust", "unexpected_cfgs", "check-cfg"))
+    if old == new:
+        return []
+    return [{"path": "lints.rust.unexpected_cfgs.check-cfg", "before": old, "after": new}]
+
+
+def _candidate_dependency_manifest(
+    original: str,
+    original_data: dict[str, Any],
+    workspace_data: dict[str, Any],
+    *,
+    dependency: str,
+    desired_version: str,
+    cfg: str,
+    prior_version: str | None,
+    profile_label: str,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
+    """Apply one exact verifier dependency pin plus its cfg lint.
+
+    This is the Creusot half of the profile family: the dependency and the
+    ``cfg(creusot)`` entry are the whole Cargo.toml write set, and an existing
+    version is only changed when the previous audit event pinned it.
+    """
+    if _target_specific_dependency(original_data, dependency):
+        raise CrateProfileError(
+            f"unsupported-target-{dependency}",
+            f"target-specific `{dependency}` dependencies are outside the {profile_label} write set",
+        )
+    current_version, dep = _dependency_setting(original_data, dependency)
+    exact_current = "=" + desired_version
+    previous_pin = "=" + prior_version if isinstance(prior_version, str) else None
+
+    if current_version is not None:
+        if current_version == exact_current:
+            transition = "unchanged"
+        elif prior_version is not None and current_version == previous_pin:
+            transition = "toolchain-repin"
+        else:
+            raise CrateProfileError(
+                f"conflicting-{dependency}-version",
+                f"existing `{dependency}.version` is {current_version!r}; the selected toolchain requires "
+                f"{exact_current!r}, and no prior {profile_label} event authorizes that transition",
+                ["restore the last profile-pinned version or request a separately reviewed toolchain profile transition"],
+            )
+        if not current_version.startswith("="):
+            raise CrateProfileError(
+                f"unpinned-{dependency}-version",
+                f"`{dependency}.version` must be an exact Cargo pin beginning with `=`",
+            )
+    else:
+        if prior_version is not None:
+            raise CrateProfileError(
+                "profile-drift",
+                f"the prior {profile_label} event exists but the `{dependency}` dependency or version was removed",
+            )
+        transition = "initial"
+
+    if dep is not None:
+        for source in ("git", "path", "registry", "branch", "tag", "rev", "workspace"):
+            if source in dep:
+                raise CrateProfileError(
+                    f"conflicting-{dependency}-source",
+                    f"the `{dependency}` dependency's `{source}` field is user-owned and unsupported by this profile",
+                )
+
+    if prior_version is not None and not _cfg_declared(original_data, workspace_data, cfg):
+        raise CrateProfileError(
+            "profile-drift",
+            f"the prior {profile_label} event exists but {cfg} is no longer declared",
+        )
+
+    candidate = original
+    fields: list[dict[str, Any]] = []
+    if current_version != exact_current:
+        candidate = _replace_dependency_version(candidate, dependency, exact_current)
+        fields.append({"path": f"dependencies.{dependency}.version", "before": current_version, "after": exact_current})
+
+    before_data = _toml_load(candidate, "profile candidate")
+    candidate = _ensure_cfg_lint(candidate, before_data, workspace_data, cfg)
+    after_data = _toml_load(candidate, "profile candidate")
+    fields.extend(_cfg_transition_fields(before_data, after_data))
+
+    expected_data = copy.deepcopy(original_data)
+    deps = expected_data.setdefault("dependencies", {})
+    if not isinstance(deps, dict):
+        raise CrateProfileError("unsupported-dependencies-table", "Cargo.toml `[dependencies]` is not a table")
+    existing = deps.get(dependency)
+    if existing is None:
+        deps[dependency] = {"version": exact_current}
+    elif isinstance(existing, str):
+        deps[dependency] = exact_current
+    else:
+        updated = dict(existing)
+        updated["version"] = exact_current
+        deps[dependency] = updated
+    _apply_expected_cfg(expected_data, original_data, workspace_data, cfg)
+
+    candidate_data = _toml_load(candidate, "profile candidate")
+    if candidate_data != expected_data:
+        raise CrateProfileError(
+            "unrelated-settings-changed",
+            f"the {profile_label} edit would change TOML values outside its declared fields; no bytes were written",
+        )
+    if prior_version is not None and not fields:
+        transition = "unchanged"
+    elif prior_version is None:
+        transition = "initial"
+    return candidate, expected_data, fields, transition
+
+
+def _candidate_kani_manifest(
+    original: str,
+    original_data: dict[str, Any],
+    workspace_data: dict[str, Any],
+    *,
+    cfg: str,
+    prior_event: dict[str, Any] | None,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]], str]:
+    """Apply only the Kani cfg lint; Kani adds no verifier dependency."""
+    if prior_event is not None and not _cfg_declared(original_data, workspace_data, cfg):
+        raise CrateProfileError(
+            "profile-drift",
+            f"the prior cargo-kani event exists but {cfg} is no longer declared",
+        )
+    before_data = original_data
+    candidate = _ensure_cfg_lint(original, before_data, workspace_data, cfg)
+    after_data = _toml_load(candidate, "profile candidate")
+    fields = _cfg_transition_fields(before_data, after_data)
+
+    expected_data = copy.deepcopy(original_data)
+    _apply_expected_cfg(expected_data, original_data, workspace_data, cfg)
+    candidate_data = _toml_load(candidate, "profile candidate")
+    if candidate_data != expected_data:
+        raise CrateProfileError(
+            "unrelated-settings-changed",
+            "the cargo-kani edit would change TOML values outside its declared fields; no bytes were written",
+        )
+    if prior_event is not None and not fields:
+        transition = "unchanged"
+    elif prior_event is None:
+        transition = "initial"
+    else:
+        transition = "toolchain-repin" if fields else "unchanged"
     return candidate, expected_data, fields, transition
 
 
@@ -748,15 +1031,226 @@ def _verus_binary(descriptor: dict[str, Any], workspace: Path) -> Path:
     return Path(found).resolve()
 
 
-def _load_audit_schema() -> dict[str, Any]:
-    return json.loads(resources.resource_path("docs", "cargo-verus-profile-audit-schema.json").read_text(encoding="utf-8"))
+def _selection_for_crate(
+    descriptor: dict[str, Any],
+    workspace: Path,
+    crate_dir: str,
+    verifier: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve the descriptor selection that owns ``crate_dir`` for ``verifier``.
+
+    A selection's ``project_root`` is a directory; a crate is covered when its
+    declared path is that directory or below it.  The most specific matching
+    root wins, which is what lets a workspace declare a default root and a
+    nested independent project without the default silently shadowing it.
+    """
+    try:
+        declared = toolchain_selection.selections(descriptor)
+    except toolchain_selection.ToolchainError as exc:
+        raise CrateProfileError("invalid-toolchain-selection", str(exc)) from exc
+    candidates: list[tuple[int, str, dict[str, Any]]] = []
+    for selection in declared:
+        if not isinstance(selection, dict) or selection.get("verifier") != verifier:
+            continue
+        root = selection.get("project_root")
+        if not isinstance(root, str) or not root:
+            continue
+        normalized = root.strip("/")
+        if normalized in ("", "."):
+            normalized = ""
+        if normalized == "" or crate_dir == normalized or crate_dir.startswith(normalized + "/"):
+            candidates.append((len(normalized), normalized, selection))
+    if not candidates:
+        raise CrateProfileError(
+            "missing-toolchain-selection",
+            f"the descriptor declares no {verifier} toolchain selection covering {crate_dir}; "
+            f"add one to project-descriptor.json toolchains[] before configuring its {verifier} profile",
+            [f"declare a tested {verifier} matrix entry for the project root containing {crate_dir}"],
+        )
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    _length, _root, selection = candidates[-1]
+    try:
+        entry, _matrix = toolchain_selection.resolve_entry(
+            descriptor,
+            workspace,
+            project_root=str(selection.get("project_root")),
+            verifier=verifier,
+        )
+    except toolchain_selection.ToolchainError as exc:
+        raise CrateProfileError("invalid-toolchain-selection", str(exc)) from exc
+    return entry, selection
+
+
+def _supporting_tool_version(entry: dict[str, Any], name: str, role: str) -> str:
+    tools = [
+        tool
+        for tool in entry.get("toolchain", {}).get("supporting_tools", [])
+        if isinstance(tool, dict) and (tool.get("name") == name or tool.get("role") == role)
+    ]
+    if len(tools) != 1 or not isinstance(tools[0].get("version"), str):
+        raise CrateProfileError(
+            "invalid-toolchain-selection",
+            f"matrix entry {entry.get('id')!r} does not declare exactly one {name} supporting tool with a version",
+        )
+    return tools[0]["version"]
+
+
+def _toolchain_file_rel(cargo_root: Path, workspace: Path) -> str:
+    try:
+        relative = cargo_root.resolve().relative_to(workspace.resolve())
+    except (OSError, ValueError) as exc:
+        raise CrateProfileError("unsafe-build-file-path", f"Cargo root {cargo_root} is outside the workspace") from exc
+    prefix = relative.as_posix()
+    return "rust-toolchain.toml" if prefix in ("", ".") else f"{prefix}/rust-toolchain.toml"
+
+
+def _cargo_config_rel(cargo_root: Path, workspace: Path) -> str:
+    try:
+        relative = cargo_root.resolve().relative_to(workspace.resolve())
+    except (OSError, ValueError) as exc:
+        raise CrateProfileError("unsafe-build-file-path", f"Cargo root {cargo_root} is outside the workspace") from exc
+    prefix = relative.as_posix()
+    return ".cargo/config.toml" if prefix in ("", ".") else f"{prefix}/.cargo/config.toml"
+
+
+def _render_toolchain_file(channel: str) -> str:
+    return f'[toolchain]\nchannel = "{channel}"\n'
+
+
+def _candidate_toolchain_file(
+    current: str | None,
+    *,
+    channel: str,
+    prior_event: dict[str, Any] | None,
+    path: str,
+) -> tuple[str, list[dict[str, Any]], str]:
+    desired = _render_toolchain_file(channel)
+    if current is None:
+        return desired, [{"path": f"{path}:toolchain.channel", "before": None, "after": channel}], "initial"
+    document = _toml_load(current, path)
+    table = document.get("toolchain")
+    if not isinstance(table, dict):
+        raise CrateProfileError("unsupported-toolchain-file", f"{path} has no `[toolchain]` table")
+    current_channel = table.get("channel")
+    if current_channel is not None and not isinstance(current_channel, str):
+        raise CrateProfileError("unsupported-toolchain-file", f"{path} `toolchain.channel` is not a string")
+    if current_channel == channel:
+        return current, [], "unchanged"
+    if _table_span(current, ("toolchain",)) is None:
+        raise CrateProfileError(
+            "unsupported-toolchain-file",
+            f"{path} declares `toolchain.channel` with dotted syntax; rewrite it as a literal [toolchain] table",
+        )
+    if current_channel is None:
+        transition = "initial"
+    elif prior_event is None or prior_event.get("rust_toolchain") != current_channel:
+        raise CrateProfileError(
+            "conflicting-rust-toolchain",
+            f"{path} pins channel {current_channel!r}; the selected toolchain requires {channel!r}, "
+            "and no prior profile event authorizes that transition",
+            ["restore the last profile-pinned channel or request a separately reviewed toolchain profile transition"],
+        )
+    else:
+        transition = "toolchain-repin"
+    candidate = _set_scalar(current, ("toolchain",), "channel", channel)
+    expected = copy.deepcopy(document)
+    expected["toolchain"]["channel"] = channel
+    if _toml_load(candidate, "toolchain candidate") != expected:
+        raise CrateProfileError("unrelated-settings-changed", f"the {path} edit would change values outside toolchain.channel")
+    return candidate, [{"path": f"{path}:toolchain.channel", "before": current_channel, "after": channel}], transition
+
+
+def _render_cargo_config(patch_path: str) -> str:
+    return f'[patch.crates-io]\ncreusot-std = {{ path = {json.dumps(patch_path)} }}\n'
+
+
+def _candidate_cargo_config(
+    current: str | None,
+    *,
+    patch_path: str,
+    prior_event: dict[str, Any] | None,
+    path: str,
+) -> tuple[str, list[dict[str, Any]], str]:
+    desired = _render_cargo_config(patch_path)
+    if current is None:
+        return desired, [{"path": f"{path}:patch.crates-io.creusot-std.path", "before": None, "after": patch_path}], "initial"
+    document = _toml_load(current, path)
+    entry = _get_path(document, ("patch", "crates-io", "creusot-std"))
+    if entry is None:
+        candidate = _add_to_table(current, ("patch", "crates-io"), [f"creusot-std = {{ path = {json.dumps(patch_path)} }}"])
+        expected = copy.deepcopy(document)
+        _set_nested(expected, ("patch", "crates-io", "creusot-std"), {"path": patch_path})
+        if _toml_load(candidate, "cargo config candidate") != expected:
+            raise CrateProfileError("unrelated-settings-changed", f"the {path} edit would change values outside the creusot-std patch")
+        return candidate, [{"path": f"{path}:patch.crates-io.creusot-std.path", "before": None, "after": patch_path}], "initial"
+    if isinstance(entry, str) or not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+        raise CrateProfileError("unsupported-creusot-std-patch", f"{path} declares a creusot-std patch without a path string")
+    current_path = entry["path"]
+    if current_path == patch_path:
+        return current, [], "unchanged"
+    if prior_event is None or prior_event.get("creusot_std_patch_path") != current_path:
+        raise CrateProfileError(
+            "conflicting-creusot-std-patch",
+            f"{path} patches creusot-std to {current_path!r}; the selected wrapper requires {patch_path!r}, "
+            "and no prior profile event authorizes that transition",
+        )
+    table = _table_span(current, ("patch", "crates-io", "creusot-std"))
+    if table is not None:
+        candidate = _set_scalar(current, ("patch", "crates-io", "creusot-std"), "path", patch_path)
+    else:
+        lines, start, end = _table_span(current, ("patch", "crates-io")) or (None, 0, 0)
+        if lines is None:
+            raise CrateProfileError("unsupported-creusot-std-patch", f"cannot locate the creusot-std patch in {path}")
+        matches = _assignment_indexes(lines, start, end, "creusot-std")
+        if len(matches) != 1:
+            raise CrateProfileError("unsupported-creusot-std-patch", f"cannot locate the inline creusot-std patch in {path}")
+        line = lines[matches[0]]
+        equal = line.find("=")
+        rhs = line[equal + 1:].strip()
+        comment = toml_text._find_unquoted_comment(rhs)
+        rhs_value = rhs[:comment].rstrip() if comment is not None else rhs
+        if not rhs_value.startswith("{"):
+            raise CrateProfileError("unsupported-creusot-std-patch", f"the creusot-std patch in {path} is not an inline table")
+        replacement = _replace_inline_member(rhs_value, "path", json.dumps(patch_path))
+        lines[matches[0]] = _replace_assignment_rhs(line, "creusot-std", replacement)
+        candidate = "".join(lines)
+    expected = copy.deepcopy(document)
+    expected["patch"]["crates-io"]["creusot-std"]["path"] = patch_path
+    if _toml_load(candidate, "cargo config candidate") != expected:
+        raise CrateProfileError("unrelated-settings-changed", f"the {path} edit would change values outside the creusot-std patch path")
+    return candidate, [{"path": f"{path}:patch.crates-io.creusot-std.path", "before": current_path, "after": patch_path}], "toolchain-repin"
+
+
+def _creusot_std_patch_path(
+    entry: dict[str, Any],
+    explicit: str | None,
+) -> str | None:
+    if explicit is not None:
+        candidate = Path(explicit).expanduser().resolve()
+        if not candidate.is_dir():
+            raise CrateProfileError("creusot-std-path-unavailable", f"--creusot-std-path {explicit!r} is not a directory")
+        return str(candidate)
+    wrapper = _get_path(entry, ("nix", "store", "wrapper", "path"))
+    if not isinstance(wrapper, str):
+        return None
+    candidate = Path(wrapper) / "share" / "creusot-std"
+    if not candidate.is_dir():
+        return None
+    return str(candidate.resolve())
+
+
+def _load_audit_schema(profile: str | None = None) -> dict[str, Any]:
+    if profile == PROFILE_VERUS:
+        return json.loads(resources.resource_path("docs", "cargo-verus-profile-audit-schema.json").read_text(encoding="utf-8"))
+    return json.loads(resources.resource_path("docs", "crate-profile-audit-schema.json").read_text(encoding="utf-8"))
 
 
 def _validate_audit_row(row: dict[str, Any], line: int = 0) -> None:
-    errors = sorted(make_validator(_load_audit_schema()).iter_errors(row), key=lambda error: list(error.path))
+    profile = row.get("profile") if isinstance(row.get("profile"), str) else PROFILE_VERUS
+    errors = sorted(make_validator(_load_audit_schema(profile)).iter_errors(row), key=lambda error: list(error.path))
     if errors:
         details = "; ".join(error.message for error in errors[:4])
-        raise CrateProfileError("ledger-invalid", f"protected-write ledger line {line} has an invalid cargo-verus profile event: {details}")
+        raise CrateProfileError("ledger-invalid", f"protected-write ledger line {line} has an invalid crate profile event: {details}")
 
 
 def _ledger_path(workspace: Path) -> Path:
@@ -799,12 +1293,152 @@ def _read_ledger(fd: int, path: Path) -> tuple[write_authorization.GrantLedger, 
             if grant is None:
                 raise CrateProfileError("ledger-invalid", f"protected-write ledger line {number} is not a usable grant: {reason}")
             ledger.entries.append(grant)
-        elif row.get("event") == AUDIT_EVENT:
+        elif row.get("event") in {AUDIT_EVENT, LEGACY_VERUS_AUDIT_EVENT}:
             _validate_audit_row(row, number)
             profile_events.append(row)
         elif row.get("event") == toml_text.AUDIT_EVENT:
             toml_text._validate_audit_row(row, number)
     return ledger, profile_events
+
+
+def profile_audit_events(workspace: Path) -> list[dict[str, Any]]:
+    """Read every crate-profile audit event from the protected-write ledger.
+
+    Read-only and tolerant of a missing ledger: a workspace that has never run
+    configure-crate has no profile events, not an error.  A malformed profile
+    event is still reported as a refusal because doctor must not silently skip
+    the provenance it is about to trust.
+    """
+    workspace = workspace.resolve()
+    path = _ledger_path(workspace)
+    if not path.exists():
+        return []
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CrateProfileError("ledger-unreadable", f"cannot read protected-write ledger {path}: {exc}") from exc
+    events: list[dict[str, Any]] = []
+    for number, line in enumerate(raw.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise CrateProfileError("ledger-invalid", f"protected-write ledger line {number} is not valid JSON") from exc
+        if not isinstance(row, dict):
+            raise CrateProfileError("ledger-invalid", f"protected-write ledger line {number} is not a JSON object")
+        if row.get("event") in {AUDIT_EVENT, LEGACY_VERUS_AUDIT_EVENT}:
+            _validate_audit_row(row, number)
+            events.append(row)
+    return events
+
+
+def profile_build_file_errors(
+    workspace: Path,
+    descriptor: dict[str, Any],
+) -> list[str]:
+    """Compare the latest recorded profile event for each crate with the files
+    on disk and the descriptor's current toolchain selection.
+
+    This is the read-only half of the same guarantee configure-crate makes: a
+    configured crate must still have exactly the build files the audited
+    profile wrote, and the selection it was derived from must still resolve to
+    the same tested matrix entry.
+    """
+    workspace = workspace.resolve()
+    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in profile_audit_events(workspace):
+        crate = row.get("crate")
+        profile = row.get("profile")
+        if isinstance(crate, str) and isinstance(profile, str):
+            latest[(crate, profile)] = row
+    errors: list[str] = []
+    for (_crate, profile), row in sorted(latest.items()):
+        label = f"{row.get('crate_dir')} ({profile})"
+        build_files = row.get("build_files")
+        if isinstance(build_files, list):
+            for item in build_files:
+                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                    errors.append(f"{label}: profile audit record has an invalid build_files entry")
+                    continue
+                rel = item["path"]
+                try:
+                    path = ligature_install.safe_target(workspace, rel)
+                except (OSError, ligature_install.InstallError) as exc:
+                    errors.append(f"{label}: build file {rel!r} is unsafe: {exc}")
+                    continue
+                expected = item.get("after_hash")
+                if path.is_symlink():
+                    errors.append(f"{label}: build file {rel} is now a symlink")
+                    continue
+                exists = path.is_file()
+                if expected is None:
+                    if exists:
+                        errors.append(f"{label}: build file {rel} exists but the audited profile recorded it absent")
+                    continue
+                if not exists:
+                    errors.append(f"{label}: audited build file {rel} is missing")
+                    continue
+                actual = _sha256(path.read_bytes())
+                if actual != expected:
+                    errors.append(
+                        f"{label}: build file {rel} no longer matches the audited profile "
+                        f"({actual}, expected {expected})"
+                    )
+        elif isinstance(row.get("path"), str) and isinstance(row.get("after_hash"), str):
+            try:
+                path = ligature_install.safe_target(workspace, row["path"])
+            except (OSError, ligature_install.InstallError) as exc:
+                errors.append(f"{label}: audited manifest {row['path']!r} is unsafe: {exc}")
+            else:
+                if not path.is_file() or path.is_symlink() or _sha256(path.read_bytes()) != row["after_hash"]:
+                    errors.append(f"{label}: {row['path']} no longer matches its cargo-verus audit event")
+
+        if profile == PROFILE_VERUS:
+            continue
+        info = PROFILES.get(profile)
+        crate_dir = row.get("crate_dir")
+        if info is None or not isinstance(crate_dir, str):
+            continue
+        try:
+            entry, _selection = _selection_for_crate(descriptor, workspace, crate_dir, str(info["verifier"]))
+        except CrateProfileError as exc:
+            errors.append(f"{label}: current descriptor selection no longer resolves: {exc}")
+            continue
+        if entry.get("id") != row.get("matrix_entry"):
+            errors.append(
+                f"{label}: configured matrix entry {row.get('matrix_entry')!r} does not match the "
+                f"current descriptor selection {entry.get('id')!r}"
+            )
+    return errors
+
+
+def _write_set_roots(descriptor: dict[str, Any]) -> tuple[list[str], list[str]]:
+    write_set_decl = descriptor.get("write_set", {})
+    write_set_decl = write_set_decl if isinstance(write_set_decl, dict) else {}
+    allowed_roots = [item for item in write_set_decl.get("allowed_roots", []) if isinstance(item, str)]
+    protected_roots = [item for item in write_set_decl.get("protected_roots", []) if isinstance(item, str)]
+    return allowed_roots, protected_roots
+
+
+def _usable_grant(
+    ledger: write_authorization.GrantLedger,
+    descriptor: dict[str, Any],
+    path_rel: str,
+    issue: int,
+    grant_id: str | None,
+) -> write_authorization.Grant | None:
+    statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
+    usable = [
+        grant for grant, status in statuses
+        if status == write_authorization.STATUS_ACTIVE
+        and grant.issue == issue
+        and grant.path == path_rel
+        and grant.path_kind == write_authorization.PATH_KIND_EXACT
+        and grant.op == write_authorization.OP_WRITE
+        and (grant_id is None or grant.grant_id == grant_id)
+    ]
+    return usable[-1] if usable else None
 
 
 def _authorize(
@@ -814,10 +1448,7 @@ def _authorize(
     issue: int,
     grant_id: str | None,
 ) -> write_authorization.Grant:
-    write_set_decl = descriptor.get("write_set", {})
-    write_set_decl = write_set_decl if isinstance(write_set_decl, dict) else {}
-    allowed_roots = [item for item in write_set_decl.get("allowed_roots", []) if isinstance(item, str)]
-    protected_roots = [item for item in write_set_decl.get("protected_roots", []) if isinstance(item, str)]
+    allowed_roots, protected_roots = _write_set_roots(descriptor)
     allowed = write_authorization.protecting_pattern(allowed_roots, manifest_rel)
     protected = write_authorization.protecting_pattern(protected_roots, manifest_rel)
     if allowed:
@@ -827,21 +1458,13 @@ def _authorize(
     ledger_protected = write_authorization.ledger_protected_by(protected_roots, write_authorization.GRANT_LEDGER_REL)
     if ledger_protected:
         raise CrateProfileError("ledger-protected", f"protected-write ledger is under protected_roots pattern {ledger_protected!r}, so it cannot authorize writes")
+    grant = _usable_grant(ledger, descriptor, manifest_rel, issue, grant_id)
+    if grant is not None:
+        return grant
     statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
     matching = [grant for grant, _status in statuses if grant.covers(manifest_rel)]
     if grant_id is not None:
         matching = [grant for grant in matching if grant.grant_id == grant_id]
-    usable = [
-        grant for grant, status in statuses
-        if status == write_authorization.STATUS_ACTIVE
-        and grant.issue == issue
-        and grant.path == manifest_rel
-        and grant.path_kind == write_authorization.PATH_KIND_EXACT
-        and grant.op == write_authorization.OP_WRITE
-        and (grant_id is None or grant.grant_id == grant_id)
-    ]
-    if usable:
-        return usable[-1]
     nearby = ", ".join(f"{grant.grant_id}:{status} ({grant.op} {grant.path})" for grant, status in statuses if grant.covers(manifest_rel))
     detail = f"no active exact write grant authorizes {manifest_rel} for issue {issue}"
     if grant_id and not matching:
@@ -849,6 +1472,42 @@ def _authorize(
     if nearby:
         detail += f"; matching records: {nearby}"
     raise CrateProfileError("missing-or-invalid-grant", detail, [f"authorize-write --issue {issue} --path {manifest_rel} --op write --issuer <name>"])
+
+
+def _authorize_build_file(
+    ledger: write_authorization.GrantLedger,
+    descriptor: dict[str, Any],
+    path_rel: str,
+    issue: int,
+    grant_id: str | None,
+) -> write_authorization.Grant | None:
+    """Authorize a non-manifest profile build file.
+
+    A path under ``allowed_roots`` needs no capability record.  A protected
+    path needs an active exact write grant, exactly as the manifest does.  A
+    path in neither set is refused rather than written outside the declared
+    write set.
+    """
+    allowed_roots, protected_roots = _write_set_roots(descriptor)
+    if write_authorization.protecting_pattern(allowed_roots, path_rel):
+        return None
+    if not write_authorization.protecting_pattern(protected_roots, path_rel):
+        raise CrateProfileError(
+            "build-file-not-in-write-set",
+            f"{path_rel} is neither allowed nor protected by project-descriptor.json write_set",
+            [f"declare {path_rel} under allowed_roots or protected_roots"],
+        )
+    ledger_protected = write_authorization.ledger_protected_by(protected_roots, write_authorization.GRANT_LEDGER_REL)
+    if ledger_protected:
+        raise CrateProfileError("ledger-protected", f"protected-write ledger is under protected_roots pattern {ledger_protected!r}, so it cannot authorize writes")
+    grant = _usable_grant(ledger, descriptor, path_rel, issue, grant_id)
+    if grant is None:
+        raise CrateProfileError(
+            "missing-or-invalid-grant",
+            f"no active exact write grant authorizes {path_rel} for issue {issue}",
+            [f"authorize-write --issue {issue} --path {path_rel} --op write --issuer <name>"],
+        )
+    return grant
 
 
 def _run(argv: list[str], cwd: Path, *, timeout: int = 600) -> subprocess.CompletedProcess[str]:
@@ -895,9 +1554,39 @@ def _metadata(workspace: Path, manifest: Path) -> dict[str, Any]:
     return {"document": document, "package": packages[0], "workspace_root": cargo_root}
 
 
-def _prior_event(events: list[dict[str, Any]], path: str, crate: str) -> dict[str, Any] | None:
-    matches = [row for row in events if row.get("path") == path and row.get("crate") == crate and row.get("profile") == PROFILE]
+def _prior_event(
+    events: list[dict[str, Any]],
+    path: str,
+    crate: str,
+    profile: str = PROFILE,
+) -> dict[str, Any] | None:
+    matches = [row for row in events if row.get("path") == path and row.get("crate") == crate and row.get("profile") == profile]
     return matches[-1] if matches else None
+
+
+def _latest_event(
+    events: list[dict[str, Any]],
+    *,
+    path: str,
+    profile: str,
+) -> dict[str, Any] | None:
+    matches = [row for row in events if row.get("path") == path and row.get("profile") == profile]
+    return matches[-1] if matches else None
+
+
+def _grant_already_used(events: list[dict[str, Any]], grant_id: str, path: str) -> bool:
+    for row in events:
+        if row.get("grant_id") == grant_id and row.get("path") == path and row.get("result") == "updated":
+            return True
+        for item in row.get("build_files", []) if isinstance(row.get("build_files"), list) else []:
+            if (
+                isinstance(item, dict)
+                and item.get("grant_id") == grant_id
+                and item.get("path") == path
+                and item.get("result") == "updated"
+            ):
+                return True
+    return False
 
 
 def _sha256(raw: bytes) -> str:
@@ -1015,6 +1704,42 @@ def _restore_changed_cargo_locks(snapshots: dict[Path, bytes | None]) -> None:
             _restore_lock(lock_path, original)
 
 
+def _read_optional_build_file(workspace: Path, path_rel: str) -> tuple[bytes | None, str | None]:
+    path = ligature_install.safe_target(workspace, path_rel)
+    if path.is_symlink():
+        raise CrateProfileError("unsafe-build-file-path", f"profile build file is a symlink: {path_rel}")
+    if path.exists() and not path.is_file():
+        raise CrateProfileError("unsafe-build-file-path", f"profile build file is not a regular file: {path_rel}")
+    if not path.exists():
+        return None, None
+    try:
+        raw = path.read_bytes()
+        return raw, raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CrateProfileError("build-file-unreadable", f"cannot read {path_rel}: {exc}") from exc
+
+
+def _restore_written_build_files(written: list[tuple[Path, str | None, str]]) -> None:
+    for path, original, rendered in reversed(written):
+        try:
+            if path.read_bytes() != rendered.encode("utf-8"):
+                continue
+            if original is None:
+                path.unlink()
+            else:
+                atomic_write.write_atomically(path, original)
+        except OSError:
+            continue
+
+
+def _overall_transition(candidates: list[str], profile: str) -> str:
+    if "toolchain-repin" in candidates or "verus-toolchain-repin" in candidates:
+        return "verus-toolchain-repin" if profile == PROFILE_VERUS else "toolchain-repin"
+    if all(item == "unchanged" for item in candidates):
+        return "unchanged"
+    return "initial"
+
+
 def configure_crate_profile(
     workspace_root: Path,
     *,
@@ -1023,11 +1748,19 @@ def configure_crate_profile(
     profile: str,
     descriptor_path: Path | None = None,
     grant_id: str | None = None,
+    creusot_std_path: str | None = None,
 ) -> tuple[dict[str, Any], str]:
     if isinstance(issue, bool) or not isinstance(issue, int) or issue < 1:
         raise CrateProfileError("invalid-issue", "--issue must be a positive integer")
-    if profile != PROFILE:
-        raise CrateProfileError("unsupported-profile", f"unsupported crate profile {profile!r}; supported profiles: {PROFILE}")
+    if profile not in PROFILES:
+        raise CrateProfileError(
+            "unsupported-profile",
+            f"unsupported crate profile {profile!r}; supported profiles: {', '.join(sorted(PROFILES))}",
+        )
+    profile_info = PROFILES[profile]
+    verifier = str(profile_info["verifier"])
+    cfg = str(profile_info["cfg"])
+    dependency = profile_info.get("dependency")
     workspace = workspace_root.resolve()
     if not workspace.is_dir():
         raise CrateProfileError("invalid-workspace", f"workspace is not a directory: {workspace}")
@@ -1067,13 +1800,13 @@ def configure_crate_profile(
     except OSError as exc:
         raise CrateProfileError("ledger-unreadable", f"cannot open protected-write ledger {ledger_path}: {exc}") from exc
 
-    original_text: str | None = None
     rendered_text: str | None = None
-    updated_file = False
     original_ledger_size = 0
     lock_path: Path | None = None
     lock_before: bytes | None = None
     lock_snapshots: dict[Path, bytes | None] = {}
+    written: list[tuple[Path, str | None, str]] = []
+    plans: list[dict[str, Any]] = []
     try:
         fcntl.flock(ledger_fd, fcntl.LOCK_EX)
         ledger_stat = os.stat(ledger_path, follow_symlinks=False)
@@ -1082,7 +1815,7 @@ def configure_crate_profile(
             raise CrateProfileError("unsafe-ledger-path", "protected-write ledger is not a stable regular file")
         original_ledger_size = fd_stat.st_size
         ledger, events = _read_ledger(ledger_fd, ledger_path)
-        grant = _authorize(ledger, descriptor, target.manifest_rel, issue, grant_id)
+        manifest_grant = _authorize(ledger, descriptor, target.manifest_rel, issue, grant_id)
         crate_manifests_before = _crate_manifest_snapshot(workspace, descriptor)
         lock_snapshots = _snapshot_cargo_locks(workspace, manifest_path)
         metadata = _metadata(workspace, manifest_path)
@@ -1098,63 +1831,197 @@ def configure_crate_profile(
             workspace_data = _toml_load(workspace_cargo.read_text(encoding="utf-8"), str(workspace_cargo))
         except OSError as exc:
             raise CrateProfileError("workspace-manifest-unreadable", f"cannot read Cargo workspace root {workspace_cargo}: {exc}") from exc
-        verus = _verus_binary(descriptor, workspace)
-        verus_version, toolchain, vstd_version = _read_toolchain(verus, workspace)
-        prior = _prior_event(events, target.manifest_rel, target.package)
-        rendered_text, expected_data, fields, transition = _candidate_manifest(original, original_data, workspace_data, vstd_version, prior)
-        candidate_data = _toml_load(rendered_text, "configured Cargo.toml")
-        if candidate_data != expected_data:
-            raise CrateProfileError("unrelated-settings-changed", "the profile editor changed TOML data outside the declared fields")
+
+        prior = _prior_event(events, target.manifest_rel, target.package, profile)
+        selection: dict[str, Any] | None = None
+        entry: dict[str, Any] | None = None
+        verifier_version = ""
+        dependency_version: str | None = None
+        toolchain = ""
+        transition = "initial"
+        fields: list[dict[str, Any]] = []
+
+        if profile == PROFILE_VERUS:
+            verus = _verus_binary(descriptor, workspace)
+            verus_version, toolchain, vstd_version = _read_toolchain(verus, workspace)
+            verifier_version = verus_version
+            dependency_version = vstd_version
+            rendered_text, expected_data, fields, transition = _candidate_manifest(
+                original, original_data, workspace_data, vstd_version, prior
+            )
+            if _toml_load(rendered_text, "configured Cargo.toml") != expected_data:
+                raise CrateProfileError("unrelated-settings-changed", "the profile editor changed TOML data outside the declared fields")
+        else:
+            entry, selection = _selection_for_crate(descriptor, workspace, crate_dir, verifier)
+            rust = entry.get("toolchain", {}).get("rust", {})
+            if not isinstance(rust, dict) or not isinstance(rust.get("toolchain"), str):
+                raise CrateProfileError("invalid-toolchain-selection", f"matrix entry {entry.get('id')!r} has no Rust toolchain channel")
+            toolchain = rust["toolchain"]
+            primary = entry.get("toolchain", {}).get("primary", {})
+            if not isinstance(primary, dict) or not isinstance(primary.get("version"), str):
+                raise CrateProfileError("invalid-toolchain-selection", f"matrix entry {entry.get('id')!r} has no primary verifier version")
+            verifier_version = primary["version"]
+            if profile == PROFILE_CREUSOT:
+                dependency_version = _supporting_tool_version(entry, "creusot-std", "verifier-std")
+                rendered_text, expected_data, fields, transition = _candidate_dependency_manifest(
+                    original,
+                    original_data,
+                    workspace_data,
+                    dependency="creusot-std",
+                    desired_version=dependency_version,
+                    cfg=cfg,
+                    prior_version=prior.get("creusot_std_version") if prior else None,
+                    profile_label=profile,
+                )
+            else:
+                rendered_text, expected_data, fields, transition = _candidate_kani_manifest(
+                    original,
+                    original_data,
+                    workspace_data,
+                    cfg=cfg,
+                    prior_event=prior,
+                )
+
         if manifest_path.read_bytes() != source_bytes:
             raise CrateProfileError("cargo-manifest-changed", "Cargo.toml changed while profile settings were being prepared; no write was made")
 
-        diff = "".join(difflib.unified_diff(
-            original.splitlines(keepends=True), rendered_text.splitlines(keepends=True),
-            fromfile=target.manifest_rel, tofile=target.manifest_rel,
-        ))
-        outcome = "updated" if rendered_text != original else "unchanged"
-        crate_events = [row for row in events if row.get("path") == target.manifest_rel and row.get("crate") == target.package]
-        if outcome == "updated" and grant.one_shot and any(row.get("grant_id") == grant.grant_id and row.get("result") == "updated" for row in crate_events):
-            raise CrateProfileError("grant-replayed", f"one-shot grant {grant.grant_id} already authorized a changed profile update; issue a new grant")
+        plans.append({
+            "path": target.manifest_rel,
+            "role": "manifest",
+            "path_obj": manifest_path,
+            "original_bytes": source_bytes,
+            "original_text": original,
+            "desired_text": rendered_text,
+            "fields": fields,
+            "transition": transition,
+        })
+
+        if profile in (PROFILE_CREUSOT, PROFILE_KANI):
+            toolchain_rel = _toolchain_file_rel(cargo_root, workspace)
+            toolchain_before, toolchain_text = _read_optional_build_file(workspace, toolchain_rel)
+            desired_toolchain, toolchain_fields, toolchain_transition = _candidate_toolchain_file(
+                toolchain_text,
+                channel=toolchain,
+                prior_event=_latest_event(events, path=toolchain_rel, profile=profile),
+                path=toolchain_rel,
+            )
+            plans.append({
+                "path": toolchain_rel,
+                "role": "rust-toolchain",
+                "path_obj": ligature_install.safe_target(workspace, toolchain_rel),
+                "original_bytes": toolchain_before,
+                "original_text": toolchain_text,
+                "desired_text": desired_toolchain,
+                "fields": toolchain_fields,
+                "transition": toolchain_transition,
+            })
+
+        patch_path: str | None = None
+        if profile == PROFILE_CREUSOT and entry is not None:
+            explicit = creusot_std_path if creusot_std_path is not None else os.environ.get("LIGATURE_CREUSOT_STD_PATH")
+            patch_path = _creusot_std_patch_path(entry, explicit)
+            if patch_path is not None:
+                config_rel = _cargo_config_rel(cargo_root, workspace)
+                config_before, config_text = _read_optional_build_file(workspace, config_rel)
+                desired_config, config_fields, config_transition = _candidate_cargo_config(
+                    config_text,
+                    patch_path=patch_path,
+                    prior_event=_latest_event(events, path=config_rel, profile=profile),
+                    path=config_rel,
+                )
+                plans.append({
+                    "path": config_rel,
+                    "role": "cargo-config",
+                    "path_obj": ligature_install.safe_target(workspace, config_rel),
+                    "original_bytes": config_before,
+                    "original_text": config_text,
+                    "desired_text": desired_config,
+                    "fields": config_fields,
+                    "transition": config_transition,
+                })
+
+        for plan in plans:
+            plan["changed"] = plan["original_text"] != plan["desired_text"]
+            if plan["role"] == "manifest":
+                plan["grant"] = manifest_grant
+            elif plan["changed"]:
+                plan["grant"] = _authorize_build_file(ledger, descriptor, plan["path"], issue, None)
+            else:
+                plan["grant"] = None
+            plan_grant = plan.get("grant")
+            if plan["changed"] and plan_grant is not None and plan_grant.one_shot and _grant_already_used(events, plan_grant.grant_id, plan["path"]):
+                raise CrateProfileError(
+                    "grant-replayed",
+                    f"one-shot grant {plan_grant.grant_id} already authorized a changed profile update of {plan['path']}; issue a new grant",
+                )
+
+        diff_parts = []
+        for plan in plans:
+            if not plan["changed"]:
+                continue
+            diff_parts.append("".join(difflib.unified_diff(
+                (plan["original_text"] or "").splitlines(keepends=True),
+                plan["desired_text"].splitlines(keepends=True),
+                fromfile=plan["path"], tofile=plan["path"],
+            )))
+        diff = "".join(diff_parts)
+        outcome = "updated" if any(plan["changed"] for plan in plans) else "unchanged"
         before_hash = _sha256(source_bytes)
 
-        if outcome == "updated":
-            atomic_write.write_atomically(manifest_path, rendered_text)
-            updated_file = True
+        for plan in plans:
+            if plan["changed"]:
+                atomic_write.write_atomically(plan["path_obj"], plan["desired_text"])
+                written.append((plan["path_obj"], plan["original_text"], plan["desired_text"]))
 
         validation: dict[str, str] = {}
         try:
             post_metadata = _metadata(workspace, manifest_path)
             if post_metadata["workspace_root"] != cargo_root:
                 raise CrateProfileError("cargo-root-changed", "Cargo workspace root changed during validation")
-            verus_metadata = post_metadata["package"].get("metadata", {})
-            if not isinstance(verus_metadata, dict) or verus_metadata.get("verus", {}).get("verify") is not True:
-                raise CrateProfileError("cargo-metadata-profile-missing", "cargo metadata did not expose package.metadata.verus.verify=true")
-            validation["cargo_metadata"] = "cargo metadata --no-deps --format-version 1 passed"
+            if profile == PROFILE_VERUS:
+                verus_metadata = post_metadata["package"].get("metadata", {})
+                if not isinstance(verus_metadata, dict) or verus_metadata.get("verus", {}).get("verify") is not True:
+                    raise CrateProfileError("cargo-metadata-profile-missing", "cargo metadata did not expose package.metadata.verus.verify=true")
+            validation["cargo_metadata"] = VALIDATION_CARGO_METADATA
             common = ["--manifest-path", str(manifest_path), "--package", target.package]
-            _run(["cargo", "check", *common], workspace)
-            validation["cargo_check"] = "cargo check passed"
-            print(
-                f"[ligature] Verus: verifying crate {target.crate_dir} ({target.package})",
-                file=sys.stderr,
-                flush=True,
-            )
-            _run(["cargo", "verus", "verify", *common], workspace)
-            validation["verus_verify"] = "cargo verus verify passed"
-            print(
-                f"[ligature] Verus: building crate {target.crate_dir} ({target.package})",
-                file=sys.stderr,
-                flush=True,
-            )
-            _run(["cargo", "verus", "build", *common], workspace)
-            validation["verus_build"] = "cargo verus build passed"
-            _run(["cargo", "test", *common], workspace)
-            validation["cargo_test"] = "cargo test passed"
+            _run(["cargo", "check", *common], cargo_root)
+            validation["cargo_check"] = VALIDATION_CARGO_CHECK
+            if profile == PROFILE_VERUS:
+                print(
+                    f"[ligature] Verus: verifying crate {target.crate_dir} ({target.package})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _run(["cargo", "verus", "verify", *common], cargo_root)
+                validation["verus_verify"] = VALIDATION_VERUS_VERIFY
+                print(
+                    f"[ligature] Verus: building crate {target.crate_dir} ({target.package})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _run(["cargo", "verus", "build", *common], cargo_root)
+                validation["verus_build"] = VALIDATION_VERUS_BUILD
+            elif profile == PROFILE_CREUSOT:
+                print(
+                    f"[ligature] Creusot: checking crate {target.crate_dir} ({target.package})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _run(["cargo", "creusot", "--version"], cargo_root)
+                validation["creusot_version"] = "cargo creusot --version passed"
+            else:
+                print(
+                    f"[ligature] Kani: checking crate {target.crate_dir} ({target.package})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                _run(["cargo", "kani", "--version"], cargo_root)
+                validation["kani_version"] = "cargo kani --version passed"
+            _run(["cargo", "test", *common], cargo_root)
+            validation["cargo_test"] = VALIDATION_CARGO_TEST
         except CrateProfileError as validation_error:
             _restore_lock(lock_path, lock_before)
-            if updated_file and manifest_path.read_bytes() == rendered_text.encode("utf-8"):
-                atomic_write.write_atomically(manifest_path, original)
-                updated_file = False
+            _restore_written_build_files(written)
             try:
                 _assert_crate_manifests_preserved(
                     workspace,
@@ -1167,13 +2034,37 @@ def configure_crate_profile(
                 raise preservation_error from validation_error
             raise
 
-        _restore_lock(lock_path, lock_before)
-        if lock_before is None:
-            lock_preserved = not lock_path.exists()
-        else:
-            lock_preserved = lock_path.is_file() and not lock_path.is_symlink() and lock_path.read_bytes() == lock_before
-        if not lock_preserved:
-            raise CrateProfileError("cargo-lock-changed", "Cargo.lock could not be restored to its original bytes")
+        lock_grant = None
+        lock_after_validation = (
+            lock_path.read_bytes() if lock_path.is_file() and not lock_path.is_symlink() else None
+        )
+        if profile == PROFILE_VERUS:
+            _restore_lock(lock_path, lock_before)
+        elif lock_after_validation != lock_before:
+            lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
+            allowed_roots, _protected_roots = _write_set_roots(descriptor)
+            allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel) is not None
+            if not allowed_lock:
+                try:
+                    lock_grant = _authorize_build_file(ledger, descriptor, lock_rel, issue, None)
+                except CrateProfileError:
+                    lock_grant = None
+            if lock_grant is None and not allowed_lock:
+                _restore_lock(lock_path, lock_before)
+            elif lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
+                _restore_lock(lock_path, lock_before)
+                raise CrateProfileError(
+                    "grant-replayed",
+                    f"one-shot grant {lock_grant.grant_id} already authorized a changed Cargo.lock; issue a new grant",
+                )
+
+        if profile == PROFILE_VERUS:
+            if lock_before is None:
+                lock_preserved = not lock_path.exists()
+            else:
+                lock_preserved = lock_path.is_file() and not lock_path.is_symlink() and lock_path.read_bytes() == lock_before
+            if not lock_preserved:
+                raise CrateProfileError("cargo-lock-changed", "Cargo.lock could not be restored to its original bytes")
         lock_after = lock_path.read_bytes() if lock_path.is_file() and not lock_path.is_symlink() else None
         _assert_crate_manifests_preserved(
             workspace,
@@ -1184,55 +2075,108 @@ def configure_crate_profile(
         )
         if manifest_path.read_bytes() != rendered_text.encode("utf-8"):
             raise CrateProfileError("cargo-manifest-changed", "Cargo.toml changed during validation; no audit event was written")
+        for plan in plans:
+            if plan["role"] == "manifest":
+                continue
+            current = plan["path_obj"].read_bytes() if plan["path_obj"].is_file() and not plan["path_obj"].is_symlink() else None
+            if current != plan["desired_text"].encode("utf-8"):
+                raise CrateProfileError("build-file-changed", f"{plan['path']} changed during validation; no audit event was written")
         validation["crate_manifests_preserved"] = "passed"
         validation["cargo_lock_preserved"] = "passed"
+        lock_result = "updated" if lock_after != lock_before else "preserved"
         cargo_lock_hashes = {
             "before_hash": _sha256(lock_before) if lock_before is not None else None,
             "after_hash": _sha256(lock_after) if lock_after is not None else None,
-            "result": "preserved",
+            "result": lock_result,
         }
         crate_manifest_hashes = [
             {
                 "path": rel,
                 "before_hash": _sha256(raw),
                 "after_hash": _sha256(rendered_text.encode("utf-8") if rel == target.manifest_rel else raw),
-                "result": "updated" if rel == target.manifest_rel and outcome == "updated" else "unchanged",
+                "result": "updated" if rel == target.manifest_rel and rendered_text.encode("utf-8") != raw else "unchanged",
             }
             for rel, raw in sorted(crate_manifests_before.items())
         ]
 
-        record = {
-            "event": AUDIT_EVENT,
+        build_files: list[dict[str, Any]] = []
+        for plan in plans:
+            after_bytes = plan["desired_text"].encode("utf-8") if plan["changed"] else plan["original_bytes"]
+            item = {
+                "path": plan["path"],
+                "role": plan["role"],
+                "before_hash": _sha256(plan["original_bytes"]) if plan["original_bytes"] is not None else None,
+                "after_hash": _sha256(after_bytes) if after_bytes is not None else None,
+                "result": "updated" if plan["changed"] else "unchanged",
+            }
+            plan_grant = plan.get("grant")
+            if plan["changed"] and plan_grant is not None:
+                item["grant_id"] = plan_grant.grant_id
+            build_files.append(item)
+        lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
+        lock_item: dict[str, Any] = {
+            "path": lock_rel,
+            "role": "cargo-lock",
+            "before_hash": _sha256(lock_before) if lock_before is not None else None,
+            "after_hash": _sha256(lock_after) if lock_after is not None else None,
+            "result": lock_result,
+        }
+        if lock_result == "updated" and lock_grant is not None:
+            lock_item["grant_id"] = lock_grant.grant_id
+        build_files.append(lock_item)
+
+        all_transitions = [plan["transition"] for plan in plans]
+        transition = _overall_transition(all_transitions, profile)
+        combined_fields: list[dict[str, Any]] = []
+        for plan in plans:
+            combined_fields.extend(plan["fields"])
+
+        record: dict[str, Any] = {
+            "event": LEGACY_VERUS_AUDIT_EVENT if profile == PROFILE_VERUS else AUDIT_EVENT,
             "schema_version": AUDIT_SCHEMA_VERSION,
-            "profile": PROFILE,
+            "profile": profile,
             "profile_version": PROFILE_VERSION,
             "transition": transition,
             "issue": issue,
-            "grant_id": grant.grant_id,
-            "issuer": grant.issuer,
-            "issuer_kind": grant.issuer_kind,
+            "grant_id": manifest_grant.grant_id,
+            "issuer": manifest_grant.issuer,
+            "issuer_kind": manifest_grant.issuer_kind,
             "crate": target.package,
             "crate_dir": crate_dir,
             "path": target.manifest_rel,
-            "verus_version": verus_version,
             "rust_toolchain": toolchain,
-            "vstd_version": vstd_version,
             "before_hash": before_hash,
             "after_hash": _sha256(rendered_text.encode("utf-8")),
             "crate_manifest_hashes": crate_manifest_hashes,
             "cargo_lock_hashes": cargo_lock_hashes,
-            "changed_fields": fields,
+            "changed_fields": combined_fields,
             "result": outcome,
             "validation": validation,
             "recorded_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         }
+        if profile == PROFILE_VERUS:
+            record["verus_version"] = verifier_version
+            record["vstd_version"] = dependency_version
+        else:
+            record["verifier_version"] = verifier_version
+            record["matrix_entry"] = entry["id"]
+            record["selection"] = {
+                "project_root": selection.get("project_root"),
+                "matrix_entry": selection.get("matrix_entry"),
+                "lock_id": selection.get("lock_id"),
+            }
+            if dependency_version is not None:
+                record["creusot_std_version"] = dependency_version
+            if patch_path is not None:
+                record["creusot_std_patch_path"] = patch_path
+            record["build_files"] = build_files
         _validate_audit_row(record)
         encoded = (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
         try:
-            written = os.write(ledger_fd, encoded)
-            if written != len(encoded):
+            written_bytes = os.write(ledger_fd, encoded)
+            if written_bytes != len(encoded):
                 os.ftruncate(ledger_fd, original_ledger_size)
-                raise OSError(f"short audit write ({written} of {len(encoded)} bytes)")
+                raise OSError(f"short audit write ({written_bytes} of {len(encoded)} bytes)")
             os.fsync(ledger_fd)
         except OSError as exc:
             try:
@@ -1240,10 +2184,9 @@ def configure_crate_profile(
                 os.fsync(ledger_fd)
             except OSError:
                 pass
-            if updated_file and manifest_path.read_bytes() == rendered_text.encode("utf-8"):
-                atomic_write.write_atomically(manifest_path, original)
-                updated_file = False
-            raise CrateProfileError("audit-write-failed", f"could not record cargo-verus profile authorization and validation in {ledger_path}: {exc}") from exc
+            _restore_lock(lock_path, lock_before)
+            _restore_written_build_files(written)
+            raise CrateProfileError("audit-write-failed", f"could not record {profile} authorization and validation in {ledger_path}: {exc}") from exc
         return record, diff
     except CrateProfileError:
         if lock_path is not None:
@@ -1256,12 +2199,7 @@ def configure_crate_profile(
                 _restore_changed_cargo_locks(lock_snapshots)
             except CrateProfileError:
                 pass
-        if updated_file and original is not None and rendered_text is not None:
-            try:
-                if manifest_path.read_bytes() == rendered_text.encode("utf-8"):
-                    atomic_write.write_atomically(manifest_path, original)
-            except OSError:
-                pass
+        _restore_written_build_files(written)
         raise
     except OSError as exc:
         if lock_path is not None:
@@ -1274,13 +2212,8 @@ def configure_crate_profile(
                 _restore_changed_cargo_locks(lock_snapshots)
             except CrateProfileError:
                 pass
-        if updated_file and original is not None and rendered_text is not None:
-            try:
-                if manifest_path.read_bytes() == rendered_text.encode("utf-8"):
-                    atomic_write.write_atomically(manifest_path, original)
-            except OSError:
-                pass
-        raise CrateProfileError("filesystem-error", f"cargo-verus profile configuration could not safely access a required path: {exc}") from exc
+        _restore_written_build_files(written)
+        raise CrateProfileError("filesystem-error", f"{profile} configuration could not safely access a required path: {exc}") from exc
     finally:
         try:
             fcntl.flock(ledger_fd, fcntl.LOCK_UN)
@@ -1304,13 +2237,29 @@ def render_text(record: dict[str, Any], diff: str) -> str:
         f"profile: {record['profile']} v{record['profile_version']} ({record['transition']})",
         f"result: {record['result']}",
         "changed fields: " + (", ".join(field["path"] for field in record["changed_fields"]) or "none"),
-        f"vstd: ={record['vstd_version']} (Verus {record['verus_version']}, Rust {record['rust_toolchain']})",
+    ]
+    if record["profile"] == PROFILE_VERUS:
+        lines.append(f"vstd: ={record['vstd_version']} (Verus {record['verus_version']}, Rust {record['rust_toolchain']})")
+    else:
+        version = (
+            f"= {record['creusot_std_version']}"
+            if "creusot_std_version" in record
+            else record.get("verifier_version", record["profile"])
+        )
+        lines.append(f"verifier: {record['profile']} {version} (matrix {record['matrix_entry']}, Rust {record['rust_toolchain']})")
+        if record.get("creusot_std_patch_path"):
+            lines.append(f"creusot-std patch: {record['creusot_std_patch_path']}")
+        lines.append("build files: " + ", ".join(
+            f"{item['path']} ({item['result']})" for item in record.get("build_files", [])
+        ))
+    lines.extend([
         f"grant: {record['grant_id']} (issue {record['issue']}, issuer {record['issuer']})",
         "validation: " + "; ".join(record["validation"].values()),
-    ]
+    ])
+    diff_label = "Cargo.toml diff" if record["profile"] == PROFILE_VERUS else "build file diff"
     if diff:
-        lines.extend(("Cargo.toml diff:", diff.rstrip("\n")))
+        lines.extend((f"{diff_label}:", diff.rstrip("\n")))
     else:
-        lines.append("Cargo.toml diff: no changes")
+        lines.append(f"{diff_label}: no changes")
     lines.append("Git retains the durable diff, history, review, and rollback.")
     return "\n".join(lines)

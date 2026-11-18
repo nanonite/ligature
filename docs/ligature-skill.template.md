@@ -23,7 +23,7 @@ more:
 
 ## Verifier cost
 
-`ligature status` and `ligature status --json` do not launch verifier processes. They compare recorded source and harness hashes with the workspace and mark the output as recorded state. Add `--revalidate` only when you want G14 to rerun Kani; each harness can take minutes and several GB of memory. `ligature check`, `ligature gate g14`, and `ligature gate-g14` rerun Kani evidence in the checked closure. `record-assurance` reruns a Kani harness when recording it, and `check-bridges` dispatches each generated bridge harness to its configured verifier. Those commands print per-harness progress to stderr. `configure-crate --profile cargo-verus` also runs whole-crate Verus validation and prints the crate before each verify/build command.
+`ligature status` and `ligature status --json` do not launch verifier processes. They compare recorded source and harness hashes with the workspace and mark the output as recorded state. Add `--revalidate` only when you want G14 to rerun Kani; each harness can take minutes and several GB of memory. `ligature check`, `ligature gate g14`, and `ligature gate-g14` rerun Kani evidence in the checked closure. `record-assurance` reruns a Kani harness when recording it, and `check-bridges` dispatches each generated bridge harness to its configured verifier. Those commands print per-harness progress to stderr. `configure-crate --profile cargo-verus` also runs whole-crate Verus validation and prints the crate before each verify/build command. `cargo-creusot` and `cargo-kani` run Cargo check/test plus a `cargo creusot --version` / `cargo kani --version` query for the selected crate.
 
 This skill is installed and versioned by `ligature init`. Its authority
 section below is canonical product content and is **hash-pinned**: the
@@ -128,13 +128,19 @@ progress.
    does not duplicate them.
    For an **existing declared crate** in a port workspace, request a grant for
    that crate's exact `Cargo.toml` and run `ligature configure-crate --issue
-   <N> --crate <name> --profile cargo-verus`. This selects a typed Verus
-   configuration for one crate: it pins the installed toolchain's exact
-   `vstd`, enables Verus verification metadata, and declares `cfg(verus_only)`.
-   The audit records before/after hashes for the selected, workspace, and other
-   declared crate manifests plus `Cargo.lock`. It checks that sibling crate
-   manifests and the lockfile are preserved. Use `scaffold-crate` only when the
-   declared crate has no manifest yet.
+   <N> --crate <name> --profile <profile>`. `cargo-verus` selects a typed Verus
+   configuration: it pins the installed toolchain's exact `vstd`, enables Verus
+   verification metadata, and declares `cfg(verus_only)`. `cargo-creusot` and
+   `cargo-kani` derive their exact Rust channel and pair/version data from the
+   descriptor's tested `toolchains[]` selection; Creusot pins `creusot-std`,
+   optionally patches it to the selected wrapper's `share/creusot-std`, and
+   declares `cfg(creusot)`, while Kani adds only `cfg(kani)` and its pinned
+   channel. Each changed non-manifest build file needs its own exact-path grant
+   unless `allowed_roots` permits it. The audit records before/after hashes for
+   the selected, workspace, and other declared crate manifests, every profile
+   build file and `Cargo.lock`; an unauthorized lock change is restored, a
+   grant-authorized one is kept. Use `scaffold-crate` only when the declared
+   crate has no manifest yet.
 6. **There is no supervisory start.** The agent drives the loop; the
    binary stays a passive oracle. `check` is read-only and never runs a
    writing operation on its own — it only recommends one through
@@ -176,7 +182,7 @@ progress.
 | `ligature authorize-write --issue N --path P --op K --issuer <name>` | record one issue-scoped capability authorizing a single sanctioned write into a declared protected root, in `ci/results/protected-writes.jsonl` — the sanctioned-route exception to rule 5 (#114). A human checkpoint in the `human` lane (never run it yourself); the `supervisor` lane needs the identity declared in the descriptor's `write_set.authorized_supervisors`. A grant cannot widen `allowed_roots`, authorize another operation, outlive its TTL (nor begin before it — a record whose window has not opened is reported `not-yet-issued` and authorizes nothing), or cover another issue or path |
 | `ligature scaffold-crate --issue N --crate <name>` | write a missing crate's `Cargo.toml` and canonical `src/lib.rs`, deterministically and from the project descriptor (#115) — the generator the capability record feeds. Mode P only, and only for a crate the descriptor's `crates[]` declares. Writes exactly those two files: the manifest needs an active grant for that one path; the skeleton is inside `allowed_roots` and needs none, so a missing crate bootstraps without anyone holding raw `Cargo.toml` scope. Idempotent (identical bytes are `unchanged`), never overwrites a manifest with different bytes or an existing `src/lib.rs`, takes no content of any kind, and writes no implementation or normative spec content — that belongs to a work package (#115) |
 | `ligature configure-cargo-profile --issue N --profile <name> [typed settings...]` | merge explicit typed profile settings into the workspace-root `Cargo.toml`; requires a human-issued exact-path grant. Preserves unrelated TOML bytes and values, validates via Cargo metadata, and records only authorization, profile settings, and validation in the protected-write audit. Git retains diffs/history/rollback |
-| `ligature configure-crate --issue N --crate <name> --profile cargo-verus` | configure an existing declared crate's Verus Cargo profile in a port workspace. Requires a human-issued exact-path grant for that crate's `Cargo.toml`, preserves unrelated manifest values and sibling crate manifests, validates Cargo/Verus commands, and audits before/after hashes. Verus verify/build print per-crate progress to stderr. Git retains diff/history/rollback (#125) |
+| `ligature configure-crate --issue N --crate <name> --profile <profile>` | configure an existing declared crate's `cargo-verus`, `cargo-creusot` or `cargo-kani` build profile in a port workspace. Requires a human-issued exact-path grant for that crate's `Cargo.toml` and each changed non-manifest build file unless `allowed_roots` permits it. Creusot/Kani derive the Rust channel and pair data from the descriptor's tested `toolchains[]` selection; preserves unrelated manifest values and sibling crate manifests, validates Cargo plus the profile's verifier, and audits before/after hashes for every build file. Verus verify/build print per-crate progress to stderr. Git retains diff/history/rollback (#125, #212) |
 | `ligature validate <kind> <target>` | deterministic per-artifact check (G1a/G1b/G2+) |
 | `ligature gate <gate-id> [args...]` | cross-artifact gate; G14 reruns Kani evidence and can take minutes and several GB per harness |
 | `ligature draft <stage> <template> <target>` | Stage 0/3 one-shot LLM draft (advisory; human review required). Run `ligature draft --help` for the complete template list — every shipped template, what it drafts, and which command promotes it — rather than guessing a name |

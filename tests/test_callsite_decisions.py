@@ -1,0 +1,454 @@
+"""Chainlink #211: the sanctioned writer for Stage 8A risk decisions.
+
+The gap these tests pin is provenance: `risk_tier_source: human` used to be a
+writable field inside a generated report with nothing distinguishing it from a
+hand edit. `decide-callsites` now writes the tier, rationale and a decision
+ledger entry together, and G1b refuses a human tier that does not match that
+trail.
+"""
+from __future__ import annotations
+
+import io
+import json
+import shutil
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import pipeline  # noqa: E402
+from callsite_decisions import (  # noqa: E402
+    CallsiteDecisionError,
+    DECISION_LOG_RELATIVE,
+    apply_decisions,
+    decision_log_path,
+    decisions_hash,
+    load_decisions_file,
+    parse_decisions,
+)
+from extract_c_static import extract_crate  # noqa: E402
+from validate_callsites import (  # noqa: E402
+    callsite_report_dir_for,
+    load_reports,
+    validate_workspace,
+)
+
+FIXTURE = ROOT / "tests" / "fixtures" / "callsites" / "crate_scheduler" / "src" / "lib.rs"
+CONFIG_SCOPE = {"target": "x86_64-unknown-linux-gnu", "features": [], "cfg": []}
+
+
+def decisions_document(*decisions: dict) -> dict:
+    return {"schema_version": "1.0", "decisions": list(decisions)}
+
+
+class ParseDecisionsTest(unittest.TestCase):
+    def test_a_valid_document_is_normalized(self):
+        decisions = parse_decisions(decisions_document(
+            {"callsite_id": "CS-SCHEDULER-DISPATCH-002", "tier": "low", "rationale": "inherent helper"},
+        ))
+        self.assertEqual(decisions, [{
+            "callsite_id": "CS-SCHEDULER-DISPATCH-002",
+            "risk_tier": "low",
+            "rationale": "inherent helper",
+        }])
+
+    def test_risk_tier_and_tier_are_aliases_but_must_agree(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions(decisions_document(
+                {
+                    "callsite_id": "CS-A-B-001",
+                    "tier": "low",
+                    "risk_tier": "high",
+                    "rationale": "r",
+                }
+            ))
+
+    def test_unknown_fields_are_refused(self):
+        with self.assertRaises(CallsiteDecisionError) as raised:
+            parse_decisions(decisions_document(
+                {"callsite_id": "CS-A-B-001", "tier": "low", "rationale": "r", "tierr": "high"},
+            ))
+        self.assertIn("unknown field", str(raised.exception))
+
+    def test_an_empty_decision_set_is_refused(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions({"decisions": []})
+
+    def test_an_invalid_tier_is_refused(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions(decisions_document(
+                {"callsite_id": "CS-A-B-001", "tier": "none", "rationale": "r"},
+            ))
+
+    def test_a_rationale_is_required(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions(decisions_document(
+                {"callsite_id": "CS-A-B-001", "tier": "low", "rationale": "  "},
+            ))
+
+    def test_the_same_id_twice_without_a_report_id_is_refused(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions(decisions_document(
+                {"callsite_id": "CS-A-B-001", "tier": "low", "rationale": "one"},
+                {"callsite_id": "CS-A-B-001", "tier": "high", "rationale": "two"},
+            ))
+
+    def test_the_same_id_in_two_reports_is_allowed_with_report_ids(self):
+        decisions = parse_decisions(decisions_document(
+            {"report_id": "one", "callsite_id": "CS-A-B-001", "tier": "low", "rationale": "one"},
+            {"report_id": "two", "callsite_id": "CS-A-B-001", "tier": "high", "rationale": "two"},
+        ))
+        self.assertEqual(len(decisions), 2)
+
+    def test_unknown_top_level_fields_are_refused(self):
+        with self.assertRaises(CallsiteDecisionError):
+            parse_decisions({"decisions": [], "extra": True})
+
+
+class DecisionWorkspaceTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+        self.crate_dir = "crates/scheduler"
+        self.crate_root = self.workspace / self.crate_dir
+        (self.crate_root / "src").mkdir(parents=True)
+        shutil.copyfile(FIXTURE, self.crate_root / "src" / "lib.rs")
+        self.report = self.extract()
+        self.report_path = callsite_report_dir_for(self.workspace) / "crates_scheduler.json"
+        self.write_report(self.report)
+        self.decisions_path = self.workspace / "decisions.json"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def extract(self, previous: dict | None = None) -> dict:
+        return extract_crate(
+            self.crate_root,
+            self.workspace,
+            "crates_scheduler",
+            self.crate_dir,
+            CONFIG_SCOPE,
+            previous,
+        )
+
+    def write_report(self, report: dict) -> None:
+        self.report_path.parent.mkdir(parents=True, exist_ok=True)
+        self.report_path.write_text(json.dumps(report, indent=2) + "\n")
+
+    def write_decisions(self, *decisions: dict) -> Path:
+        self.decisions_path.write_text(json.dumps(decisions_document(*decisions)))
+        return self.decisions_path
+
+    def unresolved_ids(self, report: dict | None = None) -> list[str]:
+        report = report or json.loads(self.report_path.read_text())
+        return [
+            record["callsite_id"] for record in report["callsites"]
+            if record["call_class"] != "definite-direct-call"
+        ]
+
+    def run_cli(self, extra: list[str] | None = None) -> tuple[int, str, str]:
+        argv = ["--workspace", str(self.workspace), "decide-callsites"]
+        argv.extend(extra or ["--decisions", str(self.decisions_path), "--reviewer", "alice"])
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def decide_all(self, tier: str = "low", rationale: str = "reviewed: fixture dispatch is local") -> dict:
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": tier, "rationale": rationale}
+            for callsite_id in self.unresolved_ids()
+        ])
+        reports = load_reports(self.workspace, require_decision_provenance=False)
+        entry, _ = apply_decisions(
+            workspace_root=self.workspace,
+            reports=reports,
+            decisions=load_decisions_file(self.decisions_path),
+            reviewer="alice",
+            decided_at="2026-11-18",
+        )
+        return entry
+
+    def findings(self) -> list[str]:
+        return [str(f) for f in validate_workspace(
+            self.workspace, callsite_report_dir_for(self.workspace)
+        )]
+
+    def test_a_recorded_decision_writes_the_tier_rationale_and_ledger(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({
+            "callsite_id": target,
+            "tier": "low",
+            "rationale": "dispatch is an intra-concept helper",
+        })
+        code, out, err = self.run_cli()
+        self.assertEqual((code, err), (0, ""), (out, err))
+        self.assertIn("recorded 1 call-site risk decision", out)
+
+        report = json.loads(self.report_path.read_text())
+        record = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        self.assertEqual(record["risk_tier"], "low")
+        self.assertEqual(record["risk_tier_source"], "human")
+        self.assertEqual(record["risk_review"], {
+            "reviewer": "alice",
+            "reviewed_at": "2026-11-18",
+            "rationale": "dispatch is an intra-concept helper",
+        })
+
+        log = decision_log_path(self.workspace)
+        entry = json.loads(log.read_text().splitlines()[-1])
+        self.assertEqual(entry["reviewer"], "alice")
+        self.assertEqual(entry["issuer_kind"], "human")
+        self.assertEqual(entry["decided_at"], "2026-11-18")
+        self.assertEqual(entry["decisions"], [{
+            "report_id": "crates_scheduler",
+            "callsite_id": target,
+            "risk_tier": "low",
+            "rationale": "dispatch is an intra-concept helper",
+        }])
+        self.assertEqual(
+            entry["decisions_hash"],
+            decisions_hash(entry["reviewer"], entry["issuer_kind"], entry["decided_at"], entry["decisions"]),
+        )
+        self.assertEqual(self.findings(), [])
+
+    def test_the_writer_can_repair_a_hand_edited_human_tier(self):
+        # The pilot's state: a human tier and a review block, with no ledger
+        # entry and no rationale. decide-callsites must be able to fix it (so
+        # provenance is not a one-way trap), and the repaired report must
+        # validate afterwards.
+        target = self.unresolved_ids()[0]
+        report = json.loads(self.report_path.read_text())
+        record = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        record["risk_tier"] = "low"
+        record["risk_tier_source"] = "human"
+        record["risk_review"] = {"reviewer": "someone", "reviewed_at": "2026-11-01"}
+        self.write_report(report)
+        self.assertTrue(any("rationale is missing" in finding for finding in self.findings()))
+
+        self.write_decisions({
+            "callsite_id": target,
+            "tier": "low",
+            "rationale": "open spec fn only in asserts/invariants",
+        })
+        code, out, err = self.run_cli()
+        self.assertEqual((code, err), (0, ""), (out, err))
+        self.assertEqual(self.findings(), [])
+
+    def test_an_unknown_id_refuses_and_writes_nothing(self):
+        before = self.report_path.read_text()
+        self.write_decisions({
+            "callsite_id": "CS-SCHEDULER-DISPATCH-999",
+            "tier": "low",
+            "rationale": "does not exist",
+        })
+        code, _out, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("no such call site", err)
+        self.assertEqual(self.report_path.read_text(), before)
+        self.assertFalse(decision_log_path(self.workspace).exists())
+
+    def test_one_bad_id_refuses_the_whole_set(self):
+        target = self.unresolved_ids()[0]
+        before = self.report_path.read_text()
+        self.write_decisions(
+            {"callsite_id": target, "tier": "low", "rationale": "valid"},
+            {"callsite_id": "CS-SCHEDULER-DISPATCH-999", "tier": "low", "rationale": "unknown"},
+        )
+        code, _out, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("CS-SCHEDULER-DISPATCH-999", err)
+        self.assertEqual(self.report_path.read_text(), before)
+        self.assertFalse(decision_log_path(self.workspace).exists())
+
+    def test_a_stale_report_is_refused_with_the_refresh_action(self):
+        source = self.crate_root / "src" / "lib.rs"
+        source.write_text(source.read_text() + "\n// changed after extraction\n")
+        target = self.unresolved_ids()[0]
+        self.write_decisions({"callsite_id": target, "tier": "low", "rationale": "r"})
+        code, _out, err = self.run_cli()
+        self.assertEqual(code, 2)
+        self.assertIn("source binding is stale", err)
+        self.assertIn("extract-c-static", err)
+
+    def test_a_definite_direct_call_has_no_tier_to_decide(self):
+        resolved = next(
+            record["callsite_id"] for record in self.report["callsites"]
+            if record["call_class"] == "definite-direct-call"
+        )
+        self.write_decisions({"callsite_id": resolved, "tier": "low", "rationale": "not applicable"})
+        reports = load_reports(self.workspace, require_decision_provenance=False)
+        with self.assertRaises(CallsiteDecisionError) as raised:
+            apply_decisions(
+                workspace_root=self.workspace,
+                reports=reports,
+                decisions=load_decisions_file(self.decisions_path),
+                reviewer="alice",
+            )
+        self.assertIn("definite-direct-call", str(raised.exception))
+
+    def test_an_id_in_two_reports_is_ambiguous_without_a_report_id(self):
+        second_root = self.workspace / "crates" / "scheduler_two"
+        (second_root / "src").mkdir(parents=True)
+        shutil.copyfile(FIXTURE, second_root / "src" / "lib.rs")
+        second = extract_crate(
+            second_root, self.workspace, "crates_scheduler_two", "crates/scheduler_two", CONFIG_SCOPE
+        )
+        second_path = callsite_report_dir_for(self.workspace) / "crates_scheduler_two.json"
+        second_path.write_text(json.dumps(second, indent=2) + "\n")
+
+        target = self.unresolved_ids()[0]
+        self.write_decisions({"callsite_id": target, "tier": "low", "rationale": "ambiguous"})
+        with self.assertRaises(CallsiteDecisionError) as raised:
+            apply_decisions(
+                workspace_root=self.workspace,
+                reports=load_reports(self.workspace, require_decision_provenance=False),
+                decisions=load_decisions_file(self.decisions_path),
+                reviewer="alice",
+            )
+        self.assertIn("more than one report", str(raised.exception))
+
+        # The explicit report_id resolves it.
+        self.write_decisions({
+            "report_id": "crates_scheduler",
+            "callsite_id": target,
+            "tier": "low",
+            "rationale": "disambiguated",
+        })
+        entry, count = apply_decisions(
+            workspace_root=self.workspace,
+            reports=load_reports(self.workspace, require_decision_provenance=False),
+            decisions=load_decisions_file(self.decisions_path),
+            reviewer="alice",
+        )
+        self.assertEqual(count, 1)
+        self.assertEqual(entry["decisions"][0]["report_id"], "crates_scheduler")
+
+    def test_a_human_tier_with_no_ledger_entry_is_rejected_by_validation(self):
+        target = self.unresolved_ids()[0]
+        report = json.loads(self.report_path.read_text())
+        record = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        record["risk_tier"] = "low"
+        record["risk_tier_source"] = "human"
+        record["risk_review"] = {
+            "reviewer": "alice",
+            "reviewed_at": "2026-11-18",
+            "rationale": "hand edited",
+        }
+        self.write_report(report)
+        findings = self.findings()
+        self.assertTrue(any("no matching decision is recorded" in finding for finding in findings), findings)
+        self.assertTrue(any("decide-callsites" in finding for finding in findings), findings)
+
+    def test_a_tier_that_disagrees_with_the_ledger_is_rejected(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({
+            "callsite_id": target, "tier": "low", "rationale": "recorded reason",
+        })
+        self.assertEqual(self.run_cli()[0], 0)
+
+        report = json.loads(self.report_path.read_text())
+        record = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        record["risk_tier"] = "medium"
+        self.write_report(report)
+        findings = self.findings()
+        self.assertTrue(any("does not match the latest decision" in finding for finding in findings), findings)
+
+    def test_the_latest_decision_supersedes_an_earlier_one(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({"callsite_id": target, "tier": "low", "rationale": "first"})
+        self.assertEqual(self.run_cli()[0], 0)
+        self.write_decisions({"callsite_id": target, "tier": "high", "rationale": "second"})
+        self.assertEqual(self.run_cli()[0], 0)
+        self.assertEqual(self.findings(), [])
+
+        report = json.loads(self.report_path.read_text())
+        record = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        self.assertEqual(record["risk_tier"], "high")
+        self.assertEqual(record["risk_review"]["rationale"], "second")
+
+    def test_a_damaged_ledger_line_is_not_trusted(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({"callsite_id": target, "tier": "low", "rationale": "r"})
+        self.assertEqual(self.run_cli()[0], 0)
+        log = decision_log_path(self.workspace)
+        with log.open("a") as stream:
+            stream.write("{not json}\n")
+        findings = self.findings()
+        self.assertTrue(any("is not valid JSON" in finding for finding in findings), findings)
+
+    def test_a_tampered_ledger_entry_is_not_trusted(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({"callsite_id": target, "tier": "low", "rationale": "r"})
+        self.assertEqual(self.run_cli()[0], 0)
+        log = decision_log_path(self.workspace)
+        entry = json.loads(log.read_text())
+        entry["decisions"][0]["risk_tier"] = "critical"
+        log.write_text(json.dumps(entry) + "\n")
+        findings = self.findings()
+        self.assertTrue(any("does not hash to its own decisions" in finding for finding in findings), findings)
+
+    def test_re_extraction_preserves_the_decision_and_its_provenance(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions({
+            "callsite_id": target,
+            "tier": "low",
+            "rationale": "intra-concept inherent helper",
+        })
+        self.assertEqual(self.run_cli()[0], 0)
+
+        regenerated = self.extract(previous=json.loads(self.report_path.read_text()))
+        self.write_report(regenerated)
+        record = next(item for item in regenerated["callsites"] if item["callsite_id"] == target)
+        self.assertEqual(record["risk_tier"], "low")
+        self.assertEqual(record["risk_tier_source"], "human")
+        self.assertEqual(record["risk_review"]["rationale"], "intra-concept inherent helper")
+        self.assertEqual(self.findings(), [])
+
+    def test_issuer_kind_supervisor_is_not_accepted_by_the_parser(self):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            pipeline.main([
+                "--workspace", str(self.workspace),
+                "decide-callsites", "--decisions", str(self.decisions_path),
+                "--reviewer", "alice", "--issuer-kind", "supervisor",
+            ])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_all_decisions_can_clear_the_gate_r1_g16_decision_tier(self):
+        import gate_r1_g16
+
+        findings, _counts = gate_r1_g16.gate_workspace(
+            self.workspace,
+            {self.crate_dir: self.workspace / self.crate_dir / "specs" / "_interactions"},
+        )
+        self.assertTrue(any(f.severity == "decision" for f in findings), [str(f) for f in findings])
+        errors_before = {str(f) for f in findings if f.severity == "error"}
+
+        self.decide_all(tier="low")
+        findings, _counts = gate_r1_g16.gate_workspace(
+            self.workspace,
+            {self.crate_dir: self.workspace / self.crate_dir / "specs" / "_interactions"},
+        )
+        self.assertFalse(any(f.severity == "decision" for f in findings), [str(f) for f in findings])
+        # The unresolved sites are now accepted limitations; the fixture's
+        # genuinely undeclared cross-concept calls still block, unchanged.
+        self.assertEqual({str(f) for f in findings if f.severity == "error"}, errors_before)
+
+
+class DecisionDocumentPathTest(unittest.TestCase):
+    def test_the_ledger_is_workspace_scoped(self):
+        workspace = Path("/tmp/example-workspace")
+        self.assertEqual(
+            decision_log_path(workspace),
+            workspace / DECISION_LOG_RELATIVE,
+        )
+        self.assertEqual(decision_log_path(workspace), workspace / "ci" / "results" / "callsite_decisions.jsonl")
+
+
+if __name__ == "__main__":
+    unittest.main()

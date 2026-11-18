@@ -30,6 +30,12 @@ gets before anything is allowed to consume it.
            different method would silently move a human risk decision
            (extract_c_static.py --previous carries human tiers by id).
          * source.symbol agreement with the caller role.
+         * decision provenance (chainlink #211) -- every
+           `risk_tier_source: human` record must carry a rationale and match
+           the latest entry for its (report_id, callsite_id) in
+           ci/results/callsite_decisions.jsonl, written by
+           `ligature decide-callsites`. The field is otherwise a writable
+           claim inside a generated file, indistinguishable from a hand edit.
          * a definite-direct-call whose callee concept is outside the
            report's own declared local_concepts universe -- a resolved
            callee the report says it does not scope is a contradiction,
@@ -76,6 +82,7 @@ from extract_c_static import callee_shape_index  # noqa: E402
 from extract_c_static import compute_source_binding  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
+from callsite_decisions import decision_gaps  # noqa: E402
 
 SCHEMA_PATH = resources.resource_path("docs", "callsite-schema.json")
 CANONICAL_DIR_NAME = "c_static"
@@ -406,12 +413,33 @@ def check_source_binding(path: Path, data: dict, workspace: Path | None) -> list
     return []
 
 
+def check_decision_provenance(path: Path, data: dict, workspace: Path | None) -> list[Finding]:
+    """A human risk tier is only a decision if the decision was recorded.
+
+    ``risk_tier_source: human`` is a writable field inside a generated report,
+    so on its own it is indistinguishable from any other hand edit. The
+    sanctioned writer (``ligature decide-callsites``) appends a ledger entry
+    in ``ci/results/callsite_decisions.jsonl`` bound to the exact tier,
+    rationale, reviewer and date; this check requires every human tier to
+    match that trail. Reports predating the writer, or tiers edited into the
+    report directly, fail closed here -- a human tier with no provenance is
+    exactly the gap chainlink #211 closes.
+
+    Like source binding and callee shapes, this needs the workspace root. A
+    caller validating one report without one skips the check rather than
+    reporting a disagreement it cannot compute."""
+    if workspace is None:
+        return []
+    return [Finding("G1b", path, message) for message in decision_gaps(workspace, data)]
+
+
 def validate_data(
     path: Path,
     data: dict,
     validator: Draft202012Validator,
     resolve_shapes: ShapeIndexFor | None = None,
     workspace: Path | None = None,
+    require_decision_provenance: bool = True,
 ) -> list[Finding]:
     g1a = gate_g1a(path, data, validator)
     if g1a:
@@ -426,6 +454,8 @@ def validate_data(
         # shape (see check_computed_callee_shape); a caller without one skips
         # the check rather than reporting a disagreement it cannot compute.
         findings.extend(check_computed_callee_shape(path, data, resolve_shapes))
+    if require_decision_provenance:
+        findings.extend(check_decision_provenance(path, data, workspace))
     return findings
 
 
@@ -434,18 +464,23 @@ def validate_file(
     validator: Draft202012Validator,
     resolve_shapes: ShapeIndexFor | None = None,
     workspace: Path | None = None,
+    require_decision_provenance: bool = True,
 ) -> list[Finding]:
     try:
         text = path.read_text()
     except UnicodeDecodeError as e:
         return [Finding("G1a", path, f"not readable as UTF-8 text: {e}")]
+    except OSError as e:
+        return [Finding("G1a", path, f"not readable: {e}")]
     try:
         data = json.loads(text)
     except json.JSONDecodeError as e:
         return [Finding("G1a", path, f"invalid JSON: {e}")]
     if not isinstance(data, dict):
         return [Finding("G1a", path, "top-level value is not a JSON object")]
-    return validate_data(path, data, validator, resolve_shapes, workspace)
+    return validate_data(
+        path, data, validator, resolve_shapes, workspace, require_decision_provenance
+    )
 
 
 def find_report_files(root: Path) -> list[Path]:
@@ -457,12 +492,22 @@ def find_report_files(root: Path) -> list[Path]:
     return [p for p in root.glob(f"**/{CANONICAL_DIR_NAME}/**/*") if p.is_file()]
 
 
-def validate_workspace(root: Path, canonical_dir: Path) -> list[Finding]:
+def validate_workspace(
+    root: Path,
+    canonical_dir: Path,
+    require_decision_provenance: bool = True,
+) -> list[Finding]:
     """Discover crate-wide (or workspace-wide), then reject by location --
     the same discover-then-reject-by-location shape every validate_<type>.py
     module uses, and for the same reason: a scan anchored only to the
     canonical directory stops a mislocated report from being wrongly
-    trusted, but also stops it from ever being looked at."""
+    trusted, but also stops it from ever being looked at.
+
+    ``require_decision_provenance=False`` is for the sanctioned writer
+    itself: it must be able to repair a report whose human tiers predate the
+    ledger (that is the migration path for the pilot reports), while still
+    refusing a structurally or source-stale report. Every read-only consumer
+    keeps the default."""
     canonical_resolved = canonical_dir.resolve()
     validator = load_validator()
     resolve_shapes = shape_index_resolver(root)
@@ -477,7 +522,11 @@ def validate_workspace(root: Path, canonical_dir: Path) -> list[Finding]:
                 )
             )
             continue
-        findings.extend(validate_file(path, validator, resolve_shapes, root))
+        findings.extend(
+            validate_file(
+                path, validator, resolve_shapes, root, require_decision_provenance
+            )
+        )
     return findings
 
 
@@ -500,13 +549,20 @@ def callsite_report_dir_for(workspace: Path) -> Path:
     return (workspace / "ci" / "results" / CANONICAL_DIR_NAME).resolve()
 
 
-def load_reports(workspace: Path) -> list[tuple[Path, dict]]:
+def load_reports(
+    workspace: Path, require_decision_provenance: bool = True
+) -> list[tuple[Path, dict]]:
     """Every fully valid (zero error-severity finding) report in the
     canonical directory -- the same "must be genuinely valid, not just
     present" bar every cross-reference in this pipeline applies before
     trusting an artifact. gate_r1_g16.py consumes this, so a report that
     fails G1a/G1b can never reach R1/G16 and be reconciled as if its
-    counts meant something."""
+    counts meant something.
+
+    ``require_decision_provenance=False`` is only for ``decide-callsites``
+    reading the reports it is about to repair; every gate keeps the
+    default, so a human tier without a recorded decision never reaches
+    R1/G16 as a trusted low."""
     canonical = callsite_report_dir_for(workspace)
     if not canonical.is_dir():
         return []
@@ -514,7 +570,9 @@ def load_reports(workspace: Path) -> list[tuple[Path, dict]]:
     resolve_shapes = shape_index_resolver(workspace)
     reports: list[tuple[Path, dict]] = []
     for path in sorted(p for p in canonical.iterdir() if p.is_file()):
-        findings = validate_file(path, validator, resolve_shapes, workspace)
+        findings = validate_file(
+            path, validator, resolve_shapes, workspace, require_decision_provenance
+        )
         if any(f.severity == "error" for f in findings):
             continue
         reports.append((path, json.loads(path.read_text())))

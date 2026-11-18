@@ -97,6 +97,15 @@ Implemented now, against schemas that actually exist:
             with no review block (evidence promoted outside any tool
             path) escape provenance entirely. Not a validation pass:
             kind validators still run at acceptance.
+  decide-callsites  Stage 8A's human risk-tier writer (#211): takes a
+            bulk decisions file, resolves every callsite_id against a
+            currently valid C_static report (unknown, ambiguous or stale
+            ids refuse the whole set before any write), writes
+            risk_tier/risk_tier_source: human/risk_review with the
+            rationale, and appends one hash-bound entry to
+            ci/results/callsite_decisions.jsonl. `validate-callsites` G1b
+            rejects a hand-set human tier with no matching entry. A human
+            checkpoint: an agent must not run it on a human's behalf.
   validate-interaction  Stage 4's G1a/G1b/G2++/G15 over interaction (I)
             specs (#16/#17/#19): schema plus COMPUTED eligibility (plan.md
             §5.2) -- eligibility is derived from edge_class, never
@@ -394,8 +403,10 @@ import resources  # noqa: E402
 import toolchain  # noqa: E402
 import verifier_matrix  # noqa: E402
 from schema_cli import SchemaError, export_schema, render_schema, render_schema_list  # noqa: E402
+import callsite_decisions  # noqa: E402
 import configure_cargo_profile  # noqa: E402
 import configure_crate_profile  # noqa: E402
+from callsite_decisions import CallsiteDecisionError  # noqa: E402
 from extract_c_static import ExtractionError  # noqa: E402
 from extract_c_static import extract_crate as extract_c_static_crate  # noqa: E402
 from gate_g14 import gate_workspace as gate_g14_workspace  # noqa: E402
@@ -463,6 +474,7 @@ from validate_bridge import validate_data as validate_bridge_data  # noqa: E402
 from validate_bridge import validate_draft_data as validate_bridge_draft_data  # noqa: E402
 from validate_bridge import count_discovered as _count_bridges  # noqa: E402
 from validate_callsites import callsite_report_dir_for as _callsite_report_dir_for  # noqa: E402
+from validate_callsites import load_reports as load_callsite_reports  # noqa: E402
 from validate_callsites import validate_workspace as validate_callsites_workspace  # noqa: E402
 from validate_callsites import count_discovered as _count_callsite_reports  # noqa: E402
 from validate_closure import closure_dir_for as _closure_dir_for  # noqa: E402
@@ -1502,6 +1514,96 @@ def cmd_validate_callsites(args: argparse.Namespace) -> int:
     for f in findings:
         print(f"  - {f}")
     return 1
+
+
+def cmd_decide_callsites(args: argparse.Namespace) -> int:
+    """`ligature decide-callsites --decisions <file> --reviewer <name>
+    [--issuer-kind human] [--decided-at YYYY-MM-DD]` (chainlink #211): the
+    sanctioned writer for Stage 8A's human risk tiers.
+
+    Every decision's `callsite_id` is resolved against a currently valid
+    C_static report before anything is written -- an unknown id, a stale
+    source binding, or an ambiguous id across two reports refuses the whole
+    set. Reports are written atomically and the decision ledger entry is
+    appended last, so a failure leaves the workspace either unchanged or in
+    the fail-closed state `validate-callsites` names explicitly.
+
+    Exit codes: 0 recorded; 2 invalid/refused input or a report set that is
+    not currently valid (the author must fix or refresh it first)."""
+    workspace = _require_workspace_root_exists(args.workspace)
+    report_dir = _callsite_report_dir_for(workspace)
+    if not report_dir.is_dir():
+        print(
+            f"error: no C_static reports at {report_dir} -- run "
+            "`ligature extract-c-static --target <target-triple>` first; a risk decision "
+            "needs a current observation to attach to",
+            file=sys.stderr,
+        )
+        return 2
+
+    # Provenance gaps are deliberately excluded here: repairing a report whose
+    # human tiers predate the ledger is this command's job. Every other G1b
+    # error (naming, identity, stale source binding, recomputed coverage and
+    # callee shapes) is still fatal -- a decision never lands in a report the
+    # read-only validators would refuse.
+    findings = validate_callsites_workspace(
+        workspace, report_dir, require_decision_provenance=False
+    )
+    errors = [finding for finding in findings if finding.severity == "error"]
+    if errors:
+        print(
+            f"error: {len(errors)} C_static report finding(s) must be fixed before a risk "
+            "decision can be recorded:",
+            file=sys.stderr,
+        )
+        for finding in errors[:10]:
+            print(f"  - {finding}", file=sys.stderr)
+        if len(errors) > 10:
+            print(f"  ... and {len(errors) - 10} more", file=sys.stderr)
+        print(
+            "Run `ligature validate-callsites`, then `ligature extract-c-static` if the "
+            "observation is stale; nothing was written.",
+            file=sys.stderr,
+        )
+        return 2
+
+    reports = load_callsite_reports(workspace, require_decision_provenance=False)
+    if not reports:
+        print(
+            f"error: no valid C_static report under {report_dir} -- run "
+            "`ligature extract-c-static --target <target-triple>` first",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        decisions = callsite_decisions.load_decisions_file(args.decisions)
+        entry, report_count = callsite_decisions.apply_decisions(
+            workspace_root=workspace,
+            reports=reports,
+            decisions=decisions,
+            reviewer=args.reviewer,
+            issuer_kind=args.issuer_kind,
+            decided_at=args.decided_at,
+        )
+    except (CallsiteDecisionError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+    tallies: dict[str, int] = {}
+    for decision in entry["decisions"]:
+        tallies[decision["risk_tier"]] = tallies.get(decision["risk_tier"], 0) + 1
+    summary = ", ".join(f"{tier}={count}" for tier, count in sorted(tallies.items()))
+    print(
+        f"recorded {len(entry['decisions'])} call-site risk decision(s) across "
+        f"{report_count} report(s): {summary}"
+    )
+    print(
+        f"reviewer: {entry['reviewer']} at {entry['decided_at']} "
+        f"(issuer kind: {entry['issuer_kind']})"
+    )
+    print(f"log: {callsite_decisions.decision_log_path(workspace)}")
+    return 0
 
 
 def cmd_render_witness(args: argparse.Namespace) -> int:
@@ -3928,6 +4030,39 @@ def build_parser() -> argparse.ArgumentParser:
         help="Stage 8A: G1a/G1b over C_static reports, incl. recomputed coverage (workspace-level)",
     )
     validate_callsites_p.set_defaults(func=cmd_validate_callsites)
+
+    decide_callsites_p = sub.add_parser(
+        "decide-callsites",
+        help=(
+            "Stage 8A: record human risk-tier decisions for C_static call sites, in the "
+            "reports and the decision ledger (chainlink #211)"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--decisions", required=True, type=Path,
+        help=(
+            "JSON decisions file: {\"decisions\": [{\"callsite_id\": ..., "
+            "\"risk_tier\": \"low|medium|high|critical\", \"rationale\": ..., "
+            "\"report_id\": optional}]} -- every id must exist in a currently valid report"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human making the decisions -- no default, no LLM-supplied value",
+    )
+    decide_callsites_p.add_argument(
+        "--issuer-kind", choices=list(callsite_decisions.ISSUER_KINDS),
+        default=callsite_decisions.ISSUER_KIND_HUMAN,
+        help=(
+            "human (the only lane): G16's medium tier is explicitly a human decision, so no "
+            "supervisor identity can claim it"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--decided-at", default=None,
+        help="YYYY-MM-DD date of the decision set (defaults to today); recorded as reviewed_at",
+    )
+    decide_callsites_p.set_defaults(func=cmd_decide_callsites)
 
     gate_r1_g16_p = sub.add_parser(
         "gate-r1-g16",

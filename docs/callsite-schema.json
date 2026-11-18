@@ -233,7 +233,7 @@
         "risk_tier_source": {
           "type": "string",
           "enum": ["not-applicable", "extractor-default", "human"],
-          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a human decision and carries its own review block."
+          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a human decision and carries its own review block, and it is provenance only when `ligature decide-callsites` recorded the decision in ci/results/callsite_decisions.jsonl (G1b rejects a hand-set `human` tier with no matching ledger entry)."
         },
         "risk_review": { "$ref": "#/$defs/review" },
         "required_bridges": {
@@ -343,6 +343,11 @@
           "type": "string",
           "format": "date",
           "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Why this site was judged to carry this tier -- e.g. 'Verus open spec fn only in asserts/invariants' or 'intra-concept inherent helper'. Required by G1b for every `risk_tier_source: human` record (chainlink #211): a tier with no stated reason is a decision whose basis is lost from the artifact, which is exactly what made the earlier hand-edited pilot decisions unreviewable in bulk."
         }
       }
     }

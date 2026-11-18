@@ -119,6 +119,7 @@ generic envelope.
 | `generate-feature-ledger`, `generate-contact-sheet` | 0 generated; 1 refusal or generation error. | no |
 | `extract-c-static`, `render-witness`, `check-bridges` | 0 operation succeeded; 1 dispatcher-caught refusal/error or failed bridge dispatch/check. | no |
 | `accept-promotion`, `record-ruling`, `draft`, `approve`, `approve-pair`, `approve-exemption-pair`, `promote-evidence` | 0 operation completed; 1 refusal, failed review/checkpoint, unavailable draft backend, or dispatcher-caught error. | no |
+| `decide-callsites` | 0 decisions recorded; 2 invalid/refused decisions file, an unknown/ambiguous/stale callsite id, or a C_static report set that is not currently valid. Nothing is written on nonzero exit. | no |
 | `accept-policy`, `accept-fixture-value` | 0 decision recorded; 2 command-handled invalid input/refusal. | no |
 | `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation; 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
 | `authorize-write` | 0 grant recorded; 2 invalid or refused grant request. | yes |

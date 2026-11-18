@@ -585,8 +585,9 @@ def report_findings(findings: list[Finding], counts: Reconciliation, as_json: bo
         for f in decisions:
             print(f"  - {f}")
         print(
-            "Raise or lower each tier deliberately (risk_tier_source: human, with its own review "
-            "block) and re-run -- an unexamined medium never silently passes"
+            "Raise or lower each tier deliberately with `ligature decide-callsites --decisions "
+            "<file> --reviewer <name>` (it writes risk_tier_source: human, the rationale, and the "
+            "decision ledger entry) and re-run -- an unexamined medium never silently passes"
         )
         return exit_code
 

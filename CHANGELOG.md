@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- #211: add `decide-callsites`, the sanctioned writer for Stage 8A's human risk-tier decisions. It reads a bulk decisions file (`callsite_id`, `risk_tier`, `rationale`, optional `report_id`), resolves every id against a currently valid C_static report -- unknown, ambiguous or source-stale ids refuse the whole set before anything is written -- writes the tier with `risk_tier_source: human` and a `risk_review` carrying reviewer, date and rationale, and appends one SHA-256-bound entry to `ci/results/callsite_decisions.jsonl`. `--issuer-kind` accepts only `human` because G16's medium tier is explicitly a human decision. `validate-callsites` G1b now rejects any `risk_tier_source: human` record with no rationale or no matching latest ledger decision, so the old route (hand-editing the generated report) stops producing a trusted tier. Re-extraction keeps the decision through the existing `--previous` carry-forward, so the ledger still covers the regenerated observation.
+
 ## [1.5.2] - 2026-11-18
 
 ### Added

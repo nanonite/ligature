@@ -280,6 +280,11 @@
       "stable_mapping": "stable human-ruling record over an exact artifact set -- the gate accept-promotion enforces before minting a receipt (chainlink #82, docs/cli-contract.md \u00a71/\u00a75/\u00a710)"
     },
     {
+      "name": "decide-callsites",
+      "func": "cmd_decide_callsites",
+      "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry."
+    },
+    {
       "name": "record-assurance",
       "func": "cmd_record_assurance",
       "stable_mapping": "stable assurance-recording command -- assembles a work package's report.emit assurance report from why3find certificates, official Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves a bare manifest function through fresh feature-selected Kani 0.67 compiler metadata, reruns exactly one qualified identity, and G14 repeats the identity resolution and run with source/harness hashes checked, while broader minimum_scope stays unmet. `--bridges-only` generates a no-guarantee package report from its required passing G9 bridge records after clean G9 validation (#141; chainlink #87/#129/#132/#133, docs/cli-contract.md \u00a71/\u00a710)"
@@ -649,6 +654,12 @@
       "role": "validator",
       "disposition": "runtime-required",
       "summary": "Bridge specification validation: G1a (schema), G1b (naming, conclusion consistency, and the compilable bridge_logic fragment -- predicate-application premises and snake_case bindings, #112), G2 (boundary cross-reference: callee_requirement must be one of the boundary's own callee_guarantees, which is where a callee precondition is declared as the obligation this bridge discharges, #111). Draft/approve-time discovery excludes staged *.json.draft files (chainlink #110)."
+    },
+    {
+      "path": "scripts/callsite_decisions.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "chainlink #211: validates bulk Stage 8A call-site risk decisions against a currently valid C_static report, writes human tiers with rationale/reviewer/date, and appends a hash-bound entry to ci/results/callsite_decisions.jsonl. Also owns decision_gaps(), the G1b provenance check that rejects a hand-set human tier with no matching decision."
     },
     {
       "path": "scripts/validate_callsites.py",
@@ -1470,6 +1481,11 @@
       "path": "tests/test_verifier_compatibility.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_callsite_decisions.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1624,16 +1640,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 113,
+      "runtime-required": 114,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 82,
+      "test-only": 83,
       "vendored-runtime": 1
     },
-    "total_entries": 216,
-    "test_count": 68,
-    "registered_cli_command_count": 53
+    "total_entries": 218,
+    "test_count": 69,
+    "registered_cli_command_count": 54
   },
   "documentation_and_templates": [
     {

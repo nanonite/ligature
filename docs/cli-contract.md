@@ -44,6 +44,7 @@ ligature accept-policy --reviewer <name> [--version <name>@<major>.<minor>]  # #
 ligature accept-fixture-value --path <descriptor-field> --reviewer <name>  # #145 -- explicitly retain one unchanged shipped fixture value
 ligature promote-evidence <target>           # #79 -- mechanically promote a staged evidence draft
 ligature record-ruling --reviewer <name> --verdict ratified|rejected --artifact <path>  # #82 -- the human-ruling gate accept-promotion enforces
+ligature decide-callsites --decisions <file> --reviewer <name> [--issuer-kind human] [--decided-at YYYY-MM-DD]  # #211 -- record Stage 8A human risk tiers and their provenance
 ligature record-assurance <work-package> --proof <obligation>=<path> [...]  # #87 -- assemble a work package's assurance report from verifier evidence
 ligature record-assurance <work-package> --bridges-only  # #141 -- assemble a no-guarantee package report from passing G9 bridge records
 ligature record-assurance <work-package> --verus-json <output.json> --verus-function <obligation>=<func-details-key> [...]  # #129 -- ingest Verus's official per-function JSON results
@@ -115,7 +116,12 @@ exists because #103's enforcement left a *sanctioned* protected-root write
 with no route out (§8). `scaffold-crate` (#115) is the generator that
 record then feeds: a port-mode pilot whose declared crate does not exist
 has no manifest, so nothing downstream can run, and the only supported
-bootstrap was a human hand-writing a protected-root file. `generate-work-package`
+bootstrap was a human hand-writing a protected-root file.
+`decide-callsites` (#211) is the missing writer for G16's medium tier:
+before it, a human risk decision existed only as two fields hand-edited
+into a regenerated report, with no ledger entry, reviewer identity or
+rationale — so it was indistinguishable from any other edit to a
+generated file. `generate-work-package`
 (#122) consumes the same bounded capability to create the canonical Stage 7
 manifest from validated authority. None of them is a supervisory verb, and
 none changed the two-level grammar.
@@ -1901,7 +1907,7 @@ gate, §5 approve, §6 report). An alias:
 resolution, which reserves the bare name for project state from the
 first release rather than treating it as an alias with a removal floor.
 
-## 10. Legacy command → disposition (complete, 53/53)
+## 10. Legacy command → disposition (complete, 54/54)
 
 Every command `scripts/pipeline.py:build_parser()` registers today,
 mapped to exactly one disposition. `tests/test_cli_contract.py` asserts
@@ -1944,6 +1950,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `accept-fixture-value` | stable human checkpoint; accepts only a supported unchanged shipped descriptor value, records reviewer/date and a SHA-256 of its exact JSON value under `review.accepted_fixture_values`, and lets P0 distinguish an explicit decision from initialization. Sentinel identity/repository values cannot be accepted; a later value change invalidates the record (#145, §8) |
 | `promote-evidence` | stable; mechanically promotes a staged evidence draft (`evidence/<id>.json.draft`) to its target and records the move in `ci/results/evidence_promotions.jsonl` -- the Stage 0 promotion path `approve` cannot provide (evidence carries no `review` block, so `review_checkpoint.approve()` cannot promote it). No `--reviewer`: evidence is non-normative, so promotion is mechanical, not a human checkpoint (#79, §1). The `compile-time` evidence kind is descriptive only and is not verifier assurance (#156) |
 | `record-ruling` | stable; records an explicit human verdict (`ratified`\|`rejected`) over an exact artifact set in `ci/results/human_rulings.jsonl` -- the human-ruling gate `accept-promotion` enforces: no receipt is minted until every artifact in the accepted set carries a `ratified` ruling over its current content (#82, §5) |
+| `decide-callsites` | stable human checkpoint for Stage 8A; records bulk human risk-tier decisions for C_static call sites. `--decisions <file>` is a JSON document with a non-empty `decisions` array of `{callsite_id, risk_tier, rationale, report_id?}`; every id is resolved against a **currently valid** report before anything is written, so an unknown, ambiguous (same id in two reports without `report_id`) or stale id refuses the whole set. Writes `risk_tier`, `risk_tier_source: human`, and a `risk_review` carrying the reviewer, date and rationale, then appends one entry to `ci/results/callsite_decisions.jsonl` whose SHA-256 binds the exact reviewed set. `--issuer-kind` accepts only `human` (G16's medium tier is explicitly a human decision, not a supervisor one); `--decided-at` defaults to today. `validate-callsites` G1b rejects a `human` tier with no rationale or no matching latest ledger entry, so a hand-edited tier is not a decision (#211, §9.1) |
 | `record-assurance` | stable; Kani evidence invokes an exact harness rerun with per-harness progress; this can take minutes and several GB per harness (#166). It assembles a work package's assurance report at its manifest's own `report.emit` path from verifier evidence and writes it atomically -- the achieved side `gate g14` reads (#87, §1). Creusot uses `--proof <obligation>=<path>` and records a complete certificate's verifier-derived universal input domain, which `satisfies()` treats as strictly stronger than a narrower `minimum_scope.input_domain` (#163) -- never as a copy of the requirement; Verus uses official `--output-json` with `--verus-json <path>` and repeatable `--verus-function` mappings (#129); Kani uses `--kani-crate`/`--kani-harness`, resolves the manifest's bare function through feature-selected Kani 0.67 compile metadata, and reruns one exact qualified identity (#132/#133). Successful harness assertions are required; ancillary unreachable safety checks are retained in the report summary, and G14 compares that summary against its fresh rerun (#140). Kani scope names the bounded model and never copies a broader `minimum_scope`; G14 consumes the record but leaves that guarantee unmet. A package with no provided guarantees and required bridges uses `--bridges-only`, which requires a clean G9 validation and copies only the package's passing bridge records (#141). Verus requires whole-crate success and the exact proof note in its `ensures` clause. `--external-result <obligation>=<path>` (#171) ingests a project-declared `external-<name>` observation described by `docs/external-evidence-result-schema.json`: the result must match the descriptor's pinned tool version/hash, the manifest's external kind, a non-functional claim the declaration permits, its closure ceiling, and the current Rust source snapshot; G14 re-reads the same binding. External evidence can never satisfy a deductive claim, and a closure containing it must declare `closure_kind: partial` rather than deductive/bounded. Every record is derived from verifier evidence and manifest provenance. Feature-ledger collision warns; unknown content is refused. Exits 0/1/2 per docs/exit-code-contract.md |
 | `select-pilot-cluster` | alias → `report pilot-cluster` |
 | `measure-gold-set` | alias → `report gold-set-measurement` |
@@ -1965,7 +1972,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `contract` | stable; prints the exact `docs/cli-contract.md` shipped in this executable, without requiring a checkout or installation. `--json` emits `ligature.cli-contract.v1` with grammar version, SHA-256, and the complete contract text (#167) |
 
 No command from today's registered set is deliberately unsupported —
-every one of the 53 has a nested home, an internal-operation classification,
+every one of the 54 has a nested home, an internal-operation classification,
 or (for `status`) a documented retirement. This table is exhaustive by
 construction: `tests/test_cli_contract.py` fails if
 `pipeline.registered_commands()` ever contains a name absent from it, or

@@ -152,7 +152,19 @@ class DecisionWorkspaceTest(unittest.TestCase):
 
     def run_cli(self, extra: list[str] | None = None) -> tuple[int, str, str]:
         argv = ["--workspace", str(self.workspace), "decide-callsites"]
-        argv.extend(extra or ["--decisions", str(self.decisions_path), "--reviewer", "alice"])
+        argv.extend(
+            extra
+            or [
+                "--decisions",
+                str(self.decisions_path),
+                "--reviewer",
+                "alice",
+                # Freeze the clock: the assertions below name this date, and
+                # the command's default is "today".
+                "--decided-at",
+                "2026-11-18",
+            ]
+        )
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             code = pipeline.main(argv)

@@ -443,7 +443,14 @@ verifier in the same workspace is a separate closure and neither
 establishes nor refutes this cluster's condition; if this cluster's own
 transitive closure spans verifiers, `single_verifier_system` is computed
 false and a `true` declaration is a contract violation, not a silent
-fallback. An
+fallback. The same per-cluster scope governs the call-site
+conditions (chainlink #213): C_static is observed per crate, and
+`unresolved_indirect_calls_at_or_above_medium` and a bridge's stricter
+`all-discovered-resolved` demand are computed from the reports for the
+crates this cluster's own closure owns, not from a workspace-wide sum.
+A cluster crate with no readable report -- or a report whose crate cannot
+be established -- withholds the observation (exit 1 with the reason)
+rather than reading zero or borrowing a sibling's report. An
 `info`-severity note tagged with a condition -- including the VERIFIED
 note itself -- is a reported state, never a `limitations=` entry in
 `ligature status`; only findings that still limit the cluster are.

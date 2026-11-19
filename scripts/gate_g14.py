@@ -1655,6 +1655,7 @@ def check_bridges(
     reports: dict[str, dict],
     bridges: dict[str, dict],
     callsite_unresolved: int | None,
+    callsite_problem: str = "",
 ) -> list[Finding]:
     """"Every bridge requirement passes" (plan.md §8.5's cycle clause,
     required of the whole closure here). Three separate things, kept
@@ -1720,8 +1721,9 @@ def check_bridges(
                         Finding(
                             "G14", bridge_id,
                             f"{work_package} requires all discovered call sites resolved, but no "
-                            "C_static observation exists to check that against -- run "
-                            "`ligature extract-c-static --target <target-triple>`; "
+                            "C_static observation exists to check that against"
+                            + (f": {callsite_problem}" if callsite_problem else "")
+                            + " -- run `ligature extract-c-static --target <target-triple>`; "
                             "an unobserved call graph is not a "
                             "resolved one",
                         )
@@ -1825,6 +1827,143 @@ def depends_on_scope(closure: Closure, manifests: dict[str, dict]) -> tuple[list
             elif dependency not in unresolved:
                 unresolved.append(dependency)
     return reached, unresolved
+
+
+def callsite_crate_identifier(crate_dir: object) -> str | None:
+    """The Rust crate identifier a descriptor `crate_dir` (or a C_static
+    report's own `crate_dir`) names.
+
+    Cargo package names may use hyphens while Rust function paths use
+    underscores; `work_package_manifest._derive_functions` already applies
+    exactly this normalization when it checks that a manifest function is
+    owned by a declared crate (chainlink #213), so the gate and the manifest
+    generator cannot disagree about which crate a function belongs to."""
+    if not isinstance(crate_dir, str) or not crate_dir.strip():
+        return None
+    identifier = Path(crate_dir.strip()).name.replace("-", "_")
+    return identifier or None
+
+
+def callsite_crate_from_report_path(path: Path) -> str | None:
+    """The crate an unreadable/invalid C_static report names, if its own
+    bytes still say. A report that cannot be parsed has no crate, and the
+    caller must treat that as unattributable rather than assume it is
+    somebody else's: an unreadable observation could be this cluster's."""
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return callsite_crate_identifier(data.get("crate_dir"))
+
+
+def cluster_callsite_crates(
+    closure: Closure, manifests: dict[str, dict]
+) -> tuple[set[str], list[str]]:
+    """The crates THIS CLUSTER'S closure owns call sites in, plus any work
+    package whose ownership cannot be established.
+
+    A work-package manifest's `functions` are Rust paths whose first segment
+    is the crate identifier (`tinyxml2_creusot::scan::parse_name`), and the
+    schema requires at least one. That is the artifact-level tie between a
+    work package and the per-crate C_static report that observes it. The
+    closure passed here is the cluster's own closure plus its declared
+    `depends_on` dependencies, never every work package in the workspace
+    (chainlink #213), so a sibling cluster's crate cannot contribute.
+
+    Returns `(crates, unattributed)`. `unattributed` names work packages that
+    declare no usable crate-owned function; a caller must fail closed rather
+    than guess which report speaks for them."""
+    crates: set[str] = set()
+    unattributed: list[str] = []
+    for work_package in closure.work_packages:
+        owned: set[str] = set()
+        for function in manifests[work_package].get("functions") or []:
+            if not isinstance(function, str):
+                continue
+            crate = function.split("::", 1)[0]
+            if crate:
+                owned.add(crate)
+        if owned:
+            crates |= owned
+        else:
+            unattributed.append(work_package)
+    return crates, unattributed
+
+
+def callsite_observation_for_closure(
+    closure: Closure,
+    manifests: dict[str, dict],
+    reports: list[tuple[Path, dict]],
+    invalid_crates: set[str],
+    unattributable_invalid: bool,
+) -> tuple[int | None, int | None, str]:
+    """The cluster's own `(unresolved, at-or-above-medium, problem)` from the
+    C_static reports its closure owns, or `(None, None, reason)` when that
+    cannot be established.
+
+    C_static is a per-crate observation (docs/callsite-schema.json), while a
+    closure is per cluster and may span crates. The reports that belong to a
+    cluster are therefore those whose crate its own work packages own. The
+    aggregate of every report in the workspace is NOT that set: it lets a
+    sibling cluster's unresolved sites block this one (issue #213's defect)
+    and makes a bridge's `all-discovered-resolved` demand refer to calls it
+    never reaches.
+
+    Anything this cannot attribute fails closed. That is deliberate, and
+    distinct from "no report exists for this crate": both leave the counts
+    unreadable and the caller blocks with the reason, but neither is ever
+    silently read as zero or widened to the workspace to make a verdict
+    appear."""
+    crates, unattributed = cluster_callsite_crates(closure, manifests)
+    if unattributed:
+        return None, None, (
+            "the closure names work package(s) "
+            + ", ".join(sorted(unattributed))
+            + " with no crate-owned function, so the crate(s) their C_static observations "
+            "belong to cannot be established"
+        )
+    if not crates:
+        return None, None, (
+            "the closure names no work package with a crate-owned function, so no C_static "
+            "report can be attributed to this cluster"
+        )
+    if unattributable_invalid:
+        return None, None, (
+            "a C_static report that cannot be read does not name a crate, so it cannot be "
+            "ruled out of this cluster's scope"
+        )
+    unreadable = sorted(crates & invalid_crates)
+    if unreadable:
+        return None, None, (
+            "the C_static report(s) for this cluster's crate(s) "
+            + ", ".join(unreadable)
+            + " cannot be read safely"
+        )
+
+    relevant = [
+        (path, report)
+        for path, report in reports
+        if callsite_crate_identifier(report.get("crate_dir")) in crates
+    ]
+    observed = {
+        crate
+        for _path, report in relevant
+        for crate in [callsite_crate_identifier(report.get("crate_dir"))]
+        if crate is not None
+    }
+    missing = sorted(crates - observed)
+    if missing or not relevant:
+        return None, None, (
+            "no C_static report covers this cluster's crate(s) "
+            + ", ".join(missing or sorted(crates))
+            + "; an observation of a sibling crate is not an observation of this one"
+        )
+
+    unresolved = sum(report["callsite_coverage"]["unresolved"] for _path, report in relevant)
+    medium_plus = sum(unresolved_at_or_above_medium(report) for _path, report in relevant)
+    return unresolved, medium_plus, ""
 
 
 def generic_callees_verification(
@@ -2569,8 +2708,9 @@ def gate_cluster(
     manifests: dict[str, dict],
     providers: dict[str, str],
     bridges: dict[str, dict],
-    callsite_unresolved: int | None,
-    unresolved_medium_plus: int | None,
+    callsite_reports: list[tuple[Path, dict]],
+    invalid_callsite_crates: set[str],
+    unattributable_callsite_invalid: bool,
     descriptor: dict | None = None,
     revalidate_kani: bool = True,
 ) -> ClusterOutcome:
@@ -2625,6 +2765,24 @@ def gate_cluster(
     reports, report_findings = load_assurance_reports(workspace, scope, manifests)
     findings.extend(report_findings)
 
+    # chainlink #213: C_static is observed per crate, so the cluster's own
+    # unresolved counts are the aggregate of the reports its OWN closure
+    # owns -- never every report in the workspace. This covers both the
+    # closure condition and a bridge's stricter all-discovered-resolved
+    # demand. An unattributable or missing observation stays None and fails
+    # closed; see callsite_observation_for_closure().
+    (
+        callsite_unresolved,
+        unresolved_medium_plus,
+        callsite_problem,
+    ) = callsite_observation_for_closure(
+        scope,
+        manifests,
+        callsite_reports,
+        invalid_callsite_crates,
+        unattributable_callsite_invalid,
+    )
+
     # chainlink #92: re-open every certificate a record points at, and
     # re-derive every field record-assurance derives from the manifest,
     # before any of the record's claims are evaluated -- satisfies() can
@@ -2652,7 +2810,14 @@ def gate_cluster(
     findings.extend(assumption_findings)
 
     bridge_findings = check_bridges(
-        cluster, profile, closure, manifests, reports, bridges, callsite_unresolved
+        cluster,
+        profile,
+        closure,
+        manifests,
+        reports,
+        bridges,
+        callsite_unresolved,
+        callsite_problem,
     )
     findings.extend(bridge_findings)
 
@@ -2692,8 +2857,11 @@ def gate_cluster(
         findings.append(
             Finding(
                 "G14", cluster,
-                "no C_static observation exists, so unresolved_indirect_calls_at_or_above_medium "
-                "could not be read from the R1/G16 gate -- run "
+                "no usable C_static observation exists for this cluster's own closure, so "
+                "unresolved_indirect_calls_at_or_above_medium "
+                "could not be read from the R1/G16 gate"
+                + (f": {callsite_problem}" if callsite_problem else "")
+                + " -- run "
                 "`ligature extract-c-static --target <target-triple>`",
             )
         )
@@ -3082,18 +3250,23 @@ def gate_workspace(
     callsite_findings = validate_callsite_reports(
         workspace, callsite_report_dir_for(workspace)
     )
+    invalid_callsite_crates: set[str] = set()
+    unattributable_callsite_invalid = False
     for callsite_finding in callsite_findings:
         workspace_findings.append(Finding(
             "G14", str(callsite_finding.path),
             f"C_static report is not safe to consume: {callsite_finding.reason}",
         ))
-    reports = load_callsite_reports(workspace)
-    if reports and not callsite_findings:
-        callsite_unresolved = sum(r["callsite_coverage"]["unresolved"] for _, r in reports)
-        unresolved_medium_plus = sum(unresolved_at_or_above_medium(r) for _, r in reports)
-    else:
-        callsite_unresolved = None
-        unresolved_medium_plus = None
+        # chainlink #213: an invalid report is still scoped to its crate when
+        # its own bytes name one, so it withholds only that crate's
+        # observation. A report whose crate cannot be read could belong to
+        # any cluster, so it fails closed for all of them.
+        crate = callsite_crate_from_report_path(callsite_finding.path)
+        if crate is None:
+            unattributable_callsite_invalid = True
+        else:
+            invalid_callsite_crates.add(crate)
+    callsite_reports = load_callsite_reports(workspace)
 
     outcomes: list[ClusterOutcome] = []
     artifacts, invalid_artifacts = load_cluster_artifacts_with_invalid(workspace)
@@ -3149,8 +3322,18 @@ def gate_workspace(
         degradation = records.valid.get(cluster)
         outcomes.append(
             gate_cluster(
-                workspace, cluster, profile, degradation, manifests, providers, bridges,
-                callsite_unresolved, unresolved_medium_plus, descriptor, revalidate_kani,
+                workspace,
+                cluster,
+                profile,
+                degradation,
+                manifests,
+                providers,
+                bridges,
+                callsite_reports,
+                invalid_callsite_crates,
+                unattributable_callsite_invalid,
+                descriptor,
+                revalidate_kani,
             )
         )
     workspace_findings.extend(

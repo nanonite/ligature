@@ -400,6 +400,80 @@ class Workspace:
         for obligation in ("Scheduler.C001", "TaskQueue.C003", "Clock.C007"):
             self.write_certificate(obligation)
 
+    def add_sibling_cluster(
+        self,
+        cluster: str = "other-core",
+        work_package: str = "WP-OTHER",
+        crate_dir: str = "crates/other",
+        obligation: str = "Other.C001",
+        unresolved: int = 0,
+        risk_tier: str = "medium",
+    ) -> None:
+        """A second, independent Creusot-owned cluster in its OWN crate.
+
+        chainlink #213's sibling-isolation tests need two complete clusters
+        whose C_static observations are per-crate artifacts. Giving the
+        sibling its own crate (and manifest functions in it) is what makes
+        "this cluster's own report" a meaningful distinction; the older
+        WP-KANI helper deliberately reuses the scheduler crate because its
+        CG3 tests are about verifier capability, not call-site scope."""
+        crate_identifier = Path(crate_dir).name.replace("-", "_")
+        if not any(crate["crate_dir"] == crate_dir for crate in self.descriptor["crates"]):
+            self.descriptor["crates"].append(
+                {
+                    "crate_dir": crate_dir,
+                    "contracts_crate": "contracts",
+                    "specs_search_root": "crates",
+                }
+            )
+            self.write("project-descriptor.json", self.descriptor)
+
+        source = self.root / crate_dir / "src" / "lib.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(
+            "pub struct Other; impl Other { pub fn run(&self) {} }\n"
+        )
+
+        sibling_manifest = manifest(
+            work_package,
+            provided=[(obligation, required_assurance())],
+            promotion_id="PROM-OTHER-CORE-001",
+        )
+        sibling_manifest["functions"] = [f"{crate_identifier}::Other::run"]
+        sibling_manifest["write_policy"]["allowed_write_set"] = [f"{crate_dir}/src/"]
+        self.write(f"ci/manifest/{work_package}.json", sibling_manifest)
+        self.write(f"ci/results/{work_package}.json", {
+            "schema_version": "1.0",
+            "work_package": work_package,
+            "obligation_records": [
+                {
+                    "obligation_id": obligation,
+                    "record": achieved(proof_targets=certificate_path(obligation)),
+                }
+            ],
+            "bridge_records": [],
+        })
+        self.write_certificate(obligation)
+
+        profile = valid_profile()
+        profile["cluster"] = cluster
+        profile["work_packages"] = [work_package]
+        self.write(f"specs/_closure/{cluster}.json", profile)
+
+        report = callsite_report(unresolved=unresolved, risk_tier=risk_tier)
+        report["report_id"] = f"crates_{crate_identifier}"
+        report["crate_dir"] = crate_dir
+        report["attribution_scope"]["local_concepts"] = ["Other"]
+        for index, callsite in enumerate(report["callsites"]):
+            callsite["callsite_id"] = f"CS-OTHER-RUN-{index + 1:03d}"
+            callsite["caller"] = {"concept": "Other", "method": "run"}
+            callsite["source"] = {
+                **callsite["source"],
+                "path": f"{crate_dir}/src/lib.rs",
+                "symbol": "Other::run",
+            }
+        self.write(f"ci/results/c_static/{report['report_id']}.json", report)
+
     def write(self, relative: str, data: dict) -> Path:
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -1616,6 +1690,100 @@ class UnresolvedCallsiteConditionTest(GateTestCase):
         # declared 2 == computed 2, so this is a failing condition, not a
         # mis-declared one
         self.assertFalse(any("recomputed, never stored-and-trusted" in e for e in errors))
+
+
+class PerClusterCallsiteScopeTest(GateTestCase):
+    """chainlink #213's remaining gap: C_static is observed per crate, but
+    G14 used to sum every report in the workspace and hand the total to
+    every cluster. The closure condition and a bridge's stricter
+    all-discovered-resolved demand are both per-cluster questions."""
+
+    def test_a_sibling_clusters_medium_unresolved_sites_do_not_block_this_cluster(self):
+        self.ws.add_sibling_cluster(unresolved=5)
+        outcome, workspace_findings = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertEqual([str(f) for f in workspace_findings], [])
+
+    def test_only_this_clusters_own_reports_contribute_to_its_count(self):
+        # The sibling has five medium sites; this cluster has two. The
+        # condition must report two, not the workspace aggregate of seven.
+        self.ws.add_sibling_cluster(unresolved=5)
+        self.ws.write("ci/results/c_static/crates_scheduler.json", callsite_report(unresolved=2))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["conditions"].update({"unresolved_indirect_calls_at_or_above_medium": 2}),
+        )
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(any("2 unresolved call site(s) at or above medium risk" in e for e in errors))
+        self.assertFalse(any("7 unresolved call site(s)" in e for e in errors))
+
+    def test_a_sibling_clusters_unresolved_sites_do_not_break_this_clusters_bridge(self):
+        # Any unresolved site breaks `all-discovered-resolved` (stricter
+        # than G16's medium condition). These are the sibling's sites, so
+        # they must not make this cluster's bridge unreachable.
+        self.ws.add_sibling_cluster(unresolved=3)
+        outcome, workspace_findings = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertEqual([str(f) for f in workspace_findings], [])
+
+    def test_this_clusters_own_unresolved_site_still_breaks_its_bridge_beside_a_sibling(self):
+        self.ws.add_sibling_cluster(unresolved=3)
+        self.ws.write(
+            "ci/results/c_static/crates_scheduler.json",
+            callsite_report(unresolved=1),
+        )
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(any("requires all discovered call sites resolved" in e for e in errors))
+        self.assertTrue(any("1 unresolved" in e for e in errors))
+        self.assertFalse(any("4 unresolved" in e for e in errors))
+
+    def test_a_missing_report_for_this_crate_is_not_replaced_by_a_sibling_report(self):
+        # A valid sibling observation is not this cluster's observation.
+        # The gate must fail closed on the missing crate rather than read
+        # the sibling's zero (or its sites) as this cluster's.
+        self.ws.add_sibling_cluster(unresolved=0)
+        (self.ws.root / "ci/results/c_static/crates_scheduler.json").unlink()
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any("no usable C_static observation exists for this cluster's own closure" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("no C_static report covers this cluster's crate(s) scheduler" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(any("an unobserved call graph is not a resolved one" in e for e in errors))
+
+    def test_an_invalid_report_for_a_sibling_crate_does_not_withhold_this_clusters_observation(self):
+        self.ws.add_sibling_cluster(unresolved=0)
+        sibling_report = self.ws.read("ci/results/c_static/crates_other.json")
+        sibling_report["callsite_coverage"]["unresolved"] = 9  # recomputed-count refusal
+        self.ws.write("ci/results/c_static/crates_other.json", sibling_report)
+        outcome, workspace_findings = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertTrue(
+            any("C_static report is not safe to consume" in str(f) for f in workspace_findings)
+        )
+
+    def test_an_invalid_report_with_no_readable_crate_fails_closed_for_every_cluster(self):
+        # An unreadable report cannot be attributed, so it could be this
+        # cluster's. Silently dropping it would hide a relevant observation.
+        (self.ws.root / "ci/results/c_static/broken.json").write_text("{not json")
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any(
+                "does not name a crate, so it cannot be ruled out" in e
+                for e in errors
+            ),
+            errors,
+        )
 
 
 class CycleTest(GateTestCase):

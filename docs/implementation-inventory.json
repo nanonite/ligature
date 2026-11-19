@@ -188,7 +188,7 @@
       "title": "Generic-callee type universality (recomputed from closure evidence when those records determine it; tracked capability gap when they do not)",
       "stage": "Stage 8C",
       "implemented": true,
-      "module": "scripts/gate_g14.py (generic_callees_verification: verified from complete closure/dependency records when all workspace evidence and declared harnesses are Creusot or Verus deductive; otherwise a CG3 gap blocks without an accepted degradation record naming it and a tracking issue)",
+      "module": "scripts/gate_g14.py (generic_callees_verification: verified from complete closure/dependency records when every record and declared harness in the CLUSTER'S OWN closure -- its work packages, the packages its required guarantees reach, and its transitive depends_on dependencies -- is Creusot or Verus deductive; otherwise a CG3 gap blocks without an accepted degradation record naming it and a tracking issue. A sibling cluster in the same workspace is out of scope, chainlink #213)",
       "cli_command": "gate-g14"
     },
     {

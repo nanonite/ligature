@@ -424,21 +424,26 @@ finding naming the field, exit 1; no degradation record excuses these
 is read-only -- `gate g14` opens certificates, it never writes them.
 
 The CG3 verdict `gate g14` prints (`generic_callees_type_universal_or_
-creusot_owned` is *VERIFIED from artifact data*) is computed from the
-whole workspace's work-package artifacts, not only the closure profile's
-list (chainlink #93): every obligation and bridge in the closure AND in
-every work package it reaches through a declared `depends_on`
+creusot_owned` is *VERIFIED from artifact data*) is computed from THIS
+CLUSTER's closure, not the whole workspace (chainlink #93, scoped per
+cluster in chainlink #213): every obligation and bridge in the closure
+AND in every work package it reaches through a declared `depends_on`
 (transitively, with a target resolving to no manifest failing closed)
 must have its own achieved record, and verifier capability must be
-established positively -- every record in every readable assurance ledger
-under the workspace, and every declared guarantee harness in
-`ci/manifest`, must be Creusot or Verus deductive evidence. Anything else
-(a Kani or unknown record or harness
-anywhere, an unrecorded obligation, an unreadable ledger, a dangling
-`depends_on`) withholds the verdict and reports the condition as the
-capability gap it is: exit 1 unless a degradation record names the
-condition with `capability_gap: CG3` and a tracking issue, with which
-the cluster is released as degraded (exit 0), never as closed. An
+established positively within that scope -- every record in the scope's
+readable assurance ledgers and every declared guarantee harness in the
+scope's manifests must be Creusot or Verus deductive evidence. Anything
+else (a Kani or unknown record or harness in scope, an unrecorded
+obligation, an unreadable ledger, a dangling `depends_on`) withholds the
+verdict and reports the condition as the capability gap it is: exit 1
+unless a degradation record names the condition with `capability_gap:
+CG3` and a tracking issue, with which the cluster is released as
+degraded (exit 0), never as closed. A sibling cluster owned by another
+verifier in the same workspace is a separate closure and neither
+establishes nor refutes this cluster's condition; if this cluster's own
+transitive closure spans verifiers, `single_verifier_system` is computed
+false and a `true` declaration is a contract violation, not a silent
+fallback. An
 `info`-severity note tagged with a condition -- including the VERIFIED
 note itself -- is a reported state, never a `limitations=` entry in
 `ligature status`; only findings that still limit the cluster are.
@@ -475,8 +480,8 @@ these. The single documented exception is chainlink #86's CG3 key:
 no profile/record comparison can settle, so a record naming it beside a
 `true` declaration is the tracking record a capability gap requires and
 stays valid; `gate g14` alone rejects that one as stale once the
-workspace's own artifacts verify the condition, which is the only case
-of `gate g14` refusing where `validate-closure` accepts.
+cluster's own closure artifacts verify the condition, which is the only
+case of `gate g14` refusing where `validate-closure` accepts.
 
 `ligature status` and `ligature check` read degradation records through
 that same loader (chainlink #101), so all three commands share one notion

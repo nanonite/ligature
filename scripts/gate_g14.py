@@ -30,15 +30,17 @@ condition with no artifact behind it that can ALWAYS settle it:
 `generic_callees_type_universal_or_creusot_owned`. Which callees are
 generic is type information nothing in this pipeline carries, so the
 condition is never taken on its declaration alone. It is computed from
-the workspace's own work-package artifacts whenever those artifacts
-determine it -- see generic_callees_verification(), which reads the
-closure AND its declared `depends_on` dependencies per obligation, and
-every manifest and assurance ledger anywhere in `ci/` positively.
-Complete Creusot or Verus deductive evidence establishes the
-type-universal disjunct; Kani's bounded evidence does not. The manifests
-must likewise positively classify every guarantee as Creusot or Verus
+the CLUSTER'S OWN closure whenever that closure's artifacts determine it
+-- see generic_callees_verification(), which reads the transitive
+`required_guarantees` closure AND its declared `depends_on` dependencies
+per obligation, and positively classifies every manifest and assurance
+ledger IN THAT SCOPE (chainlink #213: a sibling cluster's verifier in the
+same workspace never enters the verdict). Complete Creusot or Verus
+deductive evidence establishes the type-universal disjunct; Kani's
+bounded evidence does not. The manifests must likewise positively
+classify every guarantee in scope as Creusot or Verus
 (chainlink #172/#93) -- and when they do not (a bounded or unknown result
-or harness anywhere, an unrecorded obligation, a
+or harness in scope, an unrecorded obligation, a
 declared dependency that resolves to no manifest), it is a declared
 capability gap: an error the gate refuses to pass silently, excused only
 by a degradation record that names the condition and carries a tracking
@@ -1832,8 +1834,9 @@ def generic_callees_verification(
     workspace: Path,
 ) -> tuple[bool, str]:
     """CG3's own question, answered from the artifact data or refused
-    honestly (chainlink #86, derivation made sound in chainlink #93):
-    (verifiable, the reason it is not).
+    honestly (chainlink #86, derivation made sound in chainlink #93,
+    scoped per cluster in chainlink #213): (verifiable, the reason it is
+    not).
 
     `generic_callees_type_universal_or_creusot_owned` is not inferred
     from source call-site type information, which this pipeline does not
@@ -1846,32 +1849,42 @@ def generic_callees_verification(
       * the claim covers every generic callee the cluster can REACH, so
         the scan walks BOTH dependency edges: the obligation closure
         compute_closure follows, and every `depends_on` the manifests
-        declare (depends_on_scope), read against the whole project's
-        work-package manifests and assurance ledgers -- not only the
-        records of the work packages the closure profile's
-        `work_packages` list happened to seed (issue legs C1/C5: a
-        Kani-owned work package reached only through `depends_on` used
-        to read VERIFIED without its manifest or ledger ever being
-        opened);
+        declare (depends_on_scope) -- not only the records of the work
+        packages the closure profile's `work_packages` list happened to
+        seed (issue legs C5: a Kani-owned work package reached only
+        through `depends_on` used to read VERIFIED without its manifest
+        or ledger ever being opened);
       * premise (a) is evaluated PER OBLIGATION, not per work package:
         every obligation and bridge in that scope has its own achieved
         record, and the verdict is withheld while any does not (issue
         leg B2 printed VERIFIED at the same moment the gate blocked the
         cluster for "recorded no achieved assurance"); and
       * verifier capability is a POSITIVE test, never "not visibly
-        Kani": every achieved record anywhere in the workspace's ledgers
-        must be a Creusot or Verus deductive result, and every declared
-        guarantee harness in its manifests must map to one of those
-        verifiers. Verus establishes the type-universal disjunct; Kani or
-        an unknown verifier establishes neither.
+        Kani": every achieved record in that scope's ledgers must be a
+        Creusot or Verus deductive result, and every declared guarantee
+        harness in that scope's manifests must map to one of those
+        verifiers. Verus establishes the type-universal disjunct; Kani
+        or an unknown verifier establishes neither.
 
-    Anything else -- a Kani or unknown result or harness anywhere in the
-    workspace, an unrecorded obligation, a report that cannot be read, a
-    declared `depends_on` resolving to no manifest -- is NOT verified
-    and must never read as checked: the returned reason is exactly what
-    the gate prints beside the gap it then requires a tracking record
-    for. The claim stays relative to the artifacts this workspace can
-    name, never a pipeline-wide one (plan.md §4)."""
+    The scope is the CLUSTER'S OWN closure -- its work packages, the
+    work packages their required guarantees reach, and what they declare
+    in `depends_on` -- never every manifest in the workspace. Closure is
+    a per-cluster property (plan.md §4), and a sibling cluster owned by
+    another verifier in the same workspace is not evidence about this
+    cluster's generic callees (chainlink #213: the workspace-wide scan
+    forced every Creusot-only cluster in a mixed-verifier workspace down
+    to harness-tested beside a Kani cluster it did not depend on). A
+    `single_verifier_system: true` profile is honoured by evaluating
+    exactly this closure; if the closure itself spans verifiers, the
+    existing computed-vs-declared check reports the contract violation.
+
+    Anything else -- a Kani or unknown result or harness in scope, an
+    unrecorded obligation, a report that cannot be read, a declared
+    `depends_on` resolving to no manifest -- is NOT verified and must
+    never read as checked: the returned reason is exactly what the gate
+    prints beside the gap it then requires a tracking record for. The
+    claim stays relative to the artifacts this cluster's closure can
+    name, never a workspace-wide or pipeline-wide one (plan.md §4)."""
     if not closure.work_packages:
         return False, "the closure itself contains no work package at all"
 
@@ -1926,15 +1939,22 @@ def generic_callees_verification(
             "a recorded achievement, a Kani result nobody wrote down cannot be ruled out (CG3)"
         )
 
-    # Ownership, read positively from EVERY work-package artifact in the
-    # workspace -- manifests and ledgers alike -- because nothing bounds
-    # a generic callee to the work packages the closure profile named
-    # (CG2's own point: the call graph is not knowable here).
+    # Ownership, read positively from every work-package artifact IN
+    # THIS CLUSTER'S CLOSURE SCOPE -- manifests and ledgers alike.
+    # chainlink #213: the scope is the closure plus its declared
+    # depends_on dependencies, NOT every manifest in the workspace. A
+    # sibling cluster owned by another verifier is a separate closure
+    # (plan.md §4), and letting it decide this cluster's CG3 verdict made
+    # any mixed-verifier workspace force a deductive single-verifier
+    # cluster down to harness-tested. Anything this cluster actually
+    # reaches is still here through compute_closure's required-guarantee
+    # walk or depends_on_scope's declared edges, so #93's soundness legs
+    # are preserved.
     validator = load_assurance_report_validator()
     kinds: set[str] = set()
     offending: list[str] = []
     unreadable: list[str] = []
-    for work_package in sorted(manifests):
+    for work_package in sorted(scope):
         report = reports.get(work_package)
         if report is None:
             emit = manifests[work_package]["report"]["emit"]
@@ -1973,26 +1993,26 @@ def generic_callees_verification(
         )
     if offending:
         return False, (
-            "the workspace's own achieved records include bounded or unsupported "
+            "the closure's own achieved records include bounded or unsupported "
             "results "
             f"{sorted(k for k in kinds if k not in DEDUCTIVE_EVIDENCE_KINDS)!r} at "
             + ", ".join(offending)
             + " -- CG3 is established positively by Creusot or Verus deductive evidence; Kani "
             "verifies generics per monomorphization and cannot establish either disjunct "
-            "(CG3, plan.md §3, chainlink #93)"
+            "(CG3, plan.md §3, chainlink #93/#213)"
         )
 
     non_deductive_harnesses = [
         f"{work_package}:{entry['obligation_id']} (harness {entry.get('harness')!r})"
-        for work_package in sorted(manifests)
+        for work_package in sorted(scope)
         for entry in manifests[work_package]["definition_of_done"]["provided_guarantees"]
         if not isinstance(entry.get("harness"), str)
         or verifier_for_manifest_harness(entry["harness"]) not in ("creusot", "verus")
     ]
     if non_deductive_harnesses:
         return False, (
-            "the project's work-package manifests declare a bounded or unsupported guarantee "
-            "harness at "
+            "the closure scope's work-package manifests declare a bounded or unsupported "
+            "guarantee harness at "
             + ", ".join(non_deductive_harnesses)
             + " -- only positively classified Creusot or Verus guarantees establish CG3; Kani "
             "is per-monomorphization and an unmapped name establishes no verifier capability "
@@ -2018,12 +2038,13 @@ def recompute_conditions(
     The other six conditions are computed from the closure and its
     observations exactly as before. The seventh,
     generic_callees_type_universal_or_creusot_owned (CG3), is computed
-    only when the workspace's own artifacts determine it --
+    only when THIS CLUSTER'S closure artifacts determine it --
     generic_callees_verification walks the closure AND its declared
     `depends_on` dependencies per obligation, and every manifest and
-    assurance ledger in `ci/` for Creusot/Verus deductive evidence and
-    harnesses
-    (chainlink #93) -- and otherwise stays OUT of this dict with its
+    assurance ledger in that scope for Creusot/Verus deductive evidence
+    and harnesses
+    (chainlink #93, scoped per cluster in chainlink #213) -- and
+    otherwise stays OUT of this dict with its
     refusal reason under `_cg3_unverified`: an unverifiable condition is
     a capability gap gate_cluster reports and demands a tracking record
     for (chainlink #86), never a checked one -- and
@@ -2688,10 +2709,12 @@ def gate_cluster(
 
     # chainlink #86: the CG3 condition is never accepted on its
     # declaration alone. Three outcomes, in the order the evidence
-    # allows them: the workspace's artifacts determine it -- the closure
-    # AND its declared depends_on dependencies, per obligation, with
-    # Creusot/Verus deductive evidence and harnesses project-wide
-    # (chainlink #93/#172),
+    # allows them: THIS CLUSTER'S closure artifacts determine it -- the
+    # closure AND its declared depends_on dependencies, per obligation,
+    # with every Creusot/Verus deductive evidence and harness WITHIN THAT
+    # SCOPE (chainlink #93/#172; scoped per cluster in chainlink #213 so
+    # a sibling verifier's work packages cannot decide this cluster's
+    # condition),
     # reported as verified from artifact data, and a profile bit
     # disagreeing with it is already refused by check_declared_conditions
     # above, in both directions; the artifacts do not determine it and
@@ -2715,12 +2738,11 @@ def gate_cluster(
                     "data, not taken on declaration: every obligation and bridge in the closure "
                     "AND its declared depends_on dependencies has a recorded achievement, the "
                     f"closure's own records are {computed['_evidence_kinds']}, and every other "
-                    "achieved record and declared guarantee harness in this workspace's "
-                    "work-package manifests and ledgers is positively classified as Creusot or "
-                    "Verus deductive assurance -- with no bounded Kani assurance anywhere those "
-                    "artifacts can name, its generic callees satisfy CG3's type-universal or "
-                    "Creusot-owned condition "
-                    "(CG3, plan.md §3, chainlink #93)",
+                    "achieved record and declared guarantee harness WITHIN THIS CLUSTER'S "
+                    "CLOSURE SCOPE is positively classified as Creusot or Verus deductive "
+                    "assurance -- with no bounded Kani assurance anywhere that scope reaches, "
+                    "its generic callees satisfy CG3's type-universal or Creusot-owned condition "
+                    "(CG3, plan.md §3, chainlink #93; per-cluster scope, chainlink #213)",
                     severity="info",
                     condition=GENERIC_CALLEES_CONDITION,
                 )
@@ -2730,8 +2752,9 @@ def gate_cluster(
                 Finding(
                     "G14", cluster,
                     "the cluster's degradation record still names "
-                    f"{GENERIC_CALLEES_CONDITION!r} in failed_conditions, but this workspace's "
-                    "artifacts verify the condition -- a stale tracking record keeps a closed gap "
+                    f"{GENERIC_CALLEES_CONDITION!r} in failed_conditions, but this cluster's "
+                    "closure artifacts verify the condition -- a stale tracking record keeps a "
+                    "closed gap "
                     "reading as degraded; remove it and shut the tracking issue "
                     f"({degradation_record['tracking_issue']})",
                 )
@@ -2750,7 +2773,8 @@ def gate_cluster(
             Finding(
                 "G14", cluster,
                 "generic_callees_type_universal_or_creusot_owned is declared as true, but this "
-                f"workspace's artifacts cannot verify it: {computed['_cg3_unverified']}. That is a "
+                f"cluster's closure artifacts cannot verify it: {computed['_cg3_unverified']}. "
+                "That is a "
                 "capability gap, not a checked condition (plan.md §3): an unverifiable declaration "
                 "is never a free pass, and releasing this cluster needs a degradation record "
                 "naming this condition with a tracking issue",

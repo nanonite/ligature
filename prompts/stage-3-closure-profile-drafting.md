@@ -117,8 +117,12 @@ G14 pass until that final check succeeds.
   the R1/G16 gate, never recomputed here).
 - `generic_callees_type_universal_or_creusot_owned` — plan.md §3's CG3.
   Declare it `true` only when the closure's own records establish it;
-  `gate g14` computes it from the workspace's work-package artifacts and
-  refuses a declaration the artifacts contradict (chainlink #86/#93).
+  `gate g14` computes it from THIS cluster's closure artifacts -- its
+  work packages, the packages its required guarantees reach, and any
+  declared `depends_on` dependencies -- and refuses a declaration those
+  artifacts contradict (chainlink #86/#93). A sibling cluster owned by
+  another verifier in the same workspace is not part of this cluster's
+  scope and does not affect the verdict (chainlink #213).
 - `transitive_assumptions_within_policy` — every assumption anywhere in
   the closure satisfies the cluster's entry requirements.
 - `scc_wellfoundedness_discharged` — `not-applicable` when the closure is

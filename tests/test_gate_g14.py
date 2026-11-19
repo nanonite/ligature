@@ -1909,8 +1909,12 @@ class Cg3SoundnessTest(GateTestCase):
     that proxy read less than the claim. The verdict now walks both
     dependency edges (required guarantees AND declared `depends_on`),
     evaluates record presence per obligation, and requires positive
-    Creusot/Verus deductive capability from the whole workspace's
-    manifests and ledgers."""
+    Creusot/Verus deductive capability from the CLUSTER'S OWN closure
+    scope -- its work packages, the packages its required guarantees
+    reach, and its transitive `depends_on` dependencies. chainlink #213
+    restores that per-cluster scope after #93 had widened it to every
+    manifest and ledger in the workspace; the sibling-cluster tests below
+    are that correction's regression."""
 
     CG3 = "generic_callees_type_universal_or_creusot_owned"
 
@@ -1968,30 +1972,71 @@ class Cg3SoundnessTest(GateTestCase):
         self.assertEqual(code, EXIT_BLOCKED)
         self.assertIn("WP-KANI", printed)
 
-    def test_the_same_work_package_named_nowhere_still_fails_the_verdict_closed(self):
-        """Leg C1: placement in the closure PROFILE's list was the only
-        placement the scan read, so the same Kani-owned work package
-        sitting unreferenced in the project verified too. Nothing bounds
-        a generic callee to the profile's list (CG2: the call graph is
-        not knowable here), so the scan reads every manifest and ledger
-        the workspace has."""
+    def test_a_sibling_kani_work_package_named_nowhere_does_not_block_this_cluster(self):
+        """chainlink #213: CG3 is evaluated over THIS cluster's closure,
+        not every manifest in the workspace. The Kani-owned work package
+        from leg C1 is now a sibling cluster's package -- no obligation
+        edge from WP-A, no `depends_on` -- so it is not evidence about
+        this Creusot-only cluster's generic callees and must not force it
+        down to a CG3 capability gap. The sibling is evaluated in its own
+        right; see the two-cluster regression below."""
         self.kani_work_package()
+        outcome, workspace_findings = self.ws.cluster()
+        self.assertTrue(self.verified_infos(outcome), [str(f) for f in outcome.findings])
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(workspace_findings, [])
+        self.assertEqual(outcome.status, "closes")
+
+    def test_a_cross_verifier_required_guarantee_is_a_contract_violation(self):
+        """chainlink #213: `single_verifier_system: true` is a CONTRACT
+        over the cluster's own closure, not a reason to widen the scan.
+        When a required guarantee crosses into a Kani-owned package, the
+        transitive closure contains both verifiers, the computed bit is
+        false, and the declared `true` is reported as a misdeclaration --
+        plus the CG3 gap the cross-verifier evidence creates. Nothing
+        falls back to a workspace-wide verdict."""
+        self.kani_work_package()
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda d: d["definition_of_done"]["required_guarantees"].append({
+                "obligation_id": "Generic.C001",
+                "assume_during_check": True,
+                "required_assurance": required_assurance(
+                    kinds=("kani-bounded-model-check",)
+                ),
+            }),
+        )
+        outcome, _ = self.ws.cluster()
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any(
+                "conditions.single_verifier_system is declared as True" in e
+                and "recomputed, never stored-and-trusted" in e
+                for e in errors
+            ),
+            errors,
+        )
+        self.assert_cg3_blocked_naming(outcome, "WP-KANI")
+
+    def test_a_kani_manifest_inside_the_closure_blocks_without_any_ledger(self):
+        """The declaration half of the scan, still fail-closed for what
+        the cluster actually reaches: a Kani-owned work package ADDED to
+        the closure profile with no ledger at all -- nothing to read a
+        kind string from -- is still inside this cluster's scope, and its
+        missing achieved side withholds the verdict."""
+        self.kani_work_package(ledger=False)
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["work_packages"].append("WP-KANI"),
+        )
         outcome, _ = self.ws.cluster()
         self.assert_cg3_blocked_naming(outcome, "WP-KANI")
 
-    def test_a_kani_manifest_alone_fails_the_verdict_without_any_ledger(self):
-        """The declaration half of the same scan: ownership is read
-        positively from each manifest's own `harness`, so a Kani-owned
-        work package with no ledger at all -- nothing to read a kind
-        string from -- is still a Kani owner, never an empty scan."""
-        self.kani_work_package(ledger=False)
-        outcome, _ = self.ws.cluster()
-        self.assert_cg3_blocked_naming(outcome, "harness 'kani_wp_other'")
-
     def test_the_control_closure_profile_list_placement_is_still_caught(self):
         """Leg C2, the issue's control: the same work package ADDED to
-        the closure profile's work_packages still blocks -- the fix
-        widens the scan, it does not loosen the closure's own."""
+        the closure profile's work_packages still blocks -- the per-cluster
+        scope is the closure plus its declared dependencies, never a
+        loosening of the closure's own."""
         self.kani_work_package()
         self.ws.patch(
             "specs/_closure/scheduler-core.json",
@@ -2093,11 +2138,12 @@ class Cg3SoundnessTest(GateTestCase):
         self.assertEqual(workspace_findings, [])
         self.assertTrue(self.verified_infos(outcome), [str(f) for f in outcome.findings])
 
-    def test_workspace_with_creusot_and_verus_evidence_recomputes_cg3(self):
-        """The global positive-capability scan accepts a mixed deductive
-        workspace. Keep the closure itself Creusot-owned so CG1 remains
-        true, and add an unrelated package with fresh Verus evidence to
-        exercise the workspace-wide Creusot/Verus combination."""
+    def test_an_unrelated_verus_package_does_not_join_this_cluster_scope(self):
+        """chainlink #213: an unrelated Verus-owned work package in the
+        same workspace neither establishes nor refutes this Creusot-only
+        cluster's CG3. Keep the closure itself Creusot-owned so CG1 stays
+        true; the declared verdict is computed from what this cluster
+        reaches, so the sibling package changes nothing."""
         work_package = "WP-VERUS"
         verus_manifest = manifest(
             work_package,
@@ -2190,23 +2236,25 @@ class Cg3SoundnessTest(GateTestCase):
         )
         self.assertEqual(outcome.status, "blocked")
 
-    def test_an_unreadable_ledger_outside_the_closure_fails_the_verdict_closed(self):
+    def test_an_unreadable_ledger_in_a_declared_dependency_fails_the_verdict_closed(self):
         """A report that exists but cannot be read is not an absence of
-        records -- it is records nobody can rule Kani-owned. Fail
-        closed, naming the work package."""
+        records -- it is records nobody can rule Kani-owned. A work
+        package the cluster DECLARES through `depends_on` is inside its
+        own closure scope, so it still fails closed, naming the work
+        package."""
         self.ws.write("ci/manifest/WP-EXTRA.json", manifest(
             "WP-EXTRA", provided=[("Other.C001", required_assurance())]
         ))
         (self.ws.root / "ci" / "results" / "WP-EXTRA.json").write_text("{ not json")
+        self.ws.patch("ci/manifest/WP-A.json", lambda d: d.update({"depends_on": ["WP-EXTRA"]}))
         outcome, _ = self.ws.cluster()
         self.assert_cg3_blocked_naming(outcome, "WP-EXTRA")
 
     def test_an_unreached_crusot_work_package_leaves_the_verdict_verified(self):
-        """The control for the widened scan: a creusot-owned work
-        package the cluster never names -- no manifest edge to it, no
-        ledger recorded yet -- changes nothing, because its declared
-        ownership is exactly what the verdict requires. The widened scan
-        is strict about ownership, not about existence."""
+        """A creusot-owned work package the cluster never reaches -- no
+        manifest edge to it, no ledger recorded yet -- changes nothing,
+        because the per-cluster scope is the closure and its declared
+        dependencies, not every manifest in the workspace."""
         self.ws.write("ci/manifest/WP-EXTRA.json", manifest(
             "WP-EXTRA", provided=[("Other.C001", required_assurance())]
         ))
@@ -2214,6 +2262,55 @@ class Cg3SoundnessTest(GateTestCase):
         self.assertTrue(self.verified_infos(outcome), [str(f) for f in outcome.findings])
         self.assertEqual(self.errors(outcome), [])
         self.assertEqual(outcome.status, "closes")
+
+    def add_kani_cluster(self) -> None:
+        """The second, Kani-owned cluster in the same workspace -- the
+        tinyxml2-creusot-kani shape chainlink #213 reproduces. It has its
+        own bounded work package, its own closure profile, and no
+        required-guarantee or `depends_on` edge from the Creusot cluster
+        to it."""
+        self.kani_work_package()
+        profile = valid_profile()
+        profile["cluster"] = "kani-core"
+        profile["closure_kind"] = "bounded"
+        profile["work_packages"] = ["WP-KANI"]
+        profile["conditions"].update({
+            "owning_verifier": "kani",
+            "generic_callees_type_universal_or_creusot_owned": True,
+        })
+        self.ws.write("specs/_closure/kani-core.json", profile)
+
+    def test_a_sibling_kani_cluster_only_degrades_the_kani_cluster(self):
+        """chainlink #213's acceptance: one Creusot-only cluster and one
+        Kani cluster in the same workspace. The Creusot cluster's G14 is
+        evaluated over its own closure, so it CLOSES with no CG3
+        degradation record; only the Kani cluster, whose own closure is
+        bounded per monomorphization, needs the CG3 degradation.
+
+        Before the fix, the workspace-wide capability scan read WP-KANI's
+        `kani-bounded-model-check` ledger and forced BOTH clusters down to
+        a CG3 capability gap."""
+        self.add_kani_cluster()
+        creusot, workspace_findings = self.ws.cluster("scheduler-core")
+        kani, _ = self.ws.cluster("kani-core")
+
+        self.assertEqual(self.errors(creusot), [], [str(f) for f in creusot.findings])
+        self.assertTrue(self.verified_infos(creusot), [str(f) for f in creusot.findings])
+        self.assertEqual(creusot.status, "closes")
+        self.assertFalse(
+            any(
+                f.severity == "error" and f.condition == self.CG3
+                for f in creusot.findings
+            ),
+            [str(f) for f in creusot.findings],
+        )
+        self.assertEqual(workspace_findings, [])
+
+        self.assertTrue(
+            any(self.CG3 in e and "cannot verify it" in e for e in self.errors(kani)),
+            self.errors(kani),
+        )
+        self.assertEqual(kani.status, "blocked")
 
 
 class DegradationTest(GateTestCase):

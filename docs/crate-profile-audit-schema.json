@@ -156,8 +156,34 @@
         "cargo_metadata": { "const": "cargo metadata --no-deps --format-version 1 passed" },
         "cargo_check": { "const": "cargo check passed" },
         "cargo_test": { "const": "cargo test passed" },
-        "creusot_version": { "const": "cargo creusot --version passed" },
+        "creusot_version": { "const": "cargo creusot version passed" },
         "kani_version": { "const": "cargo kani --version passed" },
+        "verifier_identity": {
+          "type": "object",
+          "description": "What the installed verifier executable actually reported when the profile was written. The event is only written after this probe succeeds, so its reported_version is observed evidence, not a copy of the matrix claim.",
+          "required": [
+            "source",
+            "executable",
+            "command",
+            "reported_version",
+            "matrix_version",
+            "result"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "source": {
+              "enum": ["path", "matrix-wrapper"],
+              "description": "Where the executable was found: the cargo dispatcher PATH, or the selected matrix entry's Nix wrapper."
+            },
+            "executable": { "type": "string", "minLength": 1 },
+            "command": { "type": "string", "minLength": 1 },
+            "reported_version": { "type": "string", "minLength": 1 },
+            "matrix_version": { "type": "string", "minLength": 1 },
+            "reported_rust_toolchain": { "type": "string", "minLength": 1 },
+            "matrix_rust_toolchain": { "type": "string", "minLength": 1 },
+            "result": { "const": "match" }
+          }
+        },
         "crate_manifests_preserved": { "const": "passed" },
         "cargo_lock_preserved": { "const": "passed" }
       }
@@ -174,7 +200,12 @@
       "then": {
         "required": ["creusot_std_version"],
         "properties": {
-          "validation": { "required": ["creusot_version"] }
+          "validation": {
+            "required": ["creusot_version", "verifier_identity"],
+            "properties": {
+              "verifier_identity": { "properties": { "command": { "const": "cargo creusot version" } } }
+            }
+          }
         }
       }
     },
@@ -182,7 +213,12 @@
       "if": { "properties": { "profile": { "const": "cargo-kani" } }, "required": ["profile"] },
       "then": {
         "properties": {
-          "validation": { "required": ["kani_version"] }
+          "validation": {
+            "required": ["kani_version", "verifier_identity"],
+            "properties": {
+              "verifier_identity": { "properties": { "command": { "const": "cargo kani --version" } } }
+            }
+          }
         }
       }
     }

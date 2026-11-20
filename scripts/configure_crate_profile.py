@@ -99,10 +99,19 @@ VALIDATION_CARGO_CHECK = "cargo check passed"
 VALIDATION_CARGO_TEST = "cargo test passed"
 VALIDATION_VERUS_VERIFY = "cargo verus verify passed"
 VALIDATION_VERUS_BUILD = "cargo verus build passed"
+VALIDATION_CREUSOT_VERSION = "cargo creusot version passed"
+VALIDATION_KANI_VERSION = "cargo kani --version passed"
 
 _VERSION_RE = re.compile(r"^[0-9]+(?:\.[0-9]+){2,3}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$")
 _TABLE_HEADER_RE = re.compile(r"^\s*\[\s*([^\]]+?)\s*\]\s*(?:#.*)?$")
 _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*=")
+#: Version output shapes of the two supported verifier plugins.  The Creusot
+#: plugin answers the ``version`` subcommand (the argv cargo passes for
+#: ``cargo creusot version``); it does not implement ``--version`` at all, so
+#: probing that flag proves nothing about the installed identity.
+_CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
+_KANI_VERSION_LINE_RE = re.compile(r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$")
+_CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain\s+(\S+)\s*$")
 
 
 class CrateProfileError(Exception):
@@ -1095,6 +1104,129 @@ def _supporting_tool_version(entry: dict[str, Any], name: str, role: str) -> str
     return tools[0]["version"]
 
 
+def _verifier_command_name(profile: str) -> str:
+    return "cargo-creusot" if profile == PROFILE_CREUSOT else "cargo-kani"
+
+
+def _verifier_error_prefix(profile: str) -> str:
+    return "creusot" if profile == PROFILE_CREUSOT else "kani"
+
+
+def _verifier_executable(profile: str, entry: dict[str, Any]) -> tuple[Path, str]:
+    """Locate the installed plugin executable and say how it was found.
+
+    ``cargo creusot --version`` is not a supported cargo-creusot command (the
+    0.12.0-dev wrapper treats it as a build request and rejects it), so the
+    identity probe runs the executable itself with the argv cargo would pass.
+    A PATH executable wins because that is what ``cargo creusot``/``cargo kani``
+    would dispatch to; the selected matrix wrapper is the fallback so a
+    project that has not activated it on PATH can still be checked against the
+    exact store identity the matrix pins.
+    """
+    name = _verifier_command_name(profile)
+    found = shutil.which(name)
+    if found is not None:
+        candidate = Path(found)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate.resolve(), "path"
+    if profile == PROFILE_CREUSOT:
+        wrapper = _get_path(entry, ("nix", "store", "wrapper", "path"))
+        if isinstance(wrapper, str):
+            candidate = Path(wrapper) / "bin" / name
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate.resolve(), "matrix-wrapper"
+    raise CrateProfileError(
+        f"{_verifier_error_prefix(profile)}-version-unavailable",
+        f"cannot discover an installed {name} executable on PATH or at the selected matrix wrapper",
+        [
+            f"activate the selected {profile} toolchain so {name} is on PATH",
+            "or make the matrix entry's Nix wrapper available before configuring the crate profile",
+        ],
+    )
+
+
+def _verifier_identity(profile: str, entry: dict[str, Any], workspace: Path) -> dict[str, str]:
+    """Observe the installed verifier's own reported version.
+
+    The matrix entry is the claim; this function records what the installed
+    executable actually reports and refuses a mismatch instead of copying the
+    matrix version into the audit event.  Creusot is asked through its
+    ``version`` subcommand because ``--version`` is unsupported.
+    """
+    name = _verifier_command_name(profile)
+    executable, source = _verifier_executable(profile, entry)
+    if profile == PROFILE_CREUSOT:
+        argv = [str(executable), "creusot", "version"]
+        label = "cargo creusot version"
+        pattern = _CREUSOT_VERSION_LINE_RE
+    else:
+        argv = [str(executable), "--version"]
+        label = "cargo kani --version"
+        pattern = _KANI_VERSION_LINE_RE
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise CrateProfileError(
+            f"{_verifier_error_prefix(profile)}-version-unavailable",
+            f"cannot run the installed {name} executable {executable}: {exc}",
+        ) from exc
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise CrateProfileError(
+            f"{_verifier_error_prefix(profile)}-version-unavailable",
+            f"could not query the installed {name} executable {executable}: {exc}",
+        ) from exc
+    output = (result.stdout or "") + (result.stderr or "")
+    match = pattern.search(output)
+    if result.returncode != 0 or match is None:
+        detail = output.strip()
+        raise CrateProfileError(
+            f"{_verifier_error_prefix(profile)}-version-unavailable",
+            f"`{label}` ({executable}) did not report a {name} version"
+            + (f": {detail[-600:]!r}" if detail else " (no output)"),
+            [f"verify the selected {profile} toolchain reports its version with `{label}`"],
+        )
+    observed = match.group(1)
+    expected = str(entry.get("toolchain", {}).get("primary", {}).get("version", ""))
+    if observed != expected:
+        raise CrateProfileError(
+            "verifier-version-mismatch",
+            f"installed {name} at {executable} reports {observed!r}, but selected matrix "
+            f"entry {entry.get('id')!r} pins {expected!r}; refusing to record an unobserved version",
+            [f"activate the {profile} toolchain the descriptor selects, or select the matrix entry for the installed version"],
+        )
+    identity: dict[str, str] = {
+        "source": source,
+        "executable": str(executable),
+        "command": label,
+        "reported_version": observed,
+        "matrix_version": expected,
+        "result": "match",
+    }
+    if profile == PROFILE_CREUSOT:
+        toolchain_match = _CREUSOT_TOOLCHAIN_LINE_RE.search(output)
+        if toolchain_match is not None:
+            observed_toolchain = toolchain_match.group(1)
+            expected_toolchain = str(entry.get("toolchain", {}).get("rust", {}).get("toolchain", ""))
+            if expected_toolchain and observed_toolchain != expected_toolchain:
+                raise CrateProfileError(
+                    "verifier-version-mismatch",
+                    f"installed cargo-creusot at {executable} reports Rust toolchain "
+                    f"{observed_toolchain!r}, but selected matrix entry {entry.get('id')!r} pins "
+                    f"{expected_toolchain!r}",
+                    ["activate the Rust toolchain the descriptor selects before configuring the crate profile"],
+                )
+            identity["reported_rust_toolchain"] = observed_toolchain
+            identity["matrix_rust_toolchain"] = expected_toolchain
+    return identity
+
+
 def _toolchain_file_rel(cargo_root: Path, workspace: Path) -> str:
     try:
         relative = cargo_root.resolve().relative_to(workspace.resolve())
@@ -1973,7 +2105,7 @@ def configure_crate_profile(
                 atomic_write.write_atomically(plan["path_obj"], plan["desired_text"])
                 written.append((plan["path_obj"], plan["original_text"], plan["desired_text"]))
 
-        validation: dict[str, str] = {}
+        validation: dict[str, Any] = {}
         try:
             post_metadata = _metadata(workspace, manifest_path)
             if post_metadata["workspace_root"] != cargo_root:
@@ -2007,16 +2139,18 @@ def configure_crate_profile(
                     file=sys.stderr,
                     flush=True,
                 )
-                _run(["cargo", "creusot", "--version"], cargo_root)
-                validation["creusot_version"] = "cargo creusot --version passed"
+                validation["verifier_identity"] = _verifier_identity(profile, entry, cargo_root)
+                validation["creusot_version"] = VALIDATION_CREUSOT_VERSION
+                verifier_version = validation["verifier_identity"]["reported_version"]
             else:
                 print(
                     f"[ligature] Kani: checking crate {target.crate_dir} ({target.package})",
                     file=sys.stderr,
                     flush=True,
                 )
-                _run(["cargo", "kani", "--version"], cargo_root)
-                validation["kani_version"] = "cargo kani --version passed"
+                validation["verifier_identity"] = _verifier_identity(profile, entry, cargo_root)
+                validation["kani_version"] = VALIDATION_KANI_VERSION
+                verifier_version = validation["verifier_identity"]["reported_version"]
             _run(["cargo", "test", *common], cargo_root)
             validation["cargo_test"] = VALIDATION_CARGO_TEST
         except CrateProfileError as validation_error:

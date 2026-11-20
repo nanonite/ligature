@@ -88,7 +88,9 @@ class CrateProfileFixture:
             code = pipeline.main(["--workspace", str(self.workspace), "--descriptor", str(self.descriptor_path), *args])
         return code, out.getvalue(), err.getvalue()
 
-    def install_fake_toolchain(self, *, vstd_version=VSTD_VERSION, rust_release="1.88.0", nested_verus_version=False):
+    def install_fake_toolchain(self, *, vstd_version=VSTD_VERSION, rust_release="1.88.0", nested_verus_version=False,
+                               kani_version="0.67.0", creusot_version="0.12.0-dev",
+                               creusot_toolchain="nightly-2026-04-21"):
         self.bin_dir.mkdir(exist_ok=True)
         cargo = self.bin_dir / "cargo"
         cargo.write_text(
@@ -143,6 +145,38 @@ class CrateProfileFixture:
         (vstd / "Cargo.toml").write_text(
             f'[package]\nname = "vstd"\nversion = "{vstd_version}"\nedition = "2021"\n'
         )
+
+        # The verifier plugins the profile now probes directly.  cargo-creusot
+        # 0.12.0-dev deliberately accepts only the argv cargo passes for
+        # `cargo creusot version` (``creusot version``); it rejects --version.
+        kani = self.bin_dir / "cargo-kani"
+        kani.write_text(
+            "#!/usr/bin/env python3\n"
+            f"print({f'cargo-kani {kani_version}'!r})\n"
+        )
+        kani.chmod(0o755)
+
+        creusot = self.bin_dir / "cargo-creusot"
+        creusot.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            "if sys.argv[1:] != ['creusot', 'version']:\n"
+            "    print('cargo-creusot: unsupported arguments: ' + ' '.join(sys.argv[1:]), file=sys.stderr)\n"
+            "    sys.exit(2)\n"
+            f"print({f'cargo-creusot {creusot_version}'!r})\n"
+            f"print({f'Rust toolchain {creusot_toolchain}'!r})\n"
+        )
+        creusot.chmod(0o755)
+
+    def set_version_output(self, name, text, *, exit_code=0):
+        script = self.bin_dir / name
+        script.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys\n"
+            f"sys.stdout.write({text!r})\n"
+            f"sys.exit({exit_code})\n"
+        )
+        script.chmod(0o755)
 
     def grant(self, *, issue=ISSUE, path=MANIFEST_REL, ttl=3600):
         code, out, err = self.run(
@@ -549,6 +583,17 @@ def test_creusot_profile_writes_dependency_toolchain_config_and_cfg(standalone_w
     assert record["verifier_version"] == "0.12.0-dev"
     assert record["rust_toolchain"] == "nightly-2026-04-21"
     assert record["creusot_std_patch_path"] == str(std_dir.resolve())
+    assert record["validation"]["creusot_version"] == "cargo creusot version passed"
+    assert record["validation"]["verifier_identity"] == {
+        "source": "path",
+        "executable": str((fixture.bin_dir / "cargo-creusot").resolve()),
+        "command": "cargo creusot version",
+        "reported_version": "0.12.0-dev",
+        "matrix_version": "0.12.0-dev",
+        "reported_rust_toolchain": "nightly-2026-04-21",
+        "matrix_rust_toolchain": "nightly-2026-04-21",
+        "result": "match",
+    }
     assert {item["role"] for item in record["build_files"]} == {
         "manifest", "rust-toolchain", "cargo-config", "cargo-lock",
     }
@@ -581,6 +626,14 @@ def test_kani_profile_adds_only_cfg_and_pinned_toolchain(standalone_workspace):
     assert record["matrix_entry"] == KANI_ENTRY
     assert record["rust_toolchain"] == "1.95.0"
     assert record["validation"]["kani_version"] == "cargo kani --version passed"
+    assert record["validation"]["verifier_identity"] == {
+        "source": "path",
+        "executable": str((fixture.bin_dir / "cargo-kani").resolve()),
+        "command": "cargo kani --version",
+        "reported_version": "0.67.0",
+        "matrix_version": "0.67.0",
+        "result": "match",
+    }
 
 
 def test_grant_authorized_lockfile_change_is_kept(standalone_workspace):
@@ -649,3 +702,162 @@ def test_creusot_profile_refuses_an_unapproved_toolchain_channel_repin(standalon
     assert json.loads(output)["error"]["code"] == "conflicting-rust-toolchain"
     assert fixture.manifest.read_bytes() == before
     assert "nightly-2026-01-01" in (fixture.crate / "rust-toolchain.toml").read_text()
+
+
+def _profile_events(fixture):
+    return [
+        event for event in events(fixture.ledger)
+        if event.get("event") == "crate-profile-configuration"
+    ]
+
+
+def test_kani_profile_refuses_a_mismatched_installed_version_and_rolls_back(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    manifest_before = fixture.manifest.read_bytes()
+    lock_before = fixture.lock.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.set_version_output("cargo-kani", "cargo-kani 9.9.9\n")
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "verifier-version-mismatch"
+    assert "9.9.9" in error["message"] and "0.67.0" in error["message"]
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert fixture.lock.read_bytes() == lock_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_kani_profile_refuses_a_version_probe_with_no_observed_version(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    manifest_before = fixture.manifest.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.set_version_output("cargo-kani", "not a version line\n")
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "kani-version-unavailable"
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_creusot_profile_refuses_a_mismatched_installed_version_and_rolls_back(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    std_dir = fixture.workspace / "creusot-std-source"
+    std_dir.mkdir()
+    manifest_before = fixture.manifest.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.grant(path=f"{CRATE_DIR}/.cargo/config.toml")
+    fixture.set_version_output(
+        "cargo-creusot",
+        "cargo-creusot 9.9.9\nRust toolchain nightly-2026-04-21\n",
+    )
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        "--creusot-std-path", str(std_dir),
+        profile="cargo-creusot",
+    )
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "verifier-version-mismatch"
+    assert "9.9.9" in error["message"] and "0.12.0-dev" in error["message"]
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_creusot_profile_refuses_a_mismatched_installed_rust_toolchain(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    std_dir = fixture.workspace / "creusot-std-source"
+    std_dir.mkdir()
+    manifest_before = fixture.manifest.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.grant(path=f"{CRATE_DIR}/.cargo/config.toml")
+    fixture.set_version_output(
+        "cargo-creusot",
+        "cargo-creusot 0.12.0-dev\nRust toolchain nightly-2026-01-01\n",
+    )
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        "--creusot-std-path", str(std_dir),
+        profile="cargo-creusot",
+    )
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "verifier-version-mismatch"
+    assert "nightly-2026-01-01" in error["message"]
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_verifier_identity_falls_back_to_the_selected_matrix_wrapper(tmp_path, monkeypatch):
+    wrapper = tmp_path / "wrapper"
+    wrapper_bin = wrapper / "bin"
+    wrapper_bin.mkdir(parents=True)
+    executable = wrapper_bin / "cargo-creusot"
+    executable.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "if sys.argv[1:] != ['creusot', 'version']:\n"
+        "    sys.exit(2)\n"
+        "print('cargo-creusot 0.12.0-dev')\n"
+        "print('Rust toolchain nightly-2026-04-21')\n"
+    )
+    executable.chmod(0o755)
+    entry = {
+        "id": "synthetic-creusot-entry",
+        "toolchain": {
+            "primary": {"name": "cargo-creusot", "version": "0.12.0-dev"},
+            "rust": {"toolchain": "nightly-2026-04-21"},
+        },
+        "nix": {"store": {"wrapper": {"path": str(wrapper)}}},
+    }
+    monkeypatch.setattr(configure_crate_profile.shutil, "which", lambda name: None)
+
+    identity = configure_crate_profile._verifier_identity(
+        configure_crate_profile.PROFILE_CREUSOT, entry, tmp_path
+    )
+
+    assert identity["source"] == "matrix-wrapper"
+    assert identity["executable"] == str(executable.resolve())
+    assert identity["reported_version"] == "0.12.0-dev"
+    assert identity["result"] == "match"
+
+
+def test_verifier_identity_reports_an_unavailable_kani_executable(tmp_path, monkeypatch):
+    monkeypatch.setattr(configure_crate_profile.shutil, "which", lambda name: None)
+    entry = {
+        "id": "synthetic-kani-entry",
+        "toolchain": {"primary": {"name": "cargo-kani", "version": "0.67.0"}},
+    }
+
+    with pytest.raises(configure_crate_profile.CrateProfileError) as caught:
+        configure_crate_profile._verifier_identity(
+            configure_crate_profile.PROFILE_KANI, entry, tmp_path
+        )
+
+    assert caught.value.code == "kani-version-unavailable"
+    assert "cannot discover" in str(caught.value)

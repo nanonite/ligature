@@ -17,8 +17,10 @@ root; they never guess from an ambient toolchain. Everything outside the
 selected profile fields is preserved byte-for-byte. Version and channel
 updates are explicit transitions from the last successful audit event, never a
 guess from an arbitrary Cargo requirement. Every changed protected build file
-consumes its own exact-path write grant, and failed validation restores every
-original file.
+consumes its own exact-path write grant. Cargo.lock is written only under
+``allowed_roots`` or an active exact grant -- an unauthorized lock is never
+written, even transiently -- and failed validation restores the files this run
+actually wrote.
 """
 from __future__ import annotations
 
@@ -1784,8 +1786,88 @@ def _run(argv: list[str], cwd: Path, *, timeout: int = 600) -> subprocess.Comple
     return result
 
 
+def _cargo_argv(argv: list[str], *, lock_writes_allowed: bool) -> list[str]:
+    """Return a Cargo argv that cannot write Cargo.lock when it is unauthorized.
+
+    ``--locked`` makes Cargo fail closed instead of creating or refreshing the
+    lockfile.  Applying the authorization decision to every command -- rather
+    than restoring bytes afterwards -- is what keeps a protected lock from
+    being written even transiently or on a failure path.
+    """
+    if lock_writes_allowed or "--locked" in argv:
+        return list(argv)
+    return [*argv, "--locked"]
+
+
+def _run_cargo(
+    argv: list[str],
+    cwd: Path,
+    *,
+    lock_writes_allowed: bool,
+    timeout: int = 600,
+) -> subprocess.CompletedProcess[str]:
+    return _run(_cargo_argv(argv, lock_writes_allowed=lock_writes_allowed), cwd, timeout=timeout)
+
+
+def _is_locked_refusal(error: CrateProfileError) -> bool:
+    """Whether a failed command was Cargo refusing to update a locked file."""
+    detail = str(error).lower()
+    return "--locked" in detail and ("lock file" in detail or "cargo.lock" in detail)
+
+
+def _lock_refusal_error(
+    profile: str,
+    issue: int,
+    lock_rel: str,
+    cause: CrateProfileError,
+    *,
+    protected: bool,
+    allowed: bool,
+) -> CrateProfileError:
+    """Map Cargo's locked refusal to the profile's honest, actionable error."""
+    if profile == PROFILE_VERUS:
+        return CrateProfileError(
+            "cargo-lock-unvalidated",
+            f"{PROFILE_VERUS} preserves Cargo.lock, but the retained {lock_rel} does not "
+            f"satisfy `cargo check --locked --offline`; the profile change needs a lock update "
+            f"that this profile will not make ({cause})",
+            [
+                f"update {lock_rel} under the appropriate authorization, then rerun configure-crate",
+                f"or move {lock_rel} under allowed_roots if it is not a protected artifact",
+            ],
+        )
+    if not protected and not allowed:
+        return CrateProfileError(
+            "cargo-lock-not-in-write-set",
+            f"the configured profile needs to change {lock_rel}, but that path is neither under "
+            f"`allowed_roots` nor any `protected_roots` pattern, so no write grant can authorize "
+            f"it; Cargo was run with --locked, so the lockfile was not written. The retained "
+            f"{lock_rel} does not satisfy `cargo check --locked --offline` ({cause})",
+            [f"declare {lock_rel} under allowed_roots or protected_roots in project-descriptor.json"],
+        )
+    return CrateProfileError(
+        "cargo-lock-unauthorized-change",
+        f"the configured profile needs to change {lock_rel}, but no active exact write grant "
+        f"authorizes that change for issue {issue}; Cargo was run with --locked, so the protected "
+        f"lockfile was not written. The retained {lock_rel} does not satisfy "
+        f"`cargo check --locked --offline` ({cause})",
+        [
+            f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>",
+            f"or move {lock_rel} under allowed_roots if the workspace does not treat it as protected",
+        ],
+    )
+
+
 def _metadata(workspace: Path, manifest: Path) -> dict[str, Any]:
-    result = _run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--manifest-path", str(manifest)], workspace, timeout=60)
+    # ``--no-deps`` does not resolve the dependency graph, and ``--locked``
+    # additionally forbids Cargo from creating or refreshing Cargo.lock while
+    # it reads the manifest.  Metadata must therefore be able to run before the
+    # lockfile write authorization is known without ever writing that file.
+    result = _run(
+        ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked", "--manifest-path", str(manifest)],
+        workspace,
+        timeout=60,
+    )
     try:
         document = json.loads(result.stdout)
     except json.JSONDecodeError as exc:
@@ -1904,9 +1986,34 @@ def _read_lock_bytes(lock_path: Path) -> bytes | None:
     return lock_path.read_bytes()
 
 
-def _restore_lock(lock_path: Path, original: bytes | None) -> None:
+def _restore_lock(
+    lock_path: Path,
+    original: bytes | None,
+    *,
+    authorized: bool,
+    lock_rel: str,
+    issue: int,
+) -> None:
+    """Return Cargo.lock to its original bytes without unauthorized writes.
+
+    The comparison comes first: a rollback on a failure path must not rewrite a
+    lockfile that never changed, because that write would itself be a protected
+    write.  If the lock did change when Cargo was not authorized to write it,
+    refuse instead of writing the original bytes back -- repairing the file
+    would still be an unauthorized write and would hide the breach.
+    """
     if lock_path.is_symlink():
         raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock became a symlink during validation: {lock_path}")
+    current = _read_lock_bytes(lock_path)
+    if current == original:
+        return
+    if not authorized:
+        raise CrateProfileError(
+            "cargo-lock-unauthorized-change",
+            f"{lock_rel} changed although no exact write grant authorized it; refusing to write the "
+            "protected lockfile without authorization",
+            [f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>"],
+        )
     if original is None:
         if lock_path.exists():
             if not lock_path.is_file():
@@ -1918,62 +2025,6 @@ def _restore_lock(lock_path: Path, original: bytes | None) -> None:
         except UnicodeDecodeError as exc:
             raise CrateProfileError("unsafe-cargo-lock", "Cargo.lock is not UTF-8 and cannot be safely restored") from exc
         atomic_write.write_atomically(lock_path, text)
-
-
-def _snapshot_cargo_locks(workspace: Path, manifest_path: Path) -> dict[Path, bytes | None]:
-    """Snapshot lockfiles at every possible Cargo root for this declared crate.
-
-    Cargo's root may be the Ligature project root or any nested ancestor of the
-    crate. Capture those candidates before metadata runs because Cargo may
-    refresh a lockfile while resolving the selected manifest.
-    """
-    project_root = workspace.resolve()
-    crate_root = manifest_path.resolve().parent
-    try:
-        crate_root.relative_to(project_root)
-    except ValueError as exc:
-        raise CrateProfileError(
-            "unsafe-cargo-lock",
-            f"declared crate directory {crate_root} is outside the Ligature project {project_root}",
-        ) from exc
-
-    snapshots: dict[Path, bytes | None] = {}
-    candidate_root = crate_root
-    while True:
-        if (candidate_root / "Cargo.toml").is_file():
-            lock_path = candidate_root / "Cargo.lock"
-            if lock_path.is_symlink():
-                raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock is a symlink: {lock_path}")
-            if lock_path.exists():
-                if not lock_path.is_file():
-                    raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock is not a regular file: {lock_path}")
-                original = lock_path.read_bytes()
-                try:
-                    original.decode("utf-8")
-                except UnicodeDecodeError as exc:
-                    raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock is not UTF-8 and cannot be safely restored: {lock_path}") from exc
-            else:
-                original = None
-            snapshots[lock_path] = original
-        if candidate_root == project_root:
-            break
-        candidate_root = candidate_root.parent
-    return snapshots
-
-
-def _restore_changed_cargo_locks(snapshots: dict[Path, bytes | None]) -> None:
-    """Undo only lockfile changes made before Cargo's root was established."""
-    for lock_path, original in snapshots.items():
-        if lock_path.is_symlink():
-            raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock became a symlink: {lock_path}")
-        if lock_path.exists():
-            if not lock_path.is_file():
-                raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock is not a regular file: {lock_path}")
-            current = lock_path.read_bytes()
-        else:
-            current = None
-        if current != original:
-            _restore_lock(lock_path, original)
 
 
 def _read_optional_build_file(workspace: Path, path_rel: str) -> tuple[bytes | None, str | None]:
@@ -2076,7 +2127,10 @@ def configure_crate_profile(
     original_ledger_size = 0
     lock_path: Path | None = None
     lock_before: bytes | None = None
-    lock_snapshots: dict[Path, bytes | None] = {}
+    lock_rel = ""
+    lock_grant: write_authorization.Grant | None = None
+    lock_grant_replayed = False
+    lock_writes_allowed = False
     written: list[tuple[Path, str | None, str]] = []
     plans: list[dict[str, Any]] = []
     try:
@@ -2089,14 +2143,44 @@ def configure_crate_profile(
         ledger, events = _read_ledger(ledger_fd, ledger_path)
         manifest_grant = _authorize(ledger, descriptor, target.manifest_rel, issue, grant_id)
         crate_manifests_before = _crate_manifest_snapshot(workspace, descriptor)
-        lock_snapshots = _snapshot_cargo_locks(workspace, manifest_path)
+        # Metadata is read-only for the lockfile (``--no-deps --locked``), so
+        # the Cargo root is known before the first command that could resolve
+        # dependencies.  Authorization is then decided before any such command
+        # can run, not after a transient write has already happened.
         metadata = _metadata(workspace, manifest_path)
         cargo_root = metadata["workspace_root"]
         # Cargo keeps Cargo.lock at its own workspace root. For a standalone
         # declared crate this is the crate directory, not Ligature's project
         # root, which does not need a Cargo.toml.
         lock_path = cargo_root / "Cargo.lock"
-        lock_before = lock_snapshots[lock_path]
+        lock_before = _read_lock_bytes(lock_path)
+        try:
+            lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
+        except ValueError as exc:
+            raise CrateProfileError(
+                "unsafe-cargo-lock",
+                f"Cargo workspace root {cargo_root} does not resolve inside the Ligature project {workspace}",
+            ) from exc
+        allowed_roots, protected_roots = _write_set_roots(descriptor)
+        allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel)
+        protected_lock = write_authorization.protecting_pattern(protected_roots, lock_rel)
+        if profile != PROFILE_VERUS and allowed_lock is None and protected_lock is not None:
+            lock_grant = _usable_grant(ledger, descriptor, lock_rel, issue, None)
+            if lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
+                # A spent one-shot grant must not authorize another write, but
+                # it must not block an idempotent rerun that needs no change
+                # either: run locked, and only refuse (as grant-replayed) if
+                # Cargo then proves the lock needs updating.
+                lock_grant_replayed = True
+        if profile == PROFILE_VERUS:
+            # Verus preserves the lock, so only an allowed root can authorize
+            # even a transient write.  A grant for a protected lock is never
+            # needed here because the profile refuses rather than updates it.
+            lock_writes_allowed = allowed_lock is not None
+        else:
+            lock_writes_allowed = allowed_lock is not None or (
+                lock_grant is not None and not lock_grant_replayed
+            )
 
         workspace_cargo = cargo_root / "Cargo.toml"
         try:
@@ -2256,7 +2340,7 @@ def configure_crate_profile(
                     raise CrateProfileError("cargo-metadata-profile-missing", "cargo metadata did not expose package.metadata.verus.verify=true")
             validation["cargo_metadata"] = VALIDATION_CARGO_METADATA
             common = ["--manifest-path", str(manifest_path), "--package", target.package]
-            _run(["cargo", "check", *common], cargo_root)
+            _run_cargo(["cargo", "check", *common], cargo_root, lock_writes_allowed=lock_writes_allowed)
             validation["cargo_check"] = VALIDATION_CARGO_CHECK
             if profile == PROFILE_VERUS:
                 print(
@@ -2264,14 +2348,22 @@ def configure_crate_profile(
                     file=sys.stderr,
                     flush=True,
                 )
-                _run(["cargo", "verus", "verify", *common], cargo_root)
+                _run_cargo(
+                    ["cargo", "verus", "verify", *common],
+                    cargo_root,
+                    lock_writes_allowed=lock_writes_allowed,
+                )
                 validation["verus_verify"] = VALIDATION_VERUS_VERIFY
                 print(
                     f"[ligature] Verus: building crate {target.crate_dir} ({target.package})",
                     file=sys.stderr,
                     flush=True,
                 )
-                _run(["cargo", "verus", "build", *common], cargo_root)
+                _run_cargo(
+                    ["cargo", "verus", "build", *common],
+                    cargo_root,
+                    lock_writes_allowed=lock_writes_allowed,
+                )
                 validation["verus_build"] = VALIDATION_VERUS_BUILD
             elif profile == PROFILE_CREUSOT:
                 print(
@@ -2291,11 +2383,17 @@ def configure_crate_profile(
                 validation["verifier_identity"] = _verifier_identity(profile, entry, cargo_root)
                 validation["kani_version"] = VALIDATION_KANI_VERSION
                 verifier_version = validation["verifier_identity"]["reported_version"]
-            _run(["cargo", "test", *common], cargo_root)
+            _run_cargo(["cargo", "test", *common], cargo_root, lock_writes_allowed=lock_writes_allowed)
             validation["cargo_test"] = VALIDATION_CARGO_TEST
         except CrateProfileError as validation_error:
-            _restore_lock(lock_path, lock_before)
             _restore_written_build_files(written)
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
+            )
             try:
                 _assert_crate_manifests_preserved(
                     workspace,
@@ -2306,48 +2404,51 @@ def configure_crate_profile(
                 )
             except CrateProfileError as preservation_error:
                 raise preservation_error from validation_error
+            if _is_locked_refusal(validation_error):
+                if lock_grant_replayed and lock_grant is not None:
+                    raise CrateProfileError(
+                        "grant-replayed",
+                        f"one-shot grant {lock_grant.grant_id} already authorized a changed "
+                        f"Cargo.lock, and the retained lock cannot satisfy the configured crate; "
+                        "issue a new grant",
+                    ) from validation_error
+                raise _lock_refusal_error(
+                    profile,
+                    issue,
+                    lock_rel,
+                    validation_error,
+                    protected=protected_lock is not None,
+                    allowed=allowed_lock is not None,
+                ) from validation_error
             raise
 
-        lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
         lock_after_validation = _read_lock_bytes(lock_path)
-        lock_grant = None
-        lock_restored = False
-        if profile == PROFILE_VERUS:
+        if profile == PROFILE_VERUS and lock_after_validation != lock_before:
             # Verus keeps its original event/schema, where the lockfile result
-            # is always "preserved": never keep a changed lock here.
-            _restore_lock(lock_path, lock_before)
-            lock_restored = lock_after_validation != lock_before
-        elif lock_after_validation != lock_before:
-            allowed_roots, _protected_roots = _write_set_roots(descriptor)
-            allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel) is not None
-            if not allowed_lock:
-                try:
-                    lock_grant = _authorize_build_file(ledger, descriptor, lock_rel, issue, None)
-                except CrateProfileError:
-                    lock_grant = None
-            if lock_grant is None and not allowed_lock:
-                _restore_lock(lock_path, lock_before)
-                lock_restored = True
-            elif lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
-                _restore_lock(lock_path, lock_before)
-                raise CrateProfileError(
-                    "grant-replayed",
-                    f"one-shot grant {lock_grant.grant_id} already authorized a changed Cargo.lock; issue a new grant",
-                )
-
-        if profile == PROFILE_VERUS and lock_restored:
-            lock_preserved = (
-                not lock_path.exists() if lock_before is None
-                else lock_path.is_file() and not lock_path.is_symlink() and lock_path.read_bytes() == lock_before
+            # is always "preserved": restore a change (authorized only by an
+            # allowed root) and prove the retained bytes below.
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
             )
-            if not lock_preserved:
-                raise CrateProfileError("cargo-lock-changed", "Cargo.lock could not be restored to its original bytes")
+        elif lock_after_validation != lock_before and not lock_writes_allowed:
+            # Unreachable while every resolving command runs with --locked, but
+            # fail closed rather than repairing a protected file by writing it.
+            raise CrateProfileError(
+                "cargo-lock-unauthorized-change",
+                f"{lock_rel} changed although Cargo was not authorized to write it; the changed "
+                "lockfile is left in place rather than rewritten without authorization",
+                [f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>"],
+            )
 
         lock_after = _read_lock_bytes(lock_path)
-        # ``cargo check`` may have validated a transient lockfile that was then
-        # restored (or a lock newly written under an authorization).  Prove the
-        # lock that is actually retained with the locked/offline query a later
-        # consumer runs, rather than reporting the transient state as validated.
+        # Prove the lock that is actually retained with the locked/offline
+        # query a later consumer runs.  When Cargo was not authorized to write
+        # the lock, every earlier resolving command already ran with --locked,
+        # so this command also cannot change the retained bytes.
         try:
             _run(["cargo", "check", "--locked", "--offline", *common], cargo_root)
             if _read_lock_bytes(lock_path) != lock_after:
@@ -2355,40 +2456,15 @@ def configure_crate_profile(
                     "cargo-lock-changed",
                     "the retained Cargo.lock changed during the final --locked validation",
                 )
-            if lock_restored:
-                # The initial cargo test ran against the transient lock.  When
-                # that lock was restored, rerun the tests on the retained one.
-                _run(["cargo", "test", "--locked", "--offline", *common], cargo_root)
-                if _read_lock_bytes(lock_path) != lock_after:
-                    raise CrateProfileError(
-                        "cargo-lock-changed",
-                        "the retained Cargo.lock changed during the final --locked test",
-                    )
         except CrateProfileError as retained_error:
-            _restore_lock(lock_path, lock_before)
             _restore_written_build_files(written)
-            if lock_restored:
-                if profile == PROFILE_VERUS:
-                    raise CrateProfileError(
-                        "cargo-lock-unvalidated",
-                        f"{PROFILE_VERUS} preserves Cargo.lock, but the retained {lock_rel} does not "
-                        f"satisfy `cargo check --locked --offline`; the profile change needs a lock update "
-                        f"that this profile will not make ({retained_error})",
-                        [
-                            f"update {lock_rel} under the appropriate authorization, then rerun configure-crate",
-                            f"or move {lock_rel} under allowed_roots if it is not a protected artifact",
-                        ],
-                    ) from retained_error
-                raise CrateProfileError(
-                    "cargo-lock-unauthorized-change",
-                    f"validating this profile changed {lock_rel}, but no active exact write grant authorizes "
-                    f"the change for issue {issue}; restoring the original lock left a state that does not "
-                    f"satisfy `cargo check --locked --offline` ({retained_error})",
-                    [
-                        f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>",
-                        f"or move {lock_rel} under allowed_roots if the workspace does not treat it as protected",
-                    ],
-                ) from retained_error
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
+            )
             raise CrateProfileError(
                 "cargo-lock-unvalidated",
                 f"the retained {lock_rel} does not satisfy `cargo check --locked --offline`: {retained_error}",
@@ -2512,35 +2588,37 @@ def configure_crate_profile(
                 os.fsync(ledger_fd)
             except OSError:
                 pass
-            _restore_lock(lock_path, lock_before)
             _restore_written_build_files(written)
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
+            )
             raise CrateProfileError("audit-write-failed", f"could not record {profile} authorization and validation in {ledger_path}: {exc}") from exc
         return record, diff
     except CrateProfileError:
-        if lock_path is not None:
-            try:
-                _restore_lock(lock_path, lock_before)
-            except CrateProfileError:
-                pass
-        elif lock_snapshots:
-            try:
-                _restore_changed_cargo_locks(lock_snapshots)
-            except CrateProfileError:
-                pass
         _restore_written_build_files(written)
+        if lock_path is not None:
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
+            )
         raise
     except OSError as exc:
-        if lock_path is not None:
-            try:
-                _restore_lock(lock_path, lock_before)
-            except CrateProfileError:
-                pass
-        elif lock_snapshots:
-            try:
-                _restore_changed_cargo_locks(lock_snapshots)
-            except CrateProfileError:
-                pass
         _restore_written_build_files(written)
+        if lock_path is not None:
+            _restore_lock(
+                lock_path,
+                lock_before,
+                authorized=lock_writes_allowed,
+                lock_rel=lock_rel,
+                issue=issue,
+            )
         raise CrateProfileError("filesystem-error", f"{profile} configuration could not safely access a required path: {exc}") from exc
     finally:
         try:

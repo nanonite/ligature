@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import tomllib
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -122,6 +123,10 @@ class CrateProfileFixture:
               "            print('error: the lock file needs to be updated but --locked was passed to prevent this', file=sys.stderr)\n"
               "            sys.exit(101)\n"
               "    else:\n"
+              "        trace = os.environ.get('LIGATURE_FAKE_CARGO_TRACE')\n"
+              "        if trace:\n"
+              "            with open(trace, 'a') as stream:\n"
+              "                stream.write(str(lock) + '\\n')\n"
               "        lock.write_text('# changed by fake cargo\\n')\n"
               "    if args and args[0] == 'check' and pathlib.Path.cwd().joinpath('FAIL_CHECK').exists():\n"
               "        print('injected cargo check failure', file=sys.stderr)\n"
@@ -769,6 +774,169 @@ def test_stale_lock_with_grant_is_replaced_and_validated(standalone_workspace):
     assert lock_rows[0]["grant_id"] == lock_grant
 
 
+def _trace(fixture) -> Path:
+    return fixture.workspace / "lock-writes.log"
+
+
+def _assert_no_lock_write(trace: Path) -> None:
+    assert not trace.exists() or trace.read_text() == ""
+
+
+def test_absent_lock_without_grant_never_writes_during_execution(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    fixture.lock.unlink()
+    trace = _trace(fixture)
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "cargo-lock-unauthorized-change"
+    assert not fixture.lock.exists()
+    _assert_no_lock_write(trace)
+
+
+def test_stale_lock_without_grant_never_writes_during_execution(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+    trace = _trace(fixture)
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "cargo-lock-unauthorized-change"
+    assert fixture.lock.read_text() == "# stale lock that predates the profile dependency\n"
+    _assert_no_lock_write(trace)
+
+
+def test_locked_failure_rollback_never_rewrites_an_unchanged_lock(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    lock_before = fixture.lock.read_bytes()
+    (fixture.crate / "FAIL_CHECK").touch()
+    trace = _trace(fixture)
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "validation-failed"
+    assert fixture.lock.read_bytes() == lock_before
+    _assert_no_lock_write(trace)
+
+
+def test_authorized_lock_update_is_written_during_execution(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+    trace = _trace(fixture)
+
+    code, output, err = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 0, output + err
+    assert trace.is_file()
+    assert str(fixture.lock) in trace.read_text()
+
+
+def test_replayed_lock_grant_refuses_before_any_lock_write(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    code, out, err = fixture.run(
+        "authorize-write", "--issue", str(ISSUE), "--path", f"{CRATE_DIR}/Cargo.lock",
+        "--op", "write", "--issuer", "reviewer", "--ttl", "3600", "--one-shot", "--json",
+    )
+    assert code == 0, err
+    lock_grant = json.loads(out)["grant_id"]
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+    assert code == 0, output + err
+    first_record = json.loads(output)
+    lock_rows = [item for item in first_record["build_files"] if item["role"] == "cargo-lock"]
+    assert lock_rows[0]["grant_id"] == lock_grant
+
+    fixture.lock.write_text("# stale again after the grant was spent\n")
+    trace = _trace(fixture)
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "grant-replayed"
+    assert fixture.lock.read_text() == "# stale again after the grant was spent\n"
+    _assert_no_lock_write(trace)
+
+
+def test_lock_outside_the_write_set_is_reported_without_a_write(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    descriptor = json.loads(fixture.descriptor_path.read_text())
+    descriptor["write_set"]["protected_roots"].append("rust/*/rust-toolchain.toml")
+    fixture.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+    trace = _trace(fixture)
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-not-in-write-set"
+    assert "allowed_roots" in " ".join(error["required_inputs"])
+    assert fixture.lock.read_text() == "# stale lock that predates the profile dependency\n"
+    _assert_no_lock_write(trace)
+
+
+def test_spent_lock_grant_still_allows_an_unchanged_rerun(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    code, _out, err = fixture.run(
+        "authorize-write", "--issue", str(ISSUE), "--path", f"{CRATE_DIR}/Cargo.lock",
+        "--op", "write", "--issuer", "reviewer", "--ttl", "3600", "--one-shot", "--json",
+    )
+    assert code == 0, err
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+    assert code == 0, output + err
+    lock_after_first = fixture.lock.read_bytes()
+
+    trace = _trace(fixture)
+    code, output, err = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-kani",
+        env={"LIGATURE_FAKE_CARGO_TRACE": str(trace)},
+    )
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert record["cargo_lock_hashes"]["result"] == "preserved"
+    assert fixture.lock.read_bytes() == lock_after_first
+    _assert_no_lock_write(trace)
+
+
 def test_verifier_profile_without_a_descriptor_selection_refuses(standalone_workspace):
     fixture = standalone_workspace
     fixture.protect_build_files()
@@ -1131,6 +1299,52 @@ def test_verifier_identity_reports_an_unavailable_kani_executable(tmp_path, monk
 REAL_KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
 
 
+class LockWriteObserver:
+    """Watch a lockfile's identity while Cargo runs, not just at the end.
+
+    A restore after validation would be invisible in the final bytes but not
+    here: any create, replace or in-place rewrite changes the inode, mtime or
+    size observed by the polling thread.
+    """
+
+    def __init__(self, path: Path, interval: float = 0.001):
+        self.path = path
+        self.interval = interval
+        self.writes: list[tuple[int, int, int] | None] = []
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._signature = self._signature_of()
+
+    def _signature_of(self) -> tuple[int, int, int] | None:
+        try:
+            status = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return (status.st_ino, status.st_mtime_ns, status.st_size)
+
+    def _poll(self) -> None:
+        while not self._stop.is_set():
+            signature = self._signature_of()
+            if signature != self._signature:
+                self.writes.append(signature)
+                self._signature = signature
+            self._stop.wait(self.interval)
+
+    def __enter__(self):
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc_info):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join()
+        self.writes.extend(
+            change for change in [self._signature_of()] if change != self._signature
+        )
+        return False
+
+
 class RealCargoFixture:
     """Disposable workspace whose Cargo commands are the real toolchain.
 
@@ -1269,7 +1483,9 @@ def test_real_cargo_refuses_an_absent_lock_without_a_grant(real_cargo_workspace)
     fixture.lock_path.unlink()
     fixture.grant_build_files()
 
-    code, output, _ = fixture.configure()
+    observer = LockWriteObserver(fixture.lock_path)
+    with observer:
+        code, output, _ = fixture.configure()
 
     assert code == 2
     error = json.loads(output)["error"]
@@ -1278,6 +1494,7 @@ def test_real_cargo_refuses_an_absent_lock_without_a_grant(real_cargo_workspace)
     assert not fixture.lock_path.exists()
     assert fixture.manifest.read_bytes() == manifest_before
     assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert observer.writes == []
 
 
 def test_real_cargo_keeps_and_validates_an_authorized_absent_lock(real_cargo_workspace):
@@ -1286,9 +1503,12 @@ def test_real_cargo_keeps_and_validates_an_authorized_absent_lock(real_cargo_wor
     fixture.grant_build_files()
     lock_grant = fixture.grant("rust/demo-core/Cargo.lock")
 
-    code, output, err = fixture.configure()
+    observer = LockWriteObserver(fixture.lock_path)
+    with observer:
+        code, output, err = fixture.configure()
 
     assert code == 0, output + err
+    assert observer.writes
     record = json.loads(output)
     assert fixture.lock_path.is_file()
     assert record["cargo_lock_hashes"]["result"] == "updated"
@@ -1299,18 +1519,37 @@ def test_real_cargo_keeps_and_validates_an_authorized_absent_lock(real_cargo_wor
     assert retained.returncode == 0, retained.stderr
 
 
+def test_real_cargo_leaves_a_consistent_lock_untouched_without_a_grant(real_cargo_workspace):
+    fixture = real_cargo_workspace
+    fixture.grant_build_files()
+    lock_before = fixture.lock_path.read_bytes()
+
+    observer = LockWriteObserver(fixture.lock_path)
+    with observer:
+        code, output, err = fixture.configure()
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock_path.read_bytes() == lock_before
+    assert record["cargo_lock_hashes"]["result"] == "preserved"
+    assert observer.writes == []
+
+
 def test_real_cargo_refuses_a_stale_lock_without_a_grant(real_cargo_workspace):
     fixture = real_cargo_workspace
     manifest_before = fixture.manifest.read_bytes()
     fixture.lock_path.write_text("version = 4\n")
     fixture.grant_build_files()
 
-    code, output, _ = fixture.configure()
+    observer = LockWriteObserver(fixture.lock_path)
+    with observer:
+        code, output, _ = fixture.configure()
 
     assert code == 2
     assert json.loads(output)["error"]["code"] == "cargo-lock-unauthorized-change"
     assert fixture.lock_path.read_text() == "version = 4\n"
     assert fixture.manifest.read_bytes() == manifest_before
+    assert observer.writes == []
 
 
 def test_real_cargo_replaces_and_validates_an_authorized_stale_lock(real_cargo_workspace):
@@ -1319,9 +1558,12 @@ def test_real_cargo_replaces_and_validates_an_authorized_stale_lock(real_cargo_w
     fixture.grant_build_files()
     fixture.grant("rust/demo-core/Cargo.lock")
 
-    code, output, err = fixture.configure()
+    observer = LockWriteObserver(fixture.lock_path)
+    with observer:
+        code, output, err = fixture.configure()
 
     assert code == 0, output + err
+    assert observer.writes
     record = json.loads(output)
     assert "demo-core" in fixture.lock_path.read_text()
     assert record["cargo_lock_hashes"]["result"] == "updated"

@@ -389,16 +389,32 @@ def reconcile(path: Path, report: dict, interactions: dict) -> tuple[list[Findin
     return findings, counts
 
 
+RISK_TIER_ORDER = ("low", "medium", "high", "critical")
+
+
+def callsite_at_or_above_medium(callsite: dict) -> bool:
+    """One unresolved call site's position against G16's medium line.
+
+    Shared with gate-g14's per-cluster attribution (chainlink #213): a
+    cluster's own closure may contain only some of a crate's call sites,
+    so the closure condition can no longer be read from the whole-report
+    count. Keeping the tier order here means the gate and this helper
+    cannot drift."""
+    return (
+        RISK_TIER_ORDER.index(callsite["risk_tier"])
+        >= RISK_TIER_ORDER.index("medium")
+    )
+
+
 def unresolved_at_or_above_medium(report: dict) -> int:
     """plan.md §4's closure-profile condition, verbatim:
     `unresolved_indirect_calls_at_or_above_medium: 0`. Exposed here so
     chainlink #25's closure profile reads it from the gate that owns the
     tier policy instead of recomputing its own."""
-    order = ["low", "medium", "high", "critical"]
     return sum(
         1 for c in report["callsites"]
         if c["call_class"] != "definite-direct-call"
-        and order.index(c["risk_tier"]) >= order.index("medium")
+        and callsite_at_or_above_medium(c)
     )
 
 

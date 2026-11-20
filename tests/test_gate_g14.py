@@ -45,6 +45,7 @@ from gate_g14 import (  # noqa: E402
     work_package_manifest_dir_for,
 )
 import assumption_registry  # noqa: E402
+import callsite_decisions  # noqa: E402
 import pipeline  # noqa: E402
 import record_assurance as record_assurance_module  # noqa: E402
 import review_checkpoint  # noqa: E402
@@ -56,6 +57,7 @@ from generate_promotion_receipt import record_ruling  # noqa: E402
 from generate_promotion_receipt import ruling_log_path  # noqa: E402
 from record_assurance import concept_segment  # noqa: E402
 from extract_c_static import EXTRACTOR_VERSION, compute_source_binding  # noqa: E402
+from validate_callsites import load_reports as load_callsite_reports  # noqa: E402
 
 sys.path.insert(0, str(ROOT / "tests"))
 from test_validate_closure import valid_degradation, valid_profile  # noqa: E402
@@ -177,6 +179,7 @@ def manifest(
     required=(),
     bridges=(),
     promotion_id="PROM-SCHEDULER-CORE-001",
+    functions=None,
 ) -> dict:
     return {
         "schema": "work-package-manifest/1.0",
@@ -185,7 +188,7 @@ def manifest(
         "depends_on": [],
         "coupling_notes": [],
         "scheduling_rule": "reverse-dependency-order",
-        "functions": ["scheduler::x"],
+        "functions": list(functions) if functions is not None else ["scheduler::x"],
         "obligations": [obligation for obligation, _ in provided],
         "provenance": {
             "base_commit": "a1b2c3d",
@@ -262,17 +265,23 @@ def bridge_spec(bridge_id="BR-SCHED-TQ-001", protocol_class="pairwise") -> dict:
     }
 
 
-def callsite_report(unresolved=0, risk_tier="medium") -> dict:
+def unresolved_callsites(
+    concept="Scheduler",
+    method="dispatch",
+    count=0,
+    risk_tier="medium",
+    path="crates/scheduler/src/lib.rs",
+) -> list[dict]:
     callsites = []
-    for index in range(unresolved):
+    for index in range(count):
         callsites.append({
-            "callsite_id": f"CS-SCHEDULER-DISPATCH-{index + 1:03d}",
+            "callsite_id": f"CS-{concept.upper()}-{method.upper().replace('_', '-')}-{index + 1:03d}",
             "call_class": "unresolved-indirect-call",
-            "caller": {"concept": "Scheduler", "method": "dispatch"},
+            "caller": {"concept": concept, "method": method},
             "unresolved_expression": "hook(...)",
             "source": {
-                "path": "crates/scheduler/src/lib.rs",
-                "symbol": "Scheduler::dispatch",
+                "path": path,
+                "symbol": f"{concept}::{method}",
                 "line": 10 + index,
                 "syntax_hash": "sha256:" + "a" * 64,
             },
@@ -284,6 +293,16 @@ def callsite_report(unresolved=0, risk_tier="medium") -> dict:
                 else {"risk_review": dict(REVIEW)}
             ),
         })
+    return callsites
+
+
+def callsite_report(unresolved=0, risk_tier="medium") -> dict:
+    callsites = unresolved_callsites(
+        concept="Scheduler",
+        method="dispatch",
+        count=unresolved,
+        risk_tier=risk_tier,
+    )
     return {
         "schema_version": "1.1",
         "report_id": "crates_scheduler",
@@ -338,6 +357,10 @@ class Workspace:
             provided=[("Scheduler.C001", required_assurance())],
             required=[("TaskQueue.C003", required_assurance())],
             bridges=["BR-SCHED-TQ-001"],
+            # The default C_static fixture's caller is Scheduler::dispatch.
+            # chainlink #213's same-crate attribution needs the work package
+            # that owns it to say so, exactly as a generated manifest does.
+            functions=["scheduler::Scheduler::dispatch"],
         ))
         self.write("ci/manifest/WP-B.json", manifest(
             "WP-B",
@@ -473,6 +496,103 @@ class Workspace:
                 "symbol": "Other::run",
             }
         self.write(f"ci/results/c_static/{report['report_id']}.json", report)
+
+    def add_same_crate_sibling_cluster(
+        self,
+        cluster: str = "same-crate-core",
+        work_package: str = "WP-OTHER-SAME",
+        obligation: str = "Other.C001",
+        unresolved: int = 0,
+        risk_tier: str = "medium",
+        own_unresolved: int = 0,
+        own_risk_tier: str = "medium",
+        functions=None,
+    ) -> None:
+        """A complete sibling cluster whose work package lives in the
+        SAME crate as scheduler-core.
+
+        C_static is observed per crate, so both clusters share one report.
+        The report therefore carries the two clusters' unresolved call
+        sites side by side -- Scheduler::dispatch for the scheduler
+        closure and Other::run for this sibling -- and attribution has to
+        separate them by the caller each manifest `functions[]` path
+        names. The earlier per-crate fix could not: it summed the whole
+        report for whoever owned the crate.
+        """
+        crate_dir = "crates/scheduler"
+        source = self.root / crate_dir / "src" / "lib.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        text = source.read_text() if source.is_file() else ""
+        if "struct Other" not in text:
+            source.write_text(
+                text + "pub struct Other; impl Other { pub fn run(&self) {} }\n"
+            )
+
+        sibling_manifest = manifest(
+            work_package,
+            provided=[(obligation, required_assurance())],
+            promotion_id="PROM-SAME-CRATE-001",
+            functions=functions or ["scheduler::Other::run"],
+        )
+        sibling_manifest["write_policy"]["allowed_write_set"] = [f"{crate_dir}/src/"]
+        self.write(f"ci/manifest/{work_package}.json", sibling_manifest)
+        self.write(f"ci/results/{work_package}.json", {
+            "schema_version": "1.0",
+            "work_package": work_package,
+            "obligation_records": [
+                {
+                    "obligation_id": obligation,
+                    "record": achieved(proof_targets=certificate_path(obligation)),
+                }
+            ],
+            "bridge_records": [],
+        })
+        self.write_certificate(obligation)
+
+        sibling_medium = unresolved if risk_tier == "medium" or risk_tier in ("high", "critical") else 0
+        profile = valid_profile()
+        profile["cluster"] = cluster
+        profile["work_packages"] = [work_package]
+        profile["conditions"]["unresolved_indirect_calls_at_or_above_medium"] = sibling_medium
+        self.write(f"specs/_closure/{cluster}.json", profile)
+
+        report = callsite_report(unresolved=own_unresolved, risk_tier=own_risk_tier)
+        report["attribution_scope"]["local_concepts"] = ["Scheduler", "TaskQueue", "Other"]
+        report["callsites"].extend(unresolved_callsites(
+            concept="Other",
+            method="run",
+            count=unresolved,
+            risk_tier=risk_tier,
+            path=f"{crate_dir}/src/lib.rs",
+        ))
+        report["callsite_coverage"] = {
+            "discovered": len(report["callsites"]),
+            "resolved": 0,
+            "unresolved": len(report["callsites"]),
+        }
+        self.write("ci/results/c_static/crates_scheduler.json", report)
+        human_tiers = [
+            callsite for callsite in report["callsites"]
+            if callsite.get("risk_tier_source") == "human"
+        ]
+        if human_tiers:
+            # A low tier is a recorded human decision (chainlink #211), so
+            # the fixture records one instead of leaving a hand-edited tier
+            # that G1b would refuse before attribution was ever reached.
+            callsite_decisions.apply_decisions(
+                self.root,
+                load_callsite_reports(self.root, require_decision_provenance=False),
+                [
+                    {
+                        "callsite_id": callsite["callsite_id"],
+                        "risk_tier": callsite["risk_tier"],
+                        "rationale": "fixture: reviewed same-crate call-site tier",
+                    }
+                    for callsite in human_tiers
+                ],
+                reviewer="alice",
+                decided_at="2026-11-18",
+            )
 
     def write(self, relative: str, data: dict) -> Path:
         path = self.root / relative
@@ -1782,6 +1902,148 @@ class PerClusterCallsiteScopeTest(GateTestCase):
                 "does not name a crate, so it cannot be ruled out" in e
                 for e in errors
             ),
+            errors,
+        )
+
+
+class SameCrateCallsiteScopeTest(GateTestCase):
+    """chainlink #213's same-crate regression: per-CRATE attribution was
+    not per-CLOSURE attribution.
+
+    C_static is one report per crate. Two independent clusters can put
+    their work packages in the same crate, so that one report contains
+    call sites belonging to both. The earlier fix attributed a report to
+    whichever clusters owned the crate, then counted the whole report --
+    which is exactly the review's reproduction: a closure owning only
+    Alpha::run was blocked by an unresolved Beta::run that belongs to an
+    independent sibling cluster in the same crate. These tests exercise
+    the real gate over a real workspace, with both clusters' call sites
+    in the same C_static file."""
+
+    def test_a_same_crate_sibling_clusters_medium_sites_do_not_block_this_cluster(self):
+        self.ws.add_same_crate_sibling_cluster(unresolved=1)
+        outcome, workspace_findings = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertEqual([str(f) for f in workspace_findings], [])
+
+        # The same observation must still hold the sibling accountable for
+        # its own site: attribution separates the two, it does not discard
+        # the sibling's call. A positive unresolved count is a failing
+        # condition, so the sibling is blocked by exactly its own one.
+        sibling, _ = self.ws.cluster("same-crate-core")
+        sibling_errors = self.errors(sibling)
+        self.assertTrue(
+            any("1 unresolved call site(s) at or above medium risk" in e for e in sibling_errors),
+            sibling_errors,
+        )
+        self.assertFalse(any("2 unresolved call site(s)" in e for e in sibling_errors), sibling_errors)
+
+    def test_same_crate_counts_are_this_clusters_own_not_the_reports_total(self):
+        self.ws.add_same_crate_sibling_cluster(unresolved=2, own_unresolved=1)
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any("1 unresolved call site(s) at or above medium risk" in e for e in errors),
+            errors,
+        )
+        self.assertFalse(any("3 unresolved call site(s)" in e for e in errors), errors)
+        self.assertTrue(
+            any("requires all discovered call sites resolved" in e and "1 unresolved" in e for e in errors),
+            errors,
+        )
+
+    def test_a_same_crate_siblings_low_unresolved_site_does_not_break_this_bridge(self):
+        # Any unresolved site breaks `all-discovered-resolved`, but this
+        # one belongs to the sibling in the same crate.
+        self.ws.add_same_crate_sibling_cluster(unresolved=1, risk_tier="low")
+        outcome, _ = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+
+    def test_this_clusters_own_low_site_still_breaks_its_bridge_beside_a_same_crate_sibling(self):
+        self.ws.add_same_crate_sibling_cluster(
+            unresolved=1,
+            risk_tier="low",
+            own_unresolved=1,
+            own_risk_tier="low",
+        )
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any("requires all discovered call sites resolved" in e and "1 unresolved" in e for e in errors),
+            errors,
+        )
+        self.assertFalse(any("2 unresolved" in e for e in errors), errors)
+        self.assertFalse(any("at or above medium risk" in e for e in errors), errors)
+
+    def test_a_caller_claimed_on_both_sides_of_the_same_crate_boundary_fails_closed(self):
+        # Both WP-A and the same-crate sibling declare Scheduler::dispatch.
+        # Attribution cannot know which one an unresolved site belongs to,
+        # so it refuses instead of choosing.
+        self.ws.add_same_crate_sibling_cluster(
+            unresolved=0,
+            own_unresolved=1,
+            functions=["scheduler::Scheduler::dispatch"],
+        )
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertEqual(outcome.status, "blocked")
+        self.assertTrue(
+            any("ownership is ambiguous" in e for e in errors),
+            errors,
+        )
+        self.assertTrue(any("WP-A" in e and "WP-OTHER-SAME" in e for e in errors), errors)
+
+    def test_an_unmapped_caller_beside_a_same_crate_sibling_fails_closed(self):
+        # Ghost::run is owned by no manifest. The crate also contains a
+        # sibling package, so the site could be the sibling's; neither
+        # counting it as this cluster's nor silently dropping it is honest.
+        self.ws.add_same_crate_sibling_cluster(unresolved=0)
+        report = self.ws.read("ci/results/c_static/crates_scheduler.json")
+        report["attribution_scope"]["local_concepts"].append("Ghost")
+        report["callsites"].extend(unresolved_callsites(
+            concept="Ghost",
+            method="run",
+            count=1,
+        ))
+        report["callsite_coverage"] = {
+            "discovered": len(report["callsites"]),
+            "resolved": 0,
+            "unresolved": len(report["callsites"]),
+        }
+        self.ws.write("ci/results/c_static/crates_scheduler.json", report)
+
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertEqual(outcome.status, "blocked")
+        self.assertTrue(
+            any("cannot be attributed to this cluster or ruled out of its scope" in e for e in errors),
+            errors,
+        )
+
+    def test_an_unmapped_caller_with_no_sibling_is_counted_not_dropped(self):
+        # The crate's only declared owner is this cluster, so an unmapped
+        # caller cannot be somebody else's. Counting it is conservative;
+        # silently treating it as resolved would hide a real site.
+        report = self.ws.read("ci/results/c_static/crates_scheduler.json")
+        report["attribution_scope"]["local_concepts"].append("Ghost")
+        report["callsites"].extend(unresolved_callsites(
+            concept="Ghost",
+            method="run",
+            count=1,
+        ))
+        report["callsite_coverage"] = {
+            "discovered": len(report["callsites"]),
+            "resolved": 0,
+            "unresolved": len(report["callsites"]),
+        }
+        self.ws.write("ci/results/c_static/crates_scheduler.json", report)
+
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any("1 unresolved call site(s) at or above medium risk" in e for e in errors),
             errors,
         )
 

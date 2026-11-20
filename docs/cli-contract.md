@@ -490,8 +490,19 @@ conditions (chainlink #213): C_static is observed per crate, and
 `unresolved_indirect_calls_at_or_above_medium` and a bridge's stricter
 `all-discovered-resolved` demand are computed from the reports for the
 crates this cluster's own closure owns, not from a workspace-wide sum.
-A cluster crate with no readable report -- or a report whose crate cannot
-be established -- withholds the observation (exit 1 with the reason)
+Crate ownership is not closure ownership (the same review's second
+gap): two independent clusters may place work packages in the same
+crate, so one C_static report can contain both. Each unresolved call
+site is attributed by its caller role to the work package whose
+manifest `functions[]` path names it (`shared::Alpha::run` owns
+`Alpha::run`). A site owned only by a same-crate sibling is excluded; a
+caller claimed on both sides is ambiguous and withholds the
+observation; one no manifest declares is counted only when no sibling
+package exists in that crate, and is otherwise unattributable and
+withheld. The same attributed set feeds a bridge's
+`all-discovered-resolved` demand. A cluster crate with no readable
+report, a report whose crate cannot be established, or an unattributable
+unresolved site withholds the observation (exit 1 with the reason)
 rather than reading zero or borrowing a sibling's report. An
 `info`-severity note tagged with a condition -- including the VERIFIED
 note itself -- is a reported state, never a `limitations=` entry in

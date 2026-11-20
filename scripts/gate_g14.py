@@ -49,6 +49,18 @@ than closed. A tracking record the artifacts have outgrown is rejected as
 stale, the same two-direction discipline G17 applies to profile and
 record where no closure evidence is visible.
 
+The closure's call-site conditions follow the same per-cluster boundary
+(chainlink #213). C_static is observed per crate, so the gate first
+selects the reports for the crates this cluster's closure owns, then
+attributes each unresolved call site inside them to the work package
+whose manifest `functions[]` path names its caller role. Two independent
+clusters can share a crate, and their one report is not one observation:
+a sibling package's unresolved sites are excluded by attribution rather
+than by crate. A caller claimed on both sides of that boundary is
+ambiguous, and one no manifest declares is unattributable whenever a
+sibling package exists in the same crate; both withhold the observation
+and name the reason instead of silently dropping or counting the site.
+
 For cycles (CG6): mutual satisfaction is not soundness. An O-SCC closes
 only with all of -- every body meets its provided contracts, every bridge
 requirement passes, every assumption satisfies policy, AND an explicit
@@ -134,6 +146,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -146,7 +159,7 @@ from bridge_harness import (
     verifier_for_manifest_harness,  # noqa: E402
 )
 from external_evidence import declaration_for, is_external_evidence_kind  # noqa: E402
-from gate_r1_g16 import unresolved_at_or_above_medium  # noqa: E402
+from gate_r1_g16 import RISK_TIER_ORDER, callsite_at_or_above_medium  # noqa: E402
 from project_descriptor import boundary_dir_for, bridge_dir_for  # noqa: E402
 from review_checkpoint import review_log_path  # noqa: E402
 from satisfies import satisfies  # noqa: E402
@@ -1892,6 +1905,121 @@ def cluster_callsite_crates(
     return crates, unattributed
 
 
+_FUNCTION_CONCEPT = re.compile(r"^[A-Z][A-Za-z0-9]*$")
+_FUNCTION_METHOD = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+def callsite_function_identity(function: object) -> tuple[str, tuple[str, str]] | None:
+    """The `(crate, (concept, method))` a manifest `functions[]` path names.
+
+    Work-package functions are Rust paths (`shared::Alpha::run`,
+    `tinyxml2_creusot::scan::parse_name`), while a C_static call site names
+    its caller as a `{concept, method}` role. The crate is the first
+    segment and the concept/method are the last two; module segments in
+    between are intentionally ignored, because C_static observes the
+    method identity rather than the source file path. A path whose last two
+    segments are not concept/method shaped (`scheduler::x`, a free
+    function) names no C_static caller and returns `None`; the caller must
+    stay honest about that rather than match it to something else.
+
+    This is the same function-path vocabulary `work_package_manifest.
+    _derive_functions` already normalizes for crate ownership (chainlink
+    #213), extended one level down so two work packages in the SAME crate
+    can be told apart."""
+    if not isinstance(function, str):
+        return None
+    segments = function.split("::")
+    if len(segments) < 3:
+        return None
+    crate, concept, method = segments[0].strip(), segments[-2], segments[-1]
+    if not crate or not _FUNCTION_CONCEPT.fullmatch(concept) or not _FUNCTION_METHOD.fullmatch(method):
+        return None
+    return crate, (concept, method)
+
+
+def callsite_caller_identity(callsite: object) -> tuple[str, str] | None:
+    """The `(concept, method)` a valid C_static call site names as its
+    caller, or `None` when the record does not carry a readable role.
+
+    A valid report always has one (docs/callsite-schema.json requires
+    `caller`), but this helper is also reached from attribution code that
+    must fail closed instead of raising on an unforeseen shape."""
+    if not isinstance(callsite, dict):
+        return None
+    caller = callsite.get("caller")
+    if not isinstance(caller, dict):
+        return None
+    concept, method = caller.get("concept"), caller.get("method")
+    if (
+        not isinstance(concept, str)
+        or not isinstance(method, str)
+        or not _FUNCTION_CONCEPT.fullmatch(concept)
+        or not _FUNCTION_METHOD.fullmatch(method)
+    ):
+        return None
+    return concept, method
+
+
+def callsite_is_unresolved(callsite: dict) -> bool:
+    """plan.md §9's two unresolved classes. `definite-direct-call` is the
+    only resolved class; anything else (including an unreadable class in
+    an invalid report) is not silently treated as resolved."""
+    return callsite.get("call_class") != "definite-direct-call"
+
+
+def callsite_risk_at_or_above_medium(callsite: dict) -> bool | None:
+    """Whether an unresolved call site carries G16's at-or-above-medium
+    tier, or `None` when its `risk_tier` is absent/unrecognized. The
+    caller turns `None` into a failed attribution rather than guessing,
+    exactly as the whole-report reader did. The tier vocabulary and its
+    ordering come from gate_r1_g16, which owns plan.md §4's condition."""
+    tier = callsite.get("risk_tier")
+    if not isinstance(tier, str) or tier not in RISK_TIER_ORDER:
+        return None
+    return callsite_at_or_above_medium(callsite)
+
+
+def callsite_owners_by_caller(
+    crate: str, manifests: dict[str, dict]
+) -> dict[tuple[str, str], set[str]]:
+    """Every work package in the workspace that declares a `functions[]`
+    path in `crate`, keyed by the C_static caller role it owns.
+
+    Built from ALL schema-valid manifests, not only the cluster's, because
+    a call site's caller must be distinguishable from an independent
+    sibling cluster's package in the same crate. An empty owner set is
+    "nobody declared this caller", which is different from "a sibling
+    declared it"."""
+    owners: dict[tuple[str, str], set[str]] = {}
+    for work_package, manifest in manifests.items():
+        for function in manifest.get("functions") or []:
+            identity = callsite_function_identity(function)
+            if identity is None or identity[0] != crate:
+                continue
+            owners.setdefault(identity[1], set()).add(work_package)
+    return owners
+
+
+def callsite_work_packages_in_crate(
+    crate: str, manifests: dict[str, dict]
+) -> set[str]:
+    """Every work package the workspace manifests place in `crate`, by the
+    first segment of any `functions[]` path.
+
+    Used only to decide whether an unattributable unresolved site could
+    belong to a sibling cluster in the same crate. If no other package
+    declares anything in the crate, this cluster's packages are the crate's
+    only owners and counting an unmapped caller is conservative rather
+    than a guess about somebody else."""
+    owners: set[str] = set()
+    for work_package, manifest in manifests.items():
+        for function in manifest.get("functions") or []:
+            if isinstance(function, str) and function.split("::", 1)[0] == crate:
+                owners.add(work_package)
+                break
+    return owners
+
+
 def callsite_observation_for_closure(
     closure: Closure,
     manifests: dict[str, dict],
@@ -1910,6 +2038,20 @@ def callsite_observation_for_closure(
     sibling cluster's unresolved sites block this one (issue #213's defect)
     and makes a bridge's `all-discovered-resolved` demand refer to calls it
     never reaches.
+
+    Crate ownership is not enough by itself (the latest #213 review): two
+    independent clusters can place their work packages in the SAME crate,
+    in which case that crate's one report contains call sites belonging to
+    both. Every unresolved call site is therefore attributed to the work
+    package whose manifest `functions[]` names its caller role. A site
+    whose caller belongs to this closure counts; one owned only by a
+    sibling package in the same crate does not; one claimed on both sides
+    of the boundary is ambiguous and fails closed; and one no package
+    declares is attributed to this cluster only when no sibling package
+    declares anything at all in that crate. In that last case counting is
+    the conservative choice (the crate is this cluster's only observed
+    scope, so the unresolved site cannot be silently dropped), never a
+    claim that a specific package owns it.
 
     Anything this cannot attribute fails closed. That is deliberate, and
     distinct from "no report exists for this crate": both leave the counts
@@ -1961,8 +2103,64 @@ def callsite_observation_for_closure(
             + "; an observation of a sibling crate is not an observation of this one"
         )
 
-    unresolved = sum(report["callsite_coverage"]["unresolved"] for _path, report in relevant)
-    medium_plus = sum(unresolved_at_or_above_medium(report) for _path, report in relevant)
+    scope = set(closure.work_packages)
+    unresolved = 0
+    medium_plus = 0
+    for crate in sorted(crates):
+        owners_by_caller = callsite_owners_by_caller(crate, manifests)
+        packages_in_crate = callsite_work_packages_in_crate(crate, manifests)
+        sibling_packages = packages_in_crate - scope
+        for _path, report in relevant:
+            if callsite_crate_identifier(report.get("crate_dir")) != crate:
+                continue
+            for callsite in report.get("callsites") or []:
+                if not isinstance(callsite, dict) or not callsite_is_unresolved(callsite):
+                    continue
+                identity = callsite_caller_identity(callsite)
+                label = (
+                    f"{identity[0]}::{identity[1]}"
+                    if identity is not None
+                    else "<no readable caller role>"
+                )
+                if identity is None:
+                    return None, None, (
+                        f"a C_static unresolved call site in crate {crate!r} carries no readable "
+                        "caller concept/method, so it can be attributed neither to this cluster nor "
+                        "to a sibling in the same crate"
+                    )
+                owners = owners_by_caller.get(identity, set())
+                in_scope = owners & scope
+                out_of_scope = owners - scope
+                if in_scope and out_of_scope:
+                    return None, None, (
+                        f"the unresolved caller {label} in crate {crate!r} is declared by this "
+                        f"cluster's work package(s) {', '.join(sorted(in_scope))} AND by work "
+                        f"package(s) {', '.join(sorted(out_of_scope))} outside it -- ownership is "
+                        "ambiguous, so the call site cannot be attributed to either side"
+                    )
+                if out_of_scope:
+                    # A sibling cluster's own unresolved site in the same
+                    # crate. It is attributed, just not to this closure.
+                    continue
+                if not in_scope and sibling_packages:
+                    return None, None, (
+                        f"the unresolved caller {label} in crate {crate!r} matches no function "
+                        "declared by any work package, and the crate also contains work "
+                        f"package(s) {', '.join(sorted(sibling_packages))} outside this cluster -- "
+                        "the call site cannot be attributed to this cluster or ruled out of its "
+                        "scope"
+                    )
+                # `in_scope`, or the crate has no sibling package to
+                # attribute it to. Count the site; never drop it.
+                unresolved += 1
+                above = callsite_risk_at_or_above_medium(callsite)
+                if above is None:
+                    return None, None, (
+                        f"the unresolved caller {label} in crate {crate!r} has no readable "
+                        "risk_tier, so its at-or-above-medium classification cannot be established"
+                    )
+                if above:
+                    medium_plus += 1
     return unresolved, medium_plus, ""
 
 
@@ -2766,11 +2964,15 @@ def gate_cluster(
     findings.extend(report_findings)
 
     # chainlink #213: C_static is observed per crate, so the cluster's own
-    # unresolved counts are the aggregate of the reports its OWN closure
-    # owns -- never every report in the workspace. This covers both the
-    # closure condition and a bridge's stricter all-discovered-resolved
-    # demand. An unattributable or missing observation stays None and fails
-    # closed; see callsite_observation_for_closure().
+    # unresolved counts come from the reports its OWN closure owns -- never
+    # every report in the workspace. Crate scope is not enough when two
+    # independent clusters share a crate: each unresolved site is attributed
+    # to the work package whose manifest `functions[]` names its caller
+    # role, with ambiguity and unknown owners failing closed. This covers
+    # both the closure condition and a bridge's stricter
+    # all-discovered-resolved demand. An unattributable or missing
+    # observation stays None and fails closed; see
+    # callsite_observation_for_closure().
     (
         callsite_unresolved,
         unresolved_medium_plus,
@@ -2870,7 +3072,8 @@ def gate_cluster(
             Finding(
                 "G14", cluster,
                 f"{unresolved_medium_plus} unresolved call site(s) at or above medium risk "
-                "(chainlink #24's own count, read from gate_r1_g16 rather than recomputed)",
+                "(chainlink #24's tier policy from gate_r1_g16, attributed to this cluster's "
+                "own closure)",
                 condition="unresolved_indirect_calls_at_or_above_medium",
             )
         )

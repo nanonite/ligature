@@ -2984,6 +2984,147 @@ class Cg3SoundnessTest(GateTestCase):
         )
         self.assertEqual(kani.status, "blocked")
 
+    def pilot_shape(self, count: int, risk_tier: str = "medium") -> None:
+        """The tinyxml2-creusot-kani #184 shape the #213 acceptance was
+        measured on, reduced to this fixture: the Creusot work package's
+        declared functions are module-level FREE functions
+        (`tinyxml2_creusot::convert::convert_utf32_to_utf8`), so no
+        C_static caller role maps to them, while the crate's one report
+        observes unresolved calls in concepts no manifest owns
+        (Document/Parser/Printer/Error) and the manifest declares no
+        bridge. C_static is a per-CRATE observation, so those unowned
+        sites remain a project-level risk decision even though the
+        cluster's own CG3 evidence is Creusot-only."""
+        def shape_manifest(data: dict) -> None:
+            data["functions"] = ["scheduler::dispatch"]
+            data["definition_of_done"]["required_preconditions_to_establish"] = []
+
+        def shape_report_data(data: dict) -> None:
+            data["bridge_records"] = []
+
+        self.ws.patch("ci/manifest/WP-A.json", shape_manifest)
+        self.ws.patch("ci/results/WP-A.json", shape_report_data)
+        # Keep the Kani sibling in a DIFFERENT crate, exactly as
+        # tinyxml2-kani is separate from tinyxml2-creusot. Otherwise the
+        # Kani work package would be a same-crate sibling and the unowned
+        # calls below would correctly fail closed as unattributable.
+        self.ws.patch(
+            "ci/manifest/WP-KANI.json",
+            lambda data: data.update({"functions": ["kani_crate::bounds::run"]}),
+        )
+        report = self.ws.read("ci/results/c_static/crates_scheduler.json")
+        report["attribution_scope"]["local_concepts"].append("Ghost")
+        callsites = unresolved_callsites(
+            concept="Ghost",
+            method="run",
+            count=count,
+            risk_tier=risk_tier,
+        )
+        if risk_tier != "medium":
+            for site in callsites:
+                site["risk_review"]["rationale"] = (
+                    "fixture decision: an intra-cluster standard-library call, not a "
+                    "concept edge"
+                )
+        report["callsites"] = callsites
+        report["callsite_coverage"] = {
+            "discovered": count,
+            "resolved": 0,
+            "unresolved": count,
+        }
+        self.ws.write("ci/results/c_static/crates_scheduler.json", report)
+        human_tiers = [
+            site for site in callsites if site.get("risk_tier_source") == "human"
+        ]
+        if human_tiers:
+            # A low tier is a recorded human decision (chainlink #211); the
+            # fixture records one instead of leaving a hand-edited tier G1b
+            # would refuse before attribution was reached.
+            callsite_decisions.apply_decisions(
+                self.ws.root,
+                load_callsite_reports(self.ws.root, require_decision_provenance=False),
+                [
+                    {
+                        "callsite_id": site["callsite_id"],
+                        "risk_tier": site["risk_tier"],
+                        "rationale": "fixture: reviewed pilot-shape call-site tier",
+                    }
+                    for site in human_tiers
+                ],
+                reviewer="alice",
+                decided_at="2026-11-18",
+            )
+
+    def test_the_pilot_shape_cg3_is_verified_while_pending_call_site_decisions_block(self):
+        """The literal #184 snapshot at c5a378d, reduced: Creusot CG3 is
+        VERIFIED from its own closure even beside the Kani cluster, but the
+        cluster is still blocked by the 37 extractor-default medium
+        unresolved call sites in its crate. Those are an INDEPENDENT
+        project condition -- each needs a real human Stage 8A risk
+        decision -- not a CG3 capability gap, so the fix must leave the
+        count blocked and never manufacture a Creusot CG3 degradation."""
+        self.add_kani_cluster()
+        self.pilot_shape(count=37)
+
+        creusot, workspace_findings = self.ws.cluster("scheduler-core")
+        kani, _ = self.ws.cluster("kani-core")
+
+        self.assertEqual(workspace_findings, [])
+        self.assertEqual(creusot.status, "blocked")
+        self.assertTrue(self.verified_infos(creusot), [str(f) for f in creusot.findings])
+        self.assertFalse(
+            any(
+                f.severity == "error" and f.condition == self.CG3
+                for f in creusot.findings
+            ),
+            [str(f) for f in creusot.findings],
+        )
+        self.assertTrue(
+            any(
+                f.condition == "unresolved_indirect_calls_at_or_above_medium"
+                and "37 unresolved call site(s)" in str(f)
+                for f in creusot.findings
+            ),
+            [str(f) for f in creusot.findings],
+        )
+        self.assertTrue(
+            any(
+                "conditions.unresolved_indirect_calls_at_or_above_medium is declared as 0"
+                in e
+                for e in self.errors(creusot)
+            ),
+            self.errors(creusot),
+        )
+        self.assertTrue(
+            any(self.CG3 in e and "cannot verify it" in e for e in self.errors(kani)),
+            self.errors(kani),
+        )
+
+    def test_the_pilot_shape_closes_after_real_call_site_decisions_without_a_cg3_record(self):
+        """The same shape after the 37 human Stage 8A risk decisions: the
+        unresolved sites are low, the declared condition matches, and the
+        Creusot cluster CLOSES with CG3 verified and no degradation record.
+        Only the Kani cluster still carries the CG3 capability gap. This is
+        the #213 acceptance stated as a path, not as an approval: the
+        decisions are what a human supplies, never a CG3 record."""
+        self.add_kani_cluster()
+        self.pilot_shape(count=37, risk_tier="low")
+
+        creusot, workspace_findings = self.ws.cluster("scheduler-core")
+        kani, _ = self.ws.cluster("kani-core")
+
+        self.assertEqual(workspace_findings, [])
+        self.assertEqual(self.errors(creusot), [], [str(f) for f in creusot.findings])
+        self.assertTrue(self.verified_infos(creusot), [str(f) for f in creusot.findings])
+        self.assertEqual(creusot.status, "closes")
+        self.assertEqual(creusot.degradation_ceiling, None)
+        self.assertEqual(creusot.degraded_conditions, ())
+        self.assertTrue(
+            any(self.CG3 in e and "cannot verify it" in e for e in self.errors(kani)),
+            self.errors(kani),
+        )
+        self.assertEqual(kani.status, "blocked")
+
 
 class DegradationTest(GateTestCase):
     def add_record(self, failed_conditions, ceiling="harness-tested"):

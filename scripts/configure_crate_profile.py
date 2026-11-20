@@ -1512,6 +1512,18 @@ def _event_build_files(row: dict[str, Any]):
         }
 
 
+def _build_file_changed(item: dict[str, Any]) -> bool:
+    """Whether an audit entry records a real change to its build file.
+
+    ``result`` is the profile's own label, but the hashes are the observed
+    bytes.  A forged or stale ``unchanged``/``preserved`` label cannot turn a
+    real before/after difference into a no-op.
+    """
+    if item.get("result") == "updated":
+        return True
+    return "before_hash" in item and item.get("before_hash") != item.get("after_hash")
+
+
 def _build_file_authorization_error(
     row: dict[str, Any],
     item: dict[str, Any],
@@ -1526,13 +1538,7 @@ def _build_file_authorization_error(
     become the new expected hash merely by being newer.
     """
     rel = item["path"]
-    changed = item.get("result") == "updated"
-    if "before_hash" in item and item.get("before_hash") != item.get("after_hash"):
-        # The recorded hashes are the observed bytes; a forged result of
-        # "unchanged" cannot turn a real write into a no-op that needs no
-        # authorization.
-        changed = True
-    if not changed:
+    if not _build_file_changed(item):
         return None
     allowed_roots, protected_roots = _write_set_roots(descriptor)
     if write_authorization.protecting_pattern(allowed_roots, rel):
@@ -1579,16 +1585,20 @@ def profile_build_file_errors(
     workspace: Path,
     descriptor: dict[str, Any],
 ) -> list[str]:
-    """Compare the latest authorized audit of each build file with the files
-    on disk, and the latest event for each crate with the descriptor.
+    """Compare the audited baseline of each build file with the files on disk,
+    and the latest event for each crate with the descriptor.
 
     Build files are reconciled by path, not per crate: two crates in one Cargo
     workspace share a root ``Cargo.lock``/``rust-toolchain.toml``, so a later
     authorized update to that path is the current audited state for both.
-    Only an authorized event may become that state; an event whose update has
-    no valid grant is reported and cannot hide unaudited drift.  Per-crate
-    toolchain selections are still checked independently against the current
-    descriptor, and an event in another workspace cannot supersede anything.
+    The first observation of a path establishes its baseline; after that only
+    a newer authorized *change* may move it.  An unchanged observation is not
+    a new baseline: accepting one would let an out-of-band write be blessed
+    merely because a later configure happened to see it.  An event whose
+    change has no valid grant is reported and cannot hide unaudited drift.
+    Per-crate toolchain selections are still checked independently against
+    the current descriptor, and an event in another workspace cannot
+    supersede anything.
     """
     workspace = workspace.resolve()
     events = profile_audit_events(workspace)
@@ -1619,7 +1629,13 @@ def profile_build_file_errors(
                     f"{label}: build file {rel} update is not authorized: {authorization_error}"
                 )
                 continue
-            if rel not in latest_path or order > latest_path[rel][0]:
+            previous = latest_path.get(rel)
+            if previous is None:
+                # Even an unchanged observation audits a path that had no
+                # earlier baseline.  Later observations must not move it.
+                latest_path[rel] = (order, row, item)
+            elif _build_file_changed(item) and order > previous[0]:
+                # Only a real, authorized change becomes the new baseline.
                 latest_path[rel] = (order, row, item)
 
     for rel, (_order, row, item) in sorted(latest_path.items()):

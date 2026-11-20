@@ -1030,6 +1030,99 @@ def test_shared_workspace_tampering_is_still_unaudited_drift(workspace):
     assert any("Cargo.lock no longer matches the audited profile" in error for error in errors)
 
 
+def test_later_unchanged_reconfiguration_does_not_bless_a_tampered_shared_lock(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    tampered = b"# tampered before a successful reconfiguration\nversion = 4\n"
+    fixture.lock.write_bytes(tampered)
+
+    # A new issue has no lock grant, so Cargo must run --locked and the rerun
+    # observes the tampered bytes without writing them.
+    grant = fixture.grant(issue=ISSUE + 1, path=MANIFEST_REL)
+    code, output, err = fixture.configure(
+        "--grant-id", grant, issue=ISSUE + 1, crate="demo-core", profile="cargo-kani"
+    )
+    assert code == 0, output + err
+    record = json.loads(output)
+    lock_item = next(item for item in record["build_files"] if item["path"] == "Cargo.lock")
+    assert lock_item["result"] == "preserved"
+    assert lock_item["after_hash"] == "sha256:" + hashlib.sha256(tampered).hexdigest()
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert any("Cargo.lock no longer matches the audited profile" in error for error in errors)
+
+
+def test_unchanged_shared_reconfiguration_keeps_the_authorized_baseline(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    audited_lock = fixture.lock.read_bytes()
+
+    grant = fixture.grant(issue=ISSUE + 1, path=MANIFEST_REL)
+    code, output, err = fixture.configure(
+        "--grant-id", grant, issue=ISSUE + 1, crate="demo-core", profile="cargo-kani"
+    )
+    assert code == 0, output + err
+    record = json.loads(output)
+    lock_item = next(item for item in record["build_files"] if item["path"] == "Cargo.lock")
+    assert lock_item["result"] == "preserved"
+    assert fixture.lock.read_bytes() == audited_lock
+
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_authorized_shared_lock_update_after_tampering_is_a_new_baseline(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    fixture.lock.write_bytes(b"# tampered before an authorized repair\n")
+    cargo = fixture.bin_dir / "cargo"
+    cargo.write_text(cargo.read_text().replace("# later lock", "# repaired lock"))
+
+    grant = fixture.grant(issue=ISSUE + 1, path=MANIFEST_REL)
+    lock_grant = fixture.grant(issue=ISSUE + 1, path="Cargo.lock", ttl=1800)
+    code, output, err = fixture.configure(
+        "--grant-id", grant, issue=ISSUE + 1, crate="demo-core", profile="cargo-kani"
+    )
+    assert code == 0, output + err
+    record = json.loads(output)
+    lock_item = next(item for item in record["build_files"] if item["path"] == "Cargo.lock")
+    assert lock_item["result"] == "updated"
+    assert lock_item["grant_id"] == lock_grant
+    assert fixture.lock.read_text() == "# repaired lock\n"
+
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_later_unchanged_event_cannot_supersede_shared_build_file_audit(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    tampered = b"# forged later unchanged lock observation\n"
+    fixture.lock.write_bytes(tampered)
+    tampered_hash = "sha256:" + hashlib.sha256(tampered).hexdigest()
+
+    forged = json.loads(json.dumps(events(fixture.ledger)[-1]))
+    for item in forged["build_files"]:
+        if item["path"] == "Cargo.lock":
+            item["before_hash"] = tampered_hash
+            item["after_hash"] = tampered_hash
+            item["result"] = "preserved"
+            item.pop("grant_id", None)
+    forged["result"] = "unchanged"
+    # Same recorded_at as its source is fine: the appended ledger position is
+    # the same-second tie-break that makes this the later observation.
+    with fixture.ledger.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(forged, sort_keys=True, separators=(",", ":")) + "\n")
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert any("Cargo.lock no longer matches the audited profile" in error for error in errors)
+    assert not any("update is not authorized" in error for error in errors)
+
+
 def test_unauthorized_later_event_cannot_supersede_shared_build_file_audit(workspace):
     fixture = workspace
     _configure_shared_kani_workspace(fixture)

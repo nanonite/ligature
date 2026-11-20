@@ -217,13 +217,15 @@ strict audit event records the toolchain selection, before/after hashes for the
 selected manifest, workspace and other declared crate manifests, profile build
 files and `Cargo.lock`, and validation outcomes; the normal diff is printed for
 review, while Git retains durable history and rollback.
-`doctor` reconciles those build-file audits by path, using the latest event
-whose recorded update was authorized: the workspace-root `Cargo.lock` and
-`rust-toolchain.toml` shared by two member crates are judged against a later
-sibling's authorized update rather than the first crate's superseded hash. An
-event with no usable exact grant cannot become that latest state, unaudited
-drift still fails, and each crate's descriptor selection is checked
-independently.
+`doctor` reconciles those build-file audits by path, keeping the first
+observation of a path as its baseline and letting only a newer authorized
+change move it: the workspace-root `Cargo.lock` and `rust-toolchain.toml`
+shared by two member crates are judged against a later sibling's authorized
+update rather than the first crate's superseded hash. An event with no usable
+exact grant cannot become that latest state, and an unchanged observation
+cannot become a new baseline merely by being newer, so a successful
+reconfiguration does not bless an out-of-band lockfile write. Unaudited drift
+still fails, and each crate's descriptor selection is checked independently.
 The fast suite keeps synthetic Cargo/verifier fixtures for hermetic unit
 coverage. Real-tool integration coverage is opt-in because it needs the
 installed selected tools; from a source checkout run

@@ -284,9 +284,14 @@ transient lock as validated (`cargo-lock-unvalidated` for Verus, which preserves
 `doctor` reconciles the recorded build files by path across the workspace's
 authorized events: a root `Cargo.lock` or `rust-toolchain.toml` shared by two
 member crates is judged against the latest authorized update, not the first
-crate's superseded hash. An event with no usable exact write grant cannot
-supersede an earlier audit, unaudited drift is still reported, and each
-crate's toolchain selection is checked independently.
+crate's superseded hash. The first observation of a path establishes the
+baseline; afterwards only a newer update that records a usable exact write
+grant (or lies under `allowed_roots`) and changes the before/after hash may
+move it. An unchanged observation is a report, not a new baseline, so a
+successful reconfiguration that merely sees an out-of-band lockfile write
+cannot bless it. An event with no usable exact write grant cannot supersede an
+earlier audit, unaudited drift is still reported, and each crate's toolchain
+selection is checked independently.
 
 ## 9. Witnesses and differential agreement falsify, never prove
 

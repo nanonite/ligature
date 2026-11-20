@@ -281,6 +281,12 @@ restored; a grant-authorized one is kept. The retained lock is then proved with
 it refuses with the exact `Cargo.lock` grant input rather than recording the
 transient lock as validated (`cargo-lock-unvalidated` for Verus, which preserves
 `Cargo.lock`). The printed diff and durable history remain in Git.
+`doctor` reconciles the recorded build files by path across the workspace's
+authorized events: a root `Cargo.lock` or `rust-toolchain.toml` shared by two
+member crates is judged against the latest authorized update, not the first
+crate's superseded hash. An event with no usable exact write grant cannot
+supersede an earlier audit, unaudited drift is still reported, and each
+crate's toolchain selection is checked independently.
 
 ## 9. Witnesses and differential agreement falsify, never prove
 

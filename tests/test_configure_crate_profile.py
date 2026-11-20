@@ -800,6 +800,156 @@ def test_configured_profile_detects_build_file_and_selection_drift(standalone_wo
     assert any("rust-toolchain.toml no longer matches" in error for error in errors)
 
 
+def _protect_shared_build_files(fixture):
+    """Protect the Cargo-workspace-root files two member crates share."""
+    fixture.protect_build_files()
+    descriptor = json.loads(fixture.descriptor_path.read_text())
+    protected = descriptor["write_set"]["protected_roots"]
+    for pattern in ("rust-toolchain.toml", "Cargo.lock"):
+        if pattern not in protected:
+            protected.append(pattern)
+    fixture.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+
+
+def _configure_kani(fixture, *, crate, manifest_rel):
+    grant = fixture.grant(path=manifest_rel)
+    code, output, err = fixture.configure("--grant-id", grant, crate=crate, profile="cargo-kani")
+    assert code == 0, output + err
+    return json.loads(output)
+
+
+def _configure_shared_kani_workspace(fixture):
+    """Configure both member crates in one Cargo workspace with Kani.
+
+    The first event writes the shared root ``rust-toolchain.toml`` and
+    ``Cargo.lock``; the second sees the toolchain unchanged and rewrites the
+    lock only when the caller changes the fake cargo output beforehand.
+    """
+    _protect_shared_build_files(fixture)
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    fixture.grant(path="rust-toolchain.toml")
+    fixture.grant(path="Cargo.lock")
+    first = _configure_kani(fixture, crate="demo-core", manifest_rel=MANIFEST_REL)
+
+    cargo = fixture.bin_dir / "cargo"
+    cargo.write_text(cargo.read_text().replace("# changed by fake cargo", "# later lock"))
+    fixture.grant(path="Cargo.lock", ttl=1800)
+    second = _configure_kani(fixture, crate="sibling", manifest_rel="rust/sibling/Cargo.toml")
+    return first, second
+
+
+def test_shared_workspace_build_files_reconcile_by_path_across_crates(workspace):
+    fixture = workspace
+    first, second = _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+
+    first_lock = next(item for item in first["build_files"] if item["path"] == "Cargo.lock")
+    second_lock = next(item for item in second["build_files"] if item["path"] == "Cargo.lock")
+    assert first_lock["after_hash"] != second_lock["after_hash"]
+    assert fixture.lock.read_text() == "# later lock\n"
+
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_shared_workspace_tampering_is_still_unaudited_drift(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    fixture.lock.write_text("# tampered after both audited profiles\n")
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert any("Cargo.lock no longer matches the audited profile" in error for error in errors)
+
+
+def test_unauthorized_later_event_cannot_supersede_shared_build_file_audit(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    tampered = b"# forged later lock update\n"
+    fixture.lock.write_bytes(tampered)
+
+    forged = json.loads(json.dumps(events(fixture.ledger)[-1]))
+    for item in forged["build_files"]:
+        if item["path"] == "Cargo.lock":
+            item["before_hash"] = item["after_hash"]
+            item["after_hash"] = "sha256:" + hashlib.sha256(tampered).hexdigest()
+            item["result"] = "updated"
+            item.pop("grant_id", None)
+    forged["result"] = "updated"
+    forged["recorded_at"] = "2030-01-01T00:00:00Z"
+    with fixture.ledger.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(forged, sort_keys=True, separators=(",", ":")) + "\n")
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert any(
+        "build file Cargo.lock update is not authorized" in error
+        and "records no grant id" in error
+        for error in errors
+    )
+    assert any("Cargo.lock no longer matches the audited profile" in error for error in errors)
+
+
+def test_shared_build_files_do_not_mask_incompatible_selection(workspace):
+    fixture = workspace
+    _configure_shared_kani_workspace(fixture)
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert len([error for error in errors if "selection no longer resolves" in error]) == 2
+    assert not any("Cargo.lock no longer matches" in error for error in errors)
+
+
+def test_independent_workspaces_do_not_reconcile_each_others_build_files():
+    first, second = CrateProfileFixture(), CrateProfileFixture()
+    try:
+        for fixture in (first, second):
+            fixture.setup(standalone=True)
+            fixture.protect_build_files()
+            fixture.declare_toolchain("kani", KANI_ENTRY)
+            first_grant = fixture.grant()
+            fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+            fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+            code, output, err = fixture.configure("--grant-id", first_grant, profile="cargo-kani")
+            assert code == 0, output + err
+
+        second.lock.write_text("# tampered in the independent workspace\n")
+
+        first_errors = configure_crate_profile.profile_build_file_errors(
+            first.workspace, load_project_descriptor(first.descriptor_path)
+        )
+        second_errors = configure_crate_profile.profile_build_file_errors(
+            second.workspace, load_project_descriptor(second.descriptor_path)
+        )
+
+        assert first_errors == []
+        assert any("Cargo.lock no longer matches the audited profile" in error for error in second_errors)
+    finally:
+        for fixture in (first, second):
+            fixture.teardown()
+
+
+def test_legacy_verus_manifest_audit_still_detects_drift(workspace):
+    fixture = workspace
+    grant = fixture.grant()
+    code, output, err = fixture.configure("--grant-id", grant)
+    assert code == 0, output + err
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+    fixture.manifest.write_text(fixture.manifest.read_text() + "\n# unaudited\n")
+    errors = configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor)
+
+    assert any(
+        "rust/demo-core/Cargo.toml no longer matches its cargo-verus audit event" in error
+        for error in errors
+    )
+
+
 def test_creusot_profile_refuses_an_unapproved_toolchain_channel_repin(standalone_workspace):
     fixture = standalone_workspace
     fixture.protect_build_files()

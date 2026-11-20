@@ -1469,67 +1469,192 @@ def profile_audit_events(workspace: Path) -> list[dict[str, Any]]:
     return events
 
 
+def _event_moment(row: dict[str, Any]) -> datetime | None:
+    raw = row.get("recorded_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _event_order(row: dict[str, Any], index: int) -> tuple[datetime, int]:
+    """Chronology of an audit event: its recorded time, then ledger position.
+
+    The ledger is append-only, so position is the tie-break when two events
+    carry the same second-resolution ``recorded_at``.  The recorded time is
+    still the primary key because it is the event's own statement of when the
+    profiled state was observed; an event appended later with an earlier
+    timestamp cannot silently supersede a newer observation.
+    """
+    return (_event_moment(row) or datetime.min.replace(tzinfo=timezone.utc), index)
+
+
+def _event_build_files(row: dict[str, Any]):
+    """Yield the build-file records an audit event establishes.
+
+    Newer Creusot/Kani events carry ``build_files``.  Legacy cargo-verus
+    events record only their manifest as ``path``/``after_hash``; both shapes
+    participate in path reconciliation.
+    """
+    build_files = row.get("build_files")
+    if isinstance(build_files, list):
+        yield from build_files
+    elif isinstance(row.get("path"), str) and isinstance(row.get("after_hash"), str):
+        yield {
+            "path": row["path"],
+            "after_hash": row["after_hash"],
+            "result": row.get("result"),
+            "grant_id": row.get("grant_id"),
+        }
+
+
+def _build_file_authorization_error(
+    row: dict[str, Any],
+    item: dict[str, Any],
+    descriptor: dict[str, Any],
+    ledger: write_authorization.GrantLedger,
+) -> str | None:
+    """Why an event's recorded build-file update is not authorized, or None.
+
+    A later event may only supersede an earlier audit of the same path if its
+    own update was authorized.  Otherwise appending a forged event (or
+    recording a real write made without a grant) would let unaudited drift
+    become the new expected hash merely by being newer.
+    """
+    rel = item["path"]
+    changed = item.get("result") == "updated"
+    if "before_hash" in item and item.get("before_hash") != item.get("after_hash"):
+        # The recorded hashes are the observed bytes; a forged result of
+        # "unchanged" cannot turn a real write into a no-op that needs no
+        # authorization.
+        changed = True
+    if not changed:
+        return None
+    allowed_roots, protected_roots = _write_set_roots(descriptor)
+    if write_authorization.protecting_pattern(allowed_roots, rel):
+        return None
+    if not write_authorization.protecting_pattern(protected_roots, rel):
+        return f"{rel} is covered by neither allowed_roots nor protected_roots"
+    grant_id = item.get("grant_id")
+    if not isinstance(grant_id, str) or not grant_id:
+        return f"the update to {rel} records no grant id"
+    matching = [grant for grant in ledger.entries if grant.grant_id == grant_id]
+    if not matching:
+        return f"grant {grant_id!r} is not a usable record in the protected-write ledger"
+    issue = row.get("issue")
+    applicable = [
+        grant
+        for grant in matching
+        if grant.issue == issue
+        and grant.op == write_authorization.OP_WRITE
+        and grant.path_kind == write_authorization.PATH_KIND_EXACT
+        and grant.path == rel
+    ]
+    if not applicable:
+        return f"grant {grant_id!r} does not bind an exact write for {rel} on issue {issue!r}"
+    moment = _event_moment(row)
+    if moment is None:
+        return "the event has no usable recorded_at timestamp"
+    supervisors = write_authorization.supervisor_authorities(descriptor)
+    for grant in applicable:
+        issued = _event_moment({"recorded_at": grant.issued_at})
+        expires = _event_moment({"recorded_at": grant.expires_at})
+        supervisor_ok = (
+            grant.issuer_kind != write_authorization.ISSUER_KIND_SUPERVISOR
+            or grant.issuer in supervisors
+        )
+        if issued is not None and expires is not None and issued <= moment < expires and supervisor_ok:
+            return None
+    return (
+        f"grant {grant_id!r} was not an authorized window at the event's "
+        f"recorded_at {row.get('recorded_at')!r}"
+    )
+
+
 def profile_build_file_errors(
     workspace: Path,
     descriptor: dict[str, Any],
 ) -> list[str]:
-    """Compare the latest recorded profile event for each crate with the files
-    on disk and the descriptor's current toolchain selection.
+    """Compare the latest authorized audit of each build file with the files
+    on disk, and the latest event for each crate with the descriptor.
 
-    This is the read-only half of the same guarantee configure-crate makes: a
-    configured crate must still have exactly the build files the audited
-    profile wrote, and the selection it was derived from must still resolve to
-    the same tested matrix entry.
+    Build files are reconciled by path, not per crate: two crates in one Cargo
+    workspace share a root ``Cargo.lock``/``rust-toolchain.toml``, so a later
+    authorized update to that path is the current audited state for both.
+    Only an authorized event may become that state; an event whose update has
+    no valid grant is reported and cannot hide unaudited drift.  Per-crate
+    toolchain selections are still checked independently against the current
+    descriptor, and an event in another workspace cannot supersede anything.
     """
     workspace = workspace.resolve()
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
-    for row in profile_audit_events(workspace):
+    events = profile_audit_events(workspace)
+    ledger = write_authorization.read_grant_ledger(workspace, _ledger_path(workspace))
+
+    latest_crate: dict[tuple[str, str], tuple[tuple[datetime, int], dict[str, Any]]] = {}
+    latest_path: dict[str, tuple[tuple[datetime, int], dict[str, Any], dict[str, Any]]] = {}
+    errors: list[str] = []
+    for index, row in enumerate(events):
         crate = row.get("crate")
         profile = row.get("profile")
-        if isinstance(crate, str) and isinstance(profile, str):
-            latest[(crate, profile)] = row
-    errors: list[str] = []
-    for (_crate, profile), row in sorted(latest.items()):
+        order = _event_order(row, index)
+        if (
+            isinstance(crate, str)
+            and isinstance(profile, str)
+            and ((crate, profile) not in latest_crate or order > latest_crate[(crate, profile)][0])
+        ):
+            latest_crate[(crate, profile)] = (order, row)
         label = f"{row.get('crate_dir')} ({profile})"
-        build_files = row.get("build_files")
-        if isinstance(build_files, list):
-            for item in build_files:
-                if not isinstance(item, dict) or not isinstance(item.get("path"), str):
-                    errors.append(f"{label}: profile audit record has an invalid build_files entry")
-                    continue
-                rel = item["path"]
-                try:
-                    path = ligature_install.safe_target(workspace, rel)
-                except (OSError, ligature_install.InstallError) as exc:
-                    errors.append(f"{label}: build file {rel!r} is unsafe: {exc}")
-                    continue
-                expected = item.get("after_hash")
-                if path.is_symlink():
-                    errors.append(f"{label}: build file {rel} is now a symlink")
-                    continue
-                exists = path.is_file()
-                if expected is None:
-                    if exists:
-                        errors.append(f"{label}: build file {rel} exists but the audited profile recorded it absent")
-                    continue
-                if not exists:
-                    errors.append(f"{label}: audited build file {rel} is missing")
-                    continue
-                actual = _sha256(path.read_bytes())
-                if actual != expected:
-                    errors.append(
-                        f"{label}: build file {rel} no longer matches the audited profile "
-                        f"({actual}, expected {expected})"
-                    )
-        elif isinstance(row.get("path"), str) and isinstance(row.get("after_hash"), str):
-            try:
-                path = ligature_install.safe_target(workspace, row["path"])
-            except (OSError, ligature_install.InstallError) as exc:
-                errors.append(f"{label}: audited manifest {row['path']!r} is unsafe: {exc}")
-            else:
-                if not path.is_file() or path.is_symlink() or _sha256(path.read_bytes()) != row["after_hash"]:
-                    errors.append(f"{label}: {row['path']} no longer matches its cargo-verus audit event")
+        for item in _event_build_files(row):
+            if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+                errors.append(f"{label}: profile audit record has an invalid build_files entry")
+                continue
+            rel = item["path"]
+            authorization_error = _build_file_authorization_error(row, item, descriptor, ledger)
+            if authorization_error is not None:
+                errors.append(
+                    f"{label}: build file {rel} update is not authorized: {authorization_error}"
+                )
+                continue
+            if rel not in latest_path or order > latest_path[rel][0]:
+                latest_path[rel] = (order, row, item)
 
+    for rel, (_order, row, item) in sorted(latest_path.items()):
+        profile = row.get("profile")
+        label = f"{row.get('crate_dir')} ({profile})"
+        try:
+            path = ligature_install.safe_target(workspace, rel)
+        except (OSError, ligature_install.InstallError) as exc:
+            errors.append(f"{label}: build file {rel!r} is unsafe: {exc}")
+            continue
+        expected = item.get("after_hash")
+        if "build_files" not in row:
+            # Preserve the original cargo-verus diagnostic for its
+            # ``path``/``after_hash`` event shape.
+            if not path.is_file() or path.is_symlink() or _sha256(path.read_bytes()) != expected:
+                errors.append(f"{label}: {rel} no longer matches its cargo-verus audit event")
+            continue
+        if path.is_symlink():
+            errors.append(f"{label}: build file {rel} is now a symlink")
+            continue
+        exists = path.is_file()
+        if expected is None:
+            if exists:
+                errors.append(f"{label}: build file {rel} exists but the audited profile recorded it absent")
+            continue
+        if not exists:
+            errors.append(f"{label}: audited build file {rel} is missing")
+            continue
+        actual = _sha256(path.read_bytes())
+        if actual != expected:
+            errors.append(
+                f"{label}: build file {rel} no longer matches the audited profile "
+                f"({actual}, expected {expected})"
+            )
+
+    for (_crate, profile), (_order, row) in sorted(latest_crate.items()):
+        label = f"{row.get('crate_dir')} ({profile})"
         if profile == PROFILE_VERUS:
             continue
         info = PROFILES.get(profile)

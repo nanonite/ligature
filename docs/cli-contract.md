@@ -209,6 +209,13 @@ validated. Its strict audit event records the toolchain selection, before/after
 hashes for the selected manifest, workspace and other declared crate manifests,
 profile build files and `Cargo.lock`, and validation outcomes; the normal diff is printed for review,
 while Git retains durable history and rollback.
+`doctor` reconciles those build-file audits by path, using the latest event
+whose recorded update was authorized: the workspace-root `Cargo.lock` and
+`rust-toolchain.toml` shared by two member crates are judged against a later
+sibling's authorized update rather than the first crate's superseded hash. An
+event with no usable exact grant cannot become that latest state, unaudited
+drift still fails, and each crate's descriptor selection is checked
+independently.
 Toolchain version changes require an explicit transition from the last
 successful profile event. Verus version discovery accepts the CLI's version
 and toolchain fields either at the JSON top level or nested under `verus`.

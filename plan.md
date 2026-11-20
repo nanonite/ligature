@@ -18,7 +18,7 @@
 | I-schema | **close** | detached receipt with explicit artifact manifest, computed eligibility, assurance requirement located in I, realization/config scope, protocol classification, evidence lifecycle |
 | Bridge implementation | **within-verifier only** | call-site fact semantics, typed bridge expression language |
 | Cross-verifier bridges | **capability-gapped** | no soundness theorem exists; `harness-tested` ceiling |
-| Release closure (G14) | **conceptually sound** | transitive closure + SCC well-foundedness discharge |
+| Release closure (G14) | **conceptually sound** | transitive closure + SCC well-foundedness discharge. Mixed-verifier scope and run isolation are planned in §8.6. |
 | Feature witnesses (§16) | **yes**, after project descriptor | renderer canonical-numeric-result build-out (§16.1) — confirmed not yet built |
 
 ---
@@ -627,7 +627,87 @@ An external review of #25 (chainlink #49, non-blocking observation, diagnosabili
 
 A black-box pilot finding (chainlink #86, date-ligature-043) showed `gate-g14` passing a profile whose `conditions.generic_callees_type_universal_or_creusot_owned` was `true` with nothing checked: the gate's own output called it a HUMAN DECLARATION it could not verify and printed that as a non-blocking info note, so a false `true` was accepted silently and the cluster read as closed anyway. Fixed in both forms the issue offered. **(1) Verified from artifact data, whenever the records determine it.** `gate_g14.generic_callees_verification()` computes the condition when every work package in the closure has a recorded achievement and none of those achievements is a Kani result — CG3's gap is Kani's alone (§3's own row): Kani verifies per monomorphization, while a creusot/verus result is universal over type parameters the way §4's table already says it is over inputs, so with no per-monomorphization assurance anywhere in the closure no generic callee it rests on can be the Kani-owned case the placement rule exists to prevent. The claim is stated relative to that closure — the per-cluster scope G14 has always certified, never a pipeline-wide one — and reported as *verified from artifact data* every run; a profile bit disagreeing with it is refused by `check_declared_conditions` exactly like every other computed condition, in both directions. **(2) An explicit gap with a tracking record, when the records do not.** A Kani result anywhere, or a work package whose report is missing, unreadable or empty, leaves the type information unsettled: the condition then stays out of the computed set (so an honest declaration is never refuted by silence) and `gate_cluster` emits an error tagged with the condition — with a degradation record naming it (plus `capability_gap: CG3` and a tracking issue) the cluster is reported *degraded* under that ceiling, a declared and tracked gap; without one the declaration would be accepted unverified, so the cluster stays BLOCKED. Making the tracking record expressible at all required the one exception to G17's stale-excuse rule, in `validate_closure.check_profile_record_consistency()`: profile and record alone cannot distinguish an unverifiable declaration from a closed gap, so a record naming this condition beside a `true` declaration is the tracking record §3 demands, not a stale excuse. Staleness for that key is policed instead by the gate, where the closure's evidence lives — once those records verify the condition, a record still naming it is rejected as an untagged error no degradation record can excuse, the same two-direction discipline that keeps mis-declared bits unexcusable. **(1) was re-derived by chainlink #93**, after a 19-leg single-mutation harness over the `date-creusot` pilot showed the 1.1.1 form reading less than the claim: the scan walks `depends_on` alongside the obligation closure and reads every work-package manifest and assurance ledger in the workspace, not only the closure profile's `work_packages` list (a Kani-owned work package reached only through `depends_on`, or sitting unreferenced in the project, used to verify — its manifest and ledger never opened); premise (a) is evaluated per obligation and per bridge rather than per work package, so the verdict is withheld whenever the cluster is blocked for missing assurance (one surviving record used to carry `VERIFIED` beside the gate's own *recorded no achieved assurance* error); and verifier capability is established positively — Creusot/Verus deductive records and declared harnesses across the workspace, never mere absence of the Kani kind. The original #93 implementation incorrectly excluded Verus; chainlink #172 corrects that: Verus deductive guarantees establish the `type_universal` disjunct, while Creusot establishes `creusot_owned`. Kani and unknown verifier evidence still fail closed. An unreadable ledger or dangling `depends_on` also fails closed, and `status` no longer lists the VERIFIED note's own condition tag under `limitations=`.
 
-Chainlink #213 corrected the SCOPE of that capability scan. #93's derivation read every work-package manifest and assurance ledger in the workspace, which made one cluster's verdict depend on a sibling cluster's verifier: in the tinyxml2-creusot-kani pilot a Creusot-only cluster with complete Creusot deductive evidence was forced down to `harness-tested` because an unrelated Kani cluster's `kani-bounded-model-check` record existed in the same workspace. That contradicts §4's per-cluster model — a closure is a claim about what THIS cluster reaches. `gate_g14.generic_callees_verification()` now computes ownership positively over the cluster's own closure: the obligation closure, the work packages its required guarantees reach, and its declared `depends_on` dependencies (transitively, with a dangling target still failing closed). A Kani-owned package reached through either declared edge still withholds the verdict, exactly as #93's legs C2/C5 require, but an unreferenced sibling package does not. A profile declaring `single_verifier_system: true` is honoured by evaluating that closure; if a required guarantee crosses into another verifier's cluster, the transitive closure contains both verifier systems and the existing computed-vs-declared check reports the misdeclaration, never a silent workspace-wide fallback. The regression fixture is one Creusot cluster and one Kani cluster in the same workspace: the Creusot cluster closes, and only the Kani cluster needs a CG3 degradation. That fixture has no unresolved C_static call sites. On the real c5a378d snapshot the same per-cluster scan reports Creusot CG3 VERIFIED while the cluster still blocks on the crate's 37 extractor-default medium unresolved call sites (§9): those are independent Stage 8A human risk decisions, not a CG3 capability gap, and this fix neither lowers them nor manufactures a Creusot CG3 degradation. The pilot's prepared Stage 8A Creusot profile/degradation pair predates the fix and must be corrected downstream so only Kani carries a CG3 record.
+Chainlink #213 corrected the SCOPE of that capability scan. #93's derivation read every work-package manifest and assurance ledger in the workspace, which made one cluster's verdict depend on a sibling cluster's verifier: in the tinyxml2-creusot-kani pilot a Creusot-only cluster with complete Creusot deductive evidence was forced down to `harness-tested` because an unrelated Kani cluster's `kani-bounded-model-check` record existed in the same workspace. That contradicts §4's per-cluster model — a closure is a claim about what THIS cluster reaches. `gate_g14.generic_callees_verification()` now computes ownership positively over the cluster's own closure: the obligation closure, the work packages its required guarantees reach, and its declared `depends_on` dependencies (transitively, with a dangling target still failing closed). A Kani-owned package reached through either declared edge still withholds the verdict, exactly as #93's legs C2/C5 require, but an unreferenced sibling package does not. A profile declaring `single_verifier_system: true` is honoured by evaluating that closure; if a required guarantee crosses into another verifier's cluster, the transitive closure contains both verifier systems and the existing computed-vs-declared check reports the misdeclaration, never a silent workspace-wide fallback. The regression fixture is one Creusot cluster and one Kani cluster in the same workspace: the Creusot cluster closes, and only the Kani cluster needs a CG3 degradation. That fixture has no unresolved C_static call sites. On the real c5a378d snapshot the same per-cluster scan reports Creusot CG3 VERIFIED while the cluster still blocks on the crate's 37 extractor-default medium unresolved call sites (§9): the current G14 fallback counts them because the crate has no sibling package to which it could attribute them. Their reachability from the Creusot roots is still undetermined. §8.6 defines the proposed scope rule and the remaining acceptance work for #213.
+
+### 8.6 Multiple verifiers in one Rust project
+
+A Rust project can contain clusters owned by Creusot, Verus, or Kani, including
+clusters in the same Cargo package. Each verifier can compile the whole Cargo
+target it needs. Proof ownership follows the work package and its obligations.
+Call-site relevance follows reachability from the cluster's roots in the pinned
+build configuration.
+
+1. **Declare ownership and entry points (#218).** Use the closure profile's
+   work packages and verifier ownership, the manifests' function and obligation
+   declarations, and the descriptor's build configuration. Resolve functions to
+   canonical workspace-relative Cargo package and target identities and
+   qualified Rust items, including free functions and impl/trait methods.
+   Extend the promoted scope declaration to cover additional entry points,
+   shared supporting code, and the boundaries at which a body can soundly be
+   replaced by an explicit contract. Reject unresolved selectors and conflicting
+   proof owners. Supporting code may be reachable from several clusters. A
+   module or path selector can group items for review after it resolves to
+   concrete identities against the pinned source and build configuration.
+
+2. **Establish call-site scope (#218).** With fresh source- and configuration-bound
+   evidence, walk calls from the declared roots, including reachable helper
+   bodies, until a validated boundary discharges the caller's required
+   guarantee. Scope is computed per cluster and build configuration. A site is
+   **in scope** when its caller is a root or reachable body. A site is
+   **outside** when a compiler-backed analysis with coverage for the relevant
+   paths, or an enforced and reviewed boundary backed by a reproducible check,
+   establishes that the closure cannot reach its caller body. Everything else
+   is **indeterminate**. Unbounded indirect targets, missing macro expansions,
+   cfg coverage gaps and ambiguous identities must preserve uncertainty wherever
+   they could affect that decision. The present syntactic C_static report is a
+   lower bound on observations and cannot establish absence of a path. Include
+   the classification, reason, and evidence identity in the scope result. Bind
+   the result to the promoted scope declaration and the source, target, features,
+   cfg and toolchain used to produce it.
+
+3. **Isolate verifier commands (#219, coordinated with #212).** Resolve a run
+   from its work package and selected verifier. Pass the selected package,
+   target, feature/cfg set and toolchain explicitly where supported. Pin the
+   lockfile, runner configuration and invocation in evidence provenance.
+   Give each run its own build and proof output directories and isolate
+   verifier-specific mutable configuration. Bind evidence intake and
+   revalidation to the matching work package, obligation and run
+   configuration. Publish completed outputs atomically. Shared Cargo files
+   follow existing write grants and audits. Commands that require conflicting
+   shared build inputs must use separately configured build roots or return
+   a configuration error before running; concurrent runs may not rewrite
+   shared inputs.
+
+4. **Apply scope at the gates (#220).** Keep crate-wide C_static observations and
+   R1/G16 reconciliation. G14 applies risk policy to in-scope observations,
+   shows justified exclusions, and blocks on indeterminate scope with a
+   diagnostic naming the caller and missing evidence. Surface the same
+   attribution in gate, status and check reports. Legacy artifacts without
+   validated scope evidence retain conservative handling. Compute CG1, CG3,
+   trust and assumption checks from the cluster's required-guarantee closure,
+   with each provider's evidence evaluated under its own policy. A
+   `single_verifier_system: true` profile is invalid when a required guarantee
+   brings a second verifier into that closure. Supporting-only relations supply
+   no required guarantee. Define `depends_on` as scheduling metadata for the
+   scoped model and migrate any current semantic dependencies to explicit
+   required guarantees before changing CG3's traversal. Preserve §8's bridge
+   rules and the cross-verifier assurance ceiling.
+
+5. **Validate before closing #213 (#221).** Reproduce the baseline at
+   tinyxml2-creusot-kani `c5a378d`, then test a traceable migration of its
+   Stage 8A artifacts. The 37 Parser, Document, Error and Printer observations
+   stay medium in the crate report. Check whether the four Creusot convert and
+   scan roots can reach those bodies under the pinned build. With validated
+   exclusion and the other conditions satisfied, Creusot's G14 outcome is
+   `closes` with its declared `closure_kind: partial` and without a Creusot CG3
+   degradation. If the boundary cannot be established, the gate reports
+   scope uncertainty and #213 stays open. Correct the prepared Creusot CG3
+   artifacts in the migration and verify Kani's own CG3 disposition. Add
+   controls for a reachable unresolved helper, stale scope evidence, a
+   required cross-verifier guarantee, and a truly shared Cargo target. Run
+   both verifiers in both orders and concurrently and check shared input
+   hashes, evidence provenance and failure/retry isolation.
+
 
 ---
 

@@ -216,6 +216,20 @@ sibling's authorized update rather than the first crate's superseded hash. An
 event with no usable exact grant cannot become that latest state, unaudited
 drift still fails, and each crate's descriptor selection is checked
 independently.
+The fast suite keeps synthetic Cargo/verifier fixtures for hermetic unit
+coverage. Real-tool integration coverage is opt-in because it needs the
+installed selected tools; from a source checkout run
+`LIGATURE_RUN_REAL_VERIFIER_INTEGRATION=1 python3 -m pytest
+tests/test_configure_crate_profile.py -k real_verifier_integration -q -s`.
+It builds disposable temporary workspaces (never the TinyXML2 pilot), resolves
+the selected matrix entry, and exercises both profile routes with the real
+`cargo-creusot` wrapper or installed `cargo-kani` and real Cargo. It proves the
+retained lock with `cargo check --locked --offline`, shows that real Cargo
+rejects an empty `creusot-std` patch directory and rolls back, and -- when a
+second real `cargo-creusot` is available, or
+`LIGATURE_REAL_CREUSOT_MISMATCH_EXECUTABLE` names one -- proves a real
+version-mismatch rollback. Missing tools, toolchains, or cache prerequisites
+are reported as explicit skips, never as passing verifier validation.
 Toolchain version changes require an explicit transition from the last
 successful profile event. Verus version discovery accepts the CLI's version
 and toolchain fields either at the JSON top level or nested under `verus`.

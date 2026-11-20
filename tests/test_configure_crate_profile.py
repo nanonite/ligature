@@ -1327,3 +1327,490 @@ def test_real_cargo_replaces_and_validates_an_authorized_stale_lock(real_cargo_w
     assert record["cargo_lock_hashes"]["result"] == "updated"
     retained = fixture.run_cargo("check", "--locked", "--offline")
     assert retained.returncode == 0, retained.stderr
+
+
+# --------------------------------------------------------------------------
+# Real-tool integration coverage (chainlink #217)
+#
+# The tests above deliberately replace Cargo and the verifier plugins with
+# synthetic processes so the fast suite is hermetic.  That let two real-world
+# failures through: a fake Cargo accepted an empty ``creusot-std`` patch
+# directory, and a synthetic version string cannot prove the installed wrapper
+# actually answers ``cargo creusot version``.  These opt-in tests exercise the
+# real selected tools from the compatibility matrix with the installed Cargo in
+# disposable temporary workspaces.  They never touch a pilot workspace.
+#
+# Run them with:
+#   LIGATURE_RUN_REAL_VERIFIER_INTEGRATION=1 \
+#     python3 -m pytest tests/test_configure_crate_profile.py \
+#     -k real_verifier_integration -q -s
+#
+# Missing tools/toolchains are reported as skips with the exact reason; a skip
+# is never presented as real verifier validation.
+# --------------------------------------------------------------------------
+
+REAL_INTEGRATION_ENV = "LIGATURE_RUN_REAL_VERIFIER_INTEGRATION"
+REAL_ALT_CREUSOT_ENV = "LIGATURE_REAL_CREUSOT_MISMATCH_EXECUTABLE"
+REAL_CREUSOT_ENTRY = CREUSOT_ENTRY
+# REAL_KANI_ENTRY is already declared by the #215 real-Cargo fixture above.
+
+
+def _skip_unless_real_integration():
+    if os.environ.get(REAL_INTEGRATION_ENV) != "1":
+        pytest.skip(
+            "real-tool integration coverage is opt-in; set "
+            f"{REAL_INTEGRATION_ENV}=1 to exercise the installed "
+            "cargo-creusot/cargo-kani with real Cargo"
+        )
+
+
+def _probe(argv, *, cwd=None):
+    try:
+        return subprocess.run(
+            argv, cwd=cwd, capture_output=True, text=True, timeout=120, check=False
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return exc
+
+
+def _probe_text(result):
+    if isinstance(result, Exception):
+        return str(result)
+    return ((result.stdout or "") + (result.stderr or "")).strip()
+
+
+def _line_version(output, names):
+    for line in output.splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and parts[0] in names:
+            return parts[1]
+    return None
+
+
+def _creusot_toolchain(output):
+    for line in output.splitlines():
+        if line.strip().startswith("Rust toolchain "):
+            return line.strip().split()[-1]
+    return None
+
+
+def _matrix_wrapper(entry_id, name):
+    entry = configure_crate_profile.verifier_matrix.entries_by_id().get(entry_id, {})
+    path = (
+        ((entry.get("nix") or {}).get("store") or {}).get("wrapper") or {}
+    ).get("path")
+    if not isinstance(path, str):
+        return None
+    candidate = Path(path) / "bin" / name
+    if candidate.is_file() and os.access(candidate, os.X_OK):
+        return candidate
+    return None
+
+
+def _require_real_cargo():
+    executable = shutil.which("cargo")
+    if executable is None:
+        pytest.skip("real Cargo is not on PATH")
+    result = _probe([executable, "--version"])
+    if isinstance(result, Exception) or result.returncode != 0:
+        pytest.skip(f"cannot query real Cargo at {executable}: {_probe_text(result)}")
+    return {
+        "executable": executable,
+        "version": _probe_text(result).splitlines()[0],
+        "command": f"{executable} --version",
+    }
+
+
+def _rustup_has_toolchain(channel):
+    executable = shutil.which("rustup")
+    if executable is None:
+        # Cargo may be installed without rustup; the installed Cargo is still
+        # the real one, so do not turn that into a skip.
+        return True
+    result = _probe([executable, "toolchain", "list"])
+    if isinstance(result, Exception) or result.returncode != 0:
+        return False
+    return any(
+        line.split()
+        and (
+            line.split()[0] == channel
+            or line.split()[0].startswith(f"{channel}-")
+        )
+        for line in result.stdout.splitlines()
+    )
+
+
+def _require_real_creusot():
+    executable = _matrix_wrapper(REAL_CREUSOT_ENTRY, "cargo-creusot")
+    if executable is None:
+        pytest.skip(
+            f"selected Creusot matrix wrapper {REAL_CREUSOT_ENTRY!r} has no installed "
+            "bin/cargo-creusot"
+        )
+    result = _probe([str(executable), "creusot", "version"])
+    output = _probe_text(result)
+    if isinstance(result, Exception) or result.returncode != 0:
+        pytest.skip(
+            f"real cargo-creusot at {executable} cannot report its version: {output[-400:]!r}"
+        )
+    version = _line_version(output, {"cargo-creusot"})
+    toolchain = _creusot_toolchain(output)
+    if version != "0.12.0-dev" or toolchain != "nightly-2026-04-21":
+        pytest.skip(
+            f"real cargo-creusot at {executable} reports {version!r}/{toolchain!r}, "
+            "not the selected 0.12.0-dev/nightly-2026-04-21 pair"
+        )
+    std_path = (executable.parent.parent / "share" / "creusot-std").resolve()
+    if not (std_path / "Cargo.toml").is_file():
+        pytest.skip(f"real cargo-creusot wrapper has no creusot-std source at {std_path}")
+    if not _rustup_has_toolchain("nightly-2026-04-21"):
+        pytest.skip("rustup does not have the selected nightly-2026-04-21 toolchain installed")
+    return {
+        "executable": executable.resolve(),
+        "version": version,
+        "toolchain": toolchain,
+        "std_path": std_path,
+        "command": f"{executable} creusot version",
+        "output": output,
+    }
+
+
+def _require_real_kani():
+    executable = shutil.which("cargo-kani")
+    if executable is None:
+        pytest.skip("real cargo-kani is not on PATH")
+    result = _probe([executable, "--version"])
+    output = _probe_text(result)
+    if isinstance(result, Exception) or result.returncode != 0:
+        pytest.skip(f"real cargo-kani at {executable} cannot report its version: {output[-400:]!r}")
+    version = _line_version(output, {"cargo-kani", "kani"})
+    if version != "0.67.0":
+        pytest.skip(
+            f"real cargo-kani at {executable} reports {version!r}, "
+            "not the selected 0.67.0 entry"
+        )
+    if not _rustup_has_toolchain("1.95.0"):
+        pytest.skip("rustup does not have the selected 1.95.0 toolchain installed")
+    return {
+        "executable": Path(executable).resolve(),
+        "version": version,
+        "command": f"{executable} --version",
+        "output": output,
+    }
+
+
+def _require_alternate_real_creusot(selected):
+    candidates = []
+    explicit = os.environ.get(REAL_ALT_CREUSOT_ENV)
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    store = Path("/nix/store")
+    if store.is_dir():
+        candidates.extend(sorted(store.glob("*-cargo-creusot-*/bin/cargo-creusot")))
+    tried = []
+    for candidate in candidates:
+        if not candidate.is_file() or not os.access(candidate, os.X_OK):
+            continue
+        if candidate.resolve() == selected["executable"]:
+            continue
+        result = _probe([str(candidate), "creusot", "version"])
+        output = _probe_text(result)
+        if isinstance(result, Exception) or result.returncode != 0:
+            tried.append(f"{candidate}: {output[-160:]!r}")
+            continue
+        version = _line_version(output, {"cargo-creusot"})
+        if version and version != selected["version"]:
+            return {
+                "executable": candidate.resolve(),
+                "version": version,
+                "command": f"{candidate} creusot version",
+                "output": output,
+            }
+        tried.append(f"{candidate}: reports {version!r}")
+    pytest.skip(
+        "no second real cargo-creusot executable is available for a version-mismatch "
+        f"run; set {REAL_ALT_CREUSOT_ENV} to one"
+        + (f" (tried: {'; '.join(tried)})" if tried else "")
+    )
+
+
+def _controlled_bin(root: Path, *, include_kani: bool):
+    """A PATH whose verifier plugins are exactly the ones this test chooses.
+
+    The real installed Cargo/rustc are symlinked in, while any ambient
+    ``cargo-creusot``/``cargo-kani`` directory is dropped so the selected
+    matrix wrapper fallback is unambiguous.  These are links to real
+    executables, not fake processes.
+    """
+    bin_dir = root / "real-bin"
+    bin_dir.mkdir()
+    names = ["cargo", "rustc", "rustup", "rustdoc"]
+    if include_kani:
+        names.append("cargo-kani")
+    for name in names:
+        found = shutil.which(name)
+        if found is not None:
+            (bin_dir / name).symlink_to(Path(found))
+    path_parts = [str(bin_dir)]
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry:
+            continue
+        if any(
+            (Path(entry) / verifier).exists()
+            for verifier in ("cargo-creusot", "cargo-kani")
+        ):
+            continue
+        path_parts.append(entry)
+    return bin_dir, os.pathsep.join(path_parts)
+
+
+class RealVerifierToolchainFixture:
+    """Disposable workspace run with real Cargo and the real selected verifier.
+
+    Only the descriptor's matrix selection is test-authored; the version probe,
+    Cargo metadata/check/test, and the retained ``cargo check --locked
+    --offline`` all execute installed tools.
+    """
+
+    ISSUE = 217
+
+    def __init__(self, root: Path, profile: str):
+        self.workspace = root
+        self.descriptor_path = root / "project-descriptor.json"
+        self.crate = root / "rust/demo-core"
+        self.manifest = self.crate / "Cargo.toml"
+        self.lock_path = self.crate / "Cargo.lock"
+        self.ledger = root / "ci/results/protected-writes.jsonl"
+        self.profile = profile
+        self.entry_id = (
+            REAL_CREUSOT_ENTRY if profile == "cargo-creusot" else REAL_KANI_ENTRY
+        )
+        self.bin_dir, self.path = _controlled_bin(
+            root, include_kani=profile == "cargo-kani"
+        )
+
+    def setup(self):
+        code, _, err = self.cli("init", "--mode", "port", "--name", "real-verifier")
+        assert code == 0, err
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["crates"] = [
+            {
+                "crate_dir": "rust/demo-core",
+                "contracts_crate": "contracts",
+                "specs_search_root": "rust",
+            }
+        ]
+        descriptor["write_set"] = {
+            "allowed_roots": ["rust/*/src/"],
+            "protected_roots": [
+                "rust/*/Cargo.toml",
+                "rust/*/rust-toolchain.toml",
+                "rust/*/Cargo.lock",
+                "rust/*/.cargo/config.toml",
+            ],
+        }
+        descriptor["toolchains"] = [
+            {
+                "project_root": ".",
+                "verifier": "creusot" if self.profile == "cargo-creusot" else "kani",
+                "matrix_entry": self.entry_id,
+            }
+        ]
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        self.crate.mkdir(parents=True)
+        (self.crate / "src").mkdir()
+        self.manifest.write_text(
+            "[package]\n"
+            'name = "demo-core"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n'
+        )
+        (self.crate / "src/lib.rs").write_text("pub fn answer() -> u32 { 42 }\n")
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"PATH": self.path}), redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main(
+                [
+                    "--workspace", str(self.workspace),
+                    "--descriptor", str(self.descriptor_path),
+                    *args,
+                ]
+            )
+        return code, out.getvalue(), err.getvalue()
+
+    def grant(self, path):
+        code, out, err = self.cli(
+            "authorize-write", "--issue", str(self.ISSUE), "--path", path,
+            "--op", "write", "--issuer", "reviewer", "--ttl", "3600", "--json",
+        )
+        assert code == 0, err
+        return json.loads(out)["grant_id"]
+
+    def grant_build_files(self):
+        self.grant("rust/demo-core/Cargo.toml")
+        self.grant("rust/demo-core/rust-toolchain.toml")
+        self.grant("rust/demo-core/Cargo.lock")
+        if self.profile == "cargo-creusot":
+            self.grant("rust/demo-core/.cargo/config.toml")
+
+    def configure(self, *args):
+        return self.cli(
+            "configure-crate", "--issue", str(self.ISSUE), "--crate", "demo-core",
+            "--profile", self.profile, *args, "--json",
+        )
+
+    def run_cargo(self, *args):
+        return subprocess.run(
+            ["cargo", *args],
+            cwd=self.crate,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PATH": self.path},
+            check=False,
+        )
+
+
+def test_real_verifier_integration_creusot_profile_uses_the_matrix_wrapper(tmp_path):
+    _skip_unless_real_integration()
+    cargo = _require_real_cargo()
+    creusot = _require_real_creusot()
+    fixture = RealVerifierToolchainFixture(tmp_path, "cargo-creusot")
+    fixture.setup()
+    fixture.grant_build_files()
+
+    code, output, err = fixture.configure()
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    identity = record["validation"]["verifier_identity"]
+    assert record["profile"] == "cargo-creusot"
+    assert record["matrix_entry"] == REAL_CREUSOT_ENTRY
+    assert identity["source"] == "matrix-wrapper"
+    assert identity["executable"] == str(creusot["executable"])
+    assert identity["command"] == "cargo creusot version"
+    assert identity["reported_version"] == "0.12.0-dev"
+    assert identity["matrix_version"] == "0.12.0-dev"
+    assert identity["reported_rust_toolchain"] == "nightly-2026-04-21"
+    assert identity["result"] == "match"
+    assert record["validation"]["creusot_version"] == "cargo creusot version passed"
+    config = tomllib.loads((fixture.crate / ".cargo/config.toml").read_text())
+    patched = Path(config["patch"]["crates-io"]["creusot-std"]["path"])
+    assert patched == creusot["std_path"]
+    assert (patched / "Cargo.toml").is_file()
+    assert record["validation"]["cargo_lock_validated"] == (
+        "cargo check --locked --offline passed"
+    )
+    assert fixture.lock_path.is_file()
+    retained = fixture.run_cargo("check", "--locked", "--offline")
+    assert retained.returncode == 0, retained.stderr
+    print(
+        f"[real-integration] cargo={cargo['version']} ({cargo['executable']}); "
+        f"cargo-creusot={creusot['version']} toolchain={creusot['toolchain']} "
+        f"({creusot['executable']}); command={creusot['command']}; "
+        f"patch={patched}; retained lock `cargo check --locked --offline` passed"
+    )
+
+
+def test_real_verifier_integration_kani_profile_uses_the_installed_plugin(tmp_path):
+    _skip_unless_real_integration()
+    cargo = _require_real_cargo()
+    kani = _require_real_kani()
+    fixture = RealVerifierToolchainFixture(tmp_path, "cargo-kani")
+    fixture.setup()
+    fixture.grant_build_files()
+
+    code, output, err = fixture.configure()
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    identity = record["validation"]["verifier_identity"]
+    assert record["profile"] == "cargo-kani"
+    assert record["matrix_entry"] == REAL_KANI_ENTRY
+    assert identity["source"] == "path"
+    assert identity["executable"] == str(kani["executable"])
+    assert identity["command"] == "cargo kani --version"
+    assert identity["reported_version"] == "0.67.0"
+    assert identity["matrix_version"] == "0.67.0"
+    assert identity["result"] == "match"
+    assert record["validation"]["kani_version"] == "cargo kani --version passed"
+    parsed = tomllib.loads(fixture.manifest.read_text())
+    assert "creusot-std" not in parsed.get("dependencies", {})
+    assert "vstd" not in parsed.get("dependencies", {})
+    assert parsed["lints"]["rust"]["unexpected_cfgs"]["check-cfg"] == ["cfg(kani)"]
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert record["validation"]["cargo_lock_validated"] == (
+        "cargo check --locked --offline passed"
+    )
+    assert fixture.lock_path.is_file()
+    retained = fixture.run_cargo("check", "--locked", "--offline")
+    assert retained.returncode == 0, retained.stderr
+    print(
+        f"[real-integration] cargo={cargo['version']} ({cargo['executable']}); "
+        f"cargo-kani={kani['version']} ({kani['executable']}); "
+        f"command={kani['command']}; retained lock "
+        f"`cargo check --locked --offline` passed"
+    )
+
+
+def test_real_verifier_integration_creusot_refuses_an_empty_patch_directory(tmp_path):
+    _skip_unless_real_integration()
+    cargo = _require_real_cargo()
+    # The identity probe is never reached: real Cargo rejects the incomplete
+    # patch source first.  The synthetic Cargo in the fast suite accepted it.
+    fixture = RealVerifierToolchainFixture(tmp_path, "cargo-creusot")
+    fixture.setup()
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.grant_build_files()
+    empty = tmp_path / "empty-creusot-std"
+    empty.mkdir()
+
+    code, output, _ = fixture.configure("--creusot-std-path", str(empty))
+
+    assert code == 2, output
+    error = json.loads(output)["error"]
+    assert error["code"] == "validation-failed"
+    assert "creusot-std" in error["message"]
+    assert "Cargo.toml" in error["message"]
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert not fixture.lock_path.exists()
+    assert _profile_events(fixture) == []
+    print(
+        f"[real-integration] cargo={cargo['version']} ({cargo['executable']}) "
+        f"refused empty creusot-std patch {empty}: {error['code']}; rollback passed"
+    )
+
+
+def test_real_verifier_integration_creusot_version_mismatch_rolls_back(tmp_path):
+    _skip_unless_real_integration()
+    cargo = _require_real_cargo()
+    creusot = _require_real_creusot()
+    alternate = _require_alternate_real_creusot(creusot)
+    fixture = RealVerifierToolchainFixture(tmp_path, "cargo-creusot")
+    fixture.setup()
+    # A PATH-first real cargo-creusot with another version; this is a real
+    # executable reporting its own version, not a synthetic success process.
+    (fixture.bin_dir / "cargo-creusot").symlink_to(alternate["executable"])
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.grant_build_files()
+
+    code, output, _ = fixture.configure()
+
+    assert code == 2, output
+    error = json.loads(output)["error"]
+    assert error["code"] == "verifier-version-mismatch"
+    assert alternate["version"] in error["message"]
+    assert creusot["version"] in error["message"]
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert not (fixture.crate / ".cargo/config.toml").exists()
+    assert not fixture.lock_path.exists()
+    assert _profile_events(fixture) == []
+    print(
+        f"[real-integration] cargo={cargo['version']} ({cargo['executable']}); "
+        f"selected cargo-creusot={creusot['version']} but PATH reported "
+        f"{alternate['version']} ({alternate['executable']}); "
+        f"command={alternate['command']}; rollback passed"
+    )

@@ -5,6 +5,8 @@ import hashlib
 import io
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -114,7 +116,13 @@ class CrateProfileFixture:
               "        'manifest_path': str(manifest), 'metadata': package.get('metadata', {})\n"
               "    }]}))\n"
               "else:\n"
-              "    cargo_root.joinpath('Cargo.lock').write_text('# changed by fake cargo\\n')\n"
+              "    lock = cargo_root / 'Cargo.lock'\n"
+              "    if '--locked' in args:\n"
+              "        if not lock.is_file() or lock.read_text().startswith('# stale'):\n"
+              "            print('error: the lock file needs to be updated but --locked was passed to prevent this', file=sys.stderr)\n"
+              "            sys.exit(101)\n"
+              "    else:\n"
+              "        lock.write_text('# changed by fake cargo\\n')\n"
               "    if args and args[0] == 'check' and pathlib.Path.cwd().joinpath('FAIL_CHECK').exists():\n"
               "        print('injected cargo check failure', file=sys.stderr)\n"
               "        sys.exit(1)\n"
@@ -279,6 +287,7 @@ def test_initial_profile_hashes_only_the_selected_crate_and_preserves_other_mani
         assert manifest_hashes[path]["result"] == "unchanged"
     assert record["validation"]["crate_manifests_preserved"] == "passed"
     assert record["validation"]["cargo_lock_preserved"] == "passed"
+    assert record["validation"]["cargo_lock_validated"] == "cargo check --locked --offline passed"
     assert workspace.sibling.read_bytes() == sibling_before
     assert workspace.lock.read_bytes() == lock_before
     assert record["cargo_lock_hashes"] == {
@@ -426,20 +435,36 @@ def test_idempotent_rerun_records_identical_hashes_and_no_diff(workspace):
     assert len(events(workspace.ledger)) == 3
 
 
-def test_cargo_created_lockfile_is_removed_when_none_existed_before(workspace):
+def test_cargo_created_lockfile_is_refused_when_none_existed_before(workspace):
     workspace.lock.unlink()
+    original_manifest = workspace.manifest.read_bytes()
     workspace.grant()
 
-    code, output, err = workspace.configure()
+    code, output, _ = workspace.configure()
 
-    assert code == 0, output + err
-    record = json.loads(output)
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-unvalidated"
+    assert "cargo check --locked --offline" in error["message"]
     assert not workspace.lock.exists()
-    assert record["cargo_lock_hashes"] == {
-        "before_hash": None,
-        "after_hash": None,
-        "result": "preserved",
-    }
+    assert workspace.manifest.read_bytes() == original_manifest
+    assert len(events(workspace.ledger)) == 1
+
+
+def test_stale_lock_is_refused_for_verus_when_the_retained_state_cannot_validate(workspace):
+    workspace.lock.write_text("# stale lock that predates the vstd dependency\n")
+    original_manifest = workspace.manifest.read_bytes()
+    workspace.grant()
+
+    code, output, _ = workspace.configure()
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-unvalidated"
+    assert "cargo check --locked --offline" in error["message"]
+    assert workspace.lock.read_text() == "# stale lock that predates the vstd dependency\n"
+    assert workspace.manifest.read_bytes() == original_manifest
+    assert len(events(workspace.ledger)) == 1
 
 
 def test_missing_wrong_issue_and_mismatched_toolchain_refuse_without_manifest_write(workspace):
@@ -598,6 +623,7 @@ def test_creusot_profile_writes_dependency_toolchain_config_and_cfg(standalone_w
         "manifest", "rust-toolchain", "cargo-config", "cargo-lock",
     }
     assert record["cargo_lock_hashes"]["result"] == "preserved"
+    assert record["validation"]["cargo_lock_validated"] == "cargo check --locked --offline passed"
     assert len(events(fixture.ledger)) == 4
 
 
@@ -650,6 +676,95 @@ def test_grant_authorized_lockfile_change_is_kept(standalone_workspace):
     record = json.loads(output)
     assert fixture.lock.read_text() == "# changed by fake cargo\n"
     assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert record["validation"]["cargo_lock_validated"] == (
+        "cargo check --locked --offline passed"
+    )
+    lock_rows = [item for item in record["build_files"] if item["role"] == "cargo-lock"]
+    assert lock_rows[0]["grant_id"] == lock_grant
+
+
+def _kani_fixture_without_lock_grant(fixture):
+    fixture.protect_build_files()
+    fixture.declare_toolchain("kani", KANI_ENTRY)
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    return manifest_grant
+
+
+def test_absent_lock_without_grant_is_refused_and_rolled_back(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.lock.unlink()
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-unauthorized-change"
+    assert f"{CRATE_DIR}/Cargo.lock" in error["message"]
+    assert any(
+        "authorize-write" in item and f"{CRATE_DIR}/Cargo.lock" in item
+        for item in error["required_inputs"]
+    )
+    assert not fixture.lock.exists()
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_stale_lock_without_grant_is_refused_and_rolled_back(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-unauthorized-change"
+    assert "does not satisfy `cargo check --locked --offline`" in error["message"]
+    assert fixture.lock.read_text() == "# stale lock that predates the profile dependency\n"
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+    assert _profile_events(fixture) == []
+
+
+def test_absent_lock_with_grant_is_created_and_validated(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    lock_grant = fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+    fixture.lock.unlink()
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert record["validation"]["cargo_lock_validated"] == (
+        "cargo check --locked --offline passed"
+    )
+    lock_rows = [item for item in record["build_files"] if item["role"] == "cargo-lock"]
+    assert lock_rows[0]["grant_id"] == lock_grant
+
+
+def test_stale_lock_with_grant_is_replaced_and_validated(standalone_workspace):
+    fixture = standalone_workspace
+    manifest_grant = _kani_fixture_without_lock_grant(fixture)
+    lock_grant = fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+    fixture.lock.write_text("# stale lock that predates the profile dependency\n")
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant, profile="cargo-kani")
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert record["validation"]["cargo_lock_validated"] == (
+        "cargo check --locked --offline passed"
+    )
     lock_rows = [item for item in record["build_files"] if item["role"] == "cargo-lock"]
     assert lock_rows[0]["grant_id"] == lock_grant
 
@@ -861,3 +976,204 @@ def test_verifier_identity_reports_an_unavailable_kani_executable(tmp_path, monk
 
     assert caught.value.code == "kani-version-unavailable"
     assert "cannot discover" in str(caught.value)
+
+
+REAL_KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
+
+
+class RealCargoFixture:
+    """Disposable workspace whose Cargo commands are the real toolchain.
+
+    Only the Kani identity probe and the descriptor's matrix channel are
+    synthetic; ``cargo metadata``/``check``/``test`` and the final
+    ``cargo check --locked --offline`` are the installed Cargo.  This keeps the
+    regression deterministic and offline while still proving the retained
+    lockfile against real lock semantics.
+    """
+
+    ISSUE = 215
+
+    def __init__(self, root: Path):
+        self.workspace = root
+        self.descriptor_path = root / "project-descriptor.json"
+        self.crate = root / "rust/demo-core"
+        self.manifest = self.crate / "Cargo.toml"
+        self.lock_path = self.crate / "Cargo.lock"
+        self.bin_dir = root / "fake-bin"
+
+    def setup(self):
+        code, _, err = self.cli("init", "--mode", "port", "--name", "real-lock")
+        assert code == 0, err
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["crates"] = [
+            {
+                "crate_dir": "rust/demo-core",
+                "contracts_crate": "contracts",
+                "specs_search_root": "rust",
+            }
+        ]
+        descriptor["write_set"] = {
+            "allowed_roots": ["rust/*/src/"],
+            "protected_roots": [
+                "rust/*/Cargo.toml",
+                "rust/*/rust-toolchain.toml",
+                "rust/*/Cargo.lock",
+            ],
+        }
+        descriptor["toolchains"] = [
+            {
+                "project_root": ".",
+                "verifier": "kani",
+                "matrix_entry": REAL_KANI_ENTRY,
+            }
+        ]
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        self.crate.mkdir(parents=True)
+        (self.crate / "src").mkdir()
+        self.manifest.write_text(
+            "[package]\n"
+            'name = "demo-core"\n'
+            'version = "0.1.0"\n'
+            'edition = "2021"\n'
+        )
+        (self.crate / "src/lib.rs").write_text("pub fn answer() -> u32 { 42 }\n")
+        self.bin_dir.mkdir()
+        kani = self.bin_dir / "cargo-kani"
+        kani.write_text("#!/usr/bin/env python3\nprint('cargo-kani 0.67.0')\n")
+        kani.chmod(0o755)
+        generated = self.run_cargo("generate-lockfile", "--offline")
+        assert generated.returncode == 0, generated.stderr
+        assert self.lock_path.is_file()
+
+    def _environment(self):
+        env = dict(os.environ)
+        env["PATH"] = f"{self.bin_dir}{os.pathsep}{env.get('PATH', '')}"
+        return env
+
+    def cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"PATH": self._environment()["PATH"]}):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = pipeline.main(
+                    [
+                        "--workspace", str(self.workspace),
+                        "--descriptor", str(self.descriptor_path),
+                        *args,
+                    ]
+                )
+        return code, out.getvalue(), err.getvalue()
+
+    def run_cargo(self, *args):
+        return subprocess.run(
+            ["cargo", *args],
+            cwd=self.crate,
+            capture_output=True,
+            text=True,
+            env=self._environment(),
+        )
+
+    def grant(self, path):
+        code, out, err = self.cli(
+            "authorize-write", "--issue", str(self.ISSUE), "--path", path,
+            "--op", "write", "--issuer", "reviewer", "--ttl", "3600", "--json",
+        )
+        assert code == 0, err
+        return json.loads(out)["grant_id"]
+
+    def grant_build_files(self):
+        self.grant("rust/demo-core/Cargo.toml")
+        self.grant("rust/demo-core/rust-toolchain.toml")
+
+    def configure(self, *args):
+        return self.cli(
+            "configure-crate", "--issue", str(self.ISSUE), "--crate", "demo-core",
+            "--profile", "cargo-kani", *args, "--json",
+        )
+
+
+@pytest.fixture
+def real_cargo_workspace(tmp_path, monkeypatch):
+    if shutil.which("cargo") is None:
+        pytest.skip("real cargo is not available")
+    fixture = RealCargoFixture(tmp_path)
+    fixture.setup()
+    entry = {
+        "id": REAL_KANI_ENTRY,
+        "verifier": "kani",
+        "toolchain": {
+            "primary": {"name": "cargo-kani", "version": "0.67.0"},
+            "rust": {"toolchain": "stable"},
+        },
+    }
+    monkeypatch.setattr(
+        configure_crate_profile.toolchain_selection,
+        "resolve_entry",
+        lambda *args, **kwargs: (entry, {}),
+    )
+    return fixture
+
+
+def test_real_cargo_refuses_an_absent_lock_without_a_grant(real_cargo_workspace):
+    fixture = real_cargo_workspace
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.lock_path.unlink()
+    fixture.grant_build_files()
+
+    code, output, _ = fixture.configure()
+
+    assert code == 2
+    error = json.loads(output)["error"]
+    assert error["code"] == "cargo-lock-unauthorized-change"
+    assert "rust/demo-core/Cargo.lock" in " ".join(error["required_inputs"])
+    assert not fixture.lock_path.exists()
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert not (fixture.crate / "rust-toolchain.toml").exists()
+
+
+def test_real_cargo_keeps_and_validates_an_authorized_absent_lock(real_cargo_workspace):
+    fixture = real_cargo_workspace
+    fixture.lock_path.unlink()
+    fixture.grant_build_files()
+    lock_grant = fixture.grant("rust/demo-core/Cargo.lock")
+
+    code, output, err = fixture.configure()
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock_path.is_file()
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert record["validation"]["cargo_lock_validated"] == "cargo check --locked --offline passed"
+    lock_rows = [item for item in record["build_files"] if item["role"] == "cargo-lock"]
+    assert lock_rows[0]["grant_id"] == lock_grant
+    retained = fixture.run_cargo("check", "--locked", "--offline")
+    assert retained.returncode == 0, retained.stderr
+
+
+def test_real_cargo_refuses_a_stale_lock_without_a_grant(real_cargo_workspace):
+    fixture = real_cargo_workspace
+    manifest_before = fixture.manifest.read_bytes()
+    fixture.lock_path.write_text("version = 4\n")
+    fixture.grant_build_files()
+
+    code, output, _ = fixture.configure()
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "cargo-lock-unauthorized-change"
+    assert fixture.lock_path.read_text() == "version = 4\n"
+    assert fixture.manifest.read_bytes() == manifest_before
+
+
+def test_real_cargo_replaces_and_validates_an_authorized_stale_lock(real_cargo_workspace):
+    fixture = real_cargo_workspace
+    fixture.lock_path.write_text("version = 4\n")
+    fixture.grant_build_files()
+    fixture.grant("rust/demo-core/Cargo.lock")
+
+    code, output, err = fixture.configure()
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert "demo-core" in fixture.lock_path.read_text()
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    retained = fixture.run_cargo("check", "--locked", "--offline")
+    assert retained.returncode == 0, retained.stderr

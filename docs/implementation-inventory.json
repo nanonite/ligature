@@ -427,7 +427,7 @@
     {
       "name": "configure-crate",
       "func": "cmd_configure_crate",
-      "stable_mapping": "chainlink #125: `--crate` selects one existing descriptor-declared crate in a port workspace; the typed cargo-verus profile updates only its Cargo.toml. Requires an active exact issue/path/write grant, derives the exact vstd version from the installed Verus distribution, checks the Rust toolchain match, opts the package into verification, and declares cfg(verus_only). Preserves unrelated manifest values, sibling crate manifests, and Cargo.lock; validates Cargo metadata/check, Verus verify/build, and Cargo test. Successful and unchanged audit events record authorization, profile transition, before/after hashes for the selected, workspace, and other declared crate manifests plus Cargo.lock, and validation; Git retains the printed diff/history/rollback."
+      "stable_mapping": "chainlink #125: `--crate` selects one existing descriptor-declared crate in a port workspace; the typed cargo-verus profile updates only its Cargo.toml. Requires an active exact issue/path/write grant, derives the exact vstd version from the installed Verus distribution, checks the Rust toolchain match, opts the package into verification, and declares cfg(verus_only). Preserves unrelated manifest values, sibling crate manifests, and Cargo.lock; validates Cargo metadata/check, Verus verify/build, and Cargo test. chainlink #215: after restoring an unauthorized Cargo.lock change (or keeping a grant-authorized one), proves the retained lock with `cargo check --locked --offline` (and re-runs Cargo test with `--locked --offline` when a transient lock was restored); an absent or stale retained lock refuses with `cargo-lock-unauthorized-change` and the exact authorize-write path (or `cargo-lock-unvalidated` for the Verus profile, which never keeps a changed lock) instead of reporting the transient state as validated. Successful and unchanged audit events record authorization, profile transition, before/after hashes for the selected, workspace, and other declared crate manifests plus Cargo.lock, and validation including `cargo_lock_validated`; Git retains the printed diff/history/rollback."
     },
     {
       "name": "generate-work-package",
@@ -997,12 +997,12 @@
     {
       "path": "docs/cargo-verus-profile-audit-schema.json",
       "disposition": "runtime-required",
-      "summary": "chainlink #125: strict schema for configure-crate's cargo-verus event in ci/results/protected-writes.jsonl, including exact grant provenance, profile transition, selected crate/path, before/after hashes for the workspace and all existing declared crate manifests plus Cargo.lock, toolchain/vstd versions, and passing Cargo/Verus plus preservation checks. The event does not duplicate Git diff/history/rollback."
+      "summary": "chainlink #125: strict schema for configure-crate's cargo-verus event in ci/results/protected-writes.jsonl, including exact grant provenance, profile transition, selected crate/path, before/after hashes for the workspace and all existing declared crate manifests plus Cargo.lock, toolchain/vstd versions, and passing Cargo/Verus plus preservation checks. chainlink #215 adds the optional `cargo_lock_validated` proof that the retained Cargo.lock satisfies `cargo check --locked --offline`. The event does not duplicate Git diff/history/rollback."
     },
     {
       "path": "docs/crate-profile-audit-schema.json",
       "disposition": "runtime-required",
-      "summary": "chainlink #212: strict schema for configure-crate's cargo-creusot and cargo-kani events. Records the descriptor toolchain selection and matrix entry the profile was derived from, exact write grants consumed per build file, before/after hashes for Cargo.toml, rust-toolchain.toml, .cargo/config.toml and Cargo.lock, the selected Rust channel and verifier/creusot-std versions, and the profile-specific validators. The cargo-verus event keeps its original schema and event name."
+      "summary": "chainlink #212: strict schema for configure-crate's cargo-creusot and cargo-kani events. Records the descriptor toolchain selection and matrix entry the profile was derived from, exact write grants consumed per build file, before/after hashes for Cargo.toml, rust-toolchain.toml, .cargo/config.toml and Cargo.lock, the selected Rust channel and verifier/creusot-std versions, and the profile-specific validators. chainlink #215 adds the optional `cargo_lock_validated` proof that the retained Cargo.lock (updated or restored) satisfies `cargo check --locked --offline`. The cargo-verus event keeps its original schema and event name."
     },
     {
       "path": "docs/witness-result-schema.json",

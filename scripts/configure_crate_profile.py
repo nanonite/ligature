@@ -97,6 +97,10 @@ PROFILES: dict[str, dict[str, Any]] = {
 VALIDATION_CARGO_METADATA = "cargo metadata --no-deps --format-version 1 passed"
 VALIDATION_CARGO_CHECK = "cargo check passed"
 VALIDATION_CARGO_TEST = "cargo test passed"
+#: The lockfile that configure-crate leaves behind is proved with the same
+#: locked/offline query a later consumer runs.  ``cargo check`` alone may have
+#: validated a transient lockfile that was then restored.
+VALIDATION_CARGO_LOCK = "cargo check --locked --offline passed"
 VALIDATION_VERUS_VERIFY = "cargo verus verify passed"
 VALIDATION_VERUS_BUILD = "cargo verus build passed"
 VALIDATION_CREUSOT_VERSION = "cargo creusot version passed"
@@ -1764,6 +1768,17 @@ def _assert_crate_manifests_preserved(
         raise CrateProfileError("crate-manifest-changed", "Cargo validation changed crate manifest(s) outside the requested profile: " + ", ".join(sorted(changed)))
 
 
+def _read_lock_bytes(lock_path: Path) -> bytes | None:
+    """Read the current lockfile state without following or writing anything."""
+    if lock_path.is_symlink():
+        raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock became a symlink during validation: {lock_path}")
+    if not lock_path.exists():
+        return None
+    if not lock_path.is_file():
+        raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock is not a regular file: {lock_path}")
+    return lock_path.read_bytes()
+
+
 def _restore_lock(lock_path: Path, original: bytes | None) -> None:
     if lock_path.is_symlink():
         raise CrateProfileError("unsafe-cargo-lock", f"Cargo.lock became a symlink during validation: {lock_path}")
@@ -2168,14 +2183,16 @@ def configure_crate_profile(
                 raise preservation_error from validation_error
             raise
 
+        lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
+        lock_after_validation = _read_lock_bytes(lock_path)
         lock_grant = None
-        lock_after_validation = (
-            lock_path.read_bytes() if lock_path.is_file() and not lock_path.is_symlink() else None
-        )
+        lock_restored = False
         if profile == PROFILE_VERUS:
+            # Verus keeps its original event/schema, where the lockfile result
+            # is always "preserved": never keep a changed lock here.
             _restore_lock(lock_path, lock_before)
+            lock_restored = lock_after_validation != lock_before
         elif lock_after_validation != lock_before:
-            lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
             allowed_roots, _protected_roots = _write_set_roots(descriptor)
             allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel) is not None
             if not allowed_lock:
@@ -2185,6 +2202,7 @@ def configure_crate_profile(
                     lock_grant = None
             if lock_grant is None and not allowed_lock:
                 _restore_lock(lock_path, lock_before)
+                lock_restored = True
             elif lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
                 _restore_lock(lock_path, lock_before)
                 raise CrateProfileError(
@@ -2192,14 +2210,66 @@ def configure_crate_profile(
                     f"one-shot grant {lock_grant.grant_id} already authorized a changed Cargo.lock; issue a new grant",
                 )
 
-        if profile == PROFILE_VERUS:
-            if lock_before is None:
-                lock_preserved = not lock_path.exists()
-            else:
-                lock_preserved = lock_path.is_file() and not lock_path.is_symlink() and lock_path.read_bytes() == lock_before
+        if profile == PROFILE_VERUS and lock_restored:
+            lock_preserved = (
+                not lock_path.exists() if lock_before is None
+                else lock_path.is_file() and not lock_path.is_symlink() and lock_path.read_bytes() == lock_before
+            )
             if not lock_preserved:
                 raise CrateProfileError("cargo-lock-changed", "Cargo.lock could not be restored to its original bytes")
-        lock_after = lock_path.read_bytes() if lock_path.is_file() and not lock_path.is_symlink() else None
+
+        lock_after = _read_lock_bytes(lock_path)
+        # ``cargo check`` may have validated a transient lockfile that was then
+        # restored (or a lock newly written under an authorization).  Prove the
+        # lock that is actually retained with the locked/offline query a later
+        # consumer runs, rather than reporting the transient state as validated.
+        try:
+            _run(["cargo", "check", "--locked", "--offline", *common], cargo_root)
+            if _read_lock_bytes(lock_path) != lock_after:
+                raise CrateProfileError(
+                    "cargo-lock-changed",
+                    "the retained Cargo.lock changed during the final --locked validation",
+                )
+            if lock_restored:
+                # The initial cargo test ran against the transient lock.  When
+                # that lock was restored, rerun the tests on the retained one.
+                _run(["cargo", "test", "--locked", "--offline", *common], cargo_root)
+                if _read_lock_bytes(lock_path) != lock_after:
+                    raise CrateProfileError(
+                        "cargo-lock-changed",
+                        "the retained Cargo.lock changed during the final --locked test",
+                    )
+        except CrateProfileError as retained_error:
+            _restore_lock(lock_path, lock_before)
+            _restore_written_build_files(written)
+            if lock_restored:
+                if profile == PROFILE_VERUS:
+                    raise CrateProfileError(
+                        "cargo-lock-unvalidated",
+                        f"{PROFILE_VERUS} preserves Cargo.lock, but the retained {lock_rel} does not "
+                        f"satisfy `cargo check --locked --offline`; the profile change needs a lock update "
+                        f"that this profile will not make ({retained_error})",
+                        [
+                            f"update {lock_rel} under the appropriate authorization, then rerun configure-crate",
+                            f"or move {lock_rel} under allowed_roots if it is not a protected artifact",
+                        ],
+                    ) from retained_error
+                raise CrateProfileError(
+                    "cargo-lock-unauthorized-change",
+                    f"validating this profile changed {lock_rel}, but no active exact write grant authorizes "
+                    f"the change for issue {issue}; restoring the original lock left a state that does not "
+                    f"satisfy `cargo check --locked --offline` ({retained_error})",
+                    [
+                        f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>",
+                        f"or move {lock_rel} under allowed_roots if the workspace does not treat it as protected",
+                    ],
+                ) from retained_error
+            raise CrateProfileError(
+                "cargo-lock-unvalidated",
+                f"the retained {lock_rel} does not satisfy `cargo check --locked --offline`: {retained_error}",
+                [f"make {lock_rel} consistent with the configured crate before rerunning configure-crate"],
+            ) from retained_error
+        validation["cargo_lock_validated"] = VALIDATION_CARGO_LOCK
         _assert_crate_manifests_preserved(
             workspace,
             descriptor,
@@ -2247,7 +2317,6 @@ def configure_crate_profile(
             if plan["changed"] and plan_grant is not None:
                 item["grant_id"] = plan_grant.grant_id
             build_files.append(item)
-        lock_rel = lock_path.resolve().relative_to(workspace).as_posix()
         lock_item: dict[str, Any] = {
             "path": lock_rel,
             "role": "cargo-lock",

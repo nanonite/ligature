@@ -119,7 +119,11 @@
         "verus_build": { "const": "cargo verus build passed" },
         "cargo_test": { "const": "cargo test passed" },
         "crate_manifests_preserved": { "const": "passed" },
-        "cargo_lock_preserved": { "const": "passed" }
+        "cargo_lock_preserved": { "const": "passed" },
+        "cargo_lock_validated": {
+          "const": "cargo check --locked --offline passed",
+          "description": "The Cargo.lock preserved by the profile was proved with the locked/offline query a later consumer runs. Optional for events written before chainlink #215."
+        }
       }
     },
     "recorded_at": {

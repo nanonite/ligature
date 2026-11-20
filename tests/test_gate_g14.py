@@ -30,6 +30,7 @@ from gate_g14 import (  # noqa: E402
     EXIT_OK,
     PER_CLUSTER_NOTE,
     build_provider_index,
+    callsite_observation_for_closure,
     check_closure_kind,
     closure_context,
     compute_closure,
@@ -484,7 +485,11 @@ class Workspace:
         self.write(f"specs/_closure/{cluster}.json", profile)
 
         report = callsite_report(unresolved=unresolved, risk_tier=risk_tier)
-        report["report_id"] = f"crates_{crate_identifier}"
+        # Derive the file stem from the whole crate directory, not the
+        # normalized identifier: two declared crates may share an identifier
+        # (`crates/shared` and `other/shared`) and still need two reports on
+        # disk for the collision tests to be meaningful.
+        report["report_id"] = crate_dir.replace("/", "_")
         report["crate_dir"] = crate_dir
         report["attribution_scope"]["local_concepts"] = ["Other"]
         for index, callsite in enumerate(report["callsites"]):
@@ -1874,7 +1879,7 @@ class PerClusterCallsiteScopeTest(GateTestCase):
             errors,
         )
         self.assertTrue(
-            any("no C_static report covers this cluster's crate(s) scheduler" in e for e in errors),
+            any("no C_static report covers this cluster's crate(s) crates/scheduler" in e for e in errors),
             errors,
         )
         self.assertTrue(any("an unobserved call graph is not a resolved one" in e for e in errors))
@@ -2046,6 +2051,243 @@ class SameCrateCallsiteScopeTest(GateTestCase):
             any("1 unresolved call site(s) at or above medium risk" in e for e in errors),
             errors,
         )
+
+
+def crate_descriptor(*directories: str) -> dict:
+    return {
+        "crates": [
+            {
+                "crate_dir": directory,
+                "contracts_crate": "contracts",
+                "specs_search_root": "crates",
+            }
+            for directory in directories
+        ]
+    }
+
+
+def callsite_report_for(directory: str, unresolved: int = 0) -> dict:
+    report = callsite_report(unresolved=unresolved)
+    if unresolved:
+        report["callsites"] = unresolved_callsites(
+            concept="Alpha",
+            method="run",
+            count=unresolved,
+            path=f"{directory}/src/lib.rs",
+        )
+    report["crate_dir"] = directory
+    report["callsite_coverage"] = {
+        "discovered": len(report["callsites"]),
+        "resolved": 0,
+        "unresolved": len(report["callsites"]),
+    }
+    return report
+
+
+class CallsiteCrateDirectoryAttributionTest(unittest.TestCase):
+    """chainlink #213's latest review: C_static reports were matched by the
+    normalized crate-directory BASENAME, so `crates/shared` and
+    `other/shared` were the same crate to the gate and a clean sibling
+    report could stand in for a missing observation of this cluster's own
+    crate. These direct-call tests pin the attribution contract before/under
+    the real-gate tests below: a work package's `functions[]` path carries
+    only the Rust identifier, and the descriptor must resolve that
+    identifier to exactly one crate DIRECTORY for a report to count."""
+
+    def observation(
+        self,
+        directories: tuple[str, ...],
+        functions: list[str],
+        report_directories: tuple[str, ...],
+        unresolved: int = 0,
+        unresolved_by_directory: dict[str, int] | None = None,
+    ):
+        manifests = {"WP-A": {"functions": functions}}
+        if unresolved_by_directory is None:
+            unresolved_by_directory = {}
+        reports = [
+            (Path(f"ci/results/c_static/report-{index}.json"),
+             callsite_report_for(
+                 directory,
+                 unresolved=unresolved_by_directory.get(directory, unresolved),
+             ))
+            for index, directory in enumerate(report_directories)
+        ]
+        return callsite_observation_for_closure(
+            Closure(work_packages=["WP-A"]),
+            manifests,
+            reports,
+            set(),
+            False,
+            crate_descriptor(*directories),
+        )
+
+    def test_a_clean_same_basename_sibling_report_is_not_zero_for_this_cluster(self):
+        # The review's exact reproduction: WP-A functions shared::Alpha::run
+        # and only a clean other/shared report exists, while crates/shared has
+        # none. The old basename reader returned (0, 0, "") -- a sibling
+        # observation silently standing in for this cluster's missing one.
+        unresolved, medium, problem = self.observation(
+            ("crates/shared", "other/shared"),
+            ["shared::Alpha::run"],
+            ("other/shared",),
+        )
+        self.assertIsNone(unresolved)
+        self.assertIsNone(medium)
+        self.assertIn("ambiguous", problem)
+        self.assertIn("crates/shared", problem)
+        self.assertIn("other/shared", problem)
+
+    def test_a_same_basename_sibling_report_is_not_the_missing_own_observation(self):
+        # Even without a descriptor collision, a report whose crate_dir is
+        # other/shared must not satisfy crates/shared: the paths are the
+        # attribution, not the shared final segment.
+        unresolved, medium, problem = self.observation(
+            ("crates/shared",),
+            ["shared::Alpha::run"],
+            ("other/shared",),
+        )
+        self.assertIsNone(unresolved)
+        self.assertIsNone(medium)
+        self.assertIn("no C_static report covers this cluster's crate(s) crates/shared", problem)
+        self.assertIn("other/shared", problem)
+        self.assertIn("different crate directory", problem)
+
+    def test_hyphen_and_underscore_basenames_that_normalize_alike_fail_closed(self):
+        # `crates/alpha-core` and `other/alpha_core` both become the Rust
+        # identifier alpha_core. A manifest path cannot say which directory
+        # it belongs to, so neither report can be claimed unambiguously.
+        unresolved, medium, problem = self.observation(
+            ("crates/alpha-core", "other/alpha_core"),
+            ["alpha_core::Alpha::run"],
+            ("other/alpha_core",),
+        )
+        self.assertIsNone(unresolved)
+        self.assertIsNone(medium)
+        self.assertIn("all normalize to that identifier", problem)
+        self.assertIn("crates/alpha-core", problem)
+        self.assertIn("other/alpha_core", problem)
+
+    def test_a_declared_crate_with_a_unique_identifier_still_reads_its_own_report(self):
+        unresolved, medium, problem = self.observation(
+            ("crates/shared",),
+            ["shared::Alpha::run"],
+            ("crates/shared",),
+            unresolved=2,
+        )
+        self.assertEqual((unresolved, medium, problem), (2, 2, ""))
+
+    def test_a_sibling_report_with_a_different_identifier_is_not_counted(self):
+        unresolved, medium, problem = self.observation(
+            ("crates/shared", "other/other-shared"),
+            ["shared::Alpha::run"],
+            ("crates/shared", "other/other-shared"),
+            unresolved_by_directory={"crates/shared": 1, "other/other-shared": 3},
+        )
+        self.assertEqual((unresolved, medium, problem), (1, 1, ""))
+
+    def test_a_function_identifier_no_declared_crate_spells_fails_closed(self):
+        unresolved, medium, problem = self.observation(
+            ("crates/shared",),
+            ["ghost::Alpha::run"],
+            ("crates/shared",),
+        )
+        self.assertIsNone(unresolved)
+        self.assertIsNone(medium)
+        self.assertIn("no declared crate directory normalizes to", problem)
+
+
+class CrateBasenameCollisionGateTest(GateTestCase):
+    """The same-basename defect through the real gate, over a real
+    workspace with valid manifests and C_static artifacts. The sound answer
+    is fail-closed: with `crates/shared` and `other/shared` both declared,
+    a manifest function path cannot distinguish them, so neither cluster may
+    borrow the other's report."""
+
+    def test_two_declared_crates_with_the_same_basename_fail_closed(self):
+        self.ws.add_sibling_cluster(crate_dir="other/scheduler", unresolved=0)
+        for cluster in ("scheduler-core", "other-core"):
+            outcome, _ = self.ws.cluster(cluster)
+            errors = self.errors(outcome)
+            self.assertEqual(outcome.status, "blocked", errors)
+            self.assertTrue(any("ownership is ambiguous" in e for e in errors), errors)
+            self.assertTrue(
+                any(
+                    "crates/scheduler" in e and "other/scheduler" in e
+                    for e in errors
+                ),
+                errors,
+            )
+
+    def test_sibling_unresolved_sites_do_not_leak_through_a_basename_collision(self):
+        # `other/scheduler` has five medium sites and `crates/scheduler` has
+        # none. The gate must not read those five as this cluster's count;
+        # it refuses the attribution instead.
+        self.ws.add_sibling_cluster(crate_dir="other/scheduler", unresolved=5)
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertEqual(outcome.status, "blocked", errors)
+        self.assertTrue(any("ownership is ambiguous" in e for e in errors), errors)
+        self.assertFalse(any("5 unresolved" in e for e in errors), errors)
+        self.assertFalse(any("at or above medium risk" in e for e in errors), errors)
+
+    def test_the_collision_is_not_resolved_by_deleting_the_other_report(self):
+        # A missing report must not make the remaining sibling report look
+        # like the cluster's own; ambiguity is a property of the manifest
+        # contract, and the missing observation is still not zero.
+        self.ws.add_sibling_cluster(crate_dir="other/scheduler", unresolved=0)
+        (self.ws.root / "ci/results/c_static/other_scheduler.json").unlink()
+        outcome, _ = self.ws.cluster("scheduler-core")
+        errors = self.errors(outcome)
+        self.assertEqual(outcome.status, "blocked", errors)
+        self.assertTrue(any("ownership is ambiguous" in e for e in errors), errors)
+
+    def test_an_invalid_sibling_report_with_the_same_basename_does_not_withhold_this_ones(self):
+        # The invalid report names other/scheduler. Its normalized identifier
+        # is `scheduler`, the same as this cluster's crate, but it is a
+        # different directory: it must not withhold crates/scheduler's valid
+        # observation (and is still reported as not safe to consume).
+        sibling_source = self.ws.root / "other/scheduler/src/lib.rs"
+        sibling_source.parent.mkdir(parents=True, exist_ok=True)
+        sibling_source.write_text("pub struct Other;\n")
+        sibling_report = callsite_report()
+        sibling_report["report_id"] = "broken_scheduler"
+        sibling_report["crate_dir"] = "other/scheduler"
+        sibling_report["callsite_coverage"]["unresolved"] = 9  # recomputed-count refusal
+        self.ws.write("ci/results/c_static/broken_scheduler.json", sibling_report)
+
+        outcome, workspace_findings = self.ws.cluster("scheduler-core")
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertTrue(
+            any("C_static report is not safe to consume" in str(f) for f in workspace_findings)
+        )
+
+    def test_hyphen_underscore_collisions_fail_closed_in_the_real_gate(self):
+        self.ws.add_sibling_cluster(
+            cluster="dash-core",
+            work_package="WP-DASH",
+            crate_dir="crates/alpha-core",
+            obligation="Dash.C001",
+        )
+        self.ws.add_sibling_cluster(
+            cluster="underscore-core",
+            work_package="WP-UNDER",
+            crate_dir="other/alpha_core",
+            obligation="Under.C001",
+        )
+        for cluster in ("dash-core", "underscore-core"):
+            outcome, _ = self.ws.cluster(cluster)
+            errors = self.errors(outcome)
+            self.assertEqual(outcome.status, "blocked", errors)
+            self.assertTrue(any("ownership is ambiguous" in e for e in errors), errors)
+            self.assertTrue(
+                any(
+                    "crates/alpha-core" in e and "other/alpha_core" in e
+                    for e in errors
+                ),
+                errors,
+            )
 
 
 class CycleTest(GateTestCase):

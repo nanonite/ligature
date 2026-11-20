@@ -149,7 +149,7 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
@@ -1842,6 +1842,26 @@ def depends_on_scope(closure: Closure, manifests: dict[str, dict]) -> tuple[list
     return reached, unresolved
 
 
+def canonical_crate_directory(crate_dir: object) -> str | None:
+    """A workspace-relative crate directory in its comparable form.
+
+    The descriptor's `crates[].crate_dir` and a C_static report's own
+    `crate_dir` are both workspace-relative POSIX paths. They are compared
+    as paths, not by their final segment: `crates/shared` and
+    `other/shared` are different crates even though both normalize to the
+    Rust crate identifier `shared`, and a report for one is not an
+    observation of the other (chainlink #213's latest review). Collapsing
+    empty and `.` segments keeps `crates/shared`, `crates//shared` and
+    `./crates/shared` the same directory without collapsing distinct
+    meanings such as `..`."""
+    if not isinstance(crate_dir, str) or not crate_dir.strip():
+        return None
+    canonical = PurePosixPath(crate_dir.strip()).as_posix()
+    if canonical in ("", "."):
+        return None
+    return canonical
+
+
 def callsite_crate_identifier(crate_dir: object) -> str | None:
     """The Rust crate identifier a descriptor `crate_dir` (or a C_static
     report's own `crate_dir`) names.
@@ -1850,46 +1870,110 @@ def callsite_crate_identifier(crate_dir: object) -> str | None:
     underscores; `work_package_manifest._derive_functions` already applies
     exactly this normalization when it checks that a manifest function is
     owned by a declared crate (chainlink #213), so the gate and the manifest
-    generator cannot disagree about which crate a function belongs to."""
-    if not isinstance(crate_dir, str) or not crate_dir.strip():
+    generator cannot disagree about which crate a function belongs to.
+
+    An identifier is NOT unique by construction: two descriptor crates may
+    have the same basename (`crates/shared`, `other/shared`) or basenames
+    that differ only by hyphen/underscore (`crates/a-b`, `crates/a_b`).
+    Callers that need a crate DIRECTORY must resolve the identifier through
+    the descriptor and fail closed on a collision; matching reports by this
+    value alone is exactly the sibling-substitution defect this helper must
+    not be used for."""
+    canonical = canonical_crate_directory(crate_dir)
+    if canonical is None:
         return None
-    identifier = Path(crate_dir.strip()).name.replace("-", "_")
+    identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
     return identifier or None
 
 
-def callsite_crate_from_report_path(path: Path) -> str | None:
-    """The crate an unreadable/invalid C_static report names, if its own
-    bytes still say. A report that cannot be parsed has no crate, and the
-    caller must treat that as unattributable rather than assume it is
-    somebody else's: an unreadable observation could be this cluster's."""
+def callsite_crate_dir_from_report_path(path: Path) -> str | None:
+    """The canonical crate directory an unreadable/invalid C_static report
+    names, if its own bytes still say. A report that cannot be parsed has no
+    crate, and the caller must treat that as unattributable rather than
+    assume it is somebody else's: an unreadable observation could be this
+    cluster's."""
     try:
         data = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict):
         return None
-    return callsite_crate_identifier(data.get("crate_dir"))
+    return canonical_crate_directory(data.get("crate_dir"))
+
+
+def declared_crate_directories(descriptor: dict | None) -> tuple[str, ...]:
+    """Every crate directory the project descriptor declares, in canonical
+    form, deduplicated and sorted. A descriptor is required: without one
+    there is no artifact-level contract tying a manifest's function path to
+    a crate directory."""
+    if not isinstance(descriptor, dict):
+        return ()
+    directories: list[str] = []
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        directory = canonical_crate_directory(crate.get("crate_dir"))
+        if directory is not None and directory not in directories:
+            directories.append(directory)
+    return tuple(sorted(directories))
+
+
+def crate_directories_by_identifier(descriptor: dict | None) -> dict[str, tuple[str, ...]]:
+    """Map each normalized Rust crate identifier to the descriptor crate
+    directories that spell it.
+
+    A one-element tuple is unambiguous ownership. A longer tuple is a real
+    collision (`crates/shared` plus `other/shared`, or `crates/a-b` plus
+    `crates/a_b`), and no manifest function path can distinguish the two:
+    the first segment is only the identifier. The caller must fail closed
+    rather than pick one directory or silently fall back to basename
+    matching."""
+    by_identifier: dict[str, list[str]] = {}
+    for directory in declared_crate_directories(descriptor):
+        identifier = callsite_crate_identifier(directory)
+        if identifier is not None:
+            by_identifier.setdefault(identifier, []).append(directory)
+    return {
+        identifier: tuple(sorted(directories))
+        for identifier, directories in by_identifier.items()
+    }
 
 
 def cluster_callsite_crates(
-    closure: Closure, manifests: dict[str, dict]
-) -> tuple[set[str], list[str]]:
-    """The crates THIS CLUSTER'S closure owns call sites in, plus any work
-    package whose ownership cannot be established.
+    closure: Closure, manifests: dict[str, dict], descriptor: dict | None
+) -> tuple[set[str], list[str], list[str]]:
+    """The crate DIRECTORIES THIS CLUSTER'S closure owns call sites in, plus
+    every work package whose ownership cannot be established.
 
     A work-package manifest's `functions` are Rust paths whose first segment
     is the crate identifier (`tinyxml2_creusot::scan::parse_name`), and the
-    schema requires at least one. That is the artifact-level tie between a
-    work package and the per-crate C_static report that observes it. The
-    closure passed here is the cluster's own closure plus its declared
-    `depends_on` dependencies, never every work package in the workspace
-    (chainlink #213), so a sibling cluster's crate cannot contribute.
+    schema requires at least one. The descriptor's `crates[].crate_dir`
+    basename (with the same hyphen/underscore normalization
+    `work_package_manifest._derive_functions` applies) is what turns that
+    identifier into an actual directory. The closure passed here is the
+    cluster's own closure plus its declared `depends_on` dependencies, never
+    every work package in the workspace (chainlink #213), so a sibling
+    cluster's crate cannot contribute.
 
-    Returns `(crates, unattributed)`. `unattributed` names work packages that
-    declare no usable crate-owned function; a caller must fail closed rather
-    than guess which report speaks for them."""
+    Returns `(crate_dirs, unattributed, ambiguous)` as human-readable
+    problems in the latter two. Both must fail closed: a function that names
+    no declared crate cannot be tied to a report, and a function identifier
+    two declared crates share cannot be tied to ONE report. Falling back to
+    the identifier alone here is what let a clean `other/shared` report
+    stand in for a missing `crates/shared` observation."""
+    declared = crate_directories_by_identifier(descriptor)
+    if not declared:
+        return set(), [], [
+            (
+                "the project descriptor declares no crates, so no manifest function can be "
+                "tied to a crate directory and no C_static report can be attributed to this "
+                "closure"
+            )
+        ]
+
     crates: set[str] = set()
     unattributed: list[str] = []
+    ambiguous: list[str] = []
     for work_package in closure.work_packages:
         owned: set[str] = set()
         for function in manifests[work_package].get("functions") or []:
@@ -1898,11 +1982,29 @@ def cluster_callsite_crates(
             crate = function.split("::", 1)[0]
             if crate:
                 owned.add(crate)
-        if owned:
-            crates |= owned
-        else:
-            unattributed.append(work_package)
-    return crates, unattributed
+        if not owned:
+            unattributed.append(
+                f"{work_package} declares no crate-owned function, so the crate its C_static "
+                "observation belongs to cannot be established"
+            )
+            continue
+        for identifier in sorted(owned):
+            directories = declared.get(identifier)
+            if not directories:
+                unattributed.append(
+                    f"{work_package} names crate identifier {identifier!r}, which no declared "
+                    "crate directory normalizes to"
+                )
+            elif len(directories) > 1:
+                ambiguous.append(
+                    f"{work_package} names crate identifier {identifier!r}, but the descriptor "
+                    f"crates {', '.join(directories)} all normalize to that identifier -- a "
+                    "manifest function path cannot distinguish them, so a C_static report for "
+                    "one of those directories cannot be established as this closure's"
+                )
+            else:
+                crates.add(directories[0])
+    return crates, unattributed, ambiguous
 
 
 _FUNCTION_CONCEPT = re.compile(r"^[A-Z][A-Za-z0-9]*$")
@@ -2024,8 +2126,9 @@ def callsite_observation_for_closure(
     closure: Closure,
     manifests: dict[str, dict],
     reports: list[tuple[Path, dict]],
-    invalid_crates: set[str],
+    invalid_crate_dirs: set[str],
     unattributable_invalid: bool,
+    descriptor: dict | None,
 ) -> tuple[int | None, int | None, str]:
     """The cluster's own `(unresolved, at-or-above-medium, problem)` from the
     C_static reports its closure owns, or `(None, None, reason)` when that
@@ -2033,38 +2136,54 @@ def callsite_observation_for_closure(
 
     C_static is a per-crate observation (docs/callsite-schema.json), while a
     closure is per cluster and may span crates. The reports that belong to a
-    cluster are therefore those whose crate its own work packages own. The
-    aggregate of every report in the workspace is NOT that set: it lets a
-    sibling cluster's unresolved sites block this one (issue #213's defect)
-    and makes a bridge's `all-discovered-resolved` demand refer to calls it
-    never reaches.
+    cluster are therefore those whose crate DIRECTORY its own work packages
+    own. The aggregate of every report in the workspace is NOT that set: it
+    lets a sibling cluster's unresolved sites block this one (issue #213's
+    defect) and makes a bridge's `all-discovered-resolved` demand refer to
+    calls it never reaches.
 
-    Crate ownership is not enough by itself (the latest #213 review): two
-    independent clusters can place their work packages in the SAME crate,
-    in which case that crate's one report contains call sites belonging to
-    both. Every unresolved call site is therefore attributed to the work
-    package whose manifest `functions[]` names its caller role. A site
-    whose caller belongs to this closure counts; one owned only by a
-    sibling package in the same crate does not; one claimed on both sides
-    of the boundary is ambiguous and fails closed; and one no package
-    declares is attributed to this cluster only when no sibling package
-    declares anything at all in that crate. In that last case counting is
-    the conservative choice (the crate is this cluster's only observed
-    scope, so the unresolved site cannot be silently dropped), never a
-    claim that a specific package owns it.
+    Crate ownership is path-based, not identifier-based (the latest #213
+    review). A manifest's function path only carries the normalized Rust
+    identifier, so the descriptor turns that identifier into exactly one
+    `crates[].crate_dir`; a report is this cluster's only when its own
+    `crate_dir` is that same directory. `crates/shared` and `other/shared`
+    both normalize to `shared`, but a clean `other/shared` report is not,
+    and can never stand in for, a missing `crates/shared` observation.
+    When the descriptor maps one identifier to more than one directory
+    (`crates/shared` plus `other/shared`, or `crates/a-b` plus
+    `crates/a_b`) the manifest cannot say which crate it belongs to, so
+    the observation fails closed instead of choosing by basename.
+
+    Crate ownership is not enough by itself either: two independent clusters
+    can place their work packages in the SAME crate, in which case that
+    crate's one report contains call sites belonging to both. Every
+    unresolved call site is therefore attributed to the work package whose
+    manifest `functions[]` names its caller role. A site whose caller
+    belongs to this closure counts; one owned only by a sibling package in
+    the same crate does not; one claimed on both sides of the boundary is
+    ambiguous and fails closed; and one no package declares is attributed
+    to this cluster only when no sibling package declares anything at all
+    in that crate. In that last case counting is the conservative choice
+    (the crate is this cluster's only observed scope, so the unresolved
+    site cannot be silently dropped), never a claim that a specific package
+    owns it.
 
     Anything this cannot attribute fails closed. That is deliberate, and
     distinct from "no report exists for this crate": both leave the counts
     unreadable and the caller blocks with the reason, but neither is ever
     silently read as zero or widened to the workspace to make a verdict
     appear."""
-    crates, unattributed = cluster_callsite_crates(closure, manifests)
+    crates, unattributed, ambiguous = cluster_callsite_crates(
+        closure, manifests, descriptor
+    )
+    if ambiguous:
+        return None, None, (
+            "the closure's crate ownership is ambiguous: " + "; ".join(ambiguous)
+        )
     if unattributed:
         return None, None, (
-            "the closure names work package(s) "
-            + ", ".join(sorted(unattributed))
-            + " with no crate-owned function, so the crate(s) their C_static observations "
-            "belong to cannot be established"
+            "the closure's crate ownership cannot be established: "
+            + "; ".join(unattributed)
         )
     if not crates:
         return None, None, (
@@ -2076,7 +2195,7 @@ def callsite_observation_for_closure(
             "a C_static report that cannot be read does not name a crate, so it cannot be "
             "ruled out of this cluster's scope"
         )
-    unreadable = sorted(crates & invalid_crates)
+    unreadable = sorted(crates & invalid_crate_dirs)
     if unreadable:
         return None, None, (
             "the C_static report(s) for this cluster's crate(s) "
@@ -2084,34 +2203,63 @@ def callsite_observation_for_closure(
             + " cannot be read safely"
         )
 
+    report_dirs = {
+        path: canonical_crate_directory(report.get("crate_dir"))
+        for path, report in reports
+    }
     relevant = [
         (path, report)
         for path, report in reports
-        if callsite_crate_identifier(report.get("crate_dir")) in crates
+        if report_dirs[path] in crates
     ]
     observed = {
-        crate
-        for _path, report in relevant
-        for crate in [callsite_crate_identifier(report.get("crate_dir"))]
-        if crate is not None
+        directory for directory in report_dirs.values() if directory is not None
     }
     missing = sorted(crates - observed)
     if missing or not relevant:
-        return None, None, (
+        # Name the collision explicitly when a report for a DIFFERENT
+        # directory spells the same normalized identifier. That is the
+        # review's exact case: a clean `other/shared` report exists, so
+        # the basename-based reader returned zero for `crates/shared`
+        # instead of noticing that this cluster has no observation.
+        colliding = sorted({
+            directory
+            for directory in observed
+            if directory is not None
+            and directory not in crates
+            and any(
+                callsite_crate_identifier(directory) == callsite_crate_identifier(crate)
+                for crate in crates
+            )
+        })
+        reason = (
             "no C_static report covers this cluster's crate(s) "
             + ", ".join(missing or sorted(crates))
-            + "; an observation of a sibling crate is not an observation of this one"
         )
+        if colliding:
+            reason += (
+                "; the report(s) for " + ", ".join(colliding) + " name the same normalized "
+                "crate identifier but a different crate directory, so a sibling crate's "
+                "observation is not this cluster's observation"
+            )
+        else:
+            reason += "; an observation of a sibling crate is not an observation of this one"
+        return None, None, reason
 
     scope = set(closure.work_packages)
     unresolved = 0
     medium_plus = 0
     for crate in sorted(crates):
-        owners_by_caller = callsite_owners_by_caller(crate, manifests)
-        packages_in_crate = callsite_work_packages_in_crate(crate, manifests)
+        identifier = callsite_crate_identifier(crate)
+        if identifier is None:
+            return None, None, (
+                f"the crate directory {crate!r} has no usable Rust crate identifier"
+            )
+        owners_by_caller = callsite_owners_by_caller(identifier, manifests)
+        packages_in_crate = callsite_work_packages_in_crate(identifier, manifests)
         sibling_packages = packages_in_crate - scope
         for _path, report in relevant:
-            if callsite_crate_identifier(report.get("crate_dir")) != crate:
+            if report_dirs[_path] != crate:
                 continue
             for callsite in report.get("callsites") or []:
                 if not isinstance(callsite, dict) or not callsite_is_unresolved(callsite):
@@ -2907,7 +3055,7 @@ def gate_cluster(
     providers: dict[str, str],
     bridges: dict[str, dict],
     callsite_reports: list[tuple[Path, dict]],
-    invalid_callsite_crates: set[str],
+    invalid_callsite_crate_dirs: set[str],
     unattributable_callsite_invalid: bool,
     descriptor: dict | None = None,
     revalidate_kani: bool = True,
@@ -2981,8 +3129,9 @@ def gate_cluster(
         scope,
         manifests,
         callsite_reports,
-        invalid_callsite_crates,
+        invalid_callsite_crate_dirs,
         unattributable_callsite_invalid,
+        descriptor,
     )
 
     # chainlink #92: re-open every certificate a record points at, and
@@ -3453,7 +3602,7 @@ def gate_workspace(
     callsite_findings = validate_callsite_reports(
         workspace, callsite_report_dir_for(workspace)
     )
-    invalid_callsite_crates: set[str] = set()
+    invalid_callsite_crate_dirs: set[str] = set()
     unattributable_callsite_invalid = False
     for callsite_finding in callsite_findings:
         workspace_findings.append(Finding(
@@ -3462,13 +3611,15 @@ def gate_workspace(
         ))
         # chainlink #213: an invalid report is still scoped to its crate when
         # its own bytes name one, so it withholds only that crate's
-        # observation. A report whose crate cannot be read could belong to
-        # any cluster, so it fails closed for all of them.
-        crate = callsite_crate_from_report_path(callsite_finding.path)
-        if crate is None:
+        # observation. The scope is the crate DIRECTORY, not the normalized
+        # basename: an invalid `other/shared` report cannot withhold a valid
+        # `crates/shared` observation. A report whose crate cannot be read
+        # could belong to any cluster, so it fails closed for all of them.
+        crate_dir = callsite_crate_dir_from_report_path(callsite_finding.path)
+        if crate_dir is None:
             unattributable_callsite_invalid = True
         else:
-            invalid_callsite_crates.add(crate)
+            invalid_callsite_crate_dirs.add(crate_dir)
     callsite_reports = load_callsite_reports(workspace)
 
     outcomes: list[ClusterOutcome] = []
@@ -3533,7 +3684,7 @@ def gate_workspace(
                 providers,
                 bridges,
                 callsite_reports,
-                invalid_callsite_crates,
+                invalid_callsite_crate_dirs,
                 unattributable_callsite_invalid,
                 descriptor,
                 revalidate_kani,

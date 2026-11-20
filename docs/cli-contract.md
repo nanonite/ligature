@@ -500,9 +500,18 @@ caller claimed on both sides is ambiguous and withholds the
 observation; one no manifest declares is counted only when no sibling
 package exists in that crate, and is otherwise unattributable and
 withheld. The same attributed set feeds a bridge's
-`all-discovered-resolved` demand. A cluster crate with no readable
-report, a report whose crate cannot be established, or an unattributable
-unresolved site withholds the observation (exit 1 with the reason)
+`all-discovered-resolved` demand. Ownership is a crate DIRECTORY, not a
+normalized basename: `crates/shared` and `other/shared` both spell the
+identifier `shared`, but a report counts only when its own `crate_dir`
+is the exact directory the descriptor assigns the function identifier
+to, so a sibling's clean report never substitutes for a missing own
+report. Two declared crate directories that normalize to one identifier
+(`crates/shared`/`other/shared`, or `crates/a-b`/`crates/a_b`) cannot be
+distinguished by a manifest `functions[]` path and withhold the
+observation as ambiguous; an invalid report withholds only its own exact
+directory. A cluster crate with no readable report, a report whose crate
+cannot be established, or an unattributable unresolved site withholds
+the observation (exit 1 with the reason)
 rather than reading zero or borrowing a sibling's report. An
 `info`-severity note tagged with a condition -- including the VERIFIED
 note itself -- is a reported state, never a `limitations=` entry in

@@ -3652,6 +3652,7 @@ def compute_scope(
 
     frontier = list(reachable)
     boundary_sealed: set[str] = set()
+    boundary_by_callee: dict[str, ValidatedBoundary] = {}
     while frontier:
         identity = frontier.pop(0)
         item = by_identity.get(identity)
@@ -3664,8 +3665,10 @@ def compute_scope(
             target = call.target
             if target is None:
                 continue
-            if (item.identity, target.identity) in boundary_map:
+            boundary = boundary_map.get((item.identity, target.identity))
+            if boundary is not None:
                 boundary_sealed.add(target.identity)
+                boundary_by_callee.setdefault(target.identity, boundary)
                 continue
             if target.cfg_state == "disabled":
                 continue
@@ -3687,18 +3690,24 @@ def compute_scope(
     # reachable. Descendants reached only through a sealed body are outside
     # too, because the sealed body's own contract replaces it.
     sealed_descendants: set[str] = set()
-    sealed_frontier = [identity for identity in boundary_sealed if identity not in reachable]
-    sealed_seen = set(sealed_frontier)
+    sealed_by: dict[str, ValidatedBoundary] = {}
+    sealed_frontier: list[tuple[str, ValidatedBoundary]] = [
+        (identity, boundary_by_callee[identity])
+        for identity in sorted(boundary_sealed)
+        if identity not in reachable
+    ]
+    sealed_seen = {identity for identity, _ in sealed_frontier}
     while sealed_frontier:
-        identity = sealed_frontier.pop()
+        identity, sealing_boundary = sealed_frontier.pop()
         sealed_descendants.add(identity)
+        sealed_by[identity] = sealing_boundary
         for call in analyses.get(identity, ItemAnalysis()).calls:
             target = call.target
             if target is None:
                 continue
             if target.identity not in reachable and target.identity not in sealed_seen:
                 sealed_seen.add(target.identity)
-                sealed_frontier.append(target.identity)
+                sealed_frontier.append((target.identity, sealing_boundary))
 
     compiler_reachable: set[str] = set()
     compiler_outside: set[str] = set()
@@ -3762,10 +3771,7 @@ def compute_scope(
                 "description": f"{compiler['tool']['name']} {compiler['tool']['version']}",
             }
         elif item.identity in boundary_outside:
-            boundary = next(
-                (value for (caller, callee), value in boundary_map.items() if callee == item.identity),
-                None,
-            )
+            boundary = sealed_by.get(item.identity)
             identity_evidence = (
                 f"{boundary.boundary_id}:{boundary.evidence_sha256}"
                 if boundary is not None

@@ -1007,6 +1007,18 @@ pub fn unrelated() {}
             if record["item"]["selector"] == "demo::Inner::work"
         )
         self.assertIn("Inner.C001", outside["reason"])
+        descendant = next(
+            record
+            for record in result["callers"]
+            if record["item"]["selector"] == "demo::Inner::internal"
+        )
+        self.assertEqual(descendant["evidence"]["kind"], "validated-boundary")
+        self.assertTrue(
+            descendant["evidence"]["identity"].startswith(
+                "outer_run__to__inner_work:sha256:"
+            )
+        )
+        self.assertIn("Inner.C001", descendant["reason"])
 
     def test_boundary_without_pinned_runner_cannot_establish_outside(self):
         self.ws.write(

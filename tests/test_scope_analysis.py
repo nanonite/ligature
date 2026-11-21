@@ -20,12 +20,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import pipeline
+import review_checkpoint
 import scope_analysis
-from scope_analysis import (
-    ScopeError,
-    compute_scope,
-    validate_scope_result,
+from generate_promotion_receipt import (
+    compute_artifact_manifest,
+    record_ruling,
+    ruling_log_path,
 )
+from scope_analysis import ScopeError, compute_scope, validate_scope_result
 
 TARGET = "x86_64-unknown-linux-gnu"
 TOOLCHAIN = "nightly-2026-05-01"
@@ -114,6 +116,76 @@ class Workspace:
         path.write_text(text)
         return path
 
+    def audit(self, relative: str, review: dict | None = None) -> None:
+        """Append the audit entry `review_checkpoint.approve()` would write."""
+        review = review or REVIEW
+        audit = review_checkpoint.review_log_path(self.root)
+        audit.parent.mkdir(parents=True, exist_ok=True)
+        with audit.open("a") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "target_path": str(self.root / relative),
+                        "classification": "new",
+                        "reviewer": review["reviewer"],
+                        "reviewed_at": review["reviewed_at"],
+                        "validation": "checked",
+                        "logged_at": "2026-11-20T12:00:00+00:00",
+                    }
+                )
+                + "\n"
+            )
+
+    def rule(
+        self,
+        relative: str,
+        review: dict | None = None,
+        verdict: str = "ratified",
+    ) -> None:
+        """Append the same hash-bound ruling `record-ruling` writes."""
+        review = review or REVIEW
+        manifest = compute_artifact_manifest(self.root, [relative], self.descriptor)
+        log = ruling_log_path(self.root)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("a") as stream:
+            stream.write(
+                json.dumps(
+                    {
+                        "artifacts": manifest,
+                        "verdict": verdict,
+                        "reviewer": review["reviewer"],
+                        "ruled_at": "2026-11-20",
+                        "logged_at": "2026-11-20T12:00:00+00:00",
+                    }
+                )
+                + "\n"
+            )
+
+    def approve(self, relative: str, review: dict | None = None) -> None:
+        """Record the two sanctioned facts: approval audit + exact-byte ruling.
+
+        This is an isolated synthetic fixture. Production code never fills
+        either in from an artifact's own block -- the tests use the real log
+        shapes, including the real `compute_artifact_manifest` hash, so a
+        subsequent edit stops covering the approval.
+        """
+        self.audit(relative, review)
+        self.rule(relative, review)
+
+    def write_boundary(
+        self,
+        boundary_id: str,
+        data: dict,
+        *,
+        approve: bool = True,
+        review: dict | None = None,
+    ) -> Path:
+        relative = f"crates/demo/specs/_boundaries/{boundary_id}.json"
+        path = self.write(relative, json.dumps(data))
+        if approve:
+            self.approve(relative, review)
+        return path
+
     def crate(
         self,
         name: str = "demo",
@@ -129,7 +201,14 @@ class Workspace:
                 manifest += f"{feature} = [{rendered}]\n"
         self.write(f"crates/{name}/Cargo.toml", manifest)
 
-    def profile(self, scope: dict, cluster: str = "demo-cluster", verifier: str = "creusot") -> None:
+    def profile(
+        self,
+        scope: dict,
+        cluster: str = "demo-cluster",
+        verifier: str = "creusot",
+        *,
+        approve: bool = True,
+    ) -> None:
         data = {
             "schema_version": "1.0",
             "cluster": cluster,
@@ -147,15 +226,23 @@ class Workspace:
             "scope": scope,
             "review": dict(REVIEW),
         }
-        self.write(f"specs/_closure/{cluster}.json", json.dumps(data))
+        relative = f"specs/_closure/{cluster}.json"
+        self.write(relative, json.dumps(data))
+        if approve:
+            self.approve(relative)
 
-    def add_profile(self, scope: dict, cluster: str, verifier: str) -> None:
+    def add_profile(
+        self, scope: dict, cluster: str, verifier: str, *, approve: bool = True
+    ) -> None:
         data = json.loads((self.root / "specs/_closure/demo-cluster.json").read_text())
         data["cluster"] = cluster
         data["conditions"]["owning_verifier"] = verifier
         data["closure_kind"] = "bounded" if verifier == "kani" else "deductive"
         data["scope"] = scope
-        self.write(f"specs/_closure/{cluster}.json", json.dumps(data))
+        relative = f"specs/_closure/{cluster}.json"
+        self.write(relative, json.dumps(data))
+        if approve:
+            self.approve(relative)
 
     def manifests(self, *manifests: dict) -> None:
         for item in manifests:
@@ -704,6 +791,9 @@ pub fn unrelated() {}
                 }
             ),
         )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        )
         self.ws.profile(
             {
                 "roots": [
@@ -781,6 +871,9 @@ impl Inner { pub fn work() {} }
                 }
             ),
         )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        )
         self.ws.profile(
             {
                 "roots": [
@@ -835,6 +928,9 @@ impl Inner { pub fn work() {} }
                     "review": dict(REVIEW),
                 }
             ),
+        )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
         )
         self.ws.profile(
             {
@@ -894,6 +990,9 @@ impl Inner { pub fn work() {} }
                     "review": dict(REVIEW),
                 }
             ),
+        )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
         )
         self.ws.profile(
             {
@@ -960,6 +1059,9 @@ impl Inner { pub fn work() {} }
                 }
             ),
         )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        )
         self.ws.profile(
             {
                 "roots": [
@@ -1014,6 +1116,9 @@ impl Inner { pub fn work() {} }
                     "review": dict(REVIEW),
                 }
             ),
+        )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
         )
         self.ws.profile(
             {
@@ -1070,6 +1175,9 @@ impl Inner { pub fn work() {} }
                 }
             ),
         )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        )
         self.ws.profile(
             {
                 "roots": [
@@ -1122,6 +1230,9 @@ impl Inner { pub fn work() {} }
                 }
             ),
         )
+        self.ws.approve(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        )
         self.ws.profile(
             {
                 "roots": [
@@ -1147,6 +1258,277 @@ impl Inner { pub fn work() {} }
             self.compute()
         self.assertIn("has hash", str(raised.exception))
         self.assertNotEqual(check, None)
+
+
+class ScopeApprovalTrustTest(Base):
+    """A schema-valid review block is not human approval.
+
+    `validate_closure` proves a closure profile is schema-valid and named
+    correctly; it cannot tell a block written by `approve` from one typed into
+    the file. The scope declaration inside that profile names roots, shared
+    supporting code, boundary checks and compiler producers the walk executes,
+    so it is trusted only after the same two facts Stage 4.5 requires: a
+    matching approval-audit entry and a `ratified` human ruling over the exact
+    current bytes. A later edit must not reuse the old ruling.
+    """
+
+    def compiler_scope(self) -> None:
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn hidden() {}\n",
+        )
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(),
+            },
+            approve=False,
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+
+    def compiler_run(self):
+        evidence = self.compiler_evidence(
+            reaches=["demo::root"],
+            covered=["demo::root", "demo::hidden"],
+        )
+        return evidence, FakeRunner(stdout=evidence.read_text())
+
+    def test_hand_authored_review_block_is_not_sanctioned_and_producer_never_runs(self):
+        self.compiler_scope()
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        message = str(raised.exception)
+        self.assertIn("is not sanctioned", message)
+        self.assertIn("no approval audit log", message)
+        self.assertEqual(runner.calls, [])
+
+    def test_a_ruling_alone_does_not_replace_the_approval_audit_entry(self):
+        self.compiler_scope()
+        self.ws.rule("specs/_closure/demo-cluster.json")
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        self.assertIn("no approval audit log", str(raised.exception))
+        self.assertEqual(runner.calls, [])
+
+    def test_an_audit_entry_alone_does_not_replace_the_human_ruling(self):
+        self.compiler_scope()
+        self.ws.audit("specs/_closure/demo-cluster.json")
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        self.assertIn("no human ruling log", str(raised.exception))
+        self.assertEqual(runner.calls, [])
+
+    def test_a_mismatched_review_entry_is_not_approval(self):
+        self.compiler_scope()
+        self.ws.audit(
+            "specs/_closure/demo-cluster.json",
+            review={"reviewer": "bob", "reviewed_at": REVIEW["reviewed_at"]},
+        )
+        self.ws.rule("specs/_closure/demo-cluster.json")
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        self.assertIn("no matching approval entry", str(raised.exception))
+        self.assertEqual(runner.calls, [])
+
+    def test_editing_the_declaration_after_approval_cannot_reuse_the_ruling(self):
+        self.compiler_scope()
+        self.ws.approve("specs/_closure/demo-cluster.json")
+        # Same review block, changed declaration: the audit entry still exists,
+        # so only the exact-byte ruling can catch the edit.
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::root", "work_package": "WP-DEMO-001"},
+                    {"selector": "demo::hidden", "work_package": "WP-DEMO-001"},
+                ],
+                "compiler_analysis": self.compiler_analysis(),
+            },
+            approve=False,
+        )
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        self.assertIn("different version", str(raised.exception))
+        self.assertEqual(runner.calls, [])
+
+    def test_rejected_ruling_blocks_the_scope_declaration(self):
+        self.compiler_scope()
+        self.ws.audit("specs/_closure/demo-cluster.json")
+        self.ws.rule("specs/_closure/demo-cluster.json", verdict="rejected")
+        evidence, runner = self.compiler_run()
+        with self.assertRaises(ScopeError) as raised:
+            self.compute(compiler=evidence, runner=runner)
+        self.assertIn("REJECTED", str(raised.exception))
+        self.assertEqual(runner.calls, [])
+
+    def boundary_scope(self, *, approve_boundary: bool) -> tuple[dict, FakeRunner]:
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() { self.internal(); } fn internal() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write_boundary(
+            "outer_run__to__inner_work",
+            {
+                "schema_version": "1.0",
+                "boundary_id": "outer_run__to__inner_work",
+                "caller": {"concept": "Outer", "method": "run"},
+                "callee": {"concept": "Inner", "method": "work"},
+                "callee_guarantees": ["Inner.C001"],
+                "review": dict(REVIEW),
+            },
+            approve=approve_boundary,
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": [
+                                "checks/fake-runner.py",
+                                "outer_run__to__inner_work",
+                            ],
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        return receipt, FakeRunner(stdout=json.dumps(receipt) + "\n")
+
+    def test_unreviewed_boundary_contract_is_not_executed_and_cannot_establish_outside(self):
+        receipt, runner = self.boundary_scope(approve_boundary=False)
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertNotEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertTrue(
+            any("not a sanctioned" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(runner.calls, [])
+        self.assertIsNotNone(receipt)
+
+    def test_a_boundary_contract_edited_after_approval_is_not_executed(self):
+        receipt, runner = self.boundary_scope(approve_boundary=True)
+        # Same review block, changed contract body: only the exact-byte ruling
+        # can notice that this is no longer the boundary a human approved.
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C999"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        result = self.compute(runner=runner)
+        self.assertNotEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertTrue(
+            any("different version" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(runner.calls, [])
+        self.assertIsNotNone(receipt)
+
+    def test_sanctioned_scope_and_boundary_can_establish_outside(self):
+        """Positive control through the real ruling writer.
+
+        The fixture's audit entry has the shape `approve` writes; the actual
+        `record_ruling` function writes the ruling. If the reader and writers
+        ever drift to different log paths or hash rules, this fails.
+        """
+        self.ws.descriptor_file()
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() { self.internal(); } fn internal() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        boundary_relative = "crates/demo/specs/_boundaries/outer_run__to__inner_work.json"
+        self.ws.write_boundary(
+            "outer_run__to__inner_work",
+            {
+                "schema_version": "1.0",
+                "boundary_id": "outer_run__to__inner_work",
+                "caller": {"concept": "Outer", "method": "run"},
+                "callee": {"concept": "Inner", "method": "work"},
+                "callee_guarantees": ["Inner.C001"],
+                "review": dict(REVIEW),
+            },
+            approve=False,
+        )
+        profile_relative = "specs/_closure/demo-cluster.json"
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": [
+                                "checks/fake-runner.py",
+                                "outer_run__to__inner_work",
+                            ],
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            },
+            approve=False,
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        for relative in (profile_relative, boundary_relative):
+            self.ws.audit(relative)
+            record_ruling(
+                self.ws.root,
+                [relative],
+                reviewer=REVIEW["reviewer"],
+                verdict="ratified",
+                descriptor_path=self.ws.root / "project-descriptor.json",
+                ruled_at="2026-11-20",
+            )
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertEqual(
+            runner.calls, [["checks/fake-runner.py", "outer_run__to__inner_work"]]
+        )
 
 
 class BuildAndFreshnessTest(Base):

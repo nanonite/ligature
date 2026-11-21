@@ -888,7 +888,7 @@
       "path": "scripts/scope_analysis.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities (including explicit target source paths and the Cargo-selected effective feature closure) with `cargo metadata`, walks declared roots, derives reachable/outside/indeterminate from fresh source- and configuration-bound evidence, binds manifests, lockfile, toolchain and Cargo/build-script configuration, executes reviewed compiler-analysis/boundary-check producers instead of trusting self-declared JSON, and recomputes the walk when reopening a stored result (plan.md \u00a78.6, chainlink #218)."
+      "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities (including explicit target source paths and the Cargo-selected effective feature closure) with `cargo metadata`, walks declared roots, derives reachable/outside/indeterminate from fresh source- and configuration-bound evidence, binds manifests, lockfile, toolchain and Cargo/build-script configuration, requires approval-audit provenance plus an exact-byte human ruling for the scope declaration and any boundary contract before executing their compiler-analysis/boundary-check producers instead of trusting self-declared JSON, and recomputes the walk when reopening a stored result (plan.md \u00a78.6, chainlink #218)."
     }
   ],
   "schemas": [

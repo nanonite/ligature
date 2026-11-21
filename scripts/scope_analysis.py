@@ -31,7 +31,11 @@ The contract, in one place
   names a tool or a boundary whose command text and file hash match but were
   never executed never establishes exclusion. A sibling package, an unmatched
   caller, a missing observation, an indirect target, a macro expansion or a
-  cfg gap also stay ``indeterminate``.
+  cfg gap also stay ``indeterminate``. The declaration and every boundary
+  contract it names must first prove sanctioned approval -- a matching approval
+  audit entry plus a ``ratified`` human ruling over the exact current bytes --
+  or nothing they name is executed and no exclusion is established; an edit
+  after approval makes the old ruling stale rather than reusable.
 * **Freshness is a recomputation, not a hash echo.** The result pins the
   promoted declaration digest, every scanned Rust file's bytes, the Cargo
   manifest, lockfile, toolchain and configuration, the Cargo-selected targets
@@ -1682,9 +1686,91 @@ def _owned_by(manifests: dict[str, dict], index: ScopeIndex) -> dict[str, set[st
     return owners
 
 
+def _artifact_approval_gaps(
+    workspace: Path,
+    artifact_path: Path,
+    data: dict,
+    descriptor: dict | None = None,
+) -> list[str]:
+    """Prove that an exact reviewed declaration was sanctioned.
+
+    A schema-valid ``review`` block is self-asserted data: writing
+    ``{"reviewer": ..., "reviewed_at": ...}`` into a JSON file is byte-identical
+    to a block the sanctioned ``approve`` path wrote. Two independent facts make
+    a declaration usable here, and both are the mechanisms Stage 4.5 already
+    uses for every promotion:
+
+    * the block has a matching entry in ``ci/results/review_log.jsonl`` (the
+      append-only audit trail ``review_checkpoint.approve`` writes), and
+    * a ``ratified`` human ruling covers the file's *current bytes* in
+      ``ci/results/human_rulings.jsonl`` (``record-ruling``).
+
+    The second is what makes a later edit stop reusing the earlier approval: it
+    is hash-bound through ``compute_artifact_manifest``, the same routine the
+    ruling writer and ``accept-promotion`` use. Without it a review block could
+    be approved once and then silently carry a different scope, boundary or
+    check declaration forever.
+
+    Returns one message per gap; an empty list means the exact file is
+    sanctioned. Fail-closed: a missing, unreadable or damaged log proves
+    nothing.
+    """
+    from generate_promotion_receipt import (
+        compute_artifact_manifest,
+        ruling_gaps,
+        ruling_log_path,
+    )
+    from review_checkpoint import review_log_path, review_provenance_gaps
+
+    workspace = workspace.resolve()
+    resolved = artifact_path.resolve()
+    try:
+        relative = resolved.relative_to(workspace).as_posix()
+    except ValueError:
+        return [f"{resolved}: artifact is outside the workspace, so its approval cannot be proven"]
+
+    review = data.get("review")
+    if (
+        not isinstance(review, dict)
+        or not isinstance(review.get("reviewer"), str)
+        or not review.get("reviewer")
+        or not isinstance(review.get("reviewed_at"), str)
+        or not review.get("reviewed_at")
+    ):
+        return [
+            (
+                f"{relative}: no usable review block (reviewer/reviewed_at), so no "
+                "sanctioned review of this exact declaration can be proven"
+            )
+        ]
+
+    gaps = review_provenance_gaps(
+        workspace, {relative: review}, review_log_path(workspace)
+    )
+    try:
+        manifest = compute_artifact_manifest(workspace, [relative], descriptor)
+    except Exception as exc:  # noqa: BLE001 -- a manifest failure is itself a trust gap
+        gaps.append(
+            f"{relative}: cannot compute the exact-byte artifact manifest needed to check "
+            f"the human ruling: {exc}"
+        )
+    else:
+        gaps.extend(ruling_gaps(workspace, manifest, ruling_log_path(workspace)))
+    return gaps
+
+
 def _resolve_boundary_contracts(
     workspace: Path, descriptor: dict, crate_dirs: list[str]
-) -> dict[str, dict]:
+) -> tuple[dict[str, dict], dict[str, list[str]]]:
+    """Resolve valid boundary contracts and separate the unreviewed ones.
+
+    A boundary contract is not trusted merely because it is schema-valid: its
+    own ``review`` block must be provenanced and an exact-byte human ruling must
+    cover it, exactly like the scope declaration itself. Untrusted contracts are
+    returned with the reasons rather than silently dropped, so the caller can
+    report why the requested boundary cannot establish exclusion and, critically,
+    never execute its check.
+    """
     from validate_boundary_contracts import load_boundaries_by_id
 
     boundaries: dict[str, dict] = {}
@@ -1704,7 +1790,21 @@ def _resolve_boundary_contracts(
                 boundaries[boundary_id] = data
     for boundary_id in duplicate:
         boundaries.pop(boundary_id, None)
-    return boundaries
+
+    trusted: dict[str, dict] = {}
+    untrusted: dict[str, list[str]] = {}
+    for boundary_id, data in boundaries.items():
+        try:
+            contract_path = _boundary_contract_path(workspace, crate_dirs, boundary_id)
+        except ScopeError as exc:
+            untrusted[boundary_id] = [str(exc)]
+            continue
+        gaps = _artifact_approval_gaps(workspace, contract_path, data, descriptor)
+        if gaps:
+            untrusted[boundary_id] = gaps
+        else:
+            trusted[boundary_id] = data
+    return trusted, untrusted
 
 
 @dataclass
@@ -1799,7 +1899,9 @@ def _validate_boundaries(
     requested = declaration.get("boundaries") or []
     if not requested:
         return [], []
-    contracts = _resolve_boundary_contracts(workspace, descriptor, crate_dirs)
+    contracts, untrusted_contracts = _resolve_boundary_contracts(
+        workspace, descriptor, crate_dirs
+    )
     validated: list[ValidatedBoundary] = []
     unverified: list[str] = []
     for entry in requested:
@@ -1808,6 +1910,13 @@ def _validate_boundaries(
         boundary_id = entry.get("boundary_id")
         contract = contracts.get(boundary_id)
         if contract is None:
+            if boundary_id in untrusted_contracts:
+                unverified.append(
+                    f"boundary {boundary_id!r} cannot establish exclusion: its contract is not a "
+                    "sanctioned, exact-byte-approved declaration -- "
+                    + "; ".join(untrusted_contracts[boundary_id])
+                )
+                continue
             raise ScopeError(
                 f"scope boundary {boundary_id!r} does not resolve to a valid, reviewed boundary "
                 "contract in one of this cluster's crates"
@@ -2693,11 +2802,39 @@ def _source_binding(
 
 
 def _load_cluster_profile(workspace: Path, cluster: str) -> tuple[Path, dict]:
+    """Load a cluster profile only when its exact declaration is sanctioned.
+
+    ``validate_closure.load_cluster_artifacts`` proves schema and naming, not
+    provenance: any schema-valid ``review`` block is indistinguishable on disk
+    from one ``approve`` wrote. The scope declaration lives inside this file,
+    so trusting it before checking the approval audit trail and an exact-byte
+    human ruling would let a hand-authored file declare roots, supporting code,
+    boundaries and a compiler producer that no human ever reviewed -- and the
+    scope walk would then execute those producers. This is the same pair of
+    facts Stage 4.5 requires for a promotion receipt (chainlink #82); a stale
+    ruling after an edit is a refusal, never silent reuse of the old approval.
+    """
     artifacts = load_cluster_artifacts(workspace)
     entry = artifacts.get(cluster, {}).get("profile")
     if entry is None:
         raise ScopeError(
             f"no valid closure profile for cluster {cluster!r} exists in specs/_closure"
+        )
+    profile_path, profile = entry
+    gaps = _artifact_approval_gaps(workspace, profile_path, profile)
+    if gaps:
+        workspace = workspace.resolve()
+        try:
+            display = profile_path.resolve().relative_to(workspace).as_posix()
+        except ValueError:
+            display = profile_path.as_posix()
+        raise ScopeError(
+            f"cluster {cluster!r} scope declaration {display} is not sanctioned: "
+            + "; ".join(gaps)
+            + ". A scope declaration is trusted only after the sanctioned `approve` path records "
+            "its review in ci/results/review_log.jsonl and a `ratified` human ruling covers its "
+            "exact current bytes in ci/results/human_rulings.jsonl; re-approve and re-rule after "
+            "any edit so an earlier approval cannot carry a changed declaration."
         )
     return entry
 

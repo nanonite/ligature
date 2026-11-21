@@ -71,11 +71,19 @@ promoted closure profile's `scope` declaration. Its `--check` mode is
 read-only and recomputes the walk from the stored declaration/source/build/
 manifest/evidence inputs, refusing a stored result whose classifications,
 sites, counts or binding differ; input hashes alone never authenticate the
-derived output. Both modes execute the reviewed compiler-analysis producer
-and boundary-check commands they find in the promoted declaration, require
-the command to run the declaration's hash-pinned runner, and require its
-output to reproduce the recorded payload/receipt. A file hash, a self-declared
-tool identity, or command text that was not run cannot establish exclusion.
+derived output. The scope declaration is trusted only after the same two
+facts Stage 4.5 requires: its `review` block has a matching entry in
+`ci/results/review_log.jsonl`, and a `ratified` human ruling covers the
+profile's exact current bytes in `ci/results/human_rulings.jsonl`. A
+schema-valid review block typed into the file is not approval, and editing
+the declaration after a ruling makes it stale rather than reusing the old
+approval. Boundary contracts are held to the same standard before their checks
+may run. Both modes execute only a sanctioned compiler-analysis producer and
+sanctioned boundary-check commands they find in the declaration, require the
+command to run the declaration's hash-pinned runner, and require its output to
+reproduce the recorded payload/receipt. A file hash, a self-declared tool
+identity, or command text that was not run cannot establish exclusion, and an
+unapproved declaration executes nothing and establishes no `outside` result.
 
 `authorize-write` (#114) is **not** in this read-only list either — it
 appends one capability record to `ci/results/protected-writes.jsonl` and

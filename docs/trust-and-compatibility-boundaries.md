@@ -84,6 +84,15 @@ command to run the declaration's hash-pinned runner, and require its output to
 reproduce the recorded payload/receipt. A file hash, a self-declared tool
 identity, or command text that was not run cannot establish exclusion, and an
 unapproved declaration executes nothing and establishes no `outside` result.
+A boundary receipt is not by itself a discharged guarantee: the boundary's
+reviewed `callee_guarantees` must match the caller work package's actual
+manifest requirement, and that requirement's `required_assurance` must be
+established by a current provider assurance record or a sanctioned bridge plus
+its passing check record. An unrelated guarantee, a missing requirement, an
+unprovided obligation or an unsatisfied record leaves the callee body
+reachable and reports the missing proof; the contract's other claims are never
+reported as discharged. Provider and bridge evidence identities are pinned in
+the result, so editing them after the walk makes `--check` stale.
 
 `authorize-write` (#114) is **not** in this read-only list either — it
 appends one capability record to `ci/results/protected-writes.jsonl` and

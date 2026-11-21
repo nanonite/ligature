@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/scope-result-schema.json",
   "title": "Reviewed cluster scope result \u2014 v1.0",
-  "description": "plan.md \u00a78.6 steps 1-2 (chainlink #218). A generated, source- and configuration-bound reachability observation for one closure profile's declared scope. The promoted declaration lives in specs/_closure/<cluster>.json's `scope` block; this result is the computed counterpart and is never reviewed or promoted. A caller is `reachable` when it is a declared root or a body reached by walking direct calls from one, `outside` only when a reviewed compiler-analysis producer was executed and reproduced the evidence's semantic payload with sound supported-form coverage, or an executed reviewed boundary check emitted a receipt bound to the current source and build, and `indeterminate` otherwise. Missing observations, unmatched callers, a sibling package, self-declared evidence, unbounded indirect targets, macro expansions and cfg gaps never establish exclusion. The declaration itself is trusted only after its review block matches the sanctioned approval audit log and an exact-byte `ratified` human ruling covers the closure profile; an unapproved or later-edited declaration executes no producer or boundary check and establishes no `outside` classification. The result is bound to the declaration, every scanned source file, and the pinned target/features/cfg/toolchain used to compute it; reopening it recomputes the walk and refuses any changed classification, site, count or binding rather than trusting input hashes or quietly reusing the observation.",
+  "description": "plan.md \u00a78.6 steps 1-2 (chainlink #218). A generated, source- and configuration-bound reachability observation for one closure profile's declared scope. The promoted declaration lives in specs/_closure/<cluster>.json's `scope` block; this result is the computed counterpart and is never reviewed or promoted. A caller is `reachable` when it is a declared root or a body reached by walking direct calls from one, `outside` only when a reviewed compiler-analysis producer was executed and reproduced the evidence's semantic payload with sound supported-form coverage, or an executed reviewed boundary check emitted a receipt bound to the current source and build AND that boundary discharges the caller work package's actual manifest requirement with current provider/bridge assurance, and `indeterminate` otherwise. Missing observations, unmatched callers, a sibling package, self-declared evidence, an unrelated or missing guarantee, a passing runner receipt with no required assurance behind it, unbounded indirect targets, macro expansions and cfg gaps never establish exclusion. The declaration itself is trusted only after its review block matches the sanctioned approval audit log and an exact-byte `ratified` human ruling covers the closure profile; an unapproved or later-edited declaration executes no producer or boundary check and establishes no `outside` classification. The result is bound to the declaration, every scanned source file, and the pinned target/features/cfg/toolchain used to compute it; reopening it recomputes the walk and refuses any changed classification, site, count or binding rather than trusting input hashes or quietly reusing the observation.",
   "type": "object",
   "required": [
     "schema_version",
@@ -431,6 +431,8 @@
         "caller",
         "callee",
         "guarantees",
+        "declared_guarantees",
+        "discharge",
         "contract",
         "check"
       ],
@@ -487,7 +489,71 @@
             "type": "string",
             "minLength": 1
           },
-          "description": "The callee guarantees the reviewed boundary contract declares. When non-empty, the boundary is what lets the walk stop at this edge and rely on the discharged guarantee instead of reading the callee body."
+          "description": "The obligations this boundary actually discharges: the intersection of the reviewed contract's declared callee_guarantees with the caller work package's manifest requirements, each backed by current provider or bridge evidence. Only these may be claimed as discharged; an unrelated declared guarantee is not copied here."
+        },
+        "declared_guarantees": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The reviewed boundary contract's own callee_guarantees, recorded for diagnostics. A value here is a claim about the call, not proof that it is the caller's required guarantee; only `guarantees` is treated as discharged."
+        },
+        "discharge": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "obligation_id",
+              "work_package",
+              "required_assurance",
+              "kind",
+              "evidence"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "obligation_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "work_package": {
+                "type": "string",
+                "minLength": 1
+              },
+              "required_assurance": {
+                "type": "object"
+              },
+              "kind": {
+                "type": "string",
+                "enum": ["provider-assurance", "bridge-check"]
+              },
+              "provider_work_package": {
+                "type": "string",
+                "minLength": 1
+              },
+              "bridge_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "evidence": {
+                "type": "object",
+                "required": ["path", "sha256"],
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^sha256:[0-9a-f]{64}$"
+                  }
+                }
+              }
+            }
+          },
+          "description": "Current evidence for each matched manifest requirement: the providing work package's achieved assurance record that satisfies the caller's required_assurance, or a passing bridge check for a caller obligation the reviewed bridge declares. The boundary check receipt is never listed here, so a passing runner cannot substitute for required assurance."
         },
         "contract": {
           "type": "object",

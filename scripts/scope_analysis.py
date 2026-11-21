@@ -27,7 +27,12 @@ The contract, in one place
   source/config digest matches this run, whose supported-form claim is sound
   and whose unresolved count is zero, or (b) a reviewed boundary's check is
   executed against this source and emits a receipt bound to the current
-  boundary, caller/callee, source digest and build. A JSON file that merely
+  boundary, caller/callee, source digest and build, and that boundary actually
+  discharges the caller package's manifest requirement with current
+  provider-assurance or sanctioned bridge evidence. A passing runner receipt
+  is evidence that the check ran, never a substitute for the required
+  assurance, and an unrelated or missing guarantee is never reported as
+  discharged. A JSON file that merely
   names a tool or a boundary whose command text and file hash match but were
   never executed never establishes exclusion. A sibling package, an unmatched
   caller, a missing observation, an indirect target, a macro expansion or a
@@ -1807,12 +1812,66 @@ def _resolve_boundary_contracts(
     return trusted, untrusted
 
 
+@dataclass(frozen=True)
+class RequiredGuarantee:
+    """One requirement a caller's manifest actually makes on the callee.
+
+    ``bridge_id`` is set when the requirement is a caller obligation a bridge
+    discharges (a callee precondition declared in ``callee_guarantees``); it is
+    absent for an ordinary callee postcondition/invariant, whose provider
+    records the achieved assurance.
+    """
+
+    work_package: str
+    obligation_id: str
+    required_assurance: dict
+    bridge_id: str | None = None
+
+
+@dataclass(frozen=True)
+class GuaranteeDischarge:
+    """The concrete, current evidence that discharges one required guarantee.
+
+    ``kind`` is ``provider-assurance`` (the providing work package's own
+    obligation record satisfies the caller's ``required_assurance``) or
+    ``bridge-check`` (a reviewed bridge declaration and a passing bridge check
+    record establish the caller obligation the boundary names). The boundary
+    check receipt itself is evidence that the call body may be replaced; it is
+    never used as a substitute for this guarantee evidence.
+    """
+
+    obligation_id: str
+    work_package: str
+    required_assurance: dict
+    kind: str
+    path: str
+    sha256: str
+    provider_work_package: str | None = None
+    bridge_id: str | None = None
+
+    def record(self) -> dict:
+        record = {
+            "obligation_id": self.obligation_id,
+            "work_package": self.work_package,
+            "required_assurance": self.required_assurance,
+            "kind": self.kind,
+            "evidence": {"path": self.path, "sha256": self.sha256},
+        }
+        if self.provider_work_package is not None:
+            record["provider_work_package"] = self.provider_work_package
+        if self.bridge_id is not None:
+            record["bridge_id"] = self.bridge_id
+        return record
+
+
 @dataclass
 class ValidatedBoundary:
     boundary_id: str
     caller: RustItem
     callee: RustItem
     guarantees: tuple[str, ...]
+    declared_guarantees: tuple[str, ...]
+    discharges: tuple[GuaranteeDischarge, ...]
     command: str
     evidence_path: str
     evidence_sha256: str
@@ -1886,6 +1945,383 @@ def _boundary_contract_path(
     )
 
 
+def _load_json_object(path: Path) -> dict | None:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _schema_validator(relative: str):
+    schema = json.loads(resources.resource_path("docs", relative).read_text())
+    return make_validator(schema)
+
+
+def _load_bridge_specs(
+    workspace: Path, crate_dirs: list[str], descriptor: dict
+) -> tuple[dict[str, dict], dict[str, str]]:
+    """Resolve bridge declarations that may discharge a caller obligation.
+
+    Only the descriptor's canonical ``<crate>/specs/_bridges`` directories are
+    read. A bridge whose ``bridge_id`` appears in more than one crate is
+    ambiguous and therefore resolved by nobody, and a schema-valid bridge is
+    still only a claim until it passes the same sanction check as the boundary
+    contract: a matching approval-audit entry plus an exact-byte human ruling.
+    """
+    validator = _schema_validator("bridge-schema.json")
+    found: dict[str, list[tuple[Path, dict]]] = {}
+    for crate_dir in crate_dirs:
+        directory = workspace / crate_dir / "specs" / "_bridges"
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            data = _load_json_object(path)
+            if data is None or data.get("bridge_id") != path.stem:
+                continue
+            if list(validator.iter_errors(data)):
+                continue
+            found.setdefault(path.stem, []).append((path, data))
+    resolved: dict[str, dict] = {}
+    ambiguous: dict[str, str] = {}
+    for bridge_id, entries in found.items():
+        if len(entries) != 1:
+            ambiguous[bridge_id] = (
+                f"bridge {bridge_id!r} is declared in more than one crate, so no single "
+                "declaration can supply the caller's obligation"
+            )
+            continue
+        path, data = entries[0]
+        gaps = _artifact_approval_gaps(workspace, path, data, descriptor)
+        if gaps:
+            ambiguous[bridge_id] = (
+                f"bridge {bridge_id!r} is not a sanctioned, exact-byte-approved declaration -- "
+                + "; ".join(gaps)
+            )
+            continue
+        resolved[bridge_id] = data
+    return resolved, ambiguous
+
+
+def _provider_index(manifests: dict[str, dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """Map each provided obligation to its unique work package, or a conflict."""
+    providers: dict[str, str] = {}
+    conflicts: dict[str, str] = {}
+    for work_package, manifest in manifests.items():
+        done = (manifest.get("definition_of_done") or {})
+        for entry in done.get("provided_guarantees") or []:
+            if not isinstance(entry, dict):
+                continue
+            obligation_id = entry.get("obligation_id")
+            if not isinstance(obligation_id, str):
+                continue
+            previous = providers.get(obligation_id)
+            if previous is not None and previous != work_package:
+                conflicts[obligation_id] = (
+                    f"obligation {obligation_id} is provided by both {previous} and "
+                    f"{work_package}, so its provider is ambiguous"
+                )
+            else:
+                providers[obligation_id] = work_package
+    return providers, conflicts
+
+
+def _report_path(workspace: Path, manifest: dict) -> tuple[Path | None, str | None]:
+    emit = (manifest.get("report") or {}).get("emit")
+    if not isinstance(emit, str) or not emit:
+        return None, "its manifest declares no report.emit path"
+    path = (workspace / emit).resolve()
+    if not path.is_relative_to(workspace):
+        return None, f"its report.emit path {emit!r} escapes the workspace"
+    return path, None
+
+
+def _boundary_requirements(
+    work_packages: set[str],
+    manifests: dict[str, dict],
+    bridges: dict[str, dict],
+    bridge_ambiguity: dict[str, str],
+    boundary_id: str,
+) -> tuple[list[RequiredGuarantee], list[str]]:
+    """The caller packages' actual requirements that this call can discharge.
+
+    ``required_guarantees`` are ordinary provider-backed assumptions.
+    ``required_preconditions_to_establish`` are bridge-backed caller
+    obligations; a bridge is relevant only when it names this boundary and a
+    concrete callee requirement. A bridge declaration that cannot be resolved
+    is reported, never used to manufacture a match.
+    """
+    requirements: list[RequiredGuarantee] = []
+    gaps: list[str] = []
+    for work_package in sorted(work_packages):
+        manifest = manifests.get(work_package)
+        if manifest is None:
+            gaps.append(f"{work_package} has no schema-valid manifest")
+            continue
+        done = manifest.get("definition_of_done") or {}
+        for entry in done.get("required_guarantees") or []:
+            if not isinstance(entry, dict):
+                continue
+            obligation_id = entry.get("obligation_id")
+            assurance = entry.get("required_assurance")
+            if isinstance(obligation_id, str) and isinstance(assurance, dict):
+                requirements.append(
+                    RequiredGuarantee(work_package, obligation_id, assurance)
+                )
+        for entry in done.get("required_preconditions_to_establish") or []:
+            if not isinstance(entry, dict):
+                continue
+            bridge_id = entry.get("bridge_id")
+            assurance = entry.get("required_assurance")
+            if not isinstance(bridge_id, str) or not isinstance(assurance, dict):
+                continue
+            if bridge_id in bridge_ambiguity:
+                gaps.append(bridge_ambiguity[bridge_id])
+                continue
+            bridge = bridges.get(bridge_id)
+            if bridge is None:
+                gaps.append(
+                    f"{work_package} requires bridge {bridge_id!r}, but no single "
+                    "schema-valid bridge declaration resolves it"
+                )
+                continue
+            if bridge.get("boundary_id") != boundary_id:
+                continue
+            obligation_id = bridge.get("callee_requirement")
+            if isinstance(obligation_id, str):
+                requirements.append(
+                    RequiredGuarantee(
+                        work_package,
+                        obligation_id,
+                        assurance,
+                        bridge_id=bridge_id,
+                    )
+                )
+    return requirements, gaps
+
+
+def _provider_discharge(
+    workspace: Path,
+    requirement: RequiredGuarantee,
+    providers: dict[str, str],
+    provider_conflicts: dict[str, str],
+    manifests: dict[str, dict],
+) -> tuple[GuaranteeDischarge | None, str | None]:
+    obligation_id = requirement.obligation_id
+    conflict = provider_conflicts.get(obligation_id)
+    if conflict is not None:
+        return None, conflict
+    provider = providers.get(obligation_id)
+    if provider is None:
+        return None, (
+            f"no work package provides {obligation_id}, so {requirement.work_package} has "
+            "no achieved assurance behind its required guarantee"
+        )
+    if provider == requirement.work_package:
+        return None, (
+            f"{requirement.work_package} is the only provider of its own required guarantee "
+            f"{obligation_id}; a package cannot discharge its own requirement"
+        )
+    manifest = manifests.get(provider)
+    if manifest is None:
+        return None, f"provider {provider} has no schema-valid manifest"
+    path, error = _report_path(workspace, manifest)
+    if path is None or error is not None:
+        return None, f"provider {provider} has no readable assurance report: {error}"
+    if not path.is_file():
+        return None, (
+            f"provider {provider} recorded no achieved assurance at its manifest's "
+            f"report.emit path ({manifest['report']['emit']}), so {obligation_id} is unmet"
+        )
+    report = _load_json_object(path)
+    if report is None:
+        return None, f"provider {provider}'s assurance report {path} is not readable JSON"
+    report_errors = list(_schema_validator("assurance-report-schema.json").iter_errors(report))
+    if report_errors:
+        return None, (
+            f"provider {provider}'s assurance report is not schema-valid: "
+            f"{report_errors[0].message}"
+        )
+    if report.get("work_package") != provider:
+        return None, (
+            f"provider {provider}'s assurance report declares work_package "
+            f"{report.get('work_package')!r}"
+        )
+    record = next(
+        (
+            entry.get("record")
+            for entry in report.get("obligation_records") or []
+            if isinstance(entry, dict) and entry.get("obligation_id") == obligation_id
+        ),
+        None,
+    )
+    if not isinstance(record, dict):
+        return None, (
+            f"provider {provider}'s assurance report contains no achieved record for "
+            f"{obligation_id}"
+        )
+    from satisfies import satisfies
+
+    result = satisfies(requirement.required_assurance, record)
+    if not result:
+        return None, (
+            f"provider {provider}'s achieved record for {obligation_id} does not satisfy "
+            f"{requirement.work_package}'s required_assurance: " + "; ".join(result.reasons)
+        )
+    return (
+        GuaranteeDischarge(
+            obligation_id=obligation_id,
+            work_package=requirement.work_package,
+            required_assurance=requirement.required_assurance,
+            kind="provider-assurance",
+            path=_display_path(workspace, path),
+            sha256=sha256_file(path),
+            provider_work_package=provider,
+        ),
+        None,
+    )
+
+
+def _bridge_discharge(
+    workspace: Path,
+    requirement: RequiredGuarantee,
+    boundary_id: str,
+    bridges: dict[str, dict],
+) -> tuple[GuaranteeDischarge | None, str | None]:
+    bridge_id = requirement.bridge_id
+    if bridge_id is None:
+        return None, None
+    bridge = bridges.get(bridge_id)
+    if bridge is None:
+        return None, f"bridge {bridge_id!r} does not resolve to one schema-valid declaration"
+    if bridge.get("boundary_id") != boundary_id:
+        return None, (
+            f"bridge {bridge_id!r} names boundary {bridge.get('boundary_id')!r}, not "
+            f"{boundary_id!r}"
+        )
+    if bridge.get("callee_requirement") != requirement.obligation_id:
+        return None, (
+            f"bridge {bridge_id!r} discharges {bridge.get('callee_requirement')!r}, not the "
+            f"required {requirement.obligation_id!r}"
+        )
+    path = workspace / "ci" / "results" / "bridge_checks" / f"{bridge_id}.json"
+    if not path.is_file():
+        return None, (
+            f"bridge {bridge_id!r} has no passing check record at "
+            f"ci/results/bridge_checks/{bridge_id}.json"
+        )
+    check = _load_json_object(path)
+    if check is None:
+        return None, f"bridge {bridge_id!r}'s check record is not readable JSON"
+    check_errors = list(_schema_validator("bridge-check-schema.json").iter_errors(check))
+    if check_errors:
+        return None, (
+            f"bridge {bridge_id!r}'s check record is not schema-valid: "
+            f"{check_errors[0].message}"
+        )
+    if check.get("bridge_id") != bridge_id:
+        return None, (
+            f"bridge check file names {check.get('bridge_id')!r}, not {bridge_id!r}"
+        )
+    record = check.get("record")
+    if not isinstance(record, dict):
+        return None, f"bridge {bridge_id!r}'s check record carries no achieved record"
+    from satisfies import satisfies
+
+    result = satisfies(requirement.required_assurance, record)
+    if not result:
+        return None, (
+            f"bridge {bridge_id!r}'s achieved record does not satisfy "
+            f"{requirement.work_package}'s required_assurance: " + "; ".join(result.reasons)
+        )
+    return (
+        GuaranteeDischarge(
+            obligation_id=requirement.obligation_id,
+            work_package=requirement.work_package,
+            required_assurance=requirement.required_assurance,
+            kind="bridge-check",
+            path=_display_path(workspace, path),
+            sha256=sha256_file(path),
+            bridge_id=bridge_id,
+        ),
+        None,
+    )
+
+
+def _trace_boundary_discharge(
+    workspace: Path,
+    boundary_id: str,
+    caller: RustItem,
+    declared_guarantees: tuple[str, ...],
+    owners: dict[str, set[str]],
+    manifests: dict[str, dict],
+    bridges: dict[str, dict],
+    bridge_ambiguity: dict[str, str],
+) -> tuple[tuple[str, ...], tuple[GuaranteeDischarge, ...], list[str]]:
+    """Prove that this boundary discharges the caller's own requirement.
+
+    The reviewed contract's ``callee_guarantees`` are a claim about the call,
+    not a licence to replace any body. The caller's manifest must actually
+    require one of those obligations, and the requirement's own assurance must
+    be established by current provider/bridge evidence. An unrelated claim
+    (the review's ``Inner.C999`` beside a required ``Inner.C001``), a missing
+    requirement, an unresolved provider and a passing-but-unrelated boundary
+    receipt all fail closed: the callee body is walked normally instead.
+    """
+    work_packages = owners.get(caller.identity) or set()
+    if not work_packages:
+        return (), (), [
+            (
+                f"boundary {boundary_id!r} cannot establish exclusion: caller "
+                f"{caller.selector!r} has no owning work package, so there is no manifest "
+                "requirement this boundary could discharge"
+            )
+        ]
+    requirements, gaps = _boundary_requirements(
+        work_packages, manifests, bridges, bridge_ambiguity, boundary_id
+    )
+    declared = set(declared_guarantees)
+    matching = [
+        requirement
+        for requirement in requirements
+        if requirement.obligation_id in declared
+    ]
+    if not matching:
+        required_ids = sorted({requirement.obligation_id for requirement in requirements})
+        return (), (), gaps + [
+            (
+                f"boundary {boundary_id!r} cannot establish exclusion: it declares "
+                f"{sorted(declared) or 'no guarantees'}, but caller {caller.selector!r} in "
+                f"{', '.join(sorted(work_packages))} requires "
+                f"{required_ids or 'no guarantee at all'}; a passing check receipt cannot "
+                "substitute for discharging the caller's actual required guarantee"
+            )
+        ]
+    providers, provider_conflicts = _provider_index(manifests)
+    discharges: list[GuaranteeDischarge] = []
+    failures: list[str] = list(gaps)
+    for requirement in matching:
+        if requirement.bridge_id is not None:
+            discharge, error = _bridge_discharge(
+                workspace, requirement, boundary_id, bridges
+            )
+        else:
+            discharge, error = _provider_discharge(
+                workspace, requirement, providers, provider_conflicts, manifests
+            )
+        if error is not None:
+            failures.append(error)
+        if discharge is not None:
+            discharges.append(discharge)
+    if failures:
+        return (), (), [
+            f"boundary {boundary_id!r} cannot establish exclusion: "
+            + "; ".join(dict.fromkeys(failures))
+        ]
+    discharged = tuple(sorted({discharge.obligation_id for discharge in discharges}))
+    return discharged, tuple(discharges), []
+
+
 def _validate_boundaries(
     declaration: dict,
     index: ScopeIndex,
@@ -1895,6 +2331,9 @@ def _validate_boundaries(
     build: dict,
     source_digest: str,
     runner,
+    *,
+    owners: dict[str, set[str]],
+    manifests: dict[str, dict],
 ) -> tuple[list[ValidatedBoundary], list[str]]:
     requested = declaration.get("boundaries") or []
     if not requested:
@@ -1902,6 +2341,7 @@ def _validate_boundaries(
     contracts, untrusted_contracts = _resolve_boundary_contracts(
         workspace, descriptor, crate_dirs
     )
+    bridges, bridge_ambiguity = _load_bridge_specs(workspace, crate_dirs, descriptor)
     validated: list[ValidatedBoundary] = []
     unverified: list[str] = []
     for entry in requested:
@@ -2037,9 +2477,26 @@ def _validate_boundaries(
                 f"boundary {boundary_id!r} check receipt is not current: {receipt_error}"
             )
             continue
-        guarantees = tuple(
+        declared_guarantees = tuple(
             entry for entry in contract.get("callee_guarantees") or [] if isinstance(entry, str)
         )
+        guarantees, discharges, discharge_gaps = _trace_boundary_discharge(
+            workspace,
+            boundary_id,
+            caller,
+            declared_guarantees,
+            owners,
+            manifests,
+            bridges,
+            bridge_ambiguity,
+        )
+        if discharge_gaps:
+            # A reproducible check receipt establishes that the declared check
+            # ran; it says nothing about which obligation the call discharges.
+            # Without the caller's actual requirement backed by current
+            # provider/bridge evidence, the callee body is walked normally.
+            unverified.extend(discharge_gaps)
+            continue
         contract_path = _boundary_contract_path(workspace, crate_dirs, boundary_id)
         validated.append(
             ValidatedBoundary(
@@ -2047,6 +2504,8 @@ def _validate_boundaries(
                 caller=caller,
                 callee=callee,
                 guarantees=guarantees,
+                declared_guarantees=declared_guarantees,
+                discharges=discharges,
                 command=(
                     command if isinstance(command, str) else shlex.join([str(part) for part in argv])
                 ),
@@ -3041,7 +3500,16 @@ def compute_scope(
     binding = _source_binding(workspace, crate_dirs, build, metadata)
     compiler_analysis = _declared_compiler_analysis(scope)
     boundaries, boundary_uncertainty = _validate_boundaries(
-        scope, index, workspace, descriptor, crate_dirs, build, binding["digest"], runner
+        scope,
+        index,
+        workspace,
+        descriptor,
+        crate_dirs,
+        build,
+        binding["digest"],
+        runner,
+        owners=owners,
+        manifests=workspace_manifests,
     )
     compiler = None
     if compiler_evidence_path is not None:
@@ -3278,6 +3746,8 @@ def compute_scope(
             "caller": boundary.caller.ref(),
             "callee": boundary.callee.ref(),
             "guarantees": list(boundary.guarantees),
+            "declared_guarantees": list(boundary.declared_guarantees),
+            "discharge": [discharge.record() for discharge in boundary.discharges],
             "contract": {
                 "path": boundary.contract_path,
                 "sha256": boundary.contract_sha256,
@@ -3560,6 +4030,25 @@ def validate_scope_result(
                     f"boundary {boundary.get('boundary_id')!r} check evidence changed after the result",
                 )
             )
+        for discharge in boundary.get("discharge") or []:
+            evidence = discharge.get("evidence") or {}
+            guarantee_path = _evidence_path(workspace, evidence.get("path"))
+            if not guarantee_path.is_file():
+                findings.append(
+                    Finding(
+                        "scope", guarantee_path,
+                        f"boundary {boundary.get('boundary_id')!r} guarantee evidence "
+                        f"{guarantee_path} for {discharge.get('obligation_id')!r} no longer exists",
+                    )
+                )
+            elif sha256_file(guarantee_path) != evidence.get("sha256"):
+                findings.append(
+                    Finding(
+                        "scope", guarantee_path,
+                        f"boundary {boundary.get('boundary_id')!r} guarantee evidence for "
+                        f"{discharge.get('obligation_id')!r} changed after the result",
+                    )
+                )
 
     compiler_evidence_path = None
     if compiler is not None and compiler.get("path"):

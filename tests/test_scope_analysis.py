@@ -49,7 +49,23 @@ class FakeRunner:
         return subprocess.CompletedProcess(argv, self.returncode, self.stdout, self.stderr)
 
 
-def manifest(work_package: str, functions: list[str]) -> dict:
+def required_assurance(**overrides) -> dict:
+    assurance = {
+        "required_claims": ["postcondition-holds"],
+        "accepted_evidence_kinds": ["creusot-deductive-check"],
+    }
+    assurance.update(overrides)
+    return assurance
+
+
+def manifest(
+    work_package: str,
+    functions: list[str],
+    *,
+    required_guarantees: list[dict] | None = None,
+    provided_guarantees: list[dict] | None = None,
+    required_preconditions: list[dict] | None = None,
+) -> dict:
     return {
         "schema": "work-package-manifest/1.0",
         "work_package": work_package,
@@ -76,9 +92,9 @@ def manifest(work_package: str, functions: list[str]) -> dict:
             "on_conflict": "raise_change_request",
         },
         "definition_of_done": {
-            "provided_guarantees": [],
-            "required_preconditions_to_establish": [],
-            "required_guarantees": [],
+            "provided_guarantees": list(provided_guarantees or []),
+            "required_preconditions_to_establish": list(required_preconditions or []),
+            "required_guarantees": list(required_guarantees or []),
             "trusted_assumptions": [],
         },
         "gates": [{"id": "prove", "runner": "cargo", "args": ["creusot"]}],
@@ -384,6 +400,65 @@ class Base(unittest.TestCase):
         }
         receipt.update(overrides)
         return receipt
+
+    def achieved_record(self, **overrides) -> dict:
+        record = {
+            "schema_version": "1.0",
+            "claim": {"kind": "postcondition-holds", "result": "pass"},
+            "evidence": {
+                "kind": "creusot-deductive-check",
+                "verifier": "creusot",
+                "harness": "creusot",
+                "scope": {"input_domain": "whole source contract"},
+            },
+            "trust": {"assumptions": []},
+            "support": {"status": "supported"},
+            "config": {"toolchain": TOOLCHAIN, "target": TARGET, "features": ["default"]},
+        }
+        record.update(overrides)
+        return record
+
+    def provider_manifest(
+        self,
+        work_package: str = "WP-INNER-001",
+        obligation: str = "Inner.C001",
+        assurance: dict | None = None,
+        *,
+        emit: str | None = None,
+    ) -> dict:
+        provider = manifest(work_package, ["demo::Inner::work"])
+        provider["definition_of_done"]["provided_guarantees"] = [
+            {
+                "obligation_id": obligation,
+                "required_assurance": assurance or required_assurance(),
+                "harness": "creusot",
+            }
+        ]
+        provider["report"]["emit"] = emit or f"ci/results/{work_package}.json"
+        return provider
+
+    def write_assurance_report(
+        self,
+        work_package: str,
+        emit: str,
+        obligation: str,
+        record: dict | None = None,
+        *,
+        bridge_records: list[dict] | None = None,
+    ) -> Path:
+        return self.ws.write(
+            emit,
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "work_package": work_package,
+                    "obligation_records": [
+                        {"obligation_id": obligation, "record": record or self.achieved_record()}
+                    ],
+                    "bridge_records": list(bridge_records or []),
+                }
+            ),
+        )
 
 
 class FreeFunctionIdentityTest(Base):
@@ -817,7 +892,24 @@ pub fn unrelated() {}
                 ],
             }
         )
-        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        provider = self.provider_manifest()
+        self.ws.manifests(
+            manifest(
+                "WP-DEMO-001",
+                ["demo::Outer::run"],
+                required_guarantees=[
+                    {
+                        "obligation_id": "Inner.C001",
+                        "assume_during_check": True,
+                        "required_assurance": required_assurance(),
+                    }
+                ],
+            ),
+            provider,
+        )
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001"
+        )
         runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
         result = self.compute(runner=runner)
         callers = self.callers(result)
@@ -826,6 +918,14 @@ pub fn unrelated() {}
         self.assertEqual(callers["demo::Inner::internal"], "outside")
         self.assertEqual(callers["demo::unrelated"], "indeterminate")
         self.assertEqual(result["boundaries"][0]["guarantees"], ["Inner.C001"])
+        self.assertEqual(result["boundaries"][0]["declared_guarantees"], ["Inner.C001"])
+        self.assertEqual(
+            result["boundaries"][0]["discharge"][0]["kind"], "provider-assurance"
+        )
+        self.assertEqual(
+            result["boundaries"][0]["discharge"][0]["provider_work_package"],
+            "WP-INNER-001",
+        )
         self.assertEqual(
             result["boundaries"][0]["caller"]["role"],
             {"concept": "Outer", "method": "run"},
@@ -1170,7 +1270,7 @@ impl Inner { pub fn work() {} }
                     "boundary_id": "outer_run__to__inner_work",
                     "caller": {"concept": "Outer", "method": "run"},
                     "callee": {"concept": "Inner", "method": "work"},
-                    "callee_guarantees": [],
+                    "callee_guarantees": ["Inner.C001"],
                     "review": dict(REVIEW),
                 }
             ),
@@ -1198,7 +1298,24 @@ impl Inner { pub fn work() {} }
                 ],
             }
         )
-        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        provider = self.provider_manifest()
+        self.ws.manifests(
+            manifest(
+                "WP-DEMO-001",
+                ["demo::Outer::run"],
+                required_guarantees=[
+                    {
+                        "obligation_id": "Inner.C001",
+                        "assume_during_check": True,
+                        "required_assurance": required_assurance(),
+                    }
+                ],
+            ),
+            provider,
+        )
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001"
+        )
         runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
         result = self.compute(runner=runner)
         self.assertEqual(self.callers(result)["demo::Inner::work"], "indeterminate")
@@ -1258,6 +1375,355 @@ impl Inner { pub fn work() {} }
             self.compute()
         self.assertIn("has hash", str(raised.exception))
         self.assertNotEqual(check, None)
+
+
+class BoundaryGuaranteeDischargeTest(Base):
+    """A passing boundary receipt is not a discharged required guarantee.
+
+    plan.md §8.6: the walk stops at a validated boundary only when that
+    boundary discharges the caller's own required guarantee. The reviewed
+    contract's ``callee_guarantees`` is a claim; it has to match a requirement
+    in the caller work package's manifest, and that requirement's assurance has
+    to be established by current provider/bridge evidence. An unrelated or
+    missing guarantee, an unprovided obligation, an unsatisfied assurance
+    record or a lone self-attested check receipt must leave the callee body
+    reachable, never outside with a false discharge claim.
+    """
+
+    def setup_boundary(
+        self,
+        *,
+        declared: tuple[str, ...] = ("Inner.C001",),
+        required: list[dict] | None = None,
+        preconditions: list[dict] | None = None,
+        provider: bool = True,
+        provider_record: dict | None | object = "default",
+        source: str | None = None,
+    ):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            source
+            or """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() { self.internal(); } fn internal() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write_boundary(
+            "outer_run__to__inner_work",
+            {
+                "schema_version": "1.0",
+                "boundary_id": "outer_run__to__inner_work",
+                "caller": {"concept": "Outer", "method": "run"},
+                "callee": {"concept": "Inner", "method": "work"},
+                "callee_guarantees": list(declared),
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": [
+                                "checks/fake-runner.py",
+                                "outer_run__to__inner_work",
+                            ],
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        caller = manifest(
+            "WP-DEMO-001",
+            ["demo::Outer::run"],
+            required_guarantees=required or [],
+            required_preconditions=preconditions or [],
+        )
+        manifests = [caller]
+        if provider:
+            manifests.append(self.provider_manifest())
+        self.ws.manifests(*manifests)
+        if provider and provider_record is not None:
+            record = None if provider_record == "default" else provider_record
+            self.write_assurance_report(
+                "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001", record
+            )
+        return receipt, FakeRunner(stdout=json.dumps(receipt) + "\n")
+
+    def requirement(self, obligation: str = "Inner.C001", **assurance) -> dict:
+        return {
+            "obligation_id": obligation,
+            "assume_during_check": True,
+            "required_assurance": required_assurance(**assurance),
+        }
+
+    def test_wrong_guarantee_cannot_seal_and_is_never_claimed_discharged(self):
+        receipt, runner = self.setup_boundary(
+            declared=("Inner.C999",), required=[self.requirement("Inner.C001")]
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertNotEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertEqual(result["boundaries"], [])
+        uncertainty = "\n".join(result["uncertainty"])
+        self.assertIn("Inner.C999", uncertainty)
+        self.assertIn("Inner.C001", uncertainty)
+        self.assertNotIn("discharges Inner.C999", uncertainty)
+        self.assertIsNotNone(receipt)
+
+    def test_missing_guarantee_cannot_seal(self):
+        _, runner = self.setup_boundary(
+            declared=(), required=[self.requirement("Inner.C001")]
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertNotEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("no guarantees" in reason for reason in result["uncertainty"])
+        )
+
+    def test_unmet_provider_assurance_cannot_seal(self):
+        unsatisfied = self.achieved_record()
+        unsatisfied["evidence"]["kind"] = "kani-bounded-model-check"
+        _, runner = self.setup_boundary(
+            required=[self.requirement("Inner.C001")], provider_record=unsatisfied
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("does not satisfy" in reason for reason in result["uncertainty"])
+        )
+
+    def test_missing_provider_assurance_cannot_seal(self):
+        _, runner = self.setup_boundary(
+            required=[self.requirement("Inner.C001")], provider_record=None
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("recorded no achieved assurance" in reason for reason in result["uncertainty"])
+        )
+
+    def test_correct_guarantee_with_provider_assurance_seals(self):
+        _, runner = self.setup_boundary(required=[self.requirement("Inner.C001")])
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertEqual(result["boundaries"][0]["guarantees"], ["Inner.C001"])
+        discharge = result["boundaries"][0]["discharge"]
+        self.assertEqual(len(discharge), 1)
+        self.assertEqual(discharge[0]["kind"], "provider-assurance")
+        self.assertEqual(discharge[0]["obligation_id"], "Inner.C001")
+
+    def test_a_second_caller_path_keeps_the_callee_reachable(self):
+        source = """
+pub struct Outer;
+pub struct Other;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Other { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+"""
+        _, runner = self.setup_boundary(
+            required=[self.requirement("Inner.C001")], source=source
+        )
+        # Add the second root and ownership; the boundary names only Outer's
+        # call edge, so Other's independently observed path keeps Inner in the
+        # closure even though the boundary itself is valid.
+        profile = json.loads(
+            (self.ws.root / "specs/_closure/demo-cluster.json").read_text()
+        )
+        profile["scope"]["roots"].append(
+            {"selector": "demo::Other::run", "work_package": "WP-DEMO-001"}
+        )
+        self.ws.write("specs/_closure/demo-cluster.json", json.dumps(profile))
+        self.ws.approve("specs/_closure/demo-cluster.json")
+        self.ws.manifests(
+            manifest(
+                "WP-DEMO-001",
+                ["demo::Outer::run", "demo::Other::run"],
+                required_guarantees=[self.requirement("Inner.C001")],
+            ),
+            self.provider_manifest(),
+        )
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001"
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Other::run"], "reachable")
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"][0]["guarantees"], ["Inner.C001"])
+
+    def test_bridge_check_can_discharge_a_required_precondition(self):
+        receipt, runner = self.setup_boundary(
+            declared=("Inner.C001",),
+            required=[],
+            preconditions=[
+                {
+                    "bridge_id": "BR-DEMO-001",
+                    "required_assurance": required_assurance(
+                        required_claims=["callee-precondition-established"]
+                    ),
+                    "callsite_requirement": "all-discovered-resolved",
+                }
+            ],
+            provider=False,
+        )
+        bridge_relative = "crates/demo/specs/_bridges/BR-DEMO-001.json"
+        self.ws.write(
+            bridge_relative,
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "bridge_id": "BR-DEMO-001",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "callee_requirement": "Inner.C001",
+                    "available_contract_facts": [],
+                    "target_expression": "Inner.C001()",
+                    "protocol_class": "pairwise",
+                    "bridge_logic": {
+                        "bindings": {"caller_self": "Outer"},
+                        "premises": ["caller_self.ready()"],
+                        "conclusion": {"obligation_id": "Inner.C001"},
+                    },
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.approve(bridge_relative)
+        self.ws.write(
+            "ci/results/bridge_checks/BR-DEMO-001.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "bridge_id": "BR-DEMO-001",
+                    "verifier": "creusot",
+                    "harness": {
+                        "name": "bridge_br_demo_001",
+                        "language": "rust",
+                        "filename": "bridge_br_demo_001.rs",
+                        "sha256": "sha256:" + "5" * 64,
+                    },
+                    "dispatch": {
+                        "command": ["checks/fake-runner.py"],
+                        "exit_code": 0,
+                    },
+                    "record": self.achieved_record(
+                        claim={"kind": "callee-precondition-established", "result": "pass"}
+                    ),
+                }
+            ),
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
+        discharge = result["boundaries"][0]["discharge"]
+        self.assertEqual(discharge[0]["kind"], "bridge-check")
+        self.assertEqual(discharge[0]["bridge_id"], "BR-DEMO-001")
+        self.assertEqual(discharge[0]["obligation_id"], "Inner.C001")
+        self.assertIsNotNone(receipt)
+
+    def test_unsanctioned_bridge_evidence_cannot_seal(self):
+        _, runner = self.setup_boundary(
+            declared=("Inner.C001",),
+            required=[],
+            preconditions=[
+                {
+                    "bridge_id": "BR-DEMO-001",
+                    "required_assurance": required_assurance(
+                        required_claims=["callee-precondition-established"]
+                    ),
+                    "callsite_requirement": "all-discovered-resolved",
+                }
+            ],
+            provider=False,
+        )
+        self.ws.write(
+            "crates/demo/specs/_bridges/BR-DEMO-001.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "bridge_id": "BR-DEMO-001",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "callee_requirement": "Inner.C001",
+                    "available_contract_facts": [],
+                    "target_expression": "Inner.C001()",
+                    "protocol_class": "pairwise",
+                    "bridge_logic": {
+                        "bindings": {"caller_self": "Outer"},
+                        "premises": ["caller_self.ready()"],
+                        "conclusion": {"obligation_id": "Inner.C001"},
+                    },
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        # No audit entry or ruling for the bridge: a hand-authored review block
+        # is not provenance.
+        self.ws.write(
+            "ci/results/bridge_checks/BR-DEMO-001.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "bridge_id": "BR-DEMO-001",
+                    "verifier": "creusot",
+                    "harness": {
+                        "name": "bridge_br_demo_001",
+                        "language": "rust",
+                        "filename": "bridge_br_demo_001.rs",
+                        "sha256": "sha256:" + "5" * 64,
+                    },
+                    "dispatch": {"command": ["checks/fake-runner.py"], "exit_code": 0},
+                    "record": self.achieved_record(
+                        claim={"kind": "callee-precondition-established", "result": "pass"}
+                    ),
+                }
+            ),
+        )
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("not a sanctioned" in reason for reason in result["uncertainty"])
+        )
+
+    def test_changed_provider_evidence_makes_a_stored_result_stale(self):
+        _, runner = self.setup_boundary(required=[self.requirement("Inner.C001")])
+        result = self.compute(runner=runner)
+        path = scope_analysis.write_scope_result(
+            self.ws.root, "demo-cluster", result
+        )
+        changed = self.achieved_record()
+        changed["config"]["features"] = ["default", "changed"]
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001", changed
+        )
+        findings = scope_analysis.validate_scope_result(
+            self.ws.root,
+            "demo-cluster",
+            path,
+            descriptor=self.ws.descriptor,
+            runner=runner,
+        )
+        messages = "\n".join(str(finding) for finding in findings)
+        self.assertIn("guarantee evidence", messages)
+        self.assertIn("changed after the result", messages)
 
 
 class ScopeApprovalTrustTest(Base):
@@ -1512,7 +1978,24 @@ impl Inner { pub fn work() { self.internal(); } fn internal() {} }
             },
             approve=False,
         )
-        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        provider = self.provider_manifest()
+        self.ws.manifests(
+            manifest(
+                "WP-DEMO-001",
+                ["demo::Outer::run"],
+                required_guarantees=[
+                    {
+                        "obligation_id": "Inner.C001",
+                        "assume_during_check": True,
+                        "required_assurance": required_assurance(),
+                    }
+                ],
+            ),
+            provider,
+        )
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001"
+        )
         for relative in (profile_relative, boundary_relative):
             self.ws.audit(relative)
             record_ruling(

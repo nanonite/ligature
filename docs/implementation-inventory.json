@@ -888,7 +888,7 @@
       "path": "scripts/scope_analysis.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities, walks declared roots, and derives reachable/outside/indeterminate classifications from fresh source- and configuration-bound evidence (plan.md \u00a78.6, chainlink #218)."
+      "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities, walks declared roots, derives reachable/outside/indeterminate from fresh source- and configuration-bound evidence, executes reviewed compiler-analysis/boundary-check producers instead of trusting self-declared JSON, and recomputes the walk when reopening a stored result (plan.md \u00a78.6, chainlink #218)."
     }
   ],
   "schemas": [

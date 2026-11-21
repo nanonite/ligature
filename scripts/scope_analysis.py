@@ -18,19 +18,24 @@ The contract, in one place
 * **Reachability is walked, not guessed.** Starting from the declared roots,
   every direct call into an indexed body is followed, including an unowned
   helper. Root and supporting selectors are resolved before any walk starts.
-* **Exclusion needs positive evidence.** The syntactic walk can establish
-  what it observed; it cannot establish absence. A caller is ``outside`` only
-  when either (a) a fresh compiler-backed analysis whose supported-form claim
-  is sound, whose source/config digest matches this run, and whose unresolved
-  count is zero covers that item and does not reach it from the roots, or
-  (b) a valid, reviewed boundary with a matching reproducible-check digest
-  seals the body. A sibling package, an unmatched caller, a missing
-  observation, an indirect target, a macro expansion or a cfg gap never
-  establishes exclusion; those stay ``indeterminate``.
-* **Freshness is a binding, not a timestamp.** The result pins the promoted
-  declaration digest, every scanned Rust file's bytes, the target, features,
-  cfg and toolchain, plus the compiler/boundary evidence identities it used.
-  Any change makes the result stale.
+* **Exclusion needs positive, reproduced evidence.** The syntactic walk can
+  establish what it observed; it cannot establish absence. A caller is
+  ``outside`` only when either (a) a reviewed compiler-analysis declaration
+  pins the producer and executing it reproduces a fresh semantic payload whose
+  source/config digest matches this run, whose supported-form claim is sound
+  and whose unresolved count is zero, or (b) a reviewed boundary's check is
+  executed against this source and emits a receipt bound to the current
+  boundary, caller/callee, source digest and build. A JSON file that merely
+  names a tool or a boundary whose command text and file hash match but were
+  never executed never establishes exclusion. A sibling package, an unmatched
+  caller, a missing observation, an indirect target, a macro expansion or a
+  cfg gap also stay ``indeterminate``.
+* **Freshness is a recomputation, not a hash echo.** The result pins the
+  promoted declaration digest, every scanned Rust file's bytes, the target,
+  features, cfg and toolchain, plus the compiler/boundary evidence identities
+  it used. Reopening a stored result re-walks the cluster from those exact
+  inputs and refuses any classification, site, count or binding that differs:
+  input hashes authenticate inputs, never the derived output.
 
 The result is an observation, never a normative artifact: it carries no
 ``review`` block and is not routed through draft/approve.
@@ -39,7 +44,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -105,6 +114,200 @@ def canonical_json_digest(data: object) -> str:
         data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
     ).encode("utf-8")
     return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def _display_path(workspace: Path, path: Path) -> str:
+    """A stable workspace-relative identity for an evidence file.
+
+    A stored result must not change merely because the same checkout was
+    reached through a different absolute prefix, and ``--check`` has to be
+    able to reopen the file. Absolute paths escape the workspace only when the
+    declaration itself points outside it, which is recorded honestly."""
+    resolved = path.resolve()
+    try:
+        return resolved.relative_to(workspace.resolve()).as_posix()
+    except ValueError:
+        return resolved.as_posix()
+
+
+def _evidence_path(workspace: Path, recorded: object) -> Path:
+    path = Path(str(recorded or ""))
+    return path if path.is_absolute() else workspace / path
+
+
+def _command_argv(command: object, label: str) -> list[str]:
+    """Split a reviewed command into argv without a shell.
+
+    A string is split with :mod:`shlex` (so quoting works but shell
+    metacharacters do not); a list is taken literally. The check is executed,
+    never handed to a shell, so the command text can only name a program and
+    its arguments."""
+    if isinstance(command, str):
+        argv = shlex.split(command)
+    elif isinstance(command, list) and all(isinstance(part, str) for part in command):
+        argv = list(command)
+    else:
+        raise ScopeError(f"{label} has no reproducible command (expected a string or argv list)")
+    if not argv:
+        raise ScopeError(f"{label} has an empty reproducible command")
+    return argv
+
+
+def _run_command(
+    argv: list[str],
+    workspace: Path,
+    runner,
+    *,
+    timeout: int,
+    label: str,
+    env: dict[str, str] | None = None,
+) -> tuple[subprocess.CompletedProcess | None, str]:
+    """Run one reviewed command and return (completed, error).
+
+    Failure is data, not an exception: callers must decide whether an
+    unproduced check withholds exclusion or refuses the declaration. Nothing
+    here writes to the workspace; only stdout/stderr are captured. The
+    current run's source/build binding is exported in the environment so a
+    reviewed check can bind its receipt to the exact inputs without
+    guessing."""
+    child_env = None
+    if env is not None:
+        child_env = dict(os.environ)
+        child_env.update(env)
+    try:
+        completed = runner(
+            argv,
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=child_env,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return None, f"{label} could not be executed: {exc}"
+    return completed, ""
+
+
+def _scope_env(source_digest: str, build: dict, **extra: str) -> dict[str, str]:
+    env = {
+        "LIGATURE_SCOPE_SOURCE_DIGEST": source_digest,
+        "LIGATURE_SCOPE_BUILD": json.dumps(
+            _build_payload(build), sort_keys=True, separators=(",", ":")
+        ),
+    }
+    env.update(extra)
+    return env
+
+
+def _build_payload(build: dict) -> dict:
+    return {
+        "target": build["target"],
+        "features": sorted(build["features"]),
+        "cfg": sorted(build["cfg"]),
+        "toolchain": build["toolchain"],
+    }
+
+
+def _declared_compiler_analysis(scope: dict) -> dict | None:
+    """The reviewed compiler-analysis declaration, or None when absent.
+
+    An evidence file on its own is not a trust anchor: its tool name,
+    soundness claim and coverage are all self-declared. A declaration in the
+    promoted scope block is what lets the pipeline execute a pinned
+    producer and require it to reproduce that payload exactly."""
+    declaration = scope.get("compiler_analysis")
+    if declaration is None:
+        return None
+    if not isinstance(declaration, dict):
+        raise ScopeError("scope.compiler_analysis must be an object")
+    tool = declaration.get("tool")
+    if (
+        not isinstance(tool, dict)
+        or not isinstance(tool.get("name"), str)
+        or not isinstance(tool.get("version"), str)
+        or not isinstance(tool.get("sha256"), str)
+    ):
+        raise ScopeError(
+            "scope.compiler_analysis has no pinned tool {name, version, sha256} identity"
+        )
+    _command_argv(declaration.get("command"), "scope.compiler_analysis")
+    for form_field in ("supported_call_forms", "unsupported_call_forms"):
+        value = declaration.get(form_field)
+        if not isinstance(value, list) or any(not isinstance(entry, str) for entry in value):
+            raise ScopeError(f"scope.compiler_analysis.{form_field} must be an array of strings")
+    timeout = declaration.get("timeout_seconds", 600)
+    if not isinstance(timeout, int) or not (1 <= timeout <= 3600):
+        raise ScopeError("scope.compiler_analysis.timeout_seconds must be an integer in 1..3600")
+    runner = declaration.get("runner")
+    if runner is not None and (
+        not isinstance(runner, dict)
+        or not isinstance(runner.get("path"), str)
+        or not isinstance(runner.get("sha256"), str)
+    ):
+        raise ScopeError(
+            "scope.compiler_analysis.runner must be a {path, sha256} pin when present"
+        )
+    return declaration
+
+
+def _resolve_command_executable(argv: list[str], workspace: Path) -> Path | None:
+    head = argv[0]
+    candidate = Path(head)
+    if candidate.is_absolute() or "/" in head or "\\" in head:
+        path = candidate if candidate.is_absolute() else workspace / candidate
+        try:
+            return path.resolve() if path.exists() else None
+        except OSError:
+            return None
+    found = shutil.which(head)
+    return Path(found).resolve() if found else None
+
+
+def _runner_reference_error(
+    argv: list[str], runner_path: Path, workspace: Path, label: str
+) -> str | None:
+    """Require the executed command to actually run the pinned runner.
+
+    Pinning bytes is meaningless if the command runs some other program. The
+    pinned file may be ``argv[0]`` directly, or the script an interpreter is
+    handed as ``argv[1]`` (``python3 checks/boundary_check.py``), so a reviewed
+    check script stays the thing whose hash matters. A bare executable name is
+    resolved on PATH and hashed through the same pin."""
+    resolved = runner_path.resolve()
+    executable = _resolve_command_executable(argv, workspace)
+    if executable is not None and executable == resolved:
+        return None
+    if len(argv) >= 2:
+        script = Path(argv[1])
+        script = script if script.is_absolute() else workspace / script
+        try:
+            if script.exists() and script.resolve() == resolved:
+                return None
+        except OSError:
+            pass
+    return (
+        f"{label} command {argv!r} does not execute the pinned runner {resolved}; "
+        "a command that bypasses the reviewed producer cannot establish evidence"
+    )
+
+
+def _verify_runner_pin(
+    declaration: dict, argv: list[str], workspace: Path, label: str
+) -> str | None:
+    """Verify the pinned executable/script identity and that it is executed."""
+    runner = declaration.get("runner")
+    if runner is None:
+        return f"{label} has no pinned runner {{path, sha256}}; command text alone is not evidence"
+    path = _evidence_path(workspace, runner.get("path"))
+    if not path.is_file():
+        return f"{label} pinned runner {path} does not exist"
+    actual = sha256_file(path)
+    if actual != runner.get("sha256"):
+        return (
+            f"{label} pinned runner {path} has hash {actual}, not the declared "
+            f"{runner.get('sha256')!r}"
+        )
+    return _runner_reference_error(argv, path, workspace, label)
 
 
 def declaration_digest(profile: dict) -> str:
@@ -1154,6 +1357,53 @@ class ValidatedBoundary:
     evidence_sha256: str
     contract_path: str
     contract_sha256: str
+    exit_code: int
+    source_digest: str
+
+
+_BOUNDARY_RECEIPT_REQUIRED = {
+    "schema_version",
+    "kind",
+    "boundary_id",
+    "caller",
+    "callee",
+    "source_digest",
+    "build",
+    "result",
+}
+
+
+def _boundary_receipt_error(
+    receipt: object,
+    boundary_id: str,
+    caller: RustItem,
+    callee: RustItem,
+    source_digest: str,
+    build: dict,
+) -> str | None:
+    if not isinstance(receipt, dict):
+        return "check output is not a JSON object"
+    missing = sorted(_BOUNDARY_RECEIPT_REQUIRED - set(receipt))
+    if missing:
+        return f"check receipt is missing {', '.join(missing)}"
+    if receipt.get("schema_version") != "1.0" or receipt.get("kind") != "boundary-check-receipt":
+        return "check receipt does not declare schema_version '1.0' and kind 'boundary-check-receipt'"
+    if receipt.get("boundary_id") != boundary_id:
+        return f"check receipt names boundary {receipt.get('boundary_id')!r}, not {boundary_id!r}"
+    if receipt.get("caller") != caller.selector:
+        return f"check receipt names caller {receipt.get('caller')!r}, not {caller.selector!r}"
+    if receipt.get("callee") != callee.selector:
+        return f"check receipt names callee {receipt.get('callee')!r}, not {callee.selector!r}"
+    if receipt.get("source_digest") != source_digest:
+        return (
+            f"check receipt is bound to source {receipt.get('source_digest')!r}, not this run's "
+            f"{source_digest!r}"
+        )
+    if receipt.get("build") != _build_payload(build):
+        return "check receipt was produced for a different pinned build"
+    if receipt.get("result") != "pass":
+        return f"check receipt result is {receipt.get('result')!r}, not 'pass'"
+    return None
 
 
 def _boundary_contract_path(
@@ -1181,12 +1431,16 @@ def _validate_boundaries(
     workspace: Path,
     descriptor: dict,
     crate_dirs: list[str],
-) -> list[ValidatedBoundary]:
+    build: dict,
+    source_digest: str,
+    runner,
+) -> tuple[list[ValidatedBoundary], list[str]]:
     requested = declaration.get("boundaries") or []
     if not requested:
-        return []
+        return [], []
     contracts = _resolve_boundary_contracts(workspace, descriptor, crate_dirs)
     validated: list[ValidatedBoundary] = []
+    unverified: list[str] = []
     for entry in requested:
         if not isinstance(entry, dict):
             raise ScopeError("scope.boundaries entry is not an object")
@@ -1235,8 +1489,84 @@ def _validate_boundaries(
                 f"not the declared {check.get('sha256')!r}"
             )
         command = check.get("command")
-        if not isinstance(command, str) or not command.strip():
-            raise ScopeError(f"scope boundary {boundary_id!r} has no reproducible check command")
+        argv = _command_argv(command, f"scope boundary {boundary_id!r} check")
+        runner_pin = check.get("runner")
+        if (
+            not isinstance(runner_pin, dict)
+            or not isinstance(runner_pin.get("path"), str)
+            or not isinstance(runner_pin.get("sha256"), str)
+        ):
+            unverified.append(
+                f"boundary {boundary_id!r} cannot establish exclusion: its check has no "
+                "hash-pinned runner, so command text and a file hash alone were not reproduced"
+            )
+            continue
+        timeout = check.get("timeout_seconds", 600)
+        if not isinstance(timeout, int) or not (1 <= timeout <= 3600):
+            raise ScopeError(
+                f"scope boundary {boundary_id!r} check timeout_seconds must be an integer in 1..3600"
+            )
+        pin_error = _verify_runner_pin(
+            {"runner": runner_pin}, argv, workspace, f"scope boundary {boundary_id!r} check"
+        )
+        if pin_error is not None:
+            unverified.append(
+                f"boundary {boundary_id!r} cannot establish exclusion: {pin_error}"
+            )
+            continue
+        completed, error = _run_command(
+            argv,
+            workspace,
+            runner,
+            timeout=timeout,
+            label=f"scope boundary {boundary_id!r} check",
+            env=_scope_env(
+                source_digest,
+                build,
+                LIGATURE_SCOPE_BOUNDARY_ID=boundary_id,
+                LIGATURE_SCOPE_CALLER=caller.selector,
+                LIGATURE_SCOPE_CALLEE=callee.selector,
+            ),
+        )
+        if completed is None:
+            unverified.append(
+                f"boundary {boundary_id!r} was not executed, so it cannot establish exclusion: {error}"
+            )
+            continue
+        if completed.returncode != 0:
+            unverified.append(
+                f"boundary {boundary_id!r} check exited {completed.returncode}, so it cannot "
+                f"establish exclusion: {(completed.stderr or '').strip()[:300]}"
+            )
+            continue
+        try:
+            executed_receipt = json.loads((completed.stdout or "").strip())
+        except json.JSONDecodeError as exc:
+            unverified.append(
+                f"boundary {boundary_id!r} check did not emit a reproducible JSON receipt: {exc}"
+            )
+            continue
+        try:
+            file_receipt = json.loads(evidence_path.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            unverified.append(
+                f"boundary {boundary_id!r} check evidence is not a readable JSON receipt: {exc}"
+            )
+            continue
+        if canonical_json_digest(executed_receipt) != canonical_json_digest(file_receipt):
+            unverified.append(
+                f"boundary {boundary_id!r} check output does not reproduce the declared evidence "
+                "receipt"
+            )
+            continue
+        receipt_error = _boundary_receipt_error(
+            executed_receipt, boundary_id, caller, callee, source_digest, build
+        )
+        if receipt_error is not None:
+            unverified.append(
+                f"boundary {boundary_id!r} check receipt is not current: {receipt_error}"
+            )
+            continue
         guarantees = tuple(
             entry for entry in contract.get("callee_guarantees") or [] if isinstance(entry, str)
         )
@@ -1247,14 +1577,18 @@ def _validate_boundaries(
                 caller=caller,
                 callee=callee,
                 guarantees=guarantees,
-                command=command,
+                command=(
+                    command if isinstance(command, str) else shlex.join([str(part) for part in argv])
+                ),
                 evidence_path=evidence.as_posix(),
                 evidence_sha256=actual,
                 contract_path=contract_path.relative_to(workspace).as_posix(),
                 contract_sha256=sha256_file(contract_path),
+                exit_code=completed.returncode,
+                source_digest=source_digest,
             )
         )
-    return validated
+    return validated, unverified
 
 
 # ---------------------------------------------------------------------------
@@ -1547,9 +1881,54 @@ _COMPILER_REQUIRED = {
 }
 
 
+def _compiler_payload(data: dict) -> dict:
+    """The semantic fields a fresh compiler run must reproduce.
+
+    Timestamps, host names, run IDs and other provenance decoration are
+    deliberately excluded: they are not the observation. Everything that
+    affects an exclusion decision -- tool identity, completeness claim,
+    supported/unsupported forms, unresolved count, the covered/reachable sets,
+    source binding and build pin -- must match the evidence file byte-for-byte
+    after canonicalisation."""
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    return {
+        "schema_version": data.get("schema_version"),
+        "kind": data.get("kind"),
+        "tool": {
+            "name": tool.get("name"),
+            "version": tool.get("version"),
+            "sha256": tool.get("sha256"),
+        },
+        "completeness_claim": data.get("completeness_claim"),
+        "supported_call_forms": data.get("supported_call_forms"),
+        "unsupported_call_forms": data.get("unsupported_call_forms"),
+        "unresolved_sites": data.get("unresolved_sites"),
+        "covered_items": data.get("covered_items"),
+        "reachable_items": data.get("reachable_items") or [],
+        "source": data.get("source"),
+        "build": data.get("build"),
+    }
+
+
 def _load_compiler_evidence(
-    path: Path, index: ScopeIndex, source_digest: str, build: dict, crate_dirs: list[str]
+    path: Path,
+    index: ScopeIndex,
+    source_digest: str,
+    build: dict,
+    crate_dirs: list[str],
+    *,
+    workspace: Path,
+    declaration: dict | None,
+    runner,
 ) -> dict:
+    """Load and, when a reviewed declaration exists, reproduce evidence.
+
+    The file alone is an unverified claim: any JSON can name a tool, claim
+    soundness and list a coverage set. Exclusion is therefore withheld unless
+    the promoted scope declaration pins the producer and executing that
+    producer reproduces the exact semantic payload. A file with no declaration
+    is still parsed and bound (so a stale or malformed artifact is visible),
+    but it is marked ``verified: false`` and can never produce ``outside``."""
     if not path.is_file():
         raise ScopeError(f"compiler evidence {path} does not exist")
     try:
@@ -1630,11 +2009,99 @@ def _load_compiler_evidence(
                     "Cargo packages"
                 )
             reachable.append(item)
+
+    verified = False
+    verification_reason = (
+        "no reviewed scope.compiler_analysis declaration pins this producer; a self-declared "
+        "tool identity, soundness claim and coverage set cannot establish exclusion"
+    )
+    verification: dict | None = None
+    if declaration is not None:
+        declared_tool = declaration["tool"]
+        problems: list[str] = []
+        if tool.get("name") != declared_tool.get("name"):
+            problems.append(
+                f"tool name {tool.get('name')!r} does not match the declaration's "
+                f"{declared_tool.get('name')!r}"
+            )
+        if tool.get("version") != declared_tool.get("version"):
+            problems.append(
+                f"tool version {tool.get('version')!r} does not match the declaration's "
+                f"{declared_tool.get('version')!r}"
+            )
+        if tool.get("sha256") != declared_tool.get("sha256"):
+            problems.append(
+                "the evidence does not pin the declaration's tool sha256"
+            )
+        if list(supported) != list(declaration.get("supported_call_forms") or []):
+            problems.append("supported_call_forms disagree with the reviewed declaration")
+        if list(unsupported) != list(declaration.get("unsupported_call_forms") or []):
+            problems.append("unsupported_call_forms disagree with the reviewed declaration")
+        if problems:
+            raise ScopeError(
+                f"compiler evidence {path} does not match the reviewed "
+                f"scope.compiler_analysis declaration: {'; '.join(problems)}"
+            )
+        argv = _command_argv(declaration.get("command"), "scope.compiler_analysis")
+        pin_error = _verify_runner_pin(
+            declaration, argv, workspace, "scope.compiler_analysis"
+        )
+        if pin_error is not None:
+            verification_reason = pin_error
+        else:
+            timeout = declaration.get("timeout_seconds", 600)
+            completed, error = _run_command(
+                argv,
+                workspace,
+                runner,
+                timeout=timeout,
+                label="compiler analysis",
+                env=_scope_env(source_digest, build),
+            )
+            if completed is None:
+                verification_reason = error
+            elif completed.returncode != 0:
+                verification_reason = (
+                    f"compiler analysis command exited {completed.returncode}: "
+                    f"{(completed.stderr or '').strip()[:300]}"
+                )
+            else:
+                try:
+                    reproduced = json.loads((completed.stdout or "").strip())
+                except json.JSONDecodeError as exc:
+                    reproduced = None
+                    verification_reason = (
+                        f"compiler analysis command did not emit JSON evidence: {exc}"
+                    )
+                if isinstance(reproduced, dict):
+                    if canonical_json_digest(_compiler_payload(reproduced)) != canonical_json_digest(
+                        _compiler_payload(data)
+                    ):
+                        verification_reason = (
+                            "the declared compiler analysis did not reproduce the evidence "
+                            "payload (tool identity, coverage, source or build differs)"
+                        )
+                    else:
+                        verified = True
+                        verification_reason = ""
+                        verification = {
+                            "command": argv,
+                            "exit_code": completed.returncode,
+                            "stdout_sha256": "sha256:"
+                            + hashlib.sha256((completed.stdout or "").encode()).hexdigest(),
+                        }
+                elif reproduced is not None:
+                    verification_reason = "compiler analysis command emitted a non-object JSON document"
+
     complete = not unsupported and unresolved == 0
     return {
         "path": path,
         "sha256": sha256_file(path),
-        "tool": {"name": tool["name"], "version": tool["version"]},
+        "tool": {
+            "name": tool["name"],
+            "version": tool["version"],
+            "sha256": tool.get("sha256"),
+        },
         "completeness_claim": data["completeness_claim"],
         "supported_call_forms": list(supported),
         "unsupported_call_forms": list(unsupported),
@@ -1642,6 +2109,9 @@ def _load_compiler_evidence(
         "covered": covered,
         "reachable": reachable,
         "complete": complete,
+        "verified": verified,
+        "verification": verification,
+        "verification_reason": verification_reason,
         "source": source,
         "build": evidence_build,
     }
@@ -1858,12 +2328,18 @@ def compute_scope(
     *,
     descriptor: dict | None = None,
     compiler_evidence_path: Path | None = None,
+    runner=None,
 ) -> dict:
     """Compute one cluster's fresh scope result, or raise ScopeError.
 
     Fails closed on every unresolved selector, build disagreement, ambiguous
     identity, stale evidence or absent declaration. The result never claims
-    ``outside`` from a missing observation."""
+    ``outside`` from a missing observation. ``runner`` is the command runner
+    used to reproduce reviewed boundary checks and compiler evidence; it
+    defaults to :func:`subprocess.run` and exists so tests can exercise the
+    trust boundary without invoking real compilers."""
+    if runner is None:
+        runner = subprocess.run
     workspace = workspace.resolve()
     profile_path, profile = _load_cluster_profile(workspace, cluster)
     scope = _declared_scope(profile)
@@ -1887,14 +2363,22 @@ def compute_scope(
     roots, supporting = _validate_declaration(
         profile, scope, index, owners, workspace_manifests
     )
-    boundaries = _validate_boundaries(
-        scope, index, workspace, descriptor, crate_dirs
-    )
     binding = _source_binding(workspace, crate_dirs, build)
+    compiler_analysis = _declared_compiler_analysis(scope)
+    boundaries, boundary_uncertainty = _validate_boundaries(
+        scope, index, workspace, descriptor, crate_dirs, build, binding["digest"], runner
+    )
     compiler = None
     if compiler_evidence_path is not None:
         compiler = _load_compiler_evidence(
-            compiler_evidence_path, index, binding["digest"], build, crate_dirs
+            compiler_evidence_path,
+            index,
+            binding["digest"],
+            build,
+            crate_dirs,
+            workspace=workspace,
+            declaration=compiler_analysis,
+            runner=runner,
         )
 
     analyses = {item.identity: _calls_in_item(index, item) for item in index.items}
@@ -1914,7 +2398,7 @@ def compute_scope(
     reachable_from: dict[str, set[str]] = {}
     for item in root_items:
         reachable_from.setdefault(item.identity, set()).add(item.identity)
-    uncertainty: list[str] = []
+    uncertainty: list[str] = list(boundary_uncertainty)
     for identity, analysis in analyses.items():
         if identity in reachable:
             uncertainty.extend(analysis.uncertainty)
@@ -1971,26 +2455,32 @@ def compute_scope(
 
     compiler_reachable: set[str] = set()
     compiler_outside: set[str] = set()
+    trusted_compiler = bool(
+        compiler is not None and compiler["verified"] and compiler["complete"]
+    )
     if compiler is not None:
-        if compiler["complete"]:
-            compiler_reachable = {item.identity for item in compiler["reachable"]}
-            reachable |= compiler_reachable
-            covered = {item.identity for item in compiler["covered"]}
-            compiler_outside = covered - reachable
-        else:
+        if not compiler["verified"]:
+            uncertainty.append(
+                "compiler evidence was not reproduced by a reviewed, executed analysis "
+                f"declaration, so it cannot establish exclusion: {compiler['verification_reason']}"
+            )
+        elif not compiler["complete"]:
             uncertainty.append(
                 "compiler evidence is incomplete (unsupported call forms or unresolved sites), "
                 "so it cannot establish exclusion"
             )
+    if trusted_compiler:
+        compiler_reachable = {item.identity for item in compiler["reachable"]}
+        reachable |= compiler_reachable
+        covered = {item.identity for item in compiler["covered"]}
+        compiler_outside = covered - reachable
 
     boundary_outside = sealed_descendants - reachable
-    if boundary_outside and compiler is not None and not compiler["complete"]:
-        boundary_outside = set()
     # A macro or indirect call in a reachable body could itself reach a
     # boundary callee without going through the declared edge. Unless fresh
     # compiler coverage resolves that uncertainty, a boundary cannot
     # establish the body's absence from the closure.
-    if boundary_outside and compiler is None:
+    if boundary_outside and not trusted_compiler:
         reachable_uncertainty = [
             reason
             for identity in reachable
@@ -2121,16 +2611,21 @@ def compute_scope(
                 "command": boundary.command,
                 "path": boundary.evidence_path,
                 "sha256": boundary.evidence_sha256,
+                "exit_code": boundary.exit_code,
+                "source_digest": boundary.source_digest,
             },
         }
         for boundary in boundaries
     ]
     compiler_record = None
     if compiler is not None:
+        compiler_tool = {"name": compiler["tool"]["name"], "version": compiler["tool"]["version"]}
+        if isinstance(compiler["tool"].get("sha256"), str):
+            compiler_tool["sha256"] = compiler["tool"]["sha256"]
         compiler_record = {
-            "path": compiler["path"].as_posix(),
+            "path": _display_path(workspace, compiler["path"]),
             "sha256": compiler["sha256"],
-            "tool": compiler["tool"],
+            "tool": compiler_tool,
             "completeness_claim": compiler["completeness_claim"],
             "supported_call_forms": compiler["supported_call_forms"],
             "unsupported_call_forms": compiler["unsupported_call_forms"],
@@ -2139,7 +2634,12 @@ def compute_scope(
             "reachable": [item.ref() for item in compiler["reachable"]],
             "source": compiler["source"],
             "build": compiler["build"],
+            "verified": compiler["verified"],
         }
+        if compiler["verification"] is not None:
+            compiler_record["verification"] = compiler["verification"]
+        if compiler["verification_reason"]:
+            compiler_record["verification_reason"] = compiler["verification_reason"]
 
     def counts(records: list[dict]) -> dict:
         return {
@@ -2239,16 +2739,24 @@ def validate_scope_result(
     result_path: Path | None = None,
     *,
     descriptor: dict | None = None,
+    runner=None,
 ) -> list[Finding]:
-    """Re-open a stored result and fail closed on any stale binding.
+    """Re-open a stored result and fail closed on any stale or altered output.
 
-    This is the freshness check a future G14 consumer (#220) needs. It
-    recomputes the declaration digest, source digest and build, and rechecks
-    every evidence identity the result used. It does not re-run the walk: a
-    matching binding means the same inputs; staleness is a mismatch, not an
-    age heuristic."""
+    A matching input binding is necessary but not sufficient: hashes of the
+    inputs cannot authenticate the classifications, reason strings, site set,
+    per-class counts or completeness of the observation derived from them. The
+    validator therefore recomputes the walk from the same declaration, source,
+    build, manifests and evidence, and refuses a stored result that differs in
+    any field. A modified classification, a deleted caller or site, a forged
+    summary or a dropped binding entry is a finding rather than a fresh-looking
+    result. ``runner`` is forwarded to the recomputation so reviewed evidence
+    checks are re-executed the same way."""
+    if runner is None:
+        runner = subprocess.run
     workspace = workspace.resolve()
-    path = result_path or result_path_for(workspace, cluster)
+    result_path = result_path or result_path_for(workspace, cluster)
+    path = result_path
     findings: list[Finding] = []
     try:
         result = json.loads(path.read_text())
@@ -2314,62 +2822,92 @@ def validate_scope_result(
             Finding("scope", path, "stale source binding: the scanned Rust sources or build config changed")
         )
     for record in binding.get("manifests") or []:
-        path = Path(str(record.get("path") or ""))
-        path = path if path.is_absolute() else workspace / path
-        if not path.is_file():
-            findings.append(Finding("scope", path, "bound work-package manifest no longer exists"))
-        elif sha256_file(path) != record.get("sha256"):
+        manifest_path = _evidence_path(workspace, record.get("path"))
+        if not manifest_path.is_file():
+            findings.append(Finding("scope", manifest_path, "bound work-package manifest no longer exists"))
+        elif sha256_file(manifest_path) != record.get("sha256"):
             findings.append(
-                Finding("scope", path, "stale manifest binding: work-package ownership changed")
+                Finding("scope", manifest_path, "stale manifest binding: work-package ownership changed")
             )
     for boundary in result.get("boundaries") or []:
         contract = boundary.get("contract") or {}
-        path = Path(str(contract.get("path") or ""))
-        path = path if path.is_absolute() else workspace / path
-        if not path.is_file():
+        contract_path = _evidence_path(workspace, contract.get("path"))
+        if not contract_path.is_file():
             findings.append(
                 Finding(
-                    "scope", path,
+                    "scope", contract_path,
                     f"boundary {boundary.get('boundary_id')!r} contract no longer exists",
                 )
             )
-        elif sha256_file(path) != contract.get("sha256"):
+        elif sha256_file(contract_path) != contract.get("sha256"):
             findings.append(
                 Finding(
-                    "scope", path,
+                    "scope", contract_path,
                     f"boundary {boundary.get('boundary_id')!r} contract changed after the result",
                 )
             )
     compiler = result.get("compiler_evidence")
     if compiler is not None:
-        evidence_path = Path(str(compiler.get("path") or ""))
-        evidence_path = evidence_path if evidence_path.is_absolute() else workspace / evidence_path
+        evidence_path = _evidence_path(workspace, compiler.get("path"))
         if not evidence_path.is_file():
             findings.append(
-                Finding("scope", path, f"compiler evidence {evidence_path} no longer exists")
+                Finding("scope", evidence_path, f"compiler evidence {evidence_path} no longer exists")
             )
         elif sha256_file(evidence_path) != compiler.get("sha256"):
             findings.append(
-                Finding("scope", path, f"compiler evidence {evidence_path} changed after the result")
+                Finding("scope", evidence_path, f"compiler evidence {evidence_path} changed after the result")
             )
     for boundary in result.get("boundaries") or []:
         check = boundary.get("check") or {}
-        evidence_path = Path(str(check.get("path") or ""))
-        evidence_path = evidence_path if evidence_path.is_absolute() else workspace / evidence_path
+        evidence_path = _evidence_path(workspace, check.get("path"))
         if not evidence_path.is_file():
             findings.append(
                 Finding(
-                    "scope", path,
+                    "scope", evidence_path,
                     f"boundary {boundary.get('boundary_id')!r} check evidence {evidence_path} no longer exists",
                 )
             )
         elif sha256_file(evidence_path) != check.get("sha256"):
             findings.append(
                 Finding(
-                    "scope", path,
+                    "scope", evidence_path,
                     f"boundary {boundary.get('boundary_id')!r} check evidence changed after the result",
                 )
             )
+
+    compiler_evidence_path = None
+    if compiler is not None and compiler.get("path"):
+        compiler_evidence_path = _evidence_path(workspace, compiler.get("path"))
+    if findings:
+        # The binding is already known stale/invalid. Recomputing would only
+        # re-execute reviewed checks against inputs the stored result never
+        # described; the findings here already refuse it.
+        return findings
+    try:
+        fresh = compute_scope(
+            workspace,
+            cluster,
+            descriptor=descriptor,
+            compiler_evidence_path=compiler_evidence_path,
+            runner=runner,
+        )
+    except ScopeError as exc:
+        findings.append(
+            Finding(
+                "scope", path,
+                f"the stored result cannot be reproduced from the current inputs: {exc}",
+            )
+        )
+        return findings
+    if canonical_json_digest(result) != canonical_json_digest(fresh):
+        findings.append(
+            Finding(
+                "scope", path,
+                "stored scope result does not match a fresh recomputation: a classification, "
+                "reason, evidence identity, caller/site set, summary count or binding field was "
+                "altered after the walk",
+            )
+        )
     return findings
 
 

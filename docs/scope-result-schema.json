@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/scope-result-schema.json",
   "title": "Reviewed cluster scope result \u2014 v1.0",
-  "description": "plan.md \u00a78.6 steps 1-2 (chainlink #218). A generated, source- and configuration-bound reachability observation for one closure profile's declared scope. The promoted declaration lives in specs/_closure/<cluster>.json's `scope` block; this result is the computed counterpart and is never reviewed or promoted. A caller is `reachable` when it is a declared root or a body reached by walking direct calls from one, `outside` only when a fresh compiler-backed analysis with sound supported-form coverage or an enforced reviewed boundary with a matching reproducible-check digest establishes the closure cannot reach it, and `indeterminate` otherwise. Missing observations, unmatched callers, a sibling package, unbounded indirect targets, macro expansions and cfg gaps never establish exclusion. The result is bound to the declaration, every scanned source file, and the pinned target/features/cfg/toolchain used to compute it; a changed binding makes the result stale rather than quietly reusable.",
+  "description": "plan.md \u00a78.6 steps 1-2 (chainlink #218). A generated, source- and configuration-bound reachability observation for one closure profile's declared scope. The promoted declaration lives in specs/_closure/<cluster>.json's `scope` block; this result is the computed counterpart and is never reviewed or promoted. A caller is `reachable` when it is a declared root or a body reached by walking direct calls from one, `outside` only when a reviewed compiler-analysis producer was executed and reproduced the evidence's semantic payload with sound supported-form coverage, or an executed reviewed boundary check emitted a receipt bound to the current source and build, and `indeterminate` otherwise. Missing observations, unmatched callers, a sibling package, self-declared evidence, unbounded indirect targets, macro expansions and cfg gaps never establish exclusion. The result is bound to the declaration, every scanned source file, and the pinned target/features/cfg/toolchain used to compute it; reopening it recomputes the walk and refuses any changed classification, site, count or binding rather than trusting input hashes or quietly reusing the observation.",
   "type": "object",
   "required": [
     "schema_version",
@@ -156,7 +156,7 @@
       "items": {
         "$ref": "#/$defs/boundary"
       },
-      "description": "Validated boundaries used while walking. A boundary stops traversal into the callee body and may place that body (and bodies reachable only from it) outside the closure, but only when its reproducible check digest matches the current file."
+      "description": "Validated boundaries used while walking. A boundary stops traversal into the callee body and may place that body (and bodies reachable only from it) outside the closure, but only when its check was executed this run against the current source binding and emitted the declared receipt. A boundary whose check cannot be reproduced is omitted from the traversal and its callee is walked normally."
     },
     "compiler_evidence": {
       "oneOf": [
@@ -167,7 +167,7 @@
           "$ref": "#/$defs/compiler_evidence"
         }
       ],
-      "description": "Fresh compiler-backed coverage, if any. Syntactic reachability alone can never produce an `outside` classification."
+      "description": "Compiler-backed coverage, if any. Only a payload reproduced by the reviewed `scope.compiler_analysis` producer can establish `outside`; an unverified file remains recorded for diagnostics but is advisory, and syntactic reachability alone can never produce `outside`."
     },
     "callers": {
       "type": "array",
@@ -450,7 +450,9 @@
           "required": [
             "command",
             "path",
-            "sha256"
+            "sha256",
+            "exit_code",
+            "source_digest"
           ],
           "additionalProperties": false,
           "properties": {
@@ -465,8 +467,17 @@
             "sha256": {
               "type": "string",
               "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "exit_code": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "source_digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
             }
-          }
+          },
+          "description": "The reproducible check that was actually executed against this run's source binding. The check must emit the declared evidence receipt on stdout, exit 0, and bind the current boundary id, callers/callee, source digest and pinned build. A file hash and command text alone do not establish exclusion."
         },
         "guarantees": {
           "type": "array",
@@ -511,7 +522,8 @@
         "covered",
         "reachable",
         "source",
-        "build"
+        "build",
+        "verified"
       ],
       "additionalProperties": false,
       "properties": {
@@ -538,6 +550,10 @@
             "version": {
               "type": "string",
               "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
             }
           }
         },
@@ -583,6 +599,41 @@
         },
         "build": {
           "$ref": "#/$defs/build"
+        },
+        "verified": {
+          "type": "boolean",
+          "description": "True only when the reviewed scope.compiler_analysis declaration pinned the producer and executing that producer reproduced this exact semantic payload. An unverified file is recorded for diagnostics but never establishes `outside`."
+        },
+        "verification": {
+          "type": "object",
+          "required": [
+            "command",
+            "exit_code",
+            "stdout_sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "exit_code": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "stdout_sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        "verification_reason": {
+          "type": "string",
+          "minLength": 1
         }
       }
     },

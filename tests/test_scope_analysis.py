@@ -10,6 +10,7 @@ unmatched caller can never establish exclusion.
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,6 +30,21 @@ from scope_analysis import (
 TARGET = "x86_64-unknown-linux-gnu"
 TOOLCHAIN = "nightly-2026-05-01"
 REVIEW = {"reviewer": "alice", "reviewed_at": "2026-11-20"}
+TOOL_SHA = "sha256:" + "4" * 64
+
+
+class FakeRunner:
+    """A deterministic command runner for the trust-boundary tests."""
+
+    def __init__(self, stdout: str = "", returncode: int = 0, stderr: str = ""):
+        self.stdout = stdout
+        self.returncode = returncode
+        self.stderr = stderr
+        self.calls: list[list[str]] = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, self.returncode, self.stdout, self.stderr)
 
 
 def manifest(work_package: str, functions: list[str]) -> dict:
@@ -160,16 +176,30 @@ class Base(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Workspace(Path(self._tmp.name))
         self.ws.crate()
+        self.runner_path = self.ws.write(
+            "checks/fake-runner.py",
+            "#!/usr/bin/env python3\n# deterministic test runner\n",
+        )
+        self.runner_sha = scope_analysis.sha256_file(self.runner_path)
 
     def tearDown(self):
         self._tmp.cleanup()
 
-    def compute(self, compiler: Path | None = None, cluster: str = "demo-cluster") -> dict:
+    def runner_pin(self) -> dict:
+        return {"path": "checks/fake-runner.py", "sha256": self.runner_sha}
+
+    def compute(
+        self,
+        compiler: Path | None = None,
+        cluster: str = "demo-cluster",
+        runner=None,
+    ) -> dict:
         return compute_scope(
             self.ws.root,
             cluster,
             descriptor=self.ws.descriptor,
             compiler_evidence_path=compiler,
+            runner=runner,
         )
 
     def callers(self, result: dict) -> dict[str, str]:
@@ -181,18 +211,26 @@ class Base(unittest.TestCase):
     def sites(self, result: dict) -> list[dict]:
         return result["sites"]
 
-    def compiler_evidence(self, reaches: list[str], covered: list[str], **overrides) -> Path:
-        build = {
+    def build(self) -> dict:
+        return {
             "target": TARGET,
             "features": ["default"],
             "cfg": [],
             "toolchain": TOOLCHAIN,
         }
+
+    def source_digest(self) -> str:
+        return scope_analysis._source_binding(
+            self.ws.root, ["crates/demo"], self.build()
+        )["digest"]
+
+    def compiler_evidence(self, reaches: list[str], covered: list[str], **overrides) -> Path:
+        build = self.build()
         source = scope_analysis._source_binding(self.ws.root, ["crates/demo"], build)
         data = {
             "schema_version": "1.0",
             "kind": "compiler-analysis",
-            "tool": {"name": "rustc-callgraph", "version": "1.0"},
+            "tool": {"name": "rustc-callgraph", "version": "1.0", "sha256": TOOL_SHA},
             "completeness_claim": "sound-for-supported-forms",
             "supported_call_forms": ["direct", "method", "closure"],
             "unsupported_call_forms": [],
@@ -207,6 +245,39 @@ class Base(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data))
         return path
+
+    def compiler_analysis(self, **overrides) -> dict:
+        declaration = {
+            "tool": {"name": "rustc-callgraph", "version": "1.0", "sha256": TOOL_SHA},
+            "command": ["checks/fake-runner.py"],
+            "runner": self.runner_pin(),
+            "supported_call_forms": ["direct", "method", "closure"],
+            "unsupported_call_forms": [],
+        }
+        declaration.update(overrides)
+        return declaration
+
+    def boundary_receipt(
+        self,
+        boundary_id: str,
+        caller: str,
+        callee: str,
+        *,
+        source_digest: str | None = None,
+        **overrides,
+    ) -> dict:
+        receipt = {
+            "schema_version": "1.0",
+            "kind": "boundary-check-receipt",
+            "boundary_id": boundary_id,
+            "caller": caller,
+            "callee": callee,
+            "source_digest": source_digest or self.source_digest(),
+            "build": self.build(),
+            "result": "pass",
+        }
+        receipt.update(overrides)
+        return receipt
 
 
 class FreeFunctionIdentityTest(Base):
@@ -459,14 +530,18 @@ fn not_reached() {}
 """,
         )
         self.ws.profile(
-            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(),
+            }
         )
         self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
         evidence = self.compiler_evidence(
             reaches=["demo::root", "demo::reachable_helper"],
             covered=["demo::root", "demo::reachable_helper", "demo::not_reached"],
         )
-        result = self.compute(compiler=evidence)
+        runner = FakeRunner(stdout=evidence.read_text())
+        result = self.compute(compiler=evidence, runner=runner)
         callers = self.callers(result)
         self.assertEqual(callers["demo::reachable_helper"], "reachable")
         self.assertEqual(callers["demo::not_reached"], "outside")
@@ -474,6 +549,87 @@ fn not_reached() {}
             record for record in result["callers"] if record["classification"] == "outside"
         ]
         self.assertEqual(outside[0]["evidence"]["kind"], "compiler-analysis")
+        self.assertTrue(result["compiler_evidence"]["verified"])
+        self.assertEqual(runner.calls, [["checks/fake-runner.py"]])
+
+    def test_unverified_compiler_evidence_cannot_establish_outside(self):
+        """An arbitrary JSON file is not execution evidence.
+
+        The old loader accepted a self-declared tool name, soundness claim and
+        coverage set, so a file claiming a hidden function was uncovered
+        produced `outside` with no reviewed producer and no run. Without the
+        promoted declaration the evidence stays visible but is advisory."""
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn hidden() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root"],
+            covered=["demo::root", "demo::hidden"],
+        )
+        result = self.compute(compiler=evidence)
+        self.assertEqual(self.callers(result)["demo::hidden"], "indeterminate")
+        self.assertFalse(result["compiler_evidence"]["verified"])
+        self.assertTrue(
+            any("cannot establish exclusion" in reason for reason in result["uncertainty"])
+        )
+
+    def test_compiler_declaration_without_pinned_runner_cannot_establish_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn hidden() {}\n",
+        )
+        declaration = self.compiler_analysis()
+        declaration.pop("runner")
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": declaration,
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root"],
+            covered=["demo::root", "demo::hidden"],
+        )
+        runner = FakeRunner(stdout=evidence.read_text())
+        result = self.compute(compiler=evidence, runner=runner)
+        self.assertEqual(self.callers(result)["demo::hidden"], "indeterminate")
+        self.assertFalse(result["compiler_evidence"]["verified"])
+        self.assertTrue(
+            any("no pinned runner" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(runner.calls, [])
+
+    def test_declared_compiler_evidence_must_reproduce_its_payload(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn hidden() {}\n",
+        )
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(),
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root"],
+            covered=["demo::root", "demo::hidden"],
+        )
+        forged = json.loads(evidence.read_text())
+        forged["covered_items"] = ["demo::root"]
+        runner = FakeRunner(stdout=json.dumps(forged))
+        result = self.compute(compiler=evidence, runner=runner)
+        self.assertEqual(self.callers(result)["demo::hidden"], "indeterminate")
+        self.assertFalse(result["compiler_evidence"]["verified"])
+        self.assertTrue(
+            any("did not reproduce" in reason for reason in result["uncertainty"])
+        )
 
     def test_incomplete_compiler_evidence_cannot_establish_outside(self):
         self.ws.write(
@@ -481,7 +637,12 @@ fn not_reached() {}
             "pub fn root() {}\nfn not_reached() {}\n",
         )
         self.ws.profile(
-            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(
+                    unsupported_call_forms=["dynamic-trait"]
+                ),
+            }
         )
         self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
         evidence = self.compiler_evidence(
@@ -490,7 +651,8 @@ fn not_reached() {}
             unsupported_call_forms=["dynamic-trait"],
             unresolved_sites=1,
         )
-        result = self.compute(compiler=evidence)
+        runner = FakeRunner(stdout=evidence.read_text())
+        result = self.compute(compiler=evidence, runner=runner)
         self.assertEqual(self.callers(result)["demo::not_reached"], "indeterminate")
         self.assertTrue(any("incomplete" in reason for reason in result["uncertainty"]))
 
@@ -505,7 +667,10 @@ impl Inner { pub fn work() { self.internal(); } fn internal() {} }
 pub fn unrelated() {}
 """,
         )
-        check = self.ws.write("checks/boundary.txt", "ok\n")
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
         check_hash = scope_analysis.sha256_file(check)
         self.ws.write(
             "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
@@ -531,8 +696,12 @@ pub fn unrelated() {}
                         "caller": "demo::Outer::run",
                         "callee": "demo::Inner::work",
                         "check": {
-                            "command": "cargo test --test boundary_outer_inner",
-                            "path": "checks/boundary.txt",
+                            "command": [
+                                "checks/fake-runner.py",
+                                "outer_run__to__inner_work",
+                            ],
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
                             "sha256": check_hash,
                         },
                     }
@@ -540,7 +709,8 @@ pub fn unrelated() {}
             }
         )
         self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
-        result = self.compute()
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
         callers = self.callers(result)
         self.assertEqual(callers["demo::Outer::run"], "reachable")
         self.assertEqual(callers["demo::Inner::work"], "outside")
@@ -551,6 +721,13 @@ pub fn unrelated() {}
             result["boundaries"][0]["caller"]["role"],
             {"concept": "Outer", "method": "run"},
         )
+        self.assertEqual(result["boundaries"][0]["check"]["exit_code"], 0)
+        self.assertEqual(
+            result["boundaries"][0]["check"]["source_digest"], self.source_digest()
+        )
+        self.assertEqual(
+            runner.calls, [["checks/fake-runner.py", "outer_run__to__inner_work"]]
+        )
         outside = next(
             record
             for record in result["callers"]
@@ -558,17 +735,199 @@ pub fn unrelated() {}
         )
         self.assertIn("Inner.C001", outside["reason"])
 
-    def test_macro_uncertainty_withholds_a_boundary_exclusion(self):
+    def test_boundary_without_pinned_runner_cannot_establish_outside(self):
         self.ws.write(
             "crates/demo/src/lib.rs",
             """
 pub struct Outer;
 pub struct Inner;
-impl Outer { pub fn run(&self) { format!("{}", 1); Inner::work(); } }
+impl Outer { pub fn run(&self) { Inner::work(); } }
 impl Inner { pub fn work() {} }
 """,
         )
-        check = self.ws.write("checks/boundary.txt", "ok\n")
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C001"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "checks/fake-runner.py",
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertTrue(
+            any("no hash-pinned runner" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(runner.calls, [])
+
+    def test_boundary_command_bypassing_pinned_runner_cannot_establish_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C001"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            # This command would print the right receipt, but it
+                            # is not the reviewed producer: command text alone
+                            # cannot establish exclusion.
+                            "command": ["echo", json.dumps(receipt)],
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertTrue(
+            any("does not execute the pinned runner" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(runner.calls, [])
+
+    def test_boundary_check_must_reproduce_the_declared_receipt(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C001"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "checks/fake-runner.py",
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        forged = dict(receipt)
+        forged["result"] = "pass"
+        forged["source_digest"] = "sha256:" + "f" * 64
+        runner = FakeRunner(stdout=json.dumps(forged))
+        result = self.compute(runner=runner)
+        callers = self.callers(result)
+        # The body is walked normally because the boundary did not reproduce;
+        # it is reachable, never `outside`, and the reason is visible.
+        self.assertEqual(callers["demo::Inner::work"], "reachable")
+        self.assertNotEqual(callers["demo::Inner::work"], "outside")
+        self.assertTrue(
+            any("does not reproduce" in reason for reason in result["uncertainty"])
+        )
+
+    def test_boundary_check_with_stale_source_digest_cannot_establish_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work",
+            "demo::Outer::run",
+            "demo::Inner::work",
+            source_digest="sha256:" + "e" * 64,
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
         self.ws.write(
             "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
             json.dumps(
@@ -593,8 +952,9 @@ impl Inner { pub fn work() {} }
                         "caller": "demo::Outer::run",
                         "callee": "demo::Inner::work",
                         "check": {
-                            "command": "cargo test boundary",
-                            "path": "checks/boundary.txt",
+                            "command": "checks/fake-runner.py",
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
                             "sha256": scope_analysis.sha256_file(check),
                         },
                     }
@@ -602,7 +962,118 @@ impl Inner { pub fn work() {} }
             }
         )
         self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
-        result = self.compute()
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertTrue(
+            any("not current" in reason for reason in result["uncertainty"])
+        )
+
+    def test_boundary_check_failure_cannot_establish_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": [],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "checks/fake-runner.py",
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        runner = FakeRunner(stdout="", returncode=1, stderr="check failed")
+        result = self.compute(runner=runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertTrue(
+            any("exited 1" in reason for reason in result["uncertainty"])
+        )
+
+    def test_macro_uncertainty_withholds_a_boundary_exclusion(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { format!("{}", 1); Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": [],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "checks/fake-runner.py",
+                            "runner": self.runner_pin(),
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        runner = FakeRunner(stdout=json.dumps(receipt) + "\n")
+        result = self.compute(runner=runner)
         self.assertEqual(self.callers(result)["demo::Inner::work"], "indeterminate")
         self.assertTrue(
             any("boundary exclusion withheld" in reason for reason in result["uncertainty"])
@@ -643,7 +1114,8 @@ impl Inner { pub fn work() {} }
                         "caller": "demo::Outer::run",
                         "callee": "demo::Inner::work",
                         "check": {
-                            "command": "cargo test boundary",
+                            "command": "checks/fake-runner.py",
+                            "runner": self.runner_pin(),
                             "path": "checks/boundary.txt",
                             "sha256": "sha256:" + "0" * 64,
                         },
@@ -750,6 +1222,143 @@ class BuildAndFreshnessTest(Base):
         self.assertIn("conflicting proof owners", str(raised.exception))
 
 
+class StoredResultIntegrityTest(Base):
+    """The stored result is an observation, not a trusted file.
+
+    Independent review reproduced the release-blocking case: with a root and a
+    hidden function, editing only the stored hidden caller to `outside` and
+    updating the summary counts passed `--check`, because only input hashes
+    were compared. Every mutation below must be refused by recomputing the
+    walk, not by trusting a self-consistent binding.
+    """
+
+    def setUp(self):
+        super().setUp()
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() { helper(); }
+fn helper() {}
+fn hidden() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        self.result = self.compute()
+        self.path = scope_analysis.write_scope_result(
+            self.ws.root, "demo-cluster", self.result
+        )
+
+    def assert_refused(self, *needles: str) -> list:
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", self.path, descriptor=self.ws.descriptor
+        )
+        self.assertTrue(findings, "mutated result was accepted as valid")
+        text = " ".join(str(finding) for finding in findings)
+        for needle in needles:
+            self.assertIn(needle, text)
+        return findings
+
+    def load(self) -> dict:
+        return json.loads(self.path.read_text())
+
+    def store(self, data: dict) -> None:
+        self.path.write_text(json.dumps(data))
+
+    def test_forged_outside_classification_and_summary_is_refused(self):
+        data = self.load()
+        hidden = next(
+            record
+            for record in data["callers"]
+            if record["item"]["selector"] == "demo::hidden"
+        )
+        self.assertEqual(hidden["classification"], "indeterminate")
+        hidden["classification"] = "outside"
+        hidden["reason"] = "forged: no evidence"
+        hidden["evidence"] = {"kind": "compiler-analysis", "identity": "forged"}
+        data["summary"]["callers"] = {
+            "reachable": 2,
+            "outside": 1,
+            "indeterminate": 0,
+        }
+        self.store(data)
+        self.assert_refused("fresh recomputation")
+
+    def test_deleted_caller_is_refused(self):
+        data = self.load()
+        data["callers"] = [
+            record
+            for record in data["callers"]
+            if record["item"]["selector"] != "demo::hidden"
+        ]
+        data["summary"]["callers"] = {
+            "reachable": 2,
+            "outside": 0,
+            "indeterminate": 0,
+        }
+        self.store(data)
+        self.assert_refused("fresh recomputation")
+
+    def test_deleted_site_is_refused(self):
+        data = self.load()
+        self.assertTrue(data["sites"])
+        data["sites"] = data["sites"][1:]
+        data["summary"]["sites"] = {
+            classification: sum(
+                1
+                for record in data["sites"]
+                if record["classification"] == classification
+            )
+            for classification in ("reachable", "outside", "indeterminate")
+        }
+        self.store(data)
+        self.assert_refused("fresh recomputation")
+
+    def test_forged_summary_counts_are_refused(self):
+        data = self.load()
+        data["summary"]["callers"]["outside"] = 1
+        data["summary"]["callers"]["indeterminate"] -= 1
+        self.store(data)
+        self.assert_refused("fresh recomputation")
+
+    def test_incomplete_manifest_binding_is_refused(self):
+        data = self.load()
+        data["binding"]["manifests"] = []
+        self.store(data)
+        self.assert_refused("fresh recomputation")
+
+    def test_deleted_compiler_evidence_record_is_refused(self):
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(),
+            }
+        )
+        evidence = self.compiler_evidence(
+            reaches=["demo::root", "demo::helper"],
+            covered=["demo::root", "demo::helper", "demo::hidden"],
+        )
+        runner = FakeRunner(stdout=evidence.read_text())
+        result = self.compute(compiler=evidence, runner=runner)
+        path = scope_analysis.write_scope_result(self.ws.root, "demo-cluster", result)
+        self.assertEqual(
+            validate_scope_result(
+                self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor, runner=runner
+            ),
+            [],
+        )
+        data = json.loads(path.read_text())
+        data["compiler_evidence"] = None
+        path.write_text(json.dumps(data))
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor, runner=runner
+        )
+        self.assertTrue(findings)
+        self.assertIn("fresh recomputation", " ".join(str(f) for f in findings))
+
+
 class CommandTest(Base):
     def test_extract_scope_writes_a_fresh_result_and_check_detects_staleness(self):
         self.ws.descriptor_file()
@@ -794,6 +1403,58 @@ class CommandTest(Base):
             ]
         )
         self.assertEqual(code, 1)
+
+    def test_check_exit_code_refuses_a_forged_stored_classification(self):
+        self.ws.descriptor_file()
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn hidden() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        self.assertEqual(
+            pipeline.main(
+                [
+                    "--workspace",
+                    str(self.ws.root),
+                    "extract-scope",
+                    "--cluster",
+                    "demo-cluster",
+                ]
+            ),
+            0,
+        )
+        path = scope_analysis.result_path_for(self.ws.root, "demo-cluster")
+        data = result_json(path)
+        hidden = next(
+            record
+            for record in data["callers"]
+            if record["item"]["selector"] == "demo::hidden"
+        )
+        hidden["classification"] = "outside"
+        hidden["reason"] = "forged"
+        hidden["evidence"] = {"kind": "compiler-analysis", "identity": "forged"}
+        data["summary"]["callers"] = {
+            "reachable": 1,
+            "outside": 1,
+            "indeterminate": 0,
+        }
+        path.write_text(json.dumps(data))
+        self.assertEqual(
+            pipeline.main(
+                [
+                    "--workspace",
+                    str(self.ws.root),
+                    "extract-scope",
+                    "--cluster",
+                    "demo-cluster",
+                    "--check",
+                ]
+            ),
+            1,
+        )
 
 
 def result_json(path: Path) -> dict:

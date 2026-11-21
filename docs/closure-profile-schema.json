@@ -29,7 +29,7 @@
       "type": "object",
       "required": ["roots"],
       "additionalProperties": false,
-      "description": "plan.md §8.6 steps 1-2 (chainlink #218): the promoted, human-reviewed declaration of the cluster's entry points, shared supporting code and checked boundaries, under a pinned build configuration. This is the declaration half; the computed reachability result lives in ci/results/scope/<cluster>.json (docs/scope-result-schema.json) and is bound back to these bytes. Every selector must resolve to concrete Rust items against the current source and build configuration -- an unresolved selector is a refusal, not a scope reduction. A module selector ending in `::*` may group several concrete items for one review entry. Supporting code may be reachable from several clusters and need not be owned by a work package; roots must resolve to exactly one item owned by exactly one of this profile's work packages, and the same item cannot be a root of another cluster with a different proof owner.",
+      "description": "plan.md §8.6 steps 1-2 (chainlink #218): the promoted, human-reviewed declaration of the cluster's entry points, shared supporting code and checked boundaries, under a pinned build configuration. This is the declaration half; the computed reachability result lives in ci/results/scope/<cluster>.json (docs/scope-result-schema.json) and is bound back to these bytes. Every selector must resolve to concrete Rust items against the current source and build configuration -- an unresolved selector is a refusal, not a scope reduction. A module selector ending in `::*` may group several concrete items for one review entry. Supporting code may be reachable from several clusters and need not be owned by a work package; roots must resolve to exactly one item owned by exactly one of this profile's work packages, and the same item cannot be a root of another cluster with a different proof owner. `compiler_analysis` and each boundary `check` name producers the pipeline executes; an evidence file or check digest that was never reproduced cannot establish exclusion.",
       "properties": {
         "build": {
           "type": "object",
@@ -57,7 +57,52 @@
         "boundaries": {
           "type": "array",
           "items": { "$ref": "#/$defs/scope_boundary" },
-          "description": "Boundaries at which a body may soundly be replaced by an explicit contract. The named boundary contract must be valid and reviewed in one of the cluster's crates, the caller/callee selectors must resolve, and the check evidence must hash to the declared bytes. A boundary without a matching reproducible-check digest cannot establish exclusion."
+          "description": "Boundaries at which a body may soundly be replaced by an explicit contract. The named boundary contract must be valid and reviewed in one of the cluster's crates, the caller/callee selectors must resolve, and the check must be executed and reproduce a receipt bound to this run's source and build. A boundary whose check cannot be reproduced cannot establish exclusion."
+        },
+        "compiler_analysis": {
+          "type": "object",
+          "required": ["tool", "command", "supported_call_forms", "unsupported_call_forms"],
+          "additionalProperties": false,
+          "description": "The reviewed producer of compiler-backed call-graph evidence. An evidence file alone is self-declared; this declaration pins the tool identity and, for exclusion, the executable/script the command must run, and the command's output must reproduce the evidence's semantic payload exactly. The run exports `LIGATURE_SCOPE_SOURCE_DIGEST` and `LIGATURE_SCOPE_BUILD` so the producer can bind its output to the exact inputs. Without a `runner` pin the declaration is advisory; without any declaration compiler evidence can never establish `outside`.",
+          "properties": {
+            "tool": {
+              "type": "object",
+              "required": ["name", "version", "sha256"],
+              "additionalProperties": false,
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "version": { "type": "string", "minLength": 1 },
+                "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+              }
+            },
+            "command": { "$ref": "#/$defs/scope_command" },
+            "runner": {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "additionalProperties": false,
+              "description": "The executable or script the command must run. When absent the declaration cannot establish exclusion. When present its bytes are hashed and the command must resolve to it (directly or as an interpreter's script argument); a command that bypasses it cannot establish evidence.",
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+              }
+            },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            },
+            "supported_call_forms": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "unsupported_call_forms": {
+              "type": "array",
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
         }
       }
     },
@@ -202,18 +247,40 @@
           "type": "object",
           "required": ["command", "path", "sha256"],
           "additionalProperties": false,
-          "description": "The reproducible check backing the boundary. The file's hash is recomputed on every read, so replacing the evidence without re-promoting the declaration is stale rather than trusted.",
+          "description": "The reproducible check backing the boundary. The pipeline executes the command against this run's source binding and requires it to emit the declared evidence receipt on stdout with exit 0; for exclusion the command must resolve to the pinned runner, because a file hash plus command text alone is not enough. The run exports `LIGATURE_SCOPE_SOURCE_DIGEST`, `LIGATURE_SCOPE_BUILD`, `LIGATURE_SCOPE_BOUNDARY_ID`, `LIGATURE_SCOPE_CALLER` and `LIGATURE_SCOPE_CALLEE` so the check can bind its receipt to the exact inputs. Replacing the evidence without re-promoting the declaration is stale rather than trusted.",
           "properties": {
-            "command": {
-              "type": "string",
-              "minLength": 1,
-              "description": "The exact command a reviewer/CI can rerun to reproduce the boundary result."
+            "command": { "$ref": "#/$defs/scope_command" },
+            "runner": {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "additionalProperties": false,
+              "description": "The executable or script the check command must run. When absent the boundary cannot establish exclusion. When present its bytes are hashed and the command must resolve to it (directly or as an interpreter's script argument).",
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+              }
             },
             "path": { "type": "string", "minLength": 1 },
-            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "timeout_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600
+            }
           }
         }
       }
+    },
+    "scope_command": {
+      "description": "A command split without a shell: either a single string (split with shlex) or an argv array. The pipeline executes it with cwd at the workspace root and captures stdout/stderr; no shell expansion is performed.",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        }
+      ]
     },
     "review": {
       "type": "object",

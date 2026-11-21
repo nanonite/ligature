@@ -4107,15 +4107,17 @@ def build_parser() -> argparse.ArgumentParser:
     extract_scope_p.add_argument(
         "--compiler-evidence", type=Path, default=None,
         help=(
-            "fresh compiler-backed analysis JSON used to establish `outside`; without it the "
-            "syntactic walk can only report reachable/indeterminate"
+            "compiler-backed analysis JSON used to establish `outside`; it is only trusted when "
+            "the profile's reviewed `scope.compiler_analysis` producer is executed and reproduces "
+            "it, otherwise the walk reports reachable/indeterminate"
         ),
     )
     extract_scope_p.add_argument(
         "--check", action="store_true",
         help=(
-            "re-open the existing result and fail closed on a stale declaration, source, build "
-            "or evidence binding; writes nothing"
+            "re-open the existing result and fail closed on a stale declaration, source, build or "
+            "evidence binding, or on any classification/site/count that differs from a fresh "
+            "recomputation; writes nothing"
         ),
     )
     extract_scope_p.add_argument(

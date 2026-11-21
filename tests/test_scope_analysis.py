@@ -114,12 +114,20 @@ class Workspace:
         path.write_text(text)
         return path
 
-    def crate(self, name: str = "demo", package: str | None = None) -> None:
+    def crate(
+        self,
+        name: str = "demo",
+        package: str | None = None,
+        features: dict[str, list[str]] | None = None,
+    ) -> None:
         package = package or name
-        self.write(
-            f"crates/{name}/Cargo.toml",
-            f'[package]\nname = "{package}"\nversion = "0.1.0"\n[lib]\nname = "{name}"\n',
-        )
+        manifest = f'[package]\nname = "{package}"\nversion = "0.1.0"\n[lib]\nname = "{name}"\n'
+        if features:
+            manifest += "\n[features]\n"
+            for feature, dependencies in features.items():
+                rendered = ", ".join(json.dumps(dependency) for dependency in dependencies)
+                manifest += f"{feature} = [{rendered}]\n"
+        self.write(f"crates/{name}/Cargo.toml", manifest)
 
     def profile(self, scope: dict, cluster: str = "demo-cluster", verifier: str = "creusot") -> None:
         data = {
@@ -175,7 +183,15 @@ class Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Workspace(Path(self._tmp.name))
-        self.ws.crate()
+        # The Base fixture deliberately has a default feature edge. Cargo
+        # selects both `default` and `danger`; a scope walk that only echoes
+        # the manifest's literal ["default"] would make helper look gated and
+        # incorrectly indeterminate.
+        self.ws.crate(features={"default": ["danger"], "danger": []})
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() { helper(); }\n#[cfg(feature = \"danger\")]\nfn helper() {}\n",
+        )
         self.runner_path = self.ws.write(
             "checks/fake-runner.py",
             "#!/usr/bin/env python3\n# deterministic test runner\n",
@@ -212,12 +228,15 @@ class Base(unittest.TestCase):
         return result["sites"]
 
     def build(self) -> dict:
-        return {
+        pinned = {
             "target": TARGET,
             "features": ["default"],
             "cfg": [],
             "toolchain": TOOLCHAIN,
         }
+        return scope_analysis._effective_build(
+            self.ws.root, ["crates/demo"], pinned
+        )
 
     def source_digest(self) -> str:
         return scope_analysis._source_binding(
@@ -1357,6 +1376,407 @@ fn hidden() {}
         )
         self.assertTrue(findings)
         self.assertIn("fresh recomputation", " ".join(str(f) for f in findings))
+
+
+class CargoFeatureResolutionTest(Base):
+    def test_real_cargo_default_feature_edge_makes_gated_helper_reachable(self):
+        """Cargo's resolved feature set, not the literal manifest list, is used.
+
+        ``default = ["danger"]`` makes ``cfg(feature = "danger")`` true even
+        though the work-package provenance only names ``default``. A walk that
+        checks the literal provenance list disables the helper and reports it
+        indeterminate without any uncertainty being justified.
+        """
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::helper"], "reachable")
+        self.assertEqual(result["uncertainty"], [])
+        self.assertEqual(
+            result["binding"]["build"]["features"], ["danger", "default"]
+        )
+
+    def test_target_cfg_is_enumerated_but_profile_cfg_stays_unknown(self):
+        probe = subprocess.run(
+            ["rustup", "run", "stable", "rustc", "--version"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("stable Rust toolchain is not installed")
+        resolved = scope_analysis._resolve_target_cfg(
+            {"target": TARGET, "toolchain": "stable"}
+        )
+        self.assertIsNotNone(resolved)
+        self.assertIn('target_os="linux"', resolved)
+        self.assertIn("unix", resolved)
+        # The profile and RUSTFLAGS are not part of the pinned declaration, so
+        # these cannot be asserted merely because the ambient compiler says so.
+        self.assertNotIn("debug_assertions", resolved)
+        self.assertFalse(any(value.startswith("panic=") for value in resolved))
+        self.assertFalse(any(value.startswith("target_feature=") for value in resolved))
+
+    def test_appending_the_feature_graph_makes_a_stored_result_stale(self):
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        path = scope_analysis.write_scope_result(self.ws.root, "demo-cluster", result)
+        self.assertEqual(
+            validate_scope_result(
+                self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+            ),
+            [],
+        )
+        cargo_toml = self.ws.root / "crates/demo/Cargo.toml"
+        cargo_toml.write_text(cargo_toml.read_text().rstrip() + "\nextra = []\n")
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+        )
+        text = " ".join(str(finding) for finding in findings)
+        self.assertIn("stale source binding", text)
+        self.assertIn("feature graph", text)
+
+
+class CargoTargetIdentityTest(Base):
+    def custom_lib_manifest(self, extra: str = "") -> None:
+        self.ws.write(
+            "crates/demo/Cargo.toml",
+            """
+[package]
+name = "demo"
+version = "0.1.0"
+
+[lib]
+name = "demo"
+path = "lib_root.rs"
+"""
+            + extra,
+        )
+        (self.ws.root / "crates/demo/src/lib.rs").unlink()
+
+    def test_explicit_lib_path_nested_modules_and_same_named_items(self):
+        """A [lib] path outside src/ is the crate root, not a module named lib_root."""
+        self.custom_lib_manifest()
+        self.ws.write(
+            "crates/demo/lib_root.rs",
+            """
+mod util;
+pub fn root() { util::helper(); }
+pub fn same() {}
+""",
+        )
+        self.ws.write(
+            "crates/demo/util.rs",
+            """
+pub fn helper() {}
+pub fn root() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::root"], "reachable")
+        self.assertEqual(callers["demo::util::helper"], "reachable")
+        # A same-named item in the nested module keeps its own identity and is
+        # not silently the crate-root function.
+        self.assertEqual(callers["demo::util::root"], "indeterminate")
+        sources = {
+            record["item"]["selector"]: record["item"]["source"]["path"]
+            for record in result["callers"]
+        }
+        self.assertEqual(sources["demo::root"], "crates/demo/lib_root.rs")
+        self.assertEqual(sources["demo::util::helper"], "crates/demo/util.rs")
+
+    def test_target_source_path_outside_the_crate_directory_is_canonical(self):
+        self.ws.write(
+            "crates/demo/Cargo.toml",
+            """
+[package]
+name = "demo"
+version = "0.1.0"
+
+[lib]
+name = "demo"
+path = "../shared/lib_root.rs"
+""",
+        )
+        (self.ws.root / "crates/demo/src/lib.rs").unlink()
+        self.ws.write(
+            "crates/shared/lib_root.rs",
+            "pub fn root() { helper(); }\npub fn helper() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        callers = {
+            record["item"]["selector"]: record for record in result["callers"]
+        }
+        self.assertEqual(callers["demo::root"]["classification"], "reachable")
+        self.assertEqual(
+            callers["demo::root"]["item"]["source"]["path"],
+            "crates/shared/lib_root.rs",
+        )
+        self.assertEqual(
+            result["packages"][0]["target"], {"kind": "lib", "name": "demo"}
+        )
+
+    def test_explicit_bin_test_and_example_target_paths_are_selected(self):
+        self.custom_lib_manifest(
+            """
+[[bin]]
+name = "tool"
+path = "bin_tool.rs"
+
+[[test]]
+name = "integration"
+path = "test_support/integration.rs"
+
+[[example]]
+name = "sample"
+path = "example_support/sample.rs"
+"""
+        )
+        self.ws.write("crates/demo/lib_root.rs", "pub fn root() {}\n")
+        self.ws.write("crates/demo/bin_tool.rs", "pub fn tool_entry() {}\n")
+        self.ws.write(
+            "crates/demo/test_support/integration.rs",
+            "mod helper;\npub fn integration_entry() { helper::work(); }\n",
+        )
+        self.ws.write(
+            "crates/demo/test_support/helper.rs", "pub fn work() {}\n"
+        )
+        self.ws.write(
+            "crates/demo/example_support/sample.rs", "pub fn sample_entry() {}\n"
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        targets = {
+            (package["target"]["kind"], package["target"]["name"])
+            for package in result["packages"]
+        }
+        self.assertEqual(
+            targets,
+            {
+                ("lib", "demo"),
+                ("bin", "tool"),
+                ("test", "integration"),
+                ("example", "sample"),
+            },
+        )
+        callers = self.callers(result)
+        for selector in (
+            "demo::root",
+            "tool::tool_entry",
+            "integration::integration_entry",
+            "integration::helper::work",
+            "sample::sample_entry",
+        ):
+            self.assertIn(selector, callers)
+        self.assertEqual(callers["demo::root"], "reachable")
+        self.assertEqual(callers["tool::tool_entry"], "indeterminate")
+        self.assertEqual(callers["integration::helper::work"], "indeterminate")
+
+    def test_shared_module_between_lib_and_bin_targets_is_not_invented(self):
+        """A module owned by two targets keeps both identities and stays ambiguous."""
+        manifest_path = self.ws.root / "crates/demo/Cargo.toml"
+        manifest_path.write_text(
+            manifest_path.read_text()
+            + '\n[[bin]]\nname = "demo"\npath = "src/main.rs"\n'
+        )
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() { shared::helper(); }\n",
+        )
+        self.ws.write(
+            "crates/demo/src/main.rs",
+            "fn main() {}\npub fn entry() { shared::helper(); }\n",
+        )
+        self.ws.write("crates/demo/src/shared.rs", "pub fn helper() {}\n")
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::root", "work_package": "WP-DEMO-001"},
+                    {"selector": "demo::entry", "work_package": "WP-DEMO-001"},
+                ]
+            }
+        )
+        self.ws.manifests(
+            manifest("WP-DEMO-001", ["demo::root", "demo::entry"])
+        )
+        result = self.compute()
+        roots = {
+            item["selector"]: item["target"]["kind"]
+            for entry in result["roots"]
+            for item in entry["resolved"]
+        }
+        self.assertEqual(roots["demo::root"], "lib")
+        self.assertEqual(roots["demo::entry"], "bin")
+        shared = [
+            record
+            for record in result["callers"]
+            if record["item"]["selector"] == "demo::shared::helper"
+        ]
+        self.assertEqual(
+            {record["item"]["target"]["kind"] for record in shared},
+            {"lib", "bin"},
+        )
+        self.assertEqual(
+            {record["classification"] for record in shared},
+            {"indeterminate"},
+        )
+        self.assertNotIn(
+            "outside",
+            {record["classification"] for record in result["callers"]},
+        )
+        self.assertTrue(
+            any(
+                "same-named items across modules or targets" in reason
+                for reason in result["uncertainty"]
+            )
+        )
+
+    def test_changing_the_declared_lib_path_makes_a_stored_result_stale(self):
+        self.custom_lib_manifest()
+        self.ws.write("crates/demo/lib_root.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        path = scope_analysis.write_scope_result(self.ws.root, "demo-cluster", result)
+        self.assertEqual(
+            validate_scope_result(
+                self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+            ),
+            [],
+        )
+        self.ws.write("crates/demo/other_root.rs", "pub fn root() {}\n")
+        self.ws.write(
+            "crates/demo/Cargo.toml",
+            (self.ws.root / "crates/demo/Cargo.toml")
+            .read_text()
+            .replace('path = "lib_root.rs"', 'path = "other_root.rs"'),
+        )
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+        )
+        self.assertTrue(findings)
+        self.assertIn("stale source binding", " ".join(str(f) for f in findings))
+
+
+class BuildInputFreshnessTest(Base):
+    def store(self) -> Path:
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        return scope_analysis.write_scope_result(
+            self.ws.root, "demo-cluster", result
+        )
+
+    def assert_stale(self, path: Path) -> list:
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+        )
+        self.assertTrue(findings, "changed build input left the stored result valid")
+        self.assertIn(
+            "stale source binding", " ".join(str(finding) for finding in findings)
+        )
+        return findings
+
+    def test_stale_cargo_config_is_refused(self):
+        path = self.store()
+        self.ws.write(
+            ".cargo/config.toml",
+            '[build]\nrustflags = ["--cfg", "scope_probe"]\n',
+        )
+        self.assert_stale(path)
+
+    def test_stale_lockfile_is_refused(self):
+        completed = subprocess.run(
+            ["cargo", "generate-lockfile", "--offline"],
+            cwd=self.ws.root / "crates/demo",
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        lock = self.ws.root / "crates/demo/Cargo.lock"
+        self.assertTrue(lock.is_file())
+        path = self.store()
+        lock.write_text(lock.read_text() + "# changed after the scope result\n")
+        self.assert_stale(path)
+
+    def test_stale_toolchain_file_is_refused(self):
+        probe = subprocess.run(
+            ["rustup", "run", "stable", "rustc", "--version"],
+            capture_output=True,
+            text=True,
+        )
+        if probe.returncode != 0:
+            self.skipTest("stable Rust toolchain is not installed")
+        self.ws.write(
+            "crates/demo/rust-toolchain.toml",
+            '[toolchain]\nchannel = "stable"\n',
+        )
+        path = self.store()
+        toolchain = self.ws.root / "crates/demo/rust-toolchain.toml"
+        toolchain.write_text(
+            toolchain.read_text() + "# reviewed pin changed after the result\n"
+        )
+        self.assert_stale(path)
+
+    def test_stale_build_script_is_refused(self):
+        self.ws.write(
+            "crates/demo/build.rs",
+            "fn main() { println!(\"cargo:rustc-cfg=scope_probe\"); }\n",
+        )
+        path = self.store()
+        self.ws.write(
+            "crates/demo/build.rs",
+            "fn main() { println!(\"cargo:rustc-cfg=scope_other\"); }\n",
+        )
+        self.assert_stale(path)
+
+    def test_unresolved_target_cfg_is_indeterminate_not_false(self):
+        """An unenumerated cfg key must never turn into exclusion or reachability."""
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() { maybe_unix(); }
+#[cfg(windows)]
+fn maybe_unix() {}
+#[cfg(unix)]
+fn maybe_not() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::maybe_unix"], "indeterminate")
+        self.assertEqual(callers["demo::maybe_not"], "indeterminate")
+        self.assertNotIn("outside", callers.values())
+        self.assertTrue(
+            any(
+                "cfg gate cannot be evaluated" in reason
+                for reason in result["uncertainty"]
+            )
+        )
 
 
 class CommandTest(Base):

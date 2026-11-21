@@ -9,12 +9,14 @@ that turns that declaration into a source- and configuration-bound result.
 The contract, in one place
 --------------------------
 
-* **Identity is Cargo + Rust, never a basename.** Each cluster crate's
-  ``Cargo.toml`` supplies the Cargo package and target identity. Every item
-  is a qualified Rust path resolved against the pinned sources, so a free
-  function, an inherent method and a same-named method on another type are
-  three different items. A selector that cannot be resolved exactly is a
-  refusal, not a quiet narrowing of the cluster.
+* **Identity is Cargo + Rust, never a basename.** ``cargo metadata`` supplies
+  the Cargo package, declared target list and effective feature closure,
+  including explicit ``[lib]``/``[[bin]]``/``[[test]]``/``[[example]]``/
+  ``[[bench]]`` source paths. An explicit target path is the crate root, not a
+  module named after the file. Every item is a qualified Rust path resolved
+  against the pinned sources, so a free function, an inherent method and a
+  same-named method on another type are three different items. A selector that
+  cannot be resolved exactly is a refusal, not a quiet narrowing of the cluster.
 * **Reachability is walked, not guessed.** Starting from the declared roots,
   every direct call into an indexed body is followed, including an unowned
   helper. Root and supporting selectors are resolved before any walk starts.
@@ -31,11 +33,13 @@ The contract, in one place
   caller, a missing observation, an indirect target, a macro expansion or a
   cfg gap also stay ``indeterminate``.
 * **Freshness is a recomputation, not a hash echo.** The result pins the
-  promoted declaration digest, every scanned Rust file's bytes, the target,
-  features, cfg and toolchain, plus the compiler/boundary evidence identities
-  it used. Reopening a stored result re-walks the cluster from those exact
-  inputs and refuses any classification, site, count or binding that differs:
-  input hashes authenticate inputs, never the derived output.
+  promoted declaration digest, every scanned Rust file's bytes, the Cargo
+  manifest, lockfile, toolchain and configuration, the Cargo-selected targets
+  and effective feature closure, the target, features, cfg and toolchain, plus
+  the compiler/boundary evidence identities it used. Reopening a stored result
+  re-walks the cluster from those exact inputs and refuses any classification,
+  site, count or binding that differs: input hashes authenticate inputs, never
+  the derived output.
 
 The result is an observation, never a normative artifact: it carries no
 ``review`` block and is not routed through draft/approve.
@@ -52,8 +56,6 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-
-import tomllib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -525,50 +527,259 @@ class CargoPackage:
         return f"{self.package}:{self.target_kind}:{self.target_name}"
 
 
-def _cargo_package(crate_dir: str, workspace: Path) -> CargoPackage:
-    root = workspace / crate_dir
-    manifest = root / "Cargo.toml"
+@dataclass(frozen=True)
+class CargoTarget:
+    """One target Cargo itself declares for a package."""
+
+    kind: str
+    name: str
+    src_path: Path
+
+    @property
+    def crate(self) -> str:
+        return self.name.replace("-", "_")
+
+
+@dataclass(frozen=True)
+class CargoMetadata:
+    crate_dir: str
+    package: str
+    targets: tuple[CargoTarget, ...]
+    features: tuple[str, ...]
+    build_scripts: tuple[Path, ...] = ()
+    workspace_root: Path | None = None
+
+
+_TARGET_KINDS = ("lib", "bin", "test", "example", "bench")
+_TARGET_KIND_PRIORITY = {kind: index for index, kind in enumerate(_TARGET_KINDS)}
+# Kinds Cargo reports that are not Rust item targets. A custom-build target is
+# the build script: its bytes are a build input, never cluster code.
+_NON_ITEM_TARGET_KINDS = {"custom-build"}
+# Only cfg values fixed by the target triple are taken from rustc. Profile- or
+# flag-dependent values (debug_assertions, panic, target_feature) and build
+# script cfgs remain unknown when the pinned declaration does not set them.
+_TARGET_CFG_KEYS = {
+    "target_abi",
+    "target_arch",
+    "target_endian",
+    "target_env",
+    "target_family",
+    "target_has_atomic",
+    "target_has_atomic_primitive_alignment",
+    "target_os",
+    "target_pointer_width",
+    "target_vendor",
+}
+_TARGET_BOOL_CFG = {"unix", "windows"}
+
+
+def _selected_feature_closure(
+    definitions: dict, selected: list[str]
+) -> list[str]:
+    """Cargo's feature closure for one package from its declared feature map.
+
+    Used only when ``cargo metadata`` ran with ``--no-deps`` (there is no
+    lockfile to pin and we must not create one). Cargo has already validated
+    the selected names; this expands ``default`` and feature-to-feature edges
+    exactly as the resolver would for this package's own ``cfg(feature)``
+    predicates. Dependency activators (``dep:`` and ``pkg/feat``) do not name
+    features of this package and are deliberately not added.
+    """
+    enabled: set[str] = set()
+    stack = [feature for feature in selected if isinstance(feature, str)]
+    while stack:
+        feature = stack.pop()
+        if feature in enabled or feature not in definitions:
+            continue
+        enabled.add(feature)
+        for dependency in definitions.get(feature) or []:
+            if not isinstance(dependency, str):
+                continue
+            if dependency.startswith("dep:") or "/" in dependency:
+                continue
+            dependency = dependency.removesuffix("?")
+            if dependency in definitions and dependency not in enabled:
+                stack.append(dependency)
+    return sorted(enabled)
+
+
+def _cargo_lock_path(manifest: Path, workspace: Path) -> Path | None:
+    """The lockfile Cargo would use, without asking Cargo to write one."""
+    current = manifest.parent
+    workspace = workspace.resolve()
+    while True:
+        candidate = current / "Cargo.lock"
+        if candidate.is_file():
+            return candidate
+        if current == workspace or current.parent == current:
+            return None
+        current = current.parent
+
+
+def _load_cargo_metadata(
+    workspace: Path, crate_dir: str, selected_features: list[str], target: str
+) -> CargoMetadata:
+    """Resolve a package's declared targets and effective features with Cargo.
+
+    ``cargo metadata`` is the authority for the package/target identity and the
+    feature graph. When a lockfile exists the run is ``--locked`` so reading
+    identity can never rewrite it; without a lockfile it is ``--no-deps`` and
+    the package's own feature closure is expanded from Cargo's declared graph,
+    so no ``Cargo.lock`` is created as a side effect of a scope read.
+    """
+    workspace = workspace.resolve()
+    manifest = (workspace / crate_dir / "Cargo.toml").resolve()
     if not manifest.is_file():
         raise ScopeError(
             f"declared crate {crate_dir!r} has no Cargo.toml at {manifest}; canonical Cargo "
             "package/target identity cannot be established"
         )
+    lock = _cargo_lock_path(manifest, workspace)
+    argv = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--offline",
+        "--manifest-path",
+        str(manifest),
+        "--filter-platform",
+        target,
+    ]
+    if lock is not None:
+        argv.append("--locked")
+    else:
+        argv.append("--no-deps")
+    features = sorted({feature for feature in selected_features if isinstance(feature, str)})
+    if "default" not in features:
+        argv.append("--no-default-features")
+    if features:
+        argv += ["--features", ",".join(features)]
     try:
-        data = tomllib.loads(manifest.read_text())
-    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
-        raise ScopeError(f"cannot read {manifest} as Cargo metadata: {exc}") from exc
-    package = ((data.get("package") or {}).get("name"))
-    if not isinstance(package, str) or not package.strip():
-        raise ScopeError(f"{manifest} has no [package].name; Cargo package identity is unresolved")
-    lib = data.get("lib") if isinstance(data.get("lib"), dict) else {}
-    lib_name = lib.get("name") if isinstance(lib.get("name"), str) else None
-    crate = (lib_name or package).replace("-", "_")
-    if not _CRATE_IDENT.fullmatch(crate):
-        raise ScopeError(f"Cargo target name {crate!r} from {manifest} is not a Rust crate identifier")
-    kind = "lib" if lib or (root / "src" / "lib.rs").is_file() else "bin"
-    target_name = lib_name or package.replace("-", "_")
-    return CargoPackage(crate_dir, package, crate, kind, target_name)
+        completed = subprocess.run(
+            argv,
+            cwd=str(manifest.parent),
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ScopeError(
+            f"cannot establish canonical Cargo identity for {crate_dir!r}: "
+            f"cargo metadata could not run: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise ScopeError(
+            f"cannot establish canonical Cargo identity for {crate_dir!r}: "
+            f"cargo metadata failed: {detail[:800]}"
+        )
+    try:
+        data = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise ScopeError(
+            f"cannot establish canonical Cargo identity for {crate_dir!r}: "
+            f"cargo metadata returned invalid JSON: {exc}"
+        ) from exc
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, list):
+        raise ScopeError(f"cargo metadata for {crate_dir!r} returned no package list")
+    package = next(
+        (
+            entry
+            for entry in packages
+            if isinstance(entry, dict)
+            and Path(str(entry.get("manifest_path", ""))).resolve() == manifest
+        ),
+        None,
+    )
+    if package is None:
+        raise ScopeError(
+            f"cargo metadata for {crate_dir!r} did not report {manifest} as a package; "
+            "canonical Cargo package identity is unresolved"
+        )
+    name = package.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ScopeError(f"cargo metadata for {crate_dir!r} reports no package name")
+
+    resolve = data.get("resolve")
+    node_features: list[str] | None = None
+    if isinstance(resolve, dict):
+        for node in resolve.get("nodes") or []:
+            if isinstance(node, dict) and node.get("id") == package.get("id"):
+                values = node.get("features")
+                if isinstance(values, list) and all(isinstance(value, str) for value in values):
+                    node_features = sorted(set(values))
+                break
+    if node_features is None:
+        definitions = package.get("features")
+        if not isinstance(definitions, dict):
+            raise ScopeError(
+                f"cargo metadata for {crate_dir!r} reports no feature graph; the effective "
+                "feature set cannot be established"
+            )
+        node_features = _selected_feature_closure(definitions, features)
+
+    targets: list[CargoTarget] = []
+    build_scripts: list[Path] = []
+    for entry in package.get("targets") or []:
+        if not isinstance(entry, dict):
+            continue
+        kinds = entry.get("kind") or []
+        target_name = entry.get("name")
+        src_path = entry.get("src_path")
+        if not isinstance(src_path, str) or not src_path.strip():
+            raise ScopeError(
+                f"cargo metadata for {crate_dir!r} reports a target without a source path"
+            )
+        resolved = Path(src_path).resolve()
+        if any(kind in _NON_ITEM_TARGET_KINDS for kind in kinds):
+            if resolved.is_file():
+                build_scripts.append(resolved)
+            continue
+        kind = next((candidate for candidate in _TARGET_KINDS if candidate in kinds), None)
+        if kind is None:
+            continue
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise ScopeError(f"cargo metadata for {crate_dir!r} reports a target without a name")
+        if not resolved.is_file():
+            raise ScopeError(
+                f"cargo metadata for {crate_dir!r} reports target {target_name!r} source "
+                f"{resolved}, which does not exist"
+            )
+        targets.append(CargoTarget(kind, target_name, resolved))
+    if not targets:
+        raise ScopeError(
+            f"cargo metadata for {crate_dir!r} declares no lib/bin/test/example/bench target; "
+            "canonical Rust item identity is unresolved"
+        )
+    targets.sort(key=lambda item: (_TARGET_KIND_PRIORITY[item.kind], item.name, str(item.src_path)))
+    workspace_root = data.get("workspace_root")
+    return CargoMetadata(
+        crate_dir=crate_dir,
+        package=name,
+        targets=tuple(targets),
+        features=tuple(node_features),
+        build_scripts=tuple(sorted(set(build_scripts))),
+        workspace_root=(
+            Path(workspace_root).resolve()
+            if isinstance(workspace_root, str) and workspace_root
+            else None
+        ),
+    )
 
 
-def _target_for_source(rel_to_crate: PurePosixPath, package: CargoPackage) -> tuple[str, str]:
-    parts = rel_to_crate.parts
-    if parts and parts[0] == "tests":
-        return "test", (parts[-1].removesuffix(".rs"))
-    if parts and parts[0] == "examples":
-        return "example", (parts[-1].removesuffix(".rs"))
-    if parts and parts[0] == "benches":
-        return "bench", (parts[-1].removesuffix(".rs"))
-    if len(parts) >= 3 and parts[0] == "src" and parts[1] == "bin":
-        return "bin", (parts[2].removesuffix(".rs"))
-    if parts[:2] == ("src", "main.rs"):
-        return "bin", package.package.replace("-", "_")
-    return package.target_kind, package.target_name
+def _load_cargo_metadata_for_crates(
+    workspace: Path, crate_dirs: list[str], selected_features: list[str], target: str
+) -> dict[str, CargoMetadata]:
+    return {
+        crate_dir: _load_cargo_metadata(workspace, crate_dir, selected_features, target)
+        for crate_dir in crate_dirs
+    }
 
 
-def _file_module(rel_to_crate: PurePosixPath) -> tuple[str, ...]:
-    parts = list(rel_to_crate.parts)
-    if parts and parts[0] in ("src", "tests", "examples", "benches"):
-        parts = parts[1:]
+def _module_from_relative(relative: Path) -> tuple[str, ...]:
+    parts = list(relative.parts)
     if not parts:
         return ()
     leaf = parts[-1]
@@ -576,7 +787,116 @@ def _file_module(rel_to_crate: PurePosixPath) -> tuple[str, ...]:
         parts = parts[:-1]
     else:
         parts[-1] = leaf.removesuffix(".rs")
-    return tuple(parts)
+    return tuple(part for part in parts if part not in ("", "."))
+
+
+_STANDARD_SOURCE_DIRS = {"src", "tests", "examples", "benches"}
+
+
+def _associate_targets(
+    path: Path, targets: tuple[CargoTarget, ...], crate_root: Path
+) -> list[tuple[CargoTarget, tuple[str, ...]]]:
+    """Declare every Cargo target and Rust module that can own one source file.
+
+    An exact target source path wins. Otherwise only the most specific target
+    root directory that contains the file is used. Two targets can share that
+    root (a lib and a bin both rooted at ``src``): the file may belong to
+    either, so it is indexed under both declared identities instead of one
+    invented choice. A file under ``src/`` is not silently adopted by a target
+    rooted at the crate directory (an explicit ``[lib] path``), and a stray
+    ``lib.rs``/``main.rs`` that is no target's root is not turned into a crate
+    root. Files that no declared target can reach get no identity.
+    """
+    exact = [target for target in targets if target.src_path == path]
+    if exact:
+        exact.sort(
+            key=lambda item: (_TARGET_KIND_PRIORITY[item.kind], item.name)
+        )
+        return [(exact[0], ())]
+    if path.name in ("lib.rs", "main.rs"):
+        return []
+    matches: list[tuple[int, int, str, CargoTarget, Path]] = []
+    for target in targets:
+        base = target.src_path.parent
+        try:
+            relative = path.relative_to(base)
+        except ValueError:
+            continue
+        if relative == Path("."):
+            continue
+        if (
+            base == crate_root
+            and len(relative.parts) > 1
+            and relative.parts[0] in _STANDARD_SOURCE_DIRS
+        ):
+            continue
+        matches.append(
+            (
+                len(base.parts),
+                -_TARGET_KIND_PRIORITY[target.kind],
+                target.name,
+                target,
+                relative,
+            )
+        )
+    if not matches:
+        return []
+    best = max(match[0] for match in matches)
+    associations: list[tuple[CargoTarget, tuple[str, ...]]] = []
+    seen: set[tuple[str, str, tuple[str, ...]]] = set()
+    for depth, _, _, target, relative in sorted(matches, key=lambda item: item[:3]):
+        if depth != best:
+            continue
+        module = _module_from_relative(relative)
+        key = (target.kind, target.name, module)
+        if key in seen:
+            continue
+        seen.add(key)
+        associations.append((target, module))
+    return associations
+
+
+def _source_entries(
+    workspace: Path,
+    crate_dir: str,
+    metadata: CargoMetadata,
+) -> list[tuple[Path, CargoPackage, tuple[str, ...]]]:
+    """Every indexed source file and the Cargo target/module it belongs to."""
+    workspace = workspace.resolve()
+    crate_root = (workspace / crate_dir).resolve()
+    candidates: set[Path] = set()
+    for path in crate_root.glob("**/*.rs"):
+        relative = path.relative_to(crate_root)
+        if relative.parts and relative.parts[0] == "target":
+            continue
+        candidates.add(path.resolve())
+    build_scripts = set(metadata.build_scripts)
+    for target in metadata.targets:
+        candidates.add(target.src_path)
+        base = target.src_path.parent
+        if base != crate_root:
+            try:
+                base.relative_to(workspace)
+            except ValueError:
+                continue
+            for path in base.glob("*.rs"):
+                candidates.add(path.resolve())
+    entries: list[tuple[Path, CargoPackage, tuple[str, ...]]] = []
+    for path in sorted(candidates):
+        if not path.is_file() or path in build_scripts:
+            continue
+        if path.parent == crate_root and path.name == "build.rs":
+            continue
+        for target, module in _associate_targets(path, metadata.targets, crate_root):
+            package = CargoPackage(
+                crate_dir,
+                metadata.package,
+                target.crate,
+                target.kind,
+                target.name,
+            )
+            entries.append((path, package, module))
+    return entries
 
 
 # ---------------------------------------------------------------------------
@@ -683,9 +1003,22 @@ def _cfg_tokens(tokens: list[Token]) -> tuple[str | None, int]:
 
 
 def _eval_cfg(expression: str, build: dict) -> bool | None:
-    enabled = set(build.get("cfg") or [])
-    for feature in build.get("features") or []:
+    """Evaluate a cfg expression without turning ignorance into exclusion.
+
+    The feature graph is resolved by Cargo, so an absent ``feature = "x"`` is
+    decisively false. Other cfg keys are only decisive when the pinned build
+    actually enumerated that key: a value key is false for any other value
+    once the key is present, and an enabled bare key is true. A bare key or a
+    key the build never resolved (``test``, a build script's
+    ``cargo:rustc-cfg``, an unmodeled target cfg) is *unknown*, never false,
+    because absence of evidence is not evidence of absence.
+    """
+    configured = {value for value in (build.get("cfg") or []) if isinstance(value, str)}
+    enabled = set(configured)
+    features = {feature for feature in (build.get("features") or []) if isinstance(feature, str)}
+    for feature in features:
         enabled.add(f'feature="{feature}"')
+    keys = {value.split("=", 1)[0] for value in configured if "=" in value}
     tokens = re.findall(
         r'[A-Za-z_][A-Za-z0-9_]*|"[^"]*"|[(),=]', expression
     )
@@ -709,7 +1042,7 @@ def _eval_cfg(expression: str, build: dict) -> bool | None:
         if name in ("all", "any", "not"):
             if take("(") is None:
                 return None
-            values: list[bool] = []
+            values: list[bool | None] = []
             while True:
                 value = parse()
                 if value is None:
@@ -721,16 +1054,28 @@ def _eval_cfg(expression: str, build: dict) -> bool | None:
                 if separator != ",":
                     return None
             if name == "all":
-                return all(values)
+                if any(value is False for value in values):
+                    return False
+                return True if all(value is True for value in values) else None
             if name == "any":
-                return any(values)
-            return len(values) == 1 and not values[0]
+                if any(value is True for value in values):
+                    return True
+                return False if all(value is False for value in values) else None
+            return None if values[0] is None else not values[0]
         if take("=") is not None:
             value = take()
             if value is None or not (value.startswith('"') and value.endswith('"')):
                 return None
-            return f"{name}={value}" in enabled
-        return name in enabled
+            if name == "feature":
+                return f"feature={value}" in enabled
+            if f"{name}={value}" in enabled:
+                return True
+            if name in keys:
+                return False
+            return None
+        if name in enabled:
+            return True
+        return None
 
     try:
         result = parse()
@@ -1212,34 +1557,50 @@ def _collect_trait_methods(
 
 
 def build_index(
-    workspace: Path, descriptor: dict, crate_dirs: list[str], build: dict
+    workspace: Path,
+    descriptor: dict,
+    crate_dirs: list[str],
+    build: dict,
+    metadata: dict[str, CargoMetadata] | None = None,
 ) -> ScopeIndex:
+    workspace = workspace.resolve()
+    if metadata is None:
+        metadata = _load_cargo_metadata_for_crates(
+            workspace, crate_dirs, list(build.get("features") or []), build["target"]
+        )
     packages: list[CargoPackage] = []
     items: list[RustItem] = []
     by_identifier: dict[str, list[CargoPackage]] = {}
     for crate_dir in crate_dirs:
-        package = _cargo_package(crate_dir, workspace)
-        packages.append(package)
-        by_identifier.setdefault(package.crate, []).append(package)
-        root = workspace / crate_dir
-        for path in sorted(root.glob("**/*.rs")):
-            if not path.is_file():
-                continue
+        crate_metadata = metadata[crate_dir]
+        crate_packages: list[CargoPackage] = []
+        for target in crate_metadata.targets:
+            package = CargoPackage(
+                crate_dir,
+                crate_metadata.package,
+                target.crate,
+                target.kind,
+                target.name,
+            )
+            crate_packages.append(package)
+            packages.append(package)
+            by_identifier.setdefault(package.crate, []).append(package)
+        package_build = {
+            **build,
+            "features": list(crate_metadata.features),
+        }
+        for path, target_package, module in _source_entries(
+            workspace, crate_dir, crate_metadata
+        ):
             try:
-                rel = PurePosixPath(path.relative_to(root).as_posix())
                 text = path.read_text()
             except (OSError, UnicodeDecodeError) as exc:
                 raise ScopeError(f"cannot read Rust source {path}: {exc}") from exc
-            source_path = (Path(crate_dir) / rel).as_posix()
+            source_path = _display_path(workspace, path)
             tokens = tokenize(strip_noncode(text))
-            module = _file_module(rel)
-            target_kind, target_name = _target_for_source(rel, package)
-            target_package = CargoPackage(
-                package.crate_dir, package.package, package.crate, target_kind, target_name
-            )
             _collect_items(
                 tokens, 0, len(tokens), module, target_package, source_path,
-                workspace, build, "enabled", {}, items, text,
+                workspace, package_build, "enabled", {}, items, text,
             )
     return ScopeIndex(items, packages, by_identifier)
 
@@ -1274,7 +1635,7 @@ def resolve_selector(index: ScopeIndex, selector: str) -> list[RustItem]:
             f"scope selector {selector!r} names crate {crate!r}, which is not one of this "
             "cluster's Cargo packages"
         )
-    if len(packages) > 1:
+    if len({(package.crate_dir, package.package) for package in packages}) > 1:
         raise ScopeError(
             f"scope selector {selector!r} names crate identifier {crate!r}, which is ambiguous "
             "across the cluster's Cargo packages"
@@ -1622,11 +1983,12 @@ def _path_segments(tokens: list[Token], head_index: int) -> tuple[str, ...]:
     return tuple(segments)
 
 
-def _resolve_use(
+def _resolve_use_checked(
     index: ScopeIndex, item: RustItem, path: tuple[str, ...]
-) -> list[RustItem]:
+) -> tuple[list[RustItem], bool]:
+    """Resolve a use/path, distinguishing absence from an ambiguous identity."""
     if not path:
-        return []
+        return [], False
     crate = item.package.crate
     normalized = path
     if path[0] in ("crate", "self", "super"):
@@ -1637,19 +1999,22 @@ def _resolve_use(
         normalized = (crate, *path)
     selector = "::".join(normalized)
     try:
-        return resolve_selector(index, selector)
-    except ScopeError:
-        return []
+        return resolve_selector(index, selector), False
+    except ScopeError as exc:
+        message = str(exc)
+        return [], "ambiguous" in message or "same-named" in message
 
 
-def _resolve_bare(index: ScopeIndex, item: RustItem, name: str) -> list[RustItem]:
+def _resolve_bare(
+    index: ScopeIndex, item: RustItem, name: str
+) -> tuple[list[RustItem], bool]:
     if name in item.uses:
-        return _resolve_use(index, item, item.uses[name])
+        return _resolve_use_checked(index, item, item.uses[name])
     wildcard = item.uses.get("*")
     if wildcard:
-        resolved = _resolve_use(index, item, (*wildcard, name))
-        if resolved:
-            return resolved
+        resolved, ambiguous = _resolve_use_checked(index, item, (*wildcard, name))
+        if resolved or ambiguous:
+            return resolved, ambiguous
     same_module = [
         candidate
         for candidate in index.items
@@ -1659,7 +2024,7 @@ def _resolve_bare(index: ScopeIndex, item: RustItem, name: str) -> list[RustItem
         and candidate.name == name
     ]
     if same_module:
-        return same_module
+        return same_module, len(same_module) > 1
     crate_root = [
         candidate
         for candidate in index.items
@@ -1669,7 +2034,7 @@ def _resolve_bare(index: ScopeIndex, item: RustItem, name: str) -> list[RustItem
         and candidate.name == name
     ]
     if crate_root:
-        return crate_root
+        return crate_root, len(crate_root) > 1
     anywhere = [
         candidate
         for candidate in index.items
@@ -1677,7 +2042,9 @@ def _resolve_bare(index: ScopeIndex, item: RustItem, name: str) -> list[RustItem
         and candidate.kind == "free-function"
         and candidate.name == name
     ]
-    return anywhere if len(anywhere) == 1 else []
+    if len(anywhere) == 1:
+        return anywhere, False
+    return [], len(anywhere) > 1
 
 
 def _resolve_method(
@@ -1729,25 +2096,31 @@ def _calls_in_item(index: ScopeIndex, item: RustItem) -> ItemAnalysis:
             path = _path_segments(tokens, head_index)
             if not path:
                 continue
+            ambiguous_use = False
             if path[0] == "Self":
                 targets = _resolve_method(index, item, item.owner, name)
             elif len(path) == 2:
                 targets = _resolve_method(index, item, path[0], name)
                 if not targets:
-                    targets = _resolve_use(index, item, path)
+                    targets, ambiguous_use = _resolve_use_checked(index, item, path)
             else:
-                targets = _resolve_use(index, item, path)
+                targets, ambiguous_use = _resolve_use_checked(index, item, path)
             if len(targets) == 1:
                 analysis.calls.append(
                     CallSite(item, targets[0], targets[0].name, expression, head.line,
                              item.syntax_hash, "direct")
                 )
-            elif len(targets) > 1:
+            elif len(targets) > 1 or ambiguous_use:
                 analysis.calls.append(
                     CallSite(item, None, name, expression, head.line, item.syntax_hash, "ambiguous")
                 )
+                detail = (
+                    f"{len(targets)} same-named items"
+                    if len(targets) > 1
+                    else "multiple same-named items across modules or targets"
+                )
                 analysis.uncertainty.append(
-                    f"{item.selector}: call {expression!r} resolves to {len(targets)} same-named items"
+                    f"{item.selector}: call {expression!r} resolves to {detail}"
                 )
             else:
                 analysis.calls.append(
@@ -1791,18 +2164,23 @@ def _calls_in_item(index: ScopeIndex, item: RustItem) -> ItemAnalysis:
                 f"{item.selector}: call through value {name!r} is an unbounded indirect target"
             )
             continue
-        targets = _resolve_bare(index, item, name)
+        targets, ambiguous_bare = _resolve_bare(index, item, name)
         if len(targets) == 1:
             analysis.calls.append(
                 CallSite(item, targets[0], targets[0].name, expression, head.line,
                          item.syntax_hash, "direct")
             )
-        elif len(targets) > 1:
+        elif len(targets) > 1 or ambiguous_bare:
             analysis.calls.append(
                 CallSite(item, None, name, expression, head.line, item.syntax_hash, "ambiguous")
             )
+            detail = (
+                f"{len(targets)} local free functions"
+                if len(targets) > 1
+                else "multiple same-named items across modules or targets"
+            )
             analysis.uncertainty.append(
-                f"{item.selector}: call {name!r} matches {len(targets)} local free functions"
+                f"{item.selector}: call {name!r} matches {detail}"
             )
         else:
             analysis.calls.append(
@@ -2122,22 +2500,173 @@ def _load_compiler_evidence(
 # ---------------------------------------------------------------------------
 
 
-def _source_binding(workspace: Path, crate_dirs: list[str], build: dict) -> dict:
+def _resolve_target_cfg(build: dict) -> list[str] | None:
+    """Enumerate the pinned target's built-in cfg with the pinned toolchain.
+
+    Only an actually executable toolchain may answer. Falling back to an
+    unrelated ambient compiler would silently attribute its cfg to the pin, so
+    an unavailable toolchain returns ``None`` and every non-feature cfg stays
+    indeterminate instead of being treated as false.
+    """
+    target = build.get("target")
+    toolchain = build.get("toolchain")
+    if not isinstance(target, str) or not target or not isinstance(toolchain, str) or not toolchain:
+        return None
+    if shutil.which("rustup") is None:
+        return None
+    try:
+        completed = subprocess.run(
+            ["rustup", "run", toolchain, "rustc", "--print", "cfg", "--target", target],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if completed.returncode != 0:
+        return None
+    values = []
+    for line in completed.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*(?:="[^"]*")?', line):
+            return None
+        if "=" in line:
+            key = line.split("=", 1)[0]
+            if key not in _TARGET_CFG_KEYS:
+                # debug_assertions, panic and target_feature depend on the
+                # selected profile/flags, not just the target triple. They
+                # stay unknown rather than becoming a fabricated true value.
+                continue
+        elif line not in _TARGET_BOOL_CFG:
+            continue
+        values.append(line)
+    return sorted(set(values)) or None
+
+
+def _effective_build(
+    workspace: Path,
+    crate_dirs: list[str],
+    pinned: dict,
+    metadata: dict[str, CargoMetadata] | None = None,
+) -> dict:
+    """The actual feature/cfg set Cargo selects under the pinned declaration."""
+    if metadata is None:
+        metadata = _load_cargo_metadata_for_crates(
+            workspace, crate_dirs, list(pinned.get("features") or []), pinned["target"]
+        )
+    features: set[str] = set()
+    for crate_metadata in metadata.values():
+        features.update(crate_metadata.features)
+    cfg = {value for value in (pinned.get("cfg") or []) if isinstance(value, str)}
+    resolved_cfg = _resolve_target_cfg(pinned)
+    if resolved_cfg is not None:
+        cfg.update(resolved_cfg)
+    return {
+        "target": pinned["target"],
+        "features": sorted(features),
+        "cfg": sorted(cfg),
+        "toolchain": pinned["toolchain"],
+    }
+
+
+_BUILD_INPUT_NAMES = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "build.rs",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+)
+_BUILD_INPUT_RELATIVE = (".cargo/config", ".cargo/config.toml")
+
+
+def _build_input_paths(
+    workspace: Path, crate_dir: str, metadata: CargoMetadata
+) -> list[Path]:
+    workspace = workspace.resolve()
+    crate_root = (workspace / crate_dir).resolve()
+    roots = {crate_root, workspace}
+    if metadata.workspace_root is not None:
+        roots.add(metadata.workspace_root)
+    paths: set[Path] = set()
+    for root in sorted(roots):
+        for name in _BUILD_INPUT_NAMES:
+            candidate = root / name
+            if candidate.is_file():
+                paths.add(candidate.resolve())
+        for relative in _BUILD_INPUT_RELATIVE:
+            candidate = root / relative
+            if candidate.is_file():
+                paths.add(candidate.resolve())
+    for script in metadata.build_scripts:
+        if script.is_file():
+            paths.add(script)
+    return sorted(paths)
+
+
+def _file_record(workspace: Path, path: Path) -> dict:
+    return {
+        "path": _display_path(workspace, path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }
+
+
+def _source_binding(
+    workspace: Path,
+    crate_dirs: list[str],
+    build: dict,
+    metadata: dict[str, CargoMetadata] | None = None,
+) -> dict:
+    """Hash every input the scope walk actually read.
+
+    Rust source bytes are necessary but not sufficient: the package manifest,
+    lockfile, toolchain file, Cargo configuration and build script all change
+    the effective target/feature/cfg set without touching a single ``.rs``
+    file. The resolved target list and effective feature set are bound too, so
+    editing a feature graph or a ``[lib] path`` cannot leave a stored result
+    looking current.
+    """
+    workspace = workspace.resolve()
+    if metadata is None:
+        metadata = _load_cargo_metadata_for_crates(
+            workspace, crate_dirs, list(build.get("features") or []), build["target"]
+        )
     crates = []
     for crate_dir in crate_dirs:
-        root = workspace / crate_dir
-        files = []
-        for path in sorted(root.glob("**/*.rs")):
-            if not path.is_file():
-                continue
-            relative = PurePosixPath(path.relative_to(root).as_posix())
-            files.append(
+        crate_metadata = metadata[crate_dir]
+        files = [
+            _file_record(workspace, path)
+            for path in sorted(
                 {
-                    "path": (Path(crate_dir) / relative).as_posix(),
-                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    path
+                    for path, _, _ in _source_entries(
+                        workspace, crate_dir, crate_metadata
+                    )
                 }
             )
-        crates.append({"crate_dir": crate_dir, "source_files": files})
+        ]
+        crates.append(
+            {
+                "crate_dir": crate_dir,
+                "package": crate_metadata.package,
+                "features": sorted(crate_metadata.features),
+                "targets": [
+                    {
+                        "kind": target.kind,
+                        "name": target.name,
+                        "path": _display_path(workspace, target.src_path),
+                        "sha256": hashlib.sha256(target.src_path.read_bytes()).hexdigest(),
+                    }
+                    for target in crate_metadata.targets
+                ],
+                "build_inputs": [
+                    _file_record(workspace, path)
+                    for path in _build_input_paths(workspace, crate_dir, crate_metadata)
+                ],
+                "source_files": files,
+            }
+        )
     normalized = {
         "scope_source_binding": RESULT_SCHEMA_VERSION,
         "build": {
@@ -2152,7 +2681,9 @@ def _source_binding(workspace: Path, crate_dirs: list[str], build: dict) -> dict
     return {
         "algorithm": "sha256",
         "digest": "sha256:" + hashlib.sha256(encoded).hexdigest(),
-        "file_count": sum(len(crate["source_files"]) for crate in crates),
+        "file_count": sum(
+            len(crate["source_files"]) + len(crate["build_inputs"]) for crate in crates
+        ),
     }
 
 
@@ -2348,7 +2879,7 @@ def compute_scope(
         from project_descriptor import load_project_descriptor
 
         descriptor = load_project_descriptor(workspace / "project-descriptor.json")
-    build = _resolve_build(profile, workspace_manifests)
+    pinned_build = _resolve_build(profile, workspace_manifests)
     extra_selectors = [
         entry.get("selector")
         for entry in (scope.get("roots") or []) + (scope.get("supporting") or [])
@@ -2357,13 +2888,20 @@ def compute_scope(
     crate_dirs = _crate_dirs_for_cluster(
         profile, workspace_manifests, descriptor, extra_selectors
     )
-    index = build_index(workspace, descriptor, crate_dirs, build)
+    metadata = _load_cargo_metadata_for_crates(
+        workspace,
+        crate_dirs,
+        list(pinned_build.get("features") or []),
+        pinned_build["target"],
+    )
+    build = _effective_build(workspace, crate_dirs, pinned_build, metadata)
+    index = build_index(workspace, descriptor, crate_dirs, build, metadata)
     owners = _owned_by(workspace_manifests, index)
     _validate_other_root_conflicts(workspace, profile, scope, index, workspace_manifests)
     roots, supporting = _validate_declaration(
         profile, scope, index, owners, workspace_manifests
     )
-    binding = _source_binding(workspace, crate_dirs, build)
+    binding = _source_binding(workspace, crate_dirs, build, metadata)
     compiler_analysis = _declared_compiler_analysis(scope)
     boundaries, boundary_uncertainty = _validate_boundaries(
         scope, index, workspace, descriptor, crate_dirs, build, binding["digest"], runner
@@ -2786,17 +3324,9 @@ def validate_scope_result(
         )
     workspace_manifests = _load_manifests(workspace)
     try:
-        build = _resolve_build(profile, workspace_manifests)
+        pinned_build = _resolve_build(profile, workspace_manifests)
     except ScopeError as exc:
         return findings + [Finding("scope", path, str(exc))]
-    if binding.get("build") != build:
-        findings.append(
-            Finding(
-                "scope", path,
-                f"stale build binding: result was computed for {binding.get('build')!r}, current "
-                f"pinned build is {build!r}",
-            )
-        )
     if descriptor is None:
         from project_descriptor import load_project_descriptor
 
@@ -2814,12 +3344,31 @@ def validate_scope_result(
         crate_dirs = _crate_dirs_for_cluster(
             profile, workspace_manifests, descriptor, extra_selectors
         )
+        metadata = _load_cargo_metadata_for_crates(
+            workspace,
+            crate_dirs,
+            list(pinned_build.get("features") or []),
+            pinned_build["target"],
+        )
+        build = _effective_build(workspace, crate_dirs, pinned_build, metadata)
     except ScopeError as exc:
         return findings + [Finding("scope", path, str(exc))]
-    current_source = _source_binding(workspace, crate_dirs, build)
+    if binding.get("build") != build:
+        findings.append(
+            Finding(
+                "scope", path,
+                f"stale build binding: result was computed for {binding.get('build')!r}, current "
+                f"effective build is {build!r}",
+            )
+        )
+    current_source = _source_binding(workspace, crate_dirs, build, metadata)
     if binding.get("source") != current_source:
         findings.append(
-            Finding("scope", path, "stale source binding: the scanned Rust sources or build config changed")
+            Finding(
+                "scope", path,
+                "stale source binding: the scanned Rust sources, Cargo manifest/lock/toolchain/"
+                "configuration/build-script input, target list or resolved feature graph changed",
+            )
         )
     for record in binding.get("manifests") or []:
         manifest_path = _evidence_path(workspace, record.get("path"))

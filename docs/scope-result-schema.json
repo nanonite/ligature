@@ -248,6 +248,7 @@
     },
     "source_binding": {
       "type": "object",
+      "description": "Digest over every input the scope walk read: scanned Rust source bytes and the Cargo manifest, lockfile, toolchain file, Cargo configuration and build script that select the effective targets, features and cfg. Because the Cargo-selected target list and feature closure are included, appending a feature graph or changing an explicit target path after the result is stale evidence even when no .rs file changed.",
       "required": [
         "algorithm",
         "digest",

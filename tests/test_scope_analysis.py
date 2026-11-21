@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pipeline
 import review_checkpoint
 import scope_analysis
+from bridge_harness import Harness, compile_bridge
 from generate_promotion_receipt import (
     compute_artifact_manifest,
     record_ruling,
@@ -437,6 +438,37 @@ class Base(unittest.TestCase):
         provider["report"]["emit"] = emit or f"ci/results/{work_package}.json"
         return provider
 
+    def write_bridge_check(
+        self,
+        bridge_id: str,
+        harness: Harness,
+        record: dict,
+        *,
+        verifier: str = "creusot",
+        exit_code: int = 0,
+    ) -> Path:
+        return self.ws.write(
+            f"ci/results/bridge_checks/{bridge_id}.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "bridge_id": bridge_id,
+                    "verifier": verifier,
+                    "harness": {
+                        "name": harness.name,
+                        "language": "rust",
+                        "filename": harness.filename,
+                        "sha256": harness.sha256,
+                    },
+                    "dispatch": {
+                        "command": ["checks/fake-runner.py"],
+                        "exit_code": exit_code,
+                    },
+                    "record": record,
+                }
+            ),
+        )
+
     def write_assurance_report(
         self,
         work_package: str,
@@ -732,6 +764,38 @@ fn not_reached() {}
         self.assertEqual(outside[0]["evidence"]["kind"], "compiler-analysis")
         self.assertTrue(result["compiler_evidence"]["verified"])
         self.assertEqual(runner.calls, [["checks/fake-runner.py"]])
+
+    def test_compiler_reachability_is_attributed_to_compiler_evidence(self):
+        """A body reached only by the compiler analysis is not a syntactic walk."""
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root(cb: fn()) { cb(); }
+fn helper() {}
+""",
+        )
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "compiler_analysis": self.compiler_analysis(),
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root", "demo::helper"],
+            covered=["demo::root", "demo::helper"],
+        )
+        runner = FakeRunner(stdout=evidence.read_text())
+        result = self.compute(compiler=evidence, runner=runner)
+        record = next(
+            record
+            for record in result["callers"]
+            if record["item"]["selector"] == "demo::helper"
+        )
+        self.assertEqual(record["classification"], "reachable")
+        self.assertEqual(record["evidence"]["kind"], "compiler-analysis")
+        self.assertIn("compiler-backed analysis", record["reason"])
+        self.assertNotIn("reachable_from", record)
 
     def test_unverified_compiler_evidence_cannot_establish_outside(self):
         """An arbitrary JSON file is not execution evidence.
@@ -1472,6 +1536,51 @@ impl Inner { pub fn work() { self.internal(); } fn internal() {} }
             "required_assurance": required_assurance(**assurance),
         }
 
+    def bridge_requirement(self) -> dict:
+        return {
+            "bridge_id": "BR-DEMO-001",
+            "required_assurance": required_assurance(
+                required_claims=["callee-precondition-established"]
+            ),
+            "callsite_requirement": "all-discovered-resolved",
+        }
+
+    def sanctioned_bridge(self) -> tuple[str, dict, Harness, dict]:
+        receipt, runner = self.setup_boundary(
+            declared=("Inner.C001",),
+            required=[],
+            preconditions=[self.bridge_requirement()],
+            provider=False,
+        )
+        bridge = {
+            "schema_version": "1.0",
+            "bridge_id": "BR-DEMO-001",
+            "boundary_id": "outer_run__to__inner_work",
+            "callee_requirement": "Inner.C001",
+            "available_contract_facts": [],
+            "target_expression": "Inner.C001()",
+            "protocol_class": "pairwise",
+            "bridge_logic": {
+                "bindings": {"caller_self": "Outer"},
+                "premises": ["caller_self.ready()"],
+                "conclusion": {"obligation_id": "Inner.C001"},
+            },
+            "review": dict(REVIEW),
+        }
+        relative = "crates/demo/specs/_bridges/BR-DEMO-001.json"
+        self.ws.write(relative, json.dumps(bridge))
+        self.ws.approve(relative)
+        harness = compile_bridge(bridge, "creusot")
+        record = self.achieved_record(
+            claim={"kind": "callee-precondition-established", "result": "pass"}
+        )
+        record["evidence"]["harness"] = harness.name
+        record["evidence"]["scope"] = {"harness_hash": harness.sha256}
+        self.write_bridge_check("BR-DEMO-001", harness, record)
+        self.assertIsNotNone(receipt)
+        self.bridge_runner = runner
+        return relative, bridge, harness, record
+
     def test_wrong_guarantee_cannot_seal_and_is_never_claimed_discharged(self):
         receipt, runner = self.setup_boundary(
             declared=("Inner.C999",), required=[self.requirement("Inner.C001")]
@@ -1587,50 +1696,30 @@ impl Inner { pub fn work() {} }
             provider=False,
         )
         bridge_relative = "crates/demo/specs/_bridges/BR-DEMO-001.json"
-        self.ws.write(
-            bridge_relative,
-            json.dumps(
-                {
-                    "schema_version": "1.0",
-                    "bridge_id": "BR-DEMO-001",
-                    "boundary_id": "outer_run__to__inner_work",
-                    "callee_requirement": "Inner.C001",
-                    "available_contract_facts": [],
-                    "target_expression": "Inner.C001()",
-                    "protocol_class": "pairwise",
-                    "bridge_logic": {
-                        "bindings": {"caller_self": "Outer"},
-                        "premises": ["caller_self.ready()"],
-                        "conclusion": {"obligation_id": "Inner.C001"},
-                    },
-                    "review": dict(REVIEW),
-                }
-            ),
-        )
+        bridge = {
+            "schema_version": "1.0",
+            "bridge_id": "BR-DEMO-001",
+            "boundary_id": "outer_run__to__inner_work",
+            "callee_requirement": "Inner.C001",
+            "available_contract_facts": [],
+            "target_expression": "Inner.C001()",
+            "protocol_class": "pairwise",
+            "bridge_logic": {
+                "bindings": {"caller_self": "Outer"},
+                "premises": ["caller_self.ready()"],
+                "conclusion": {"obligation_id": "Inner.C001"},
+            },
+            "review": dict(REVIEW),
+        }
+        self.ws.write(bridge_relative, json.dumps(bridge))
         self.ws.approve(bridge_relative)
-        self.ws.write(
-            "ci/results/bridge_checks/BR-DEMO-001.json",
-            json.dumps(
-                {
-                    "schema_version": "1.0",
-                    "bridge_id": "BR-DEMO-001",
-                    "verifier": "creusot",
-                    "harness": {
-                        "name": "bridge_br_demo_001",
-                        "language": "rust",
-                        "filename": "bridge_br_demo_001.rs",
-                        "sha256": "sha256:" + "5" * 64,
-                    },
-                    "dispatch": {
-                        "command": ["checks/fake-runner.py"],
-                        "exit_code": 0,
-                    },
-                    "record": self.achieved_record(
-                        claim={"kind": "callee-precondition-established", "result": "pass"}
-                    ),
-                }
-            ),
+        harness = compile_bridge(bridge, "creusot")
+        record = self.achieved_record(
+            claim={"kind": "callee-precondition-established", "result": "pass"}
         )
+        record["evidence"]["harness"] = harness.name
+        record["evidence"]["scope"] = {"harness_hash": harness.sha256}
+        self.write_bridge_check("BR-DEMO-001", harness, record)
         result = self.compute(runner=runner)
         self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
         discharge = result["boundaries"][0]["discharge"]
@@ -1654,54 +1743,98 @@ impl Inner { pub fn work() {} }
             ],
             provider=False,
         )
-        self.ws.write(
-            "crates/demo/specs/_bridges/BR-DEMO-001.json",
-            json.dumps(
-                {
-                    "schema_version": "1.0",
-                    "bridge_id": "BR-DEMO-001",
-                    "boundary_id": "outer_run__to__inner_work",
-                    "callee_requirement": "Inner.C001",
-                    "available_contract_facts": [],
-                    "target_expression": "Inner.C001()",
-                    "protocol_class": "pairwise",
-                    "bridge_logic": {
-                        "bindings": {"caller_self": "Outer"},
-                        "premises": ["caller_self.ready()"],
-                        "conclusion": {"obligation_id": "Inner.C001"},
-                    },
-                    "review": dict(REVIEW),
-                }
-            ),
-        )
+        bridge = {
+            "schema_version": "1.0",
+            "bridge_id": "BR-DEMO-001",
+            "boundary_id": "outer_run__to__inner_work",
+            "callee_requirement": "Inner.C001",
+            "available_contract_facts": [],
+            "target_expression": "Inner.C001()",
+            "protocol_class": "pairwise",
+            "bridge_logic": {
+                "bindings": {"caller_self": "Outer"},
+                "premises": ["caller_self.ready()"],
+                "conclusion": {"obligation_id": "Inner.C001"},
+            },
+            "review": dict(REVIEW),
+        }
+        self.ws.write("crates/demo/specs/_bridges/BR-DEMO-001.json", json.dumps(bridge))
         # No audit entry or ruling for the bridge: a hand-authored review block
         # is not provenance.
-        self.ws.write(
-            "ci/results/bridge_checks/BR-DEMO-001.json",
-            json.dumps(
-                {
-                    "schema_version": "1.0",
-                    "bridge_id": "BR-DEMO-001",
-                    "verifier": "creusot",
-                    "harness": {
-                        "name": "bridge_br_demo_001",
-                        "language": "rust",
-                        "filename": "bridge_br_demo_001.rs",
-                        "sha256": "sha256:" + "5" * 64,
-                    },
-                    "dispatch": {"command": ["checks/fake-runner.py"], "exit_code": 0},
-                    "record": self.achieved_record(
-                        claim={"kind": "callee-precondition-established", "result": "pass"}
-                    ),
-                }
-            ),
+        harness = compile_bridge(bridge, "creusot")
+        record = self.achieved_record(
+            claim={"kind": "callee-precondition-established", "result": "pass"}
         )
+        record["evidence"]["harness"] = harness.name
+        record["evidence"]["scope"] = {"harness_hash": harness.sha256}
+        self.write_bridge_check("BR-DEMO-001", harness, record)
         result = self.compute(runner=runner)
         self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
         self.assertEqual(result["boundaries"], [])
         self.assertTrue(
             any("not a sanctioned" in reason for reason in result["uncertainty"])
         )
+
+    def test_bridge_check_for_a_different_harness_cannot_seal(self):
+        relative, bridge, harness, record = self.sanctioned_bridge()
+        other = Harness(
+            bridge_id=harness.bridge_id,
+            verifier=harness.verifier,
+            language=harness.language,
+            name=harness.name,
+            source=harness.source + "// a different harness\n",
+            filename=harness.filename,
+        )
+        self.write_bridge_check("BR-DEMO-001", other, record)
+        result = self.compute(runner=self.bridge_runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("different harness" in reason for reason in result["uncertainty"])
+        )
+        self.assertEqual(relative, "crates/demo/specs/_bridges/BR-DEMO-001.json")
+        self.assertNotEqual(bridge["bridge_id"], "")
+
+    def test_bridge_dispatch_failure_cannot_seal(self):
+        _, _, harness, record = self.sanctioned_bridge()
+        self.write_bridge_check("BR-DEMO-001", harness, record, exit_code=1)
+        result = self.compute(runner=self.bridge_runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("exited 1" in reason for reason in result["uncertainty"])
+        )
+
+    def test_bridge_record_bound_to_another_harness_cannot_seal(self):
+        _, _, harness, record = self.sanctioned_bridge()
+        record["evidence"]["scope"] = {"harness_hash": "sha256:" + "9" * 64}
+        self.write_bridge_check("BR-DEMO-001", harness, record)
+        result = self.compute(runner=self.bridge_runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "reachable")
+        self.assertEqual(result["boundaries"], [])
+        self.assertTrue(
+            any("binds harness_hash" in reason for reason in result["uncertainty"])
+        )
+
+    def test_changed_bridge_declaration_makes_a_stored_result_stale(self):
+        relative, bridge, _, _ = self.sanctioned_bridge()
+        result = self.compute(runner=self.bridge_runner)
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
+        path = scope_analysis.write_scope_result(self.ws.root, "demo-cluster", result)
+        changed = dict(bridge)
+        changed["target_expression"] = "Inner.C001();"
+        self.ws.write(relative, json.dumps(changed))
+        self.ws.approve(relative)
+        findings = scope_analysis.validate_scope_result(
+            self.ws.root,
+            "demo-cluster",
+            path,
+            descriptor=self.ws.descriptor,
+            runner=self.bridge_runner,
+        )
+        messages = "\n".join(str(finding) for finding in findings)
+        self.assertIn("guarantee declaration", messages)
+        self.assertIn("changed after the result", messages)
 
     def test_changed_provider_evidence_makes_a_stored_result_stale(self):
         _, runner = self.setup_boundary(required=[self.requirement("Inner.C001")])
@@ -2268,6 +2401,7 @@ class CargoFeatureResolutionTest(Base):
             ["rustup", "run", "stable", "rustc", "--version"],
             capture_output=True,
             text=True,
+            check=False,
         )
         if probe.returncode != 0:
             self.skipTest("stable Rust toolchain is not installed")
@@ -2392,6 +2526,52 @@ path = "../shared/lib_root.rs"
         )
         self.assertEqual(
             result["packages"][0]["target"], {"kind": "lib", "name": "demo"}
+        )
+
+    def test_target_names_that_differ_from_the_directory_are_canonical(self):
+        """A [lib]/[[bin]] name is the Rust crate identifier, not the directory."""
+        self.ws.write(
+            "crates/demo/Cargo.toml",
+            """
+[package]
+name = "demo-package"
+version = "0.1.0"
+
+[lib]
+name = "demo_lib"
+path = "lib_root.rs"
+
+[[bin]]
+name = "tool"
+path = "bin_tool.rs"
+""",
+        )
+        (self.ws.root / "crates/demo/src/lib.rs").unlink()
+        self.ws.write("crates/demo/lib_root.rs", "pub fn lib_root() {}\n")
+        self.ws.write("crates/demo/bin_tool.rs", "pub fn tool_entry() {}\n")
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo_lib::lib_root", "work_package": "WP-DEMO-001"},
+                    {"selector": "tool::tool_entry", "work_package": "WP-DEMO-001"},
+                ]
+            }
+        )
+        self.ws.manifests(
+            manifest("WP-DEMO-001", ["demo_lib::lib_root", "tool::tool_entry"])
+        )
+        result = self.compute()
+        roots = {
+            item["selector"]: item
+            for entry in result["roots"]
+            for item in entry["resolved"]
+        }
+        self.assertEqual(roots["demo_lib::lib_root"]["target"], {"kind": "lib", "name": "demo_lib"})
+        self.assertEqual(roots["tool::tool_entry"]["target"], {"kind": "bin", "name": "tool"})
+        self.assertEqual(roots["demo_lib::lib_root"]["package"], "demo-package")
+        self.assertEqual(
+            {record["item"]["package"] for record in result["callers"]},
+            {"demo-package"},
         )
 
     def test_explicit_bin_test_and_example_target_paths_are_selected(self):
@@ -2576,6 +2756,7 @@ class BuildInputFreshnessTest(Base):
             cwd=self.ws.root / "crates/demo",
             capture_output=True,
             text=True,
+            check=False,
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         lock = self.ws.root / "crates/demo/Cargo.lock"
@@ -2589,6 +2770,7 @@ class BuildInputFreshnessTest(Base):
             ["rustup", "run", "stable", "rustc", "--version"],
             capture_output=True,
             text=True,
+            check=False,
         )
         if probe.returncode != 0:
             self.skipTest("stable Rust toolchain is not installed")

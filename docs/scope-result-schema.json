@@ -550,8 +550,39 @@
                     "pattern": "^sha256:[0-9a-f]{64}$"
                   }
                 }
+              },
+              "declaration": {
+                "type": "object",
+                "required": ["path", "sha256"],
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^sha256:[0-9a-f]{64}$"
+                  }
+                },
+                "description": "The exact reviewed bridge declaration whose callee_requirement this discharge establishes, pinned by path and hash. A later edit to the bridge is stale evidence even when the edited declaration was re-approved."
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "bridge-check"
+                    }
+                  },
+                  "required": ["kind"]
+                },
+                "then": {
+                  "required": ["bridge_id", "declaration"]
+                }
+              }
+            ]
           },
           "description": "Current evidence for each matched manifest requirement: the providing work package's achieved assurance record that satisfies the caller's required_assurance, or a passing bridge check for a caller obligation the reviewed bridge declares. The boundary check receipt is never listed here, so a passing runner cannot substitute for required assurance."
         },

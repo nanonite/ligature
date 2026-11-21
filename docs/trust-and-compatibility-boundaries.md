@@ -91,8 +91,12 @@ established by a current provider assurance record or a sanctioned bridge plus
 its passing check record. An unrelated guarantee, a missing requirement, an
 unprovided obligation or an unsatisfied record leaves the callee body
 reachable and reports the missing proof; the contract's other claims are never
-reported as discharged. Provider and bridge evidence identities are pinned in
-the result, so editing them after the walk makes `--check` stale.
+reported as discharged. The bridge declaration itself is pinned by path and
+hash, and its recorded check is re-bound to the current declaration: the
+harness hash must be what that declaration compiles to, the dispatch must have
+exited 0, and the achieved record must name that harness and hash. Provider,
+bridge and bridge-declaration evidence identities are pinned in the result, so
+editing them after the walk makes `--check` stale.
 
 `authorize-write` (#114) is **not** in this read-only list either — it
 appends one capability record to `ci/results/protected-writes.jsonl` and

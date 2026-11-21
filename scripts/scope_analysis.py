@@ -384,8 +384,20 @@ def _crate_dirs_for_cluster(
     manifests: dict[str, dict],
     descriptor: dict,
     extra_selectors: list[str] | None = None,
+    *,
+    workspace: Path | None = None,
+    build: dict | None = None,
 ) -> list[str]:
-    declared = {}
+    """Map each manifest/selector crate identifier to its Cargo crate_dir.
+
+    Cargo, not a directory basename, owns target names: an explicit
+    ``[lib] name`` or a ``[[bin]] name`` is the Rust crate identifier and may
+    differ from both the package and its directory. The basename mapping is
+    kept as the cheap initial index (and as a fallback when a descriptor crate
+    cannot be read), then every descriptor crate's declared Cargo targets are
+    added so a root can name a bin/test/example target by its real crate name.
+    """
+    declared: dict[str, set[str]] = {}
     for crate in descriptor.get("crates") or []:
         if not isinstance(crate, dict):
             continue
@@ -393,6 +405,36 @@ def _crate_dirs_for_cluster(
         if directory and directory != ".":
             identifier = directory.rsplit("/", 1)[-1].replace("-", "_")
             declared.setdefault(identifier, set()).add(directory)
+    if workspace is not None and build is not None:
+        workspace = workspace.resolve()
+        # Target discovery does not depend on feature selection, and asking a
+        # sibling crate for the cluster's feature names can make an otherwise
+        # readable manifest fail. This map is only about names; the effective
+        # feature set is resolved later for the cluster's own crates.
+        cache: dict[str, CargoMetadata | str] = {}
+        for crate in descriptor.get("crates") or []:
+            if not isinstance(crate, dict):
+                continue
+            directory = canonical_path(crate.get("crate_dir", "")).as_posix()
+            if not directory or directory == ".":
+                continue
+            if not (workspace / directory / "Cargo.toml").is_file():
+                continue
+            if directory not in cache:
+                try:
+                    cache[directory] = _load_cargo_metadata(
+                        workspace, directory, [], build["target"]
+                    )
+                except ScopeError as exc:
+                    cache[directory] = str(exc)
+            metadata = cache[directory]
+            if isinstance(metadata, str):
+                # The basename index still lets a conventional descriptor work;
+                # an identifier that only the unreadable crate declares remains
+                # unresolved and is refused below.
+                continue
+            for target in metadata.targets:
+                declared.setdefault(target.crate, set()).add(directory)
     result: list[str] = []
     for work_package in profile.get("work_packages") or []:
         manifest = manifests.get(work_package)
@@ -671,6 +713,7 @@ def _load_cargo_metadata(
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ScopeError(
@@ -1848,6 +1891,8 @@ class GuaranteeDischarge:
     sha256: str
     provider_work_package: str | None = None
     bridge_id: str | None = None
+    declaration_path: str | None = None
+    declaration_sha256: str | None = None
 
     def record(self) -> dict:
         record = {
@@ -1861,6 +1906,11 @@ class GuaranteeDischarge:
             record["provider_work_package"] = self.provider_work_package
         if self.bridge_id is not None:
             record["bridge_id"] = self.bridge_id
+        if self.declaration_path is not None:
+            record["declaration"] = {
+                "path": self.declaration_path,
+                "sha256": self.declaration_sha256,
+            }
         return record
 
 
@@ -1960,7 +2010,7 @@ def _schema_validator(relative: str):
 
 def _load_bridge_specs(
     workspace: Path, crate_dirs: list[str], descriptor: dict
-) -> tuple[dict[str, dict], dict[str, str]]:
+) -> tuple[dict[str, dict], dict[str, Path], dict[str, str]]:
     """Resolve bridge declarations that may discharge a caller obligation.
 
     Only the descriptor's canonical ``<crate>/specs/_bridges`` directories are
@@ -1983,6 +2033,7 @@ def _load_bridge_specs(
                 continue
             found.setdefault(path.stem, []).append((path, data))
     resolved: dict[str, dict] = {}
+    resolved_paths: dict[str, Path] = {}
     ambiguous: dict[str, str] = {}
     for bridge_id, entries in found.items():
         if len(entries) != 1:
@@ -2000,7 +2051,8 @@ def _load_bridge_specs(
             )
             continue
         resolved[bridge_id] = data
-    return resolved, ambiguous
+        resolved_paths[bridge_id] = path
+    return resolved, resolved_paths, ambiguous
 
 
 def _provider_index(manifests: dict[str, dict]) -> tuple[dict[str, str], dict[str, str]]:
@@ -2187,6 +2239,7 @@ def _bridge_discharge(
     requirement: RequiredGuarantee,
     boundary_id: str,
     bridges: dict[str, dict],
+    bridge_paths: dict[str, Path],
 ) -> tuple[GuaranteeDischarge | None, str | None]:
     bridge_id = requirement.bridge_id
     if bridge_id is None:
@@ -2194,6 +2247,9 @@ def _bridge_discharge(
     bridge = bridges.get(bridge_id)
     if bridge is None:
         return None, f"bridge {bridge_id!r} does not resolve to one schema-valid declaration"
+    bridge_path = bridge_paths.get(bridge_id)
+    if bridge_path is None:
+        return None, f"bridge {bridge_id!r} has no bound declaration path"
     if bridge.get("boundary_id") != boundary_id:
         return None, (
             f"bridge {bridge_id!r} names boundary {bridge.get('boundary_id')!r}, not "
@@ -2223,9 +2279,45 @@ def _bridge_discharge(
         return None, (
             f"bridge check file names {check.get('bridge_id')!r}, not {bridge_id!r}"
         )
+    dispatch = check.get("dispatch") if isinstance(check.get("dispatch"), dict) else {}
+    if dispatch.get("exit_code") != 0:
+        return None, (
+            f"bridge {bridge_id!r}'s recorded dispatch exited "
+            f"{dispatch.get('exit_code')!r}, not 0"
+        )
+    verifier = check.get("verifier")
+    from bridge_harness import CompileError, compile_bridge
+
+    try:
+        harness = compile_bridge(bridge, verifier)
+    except (CompileError, KeyError, TypeError, ValueError) as exc:
+        return None, (
+            f"bridge {bridge_id!r}'s reviewed declaration does not compile for the "
+            f"recorded verifier {verifier!r}: {exc}"
+        )
+    if (check.get("harness") or {}).get("sha256") != harness.sha256:
+        return None, (
+            f"bridge {bridge_id!r}'s check records harness "
+            f"{(check.get('harness') or {}).get('sha256')!r}, but the current declaration "
+            f"compiles to {harness.sha256}; the result is about a different harness"
+        )
     record = check.get("record")
     if not isinstance(record, dict):
         return None, f"bridge {bridge_id!r}'s check record carries no achieved record"
+    record_evidence = record.get("evidence") if isinstance(record.get("evidence"), dict) else {}
+    record_scope = (
+        record_evidence.get("scope") if isinstance(record_evidence.get("scope"), dict) else {}
+    )
+    if record_evidence.get("harness") != harness.name:
+        return None, (
+            f"bridge {bridge_id!r}'s achieved record names harness "
+            f"{record_evidence.get('harness')!r}, not the generated {harness.name!r}"
+        )
+    if record_scope.get("harness_hash") != harness.sha256:
+        return None, (
+            f"bridge {bridge_id!r}'s achieved record binds harness_hash "
+            f"{record_scope.get('harness_hash')!r}, not the current {harness.sha256}"
+        )
     from satisfies import satisfies
 
     result = satisfies(requirement.required_assurance, record)
@@ -2243,6 +2335,8 @@ def _bridge_discharge(
             path=_display_path(workspace, path),
             sha256=sha256_file(path),
             bridge_id=bridge_id,
+            declaration_path=_display_path(workspace, bridge_path),
+            declaration_sha256=sha256_file(bridge_path),
         ),
         None,
     )
@@ -2256,6 +2350,7 @@ def _trace_boundary_discharge(
     owners: dict[str, set[str]],
     manifests: dict[str, dict],
     bridges: dict[str, dict],
+    bridge_paths: dict[str, Path],
     bridge_ambiguity: dict[str, str],
 ) -> tuple[tuple[str, ...], tuple[GuaranteeDischarge, ...], list[str]]:
     """Prove that this boundary discharges the caller's own requirement.
@@ -2303,7 +2398,7 @@ def _trace_boundary_discharge(
     for requirement in matching:
         if requirement.bridge_id is not None:
             discharge, error = _bridge_discharge(
-                workspace, requirement, boundary_id, bridges
+                workspace, requirement, boundary_id, bridges, bridge_paths
             )
         else:
             discharge, error = _provider_discharge(
@@ -2341,7 +2436,9 @@ def _validate_boundaries(
     contracts, untrusted_contracts = _resolve_boundary_contracts(
         workspace, descriptor, crate_dirs
     )
-    bridges, bridge_ambiguity = _load_bridge_specs(workspace, crate_dirs, descriptor)
+    bridges, bridge_paths, bridge_ambiguity = _load_bridge_specs(
+        workspace, crate_dirs, descriptor
+    )
     validated: list[ValidatedBoundary] = []
     unverified: list[str] = []
     for entry in requested:
@@ -2488,6 +2585,7 @@ def _validate_boundaries(
             owners,
             manifests,
             bridges,
+            bridge_paths,
             bridge_ambiguity,
         )
         if discharge_gaps:
@@ -3088,6 +3186,7 @@ def _resolve_target_cfg(build: dict) -> list[str] | None:
             capture_output=True,
             text=True,
             timeout=120,
+            check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -3482,7 +3581,12 @@ def compute_scope(
         if isinstance(entry, dict)
     ]
     crate_dirs = _crate_dirs_for_cluster(
-        profile, workspace_manifests, descriptor, extra_selectors
+        profile,
+        workspace_manifests,
+        descriptor,
+        extra_selectors,
+        workspace=workspace,
+        build=pinned_build,
     )
     metadata = _load_cargo_metadata_for_crates(
         workspace,
@@ -3612,6 +3716,7 @@ def compute_scope(
                 "compiler evidence is incomplete (unsupported call forms or unresolved sites), "
                 "so it cannot establish exclusion"
             )
+    walk_reachable = set(reachable)
     if trusted_compiler:
         compiler_reachable = {item.identity for item in compiler["reachable"]}
         reachable |= compiler_reachable
@@ -3635,20 +3740,26 @@ def compute_scope(
                 "boundary exclusion withheld: indirect/macro/cfg uncertainty in a reachable "
                 "caller could reach the sealed body without the declared boundary edge"
             )
-    outside = boundary_outside | compiler_outside
-    for identity in sorted(analyses):
-        if identity in reachable or identity in outside:
-            continue
-
     caller_records = []
     for item in index.items:
-        if item.identity in reachable:
+        if item.identity in walk_reachable:
             classification = REACHABLE
             reason = "caller is a declared root or a body reached by walking direct calls from one"
             evidence = {
                 "kind": "syntactic-walk",
                 "identity": item.syntax_hash,
                 "description": f"reachable bodies: {', '.join(sorted(reachable_from.get(item.identity, {item.identity})))}",
+            }
+        elif item.identity in compiler_reachable:
+            classification = REACHABLE
+            reason = (
+                "a fresh compiler-backed analysis with sound supported-form coverage and zero "
+                "unresolved sites reaches this item from the declared roots"
+            )
+            evidence = {
+                "kind": "compiler-analysis",
+                "identity": compiler["sha256"],
+                "description": f"{compiler['tool']['name']} {compiler['tool']['version']}",
             }
         elif item.identity in boundary_outside:
             boundary = next(
@@ -3949,7 +4060,12 @@ def validate_scope_result(
             if isinstance(entry, dict)
         ]
         crate_dirs = _crate_dirs_for_cluster(
-            profile, workspace_manifests, descriptor, extra_selectors
+            profile,
+            workspace_manifests,
+            descriptor,
+            extra_selectors,
+            workspace=workspace,
+            build=pinned_build,
         )
         metadata = _load_cargo_metadata_for_crates(
             workspace,
@@ -4049,6 +4165,26 @@ def validate_scope_result(
                         f"{discharge.get('obligation_id')!r} changed after the result",
                     )
                 )
+            declaration = discharge.get("declaration") or {}
+            if declaration:
+                declaration_path = _evidence_path(workspace, declaration.get("path"))
+                if not declaration_path.is_file():
+                    findings.append(
+                        Finding(
+                            "scope", declaration_path,
+                            f"boundary {boundary.get('boundary_id')!r} guarantee declaration "
+                            f"{declaration_path} for {discharge.get('obligation_id')!r} no "
+                            "longer exists",
+                        )
+                    )
+                elif sha256_file(declaration_path) != declaration.get("sha256"):
+                    findings.append(
+                        Finding(
+                            "scope", declaration_path,
+                            f"boundary {boundary.get('boundary_id')!r} guarantee declaration for "
+                            f"{discharge.get('obligation_id')!r} changed after the result",
+                        )
+                    )
 
     compiler_evidence_path = None
     if compiler is not None and compiler.get("path"):

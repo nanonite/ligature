@@ -1,0 +1,2433 @@
+#!/usr/bin/env python3
+"""Reviewed cluster scope and Rust caller attribution (plan.md §8.6 steps 1-2).
+
+Chainlink #218. A closure profile may carry a promoted `scope` declaration:
+the cluster's entry points, shared supporting code and validated boundaries
+under one pinned build configuration. This module is the deterministic half
+that turns that declaration into a source- and configuration-bound result.
+
+The contract, in one place
+--------------------------
+
+* **Identity is Cargo + Rust, never a basename.** Each cluster crate's
+  ``Cargo.toml`` supplies the Cargo package and target identity. Every item
+  is a qualified Rust path resolved against the pinned sources, so a free
+  function, an inherent method and a same-named method on another type are
+  three different items. A selector that cannot be resolved exactly is a
+  refusal, not a quiet narrowing of the cluster.
+* **Reachability is walked, not guessed.** Starting from the declared roots,
+  every direct call into an indexed body is followed, including an unowned
+  helper. Root and supporting selectors are resolved before any walk starts.
+* **Exclusion needs positive evidence.** The syntactic walk can establish
+  what it observed; it cannot establish absence. A caller is ``outside`` only
+  when either (a) a fresh compiler-backed analysis whose supported-form claim
+  is sound, whose source/config digest matches this run, and whose unresolved
+  count is zero covers that item and does not reach it from the roots, or
+  (b) a valid, reviewed boundary with a matching reproducible-check digest
+  seals the body. A sibling package, an unmatched caller, a missing
+  observation, an indirect target, a macro expansion or a cfg gap never
+  establishes exclusion; those stay ``indeterminate``.
+* **Freshness is a binding, not a timestamp.** The result pins the promoted
+  declaration digest, every scanned Rust file's bytes, the target, features,
+  cfg and toolchain, plus the compiler/boundary evidence identities it used.
+  Any change makes the result stale.
+
+The result is an observation, never a normative artifact: it carries no
+``review`` block and is not routed through draft/approve.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+
+import tomllib
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import resources
+from extract_c_static import (
+    ITEM_KEYWORDS,
+    NON_CALL_IDENTS,
+    Token,
+    _expression_text,
+    _find_body,
+    _in_ranges,
+    _local_bindings,
+    _matching_brace,
+    _walk_back_turbofish,
+    attribute_ranges,
+    strip_noncode,
+    tokenize,
+)
+from schema_utils import make_validator
+from validate_closure import load_cluster_artifacts
+
+EXTRACTOR_NAME = "syntactic-scope-walk"
+EXTRACTOR_VERSION = "0.1.0"
+EXTRACTOR_BACKING = "syntactic"
+COMPLETENESS_CLAIM = "discovered-lower-bound"
+RESULT_SCHEMA_VERSION = "1.0"
+RESULT_DIR = Path("ci/results/scope")
+
+REACHABLE = "reachable"
+OUTSIDE = "outside"
+INDETERMINATE = "indeterminate"
+CLASSIFICATIONS = (REACHABLE, OUTSIDE, INDETERMINATE)
+
+_FUNCTION_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)+$")
+_CRATE_IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
+_WP_RE = re.compile(r"^WP-[A-Z][A-Z0-9-]*$")
+
+
+class ScopeError(Exception):
+    """A scope declaration/result cannot be established safely."""
+
+
+# ---------------------------------------------------------------------------
+# Small shared helpers
+# ---------------------------------------------------------------------------
+
+
+def canonical_path(path: str | Path) -> PurePosixPath:
+    return PurePosixPath(str(path).replace("\\", "/"))
+
+
+def sha256_file(path: Path) -> str:
+    return "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def canonical_json_digest(data: object) -> str:
+    encoded = json.dumps(
+        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+def declaration_digest(profile: dict) -> str:
+    """Digest the reviewed fields a scope result depends on.
+
+    The whole profile is deliberately not hashed: ``review`` changes when a
+    human re-signs an unchanged declaration, and that must not stale a result.
+    Every field that changes what is in scope *does* participate, so adding a
+    work package or moving a root does."""
+    conditions = profile.get("conditions") if isinstance(profile.get("conditions"), dict) else {}
+    payload = {
+        "cluster": profile.get("cluster"),
+        "work_packages": sorted(profile.get("work_packages") or []),
+        "closure_kind": profile.get("closure_kind"),
+        "owning_verifier": conditions.get("owning_verifier"),
+        "scope": profile.get("scope"),
+    }
+    return canonical_json_digest(payload)
+
+
+def _result_dir_for(workspace: Path) -> Path:
+    return workspace / RESULT_DIR
+
+
+def result_path_for(workspace: Path, cluster: str) -> Path:
+    return _result_dir_for(workspace) / f"{cluster}.json"
+
+
+# ---------------------------------------------------------------------------
+# Manifest / descriptor loading
+# ---------------------------------------------------------------------------
+
+
+def _load_manifests(workspace: Path) -> dict[str, dict]:
+    directory = workspace / "ci" / "manifest"
+    if not directory.is_dir():
+        return {}
+    schema = json.loads(
+        resources.resource_path("docs", "work-package-manifest-schema.json").read_text()
+    )
+    validator = make_validator(schema)
+    manifests: dict[str, dict] = {}
+    for path in sorted(directory.glob("WP-*.json")):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("schema") != "work-package-manifest/1.0":
+            continue
+        if list(validator.iter_errors(data)):
+            continue
+        work_package = data.get("work_package")
+        if work_package != path.stem:
+            continue
+        manifests[work_package] = data
+    return manifests
+
+
+def _crate_dirs_for_cluster(
+    profile: dict,
+    manifests: dict[str, dict],
+    descriptor: dict,
+    extra_selectors: list[str] | None = None,
+) -> list[str]:
+    declared = {}
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        directory = canonical_path(crate.get("crate_dir", "")).as_posix()
+        if directory and directory != ".":
+            identifier = directory.rsplit("/", 1)[-1].replace("-", "_")
+            declared.setdefault(identifier, set()).add(directory)
+    result: list[str] = []
+    for work_package in profile.get("work_packages") or []:
+        manifest = manifests.get(work_package)
+        if manifest is None:
+            raise ScopeError(
+                f"cluster {profile.get('cluster')!r} names work package {work_package!r}, "
+                "but no schema-valid manifest for it exists in ci/manifest"
+            )
+        for function in manifest.get("functions") or []:
+            if not isinstance(function, str) or "::" not in function:
+                continue
+            identifier = function.split("::", 1)[0]
+            directories = sorted(declared.get(identifier) or [])
+            if not directories:
+                raise ScopeError(
+                    f"work package {work_package} names crate identifier {identifier!r}, "
+                    "which no descriptor crates[].crate_dir normalizes to"
+                )
+            if len(directories) > 1:
+                raise ScopeError(
+                    f"crate identifier {identifier!r} is ambiguous: descriptor directories "
+                    f"{', '.join(directories)} all normalize to it, so a manifest function path "
+                    "cannot identify one Cargo package"
+                )
+            if directories[0] not in result:
+                result.append(directories[0])
+    for selector in extra_selectors or []:
+        if not isinstance(selector, str) or "::" not in selector:
+            continue
+        identifier = selector.split("::", 1)[0]
+        directories = sorted(declared.get(identifier) or [])
+        if len(directories) > 1:
+            raise ScopeError(
+                f"supporting selector {selector!r} names crate identifier {identifier!r}, which "
+                f"is ambiguous across descriptor crates {', '.join(directories)}"
+            )
+        if directories and directories[0] not in result:
+            result.append(directories[0])
+    if not result:
+        raise ScopeError(
+            f"cluster {profile.get('cluster')!r} declares no work package function that ties it "
+            "to a Cargo package"
+        )
+    return sorted(result)
+
+
+def _manifest_build(profile: dict, manifests: dict[str, dict]) -> dict:
+    values: list[tuple[str, dict]] = []
+    for work_package in profile.get("work_packages") or []:
+        manifest = manifests.get(work_package)
+        if manifest is None:
+            raise ScopeError(
+                f"cluster {profile.get('cluster')!r} names work package {work_package!r}, "
+                "but no schema-valid manifest for it exists in ci/manifest"
+            )
+        provenance = manifest.get("provenance")
+        if not isinstance(provenance, dict):
+            raise ScopeError(f"work package {work_package} has no provenance block")
+        values.append((work_package, provenance))
+    if not values:
+        raise ScopeError(f"cluster {profile.get('cluster')!r} names no work package")
+
+    def _one(field: str, work_package: str, provenance: dict):
+        value = provenance.get(field)
+        if value is None or value == "":
+            raise ScopeError(
+                f"work package {work_package} provenance.{field} is absent; a scope result "
+                "cannot be bound to an unpinned build configuration"
+            )
+        return value
+
+    first_wp, first = values[0]
+    target = _one("target", first_wp, first)
+    toolchain = _one("toolchain", first_wp, first)
+    features = sorted(_one("features", first_wp, first))
+    for work_package, provenance in values[1:]:
+        if provenance.get("target") != target:
+            raise ScopeError(
+                "cluster work packages disagree about provenance.target: "
+                f"{first_wp}={target!r}, {work_package}={provenance.get('target')!r}"
+            )
+        if provenance.get("toolchain") != toolchain:
+            raise ScopeError(
+                "cluster work packages disagree about provenance.toolchain: "
+                f"{first_wp}={toolchain!r}, {work_package}={provenance.get('toolchain')!r}"
+            )
+        if sorted(provenance.get("features") or []) != features:
+            raise ScopeError(
+                "cluster work packages disagree about provenance.features: "
+                f"{first_wp}={features!r}, {work_package}={sorted(provenance.get('features') or [])!r}"
+            )
+    return {"target": target, "features": features, "cfg": [], "toolchain": toolchain}
+
+
+def _resolve_build(profile: dict, manifests: dict[str, dict]) -> dict:
+    derived = _manifest_build(profile, manifests)
+    declared = ((profile.get("scope") or {}).get("build")) if isinstance(profile.get("scope"), dict) else None
+    if declared is None:
+        return derived
+    if not isinstance(declared, dict):
+        raise ScopeError("scope.build must be an object")
+    normalized = {
+        "target": declared.get("target"),
+        "features": sorted(declared.get("features") or []),
+        "cfg": sorted(declared.get("cfg") or []),
+        "toolchain": declared.get("toolchain"),
+    }
+    if normalized["target"] != derived["target"]:
+        raise ScopeError(
+            "scope.build.target disagrees with the cluster manifests' pinned target: "
+            f"{normalized['target']!r} != {derived['target']!r}"
+        )
+    if normalized["toolchain"] != derived["toolchain"]:
+        raise ScopeError(
+            "scope.build.toolchain disagrees with the cluster manifests' pinned toolchain: "
+            f"{normalized['toolchain']!r} != {derived['toolchain']!r}"
+        )
+    if normalized["features"] != derived["features"]:
+        raise ScopeError(
+            "scope.build.features disagrees with the cluster manifests' pinned features: "
+            f"{normalized['features']!r} != {derived['features']!r}"
+        )
+    return normalized
+
+
+# ---------------------------------------------------------------------------
+# Cargo package/target identity
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CargoPackage:
+    crate_dir: str
+    package: str
+    crate: str
+    target_kind: str
+    target_name: str
+
+    @property
+    def label(self) -> str:
+        return f"{self.package}:{self.target_kind}:{self.target_name}"
+
+
+def _cargo_package(crate_dir: str, workspace: Path) -> CargoPackage:
+    root = workspace / crate_dir
+    manifest = root / "Cargo.toml"
+    if not manifest.is_file():
+        raise ScopeError(
+            f"declared crate {crate_dir!r} has no Cargo.toml at {manifest}; canonical Cargo "
+            "package/target identity cannot be established"
+        )
+    try:
+        data = tomllib.loads(manifest.read_text())
+    except (OSError, tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
+        raise ScopeError(f"cannot read {manifest} as Cargo metadata: {exc}") from exc
+    package = ((data.get("package") or {}).get("name"))
+    if not isinstance(package, str) or not package.strip():
+        raise ScopeError(f"{manifest} has no [package].name; Cargo package identity is unresolved")
+    lib = data.get("lib") if isinstance(data.get("lib"), dict) else {}
+    lib_name = lib.get("name") if isinstance(lib.get("name"), str) else None
+    crate = (lib_name or package).replace("-", "_")
+    if not _CRATE_IDENT.fullmatch(crate):
+        raise ScopeError(f"Cargo target name {crate!r} from {manifest} is not a Rust crate identifier")
+    kind = "lib" if lib or (root / "src" / "lib.rs").is_file() else "bin"
+    target_name = lib_name or package.replace("-", "_")
+    return CargoPackage(crate_dir, package, crate, kind, target_name)
+
+
+def _target_for_source(rel_to_crate: PurePosixPath, package: CargoPackage) -> tuple[str, str]:
+    parts = rel_to_crate.parts
+    if parts and parts[0] == "tests":
+        return "test", (parts[-1].removesuffix(".rs"))
+    if parts and parts[0] == "examples":
+        return "example", (parts[-1].removesuffix(".rs"))
+    if parts and parts[0] == "benches":
+        return "bench", (parts[-1].removesuffix(".rs"))
+    if len(parts) >= 3 and parts[0] == "src" and parts[1] == "bin":
+        return "bin", (parts[2].removesuffix(".rs"))
+    if parts[:2] == ("src", "main.rs"):
+        return "bin", package.package.replace("-", "_")
+    return package.target_kind, package.target_name
+
+
+def _file_module(rel_to_crate: PurePosixPath) -> tuple[str, ...]:
+    parts = list(rel_to_crate.parts)
+    if parts and parts[0] in ("src", "tests", "examples", "benches"):
+        parts = parts[1:]
+    if not parts:
+        return ()
+    leaf = parts[-1]
+    if leaf in ("lib.rs", "main.rs", "mod.rs"):
+        parts = parts[:-1]
+    else:
+        parts[-1] = leaf.removesuffix(".rs")
+    return tuple(parts)
+
+
+# ---------------------------------------------------------------------------
+# Rust item index
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RustItem:
+    package: CargoPackage
+    module: tuple[str, ...]
+    name: str
+    owner: str | None
+    trait: str | None
+    kind: str
+    tokens: list[Token]
+    source_path: str
+    line: int
+    start: int
+    end: int
+    sig_start: int
+    syntax_hash: str
+    cfg_state: str
+    uses: dict[str, tuple[str, ...]]
+    attributes: tuple[str, ...] = ()
+
+    @property
+    def rust_path(self) -> str:
+        segments = [*self.module, *([self.owner] if self.owner else []), self.name]
+        return "::".join(segments)
+
+    @property
+    def selector(self) -> str:
+        return f"{self.package.crate}::{self.rust_path}"
+
+    @property
+    def identity(self) -> str:
+        return f"{self.package.label}::{self.rust_path}"
+
+    @property
+    def symbol(self) -> str:
+        return f"{self.owner}::{self.name}" if self.owner else self.rust_path
+
+    @property
+    def role(self) -> dict | None:
+        """The C_static `{concept, method}` role when this item has one.
+
+        Free functions deliberately have none: inventing a concept for them
+        would fabricate the very identity plan.md §9 says C_static cannot
+        observe."""
+        if not self.owner or not self.owner[:1].isupper():
+            return None
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", self.name):
+            return None
+        return {"concept": self.owner, "method": self.name}
+
+    def ref(self) -> dict:
+        record = {
+            "selector": self.selector,
+            "identity": self.identity,
+            "package": self.package.package,
+            "target": {"kind": self.package.target_kind, "name": self.package.target_name},
+            "kind": self.kind,
+            "source": {
+                "path": self.source_path,
+                "symbol": self.symbol,
+                "line": self.line,
+                "syntax_hash": self.syntax_hash,
+            },
+        }
+        role = self.role
+        if role is not None:
+            record["role"] = role
+        return record
+
+
+@dataclass
+class ScopeIndex:
+    items: list[RustItem]
+    packages: list[CargoPackage]
+    crates_by_identifier: dict[str, list[CargoPackage]]
+
+    def by_selector(self, selector: str) -> list[RustItem]:
+        return [item for item in self.items if item.selector == selector]
+
+    def by_crate(self, crate: str) -> list[RustItem]:
+        return [item for item in self.items if item.package.crate == crate]
+
+
+def _method_syntax_hash(tokens: list[Token], start: int, end: int) -> str:
+    joined = " ".join(t.text for t in tokens[start:end + 1])
+    return "sha256:" + hashlib.sha256(joined.encode()).hexdigest()
+
+
+def _cfg_tokens(tokens: list[Token]) -> tuple[str | None, int]:
+    """The expression inside a leading ``cfg(...)`` attribute, or None."""
+    for token in tokens:
+        if token.text != "cfg":
+            continue
+        return "cfg", 0
+    text = "".join(t.text for t in tokens)
+    match = re.fullmatch(r"cfg\((.*)\)", text)
+    return match.group(1), 0 if match else -1
+
+
+def _eval_cfg(expression: str, build: dict) -> bool | None:
+    enabled = set(build.get("cfg") or [])
+    for feature in build.get("features") or []:
+        enabled.add(f'feature="{feature}"')
+    tokens = re.findall(
+        r'[A-Za-z_][A-Za-z0-9_]*|"[^"]*"|[(),=]', expression
+    )
+    position = 0
+
+    def take(text: str | None = None) -> str | None:
+        nonlocal position
+        if position >= len(tokens):
+            return None
+        value = tokens[position]
+        if text is not None and value != text:
+            return None
+        position += 1
+        return value
+
+    def parse() -> bool | None:
+        nonlocal position
+        name = take()
+        if name is None or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            return None
+        if name in ("all", "any", "not"):
+            if take("(") is None:
+                return None
+            values: list[bool] = []
+            while True:
+                value = parse()
+                if value is None:
+                    return None
+                values.append(value)
+                separator = take()
+                if separator == ")":
+                    break
+                if separator != ",":
+                    return None
+            if name == "all":
+                return all(values)
+            if name == "any":
+                return any(values)
+            return len(values) == 1 and not values[0]
+        if take("=") is not None:
+            value = take()
+            if value is None or not (value.startswith('"') and value.endswith('"')):
+                return None
+            return f"{name}={value}" in enabled
+        return name in enabled
+
+    try:
+        result = parse()
+    except (IndexError, TypeError):
+        return None
+    return result if position == len(tokens) else None
+
+
+def _item_cfg(attributes: list[tuple[str, str]], build: dict) -> str:
+    state = "enabled"
+    for name, expression in attributes:
+        if name != "cfg":
+            continue
+        value = _eval_cfg(expression, build)
+        if value is False:
+            return "disabled"
+        if value is None:
+            state = "unknown"
+    return state
+
+
+def _read_attributes(
+    tokens: list[Token], index: int, raw: str = ""
+) -> tuple[list[tuple[str, str]], int]:
+    """Read contiguous ``#[...]`` attributes before an item.
+
+    Expressions are sliced from ``raw`` rather than rebuilt from the lexed
+    tokens: the structural lexer blanks string literals so a ``feature =
+    "x"`` predicate would otherwise lose its value and become merely
+    "unknown". The raw slice keeps cfg evaluation honest."""
+    attributes: list[tuple[str, str]] = []
+    i = index
+    while i < len(tokens) and tokens[i].text == "#":
+        j = i + 1
+        if j < len(tokens) and tokens[j].text == "!":
+            j += 1
+        if j >= len(tokens) or tokens[j].text != "[":
+            break
+        depth = 0
+        k = j
+        while k < len(tokens):
+            if tokens[k].text == "[":
+                depth += 1
+            elif tokens[k].text == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        name = ""
+        expression = ""
+        if raw:
+            start = tokens[i].start
+            stop = tokens[k].start + len(tokens[k].text)
+            match = re.match(
+                r"#!?\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*(.*?)\]\s*$",
+                raw[start:stop], re.DOTALL,
+            )
+            if match:
+                name = match.group(1)
+                expression = match.group(2).strip()
+        if not name:
+            inner = tokens[j + 1:k]
+            if inner:
+                name = inner[0].text
+                expression = "".join(t.text for t in inner[1:])
+        if expression.startswith("(") and expression.endswith(")"):
+            expression = expression[1:-1].strip()
+        attributes.append((name, expression))
+        i = k + 1
+    return attributes, i
+
+
+def _parse_use_tree(text: str) -> dict[str, tuple[str, ...]]:
+    text = text.strip()
+    if not text:
+        return {}
+    if text.endswith("::*"):
+        return {"*": tuple(text[:-3].split("::"))}
+    if "{" in text:
+        before, inside = text.split("{", 1)
+        inside = inside.rsplit("}", 1)[0]
+        base = tuple(segment for segment in before.split("::") if segment)
+        result: dict[str, tuple[str, ...]] = {}
+        parts: list[str] = []
+        depth = 0
+        current: list[str] = []
+        for char in inside:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            if char == "," and depth == 0:
+                parts.append("".join(current))
+                current = []
+            else:
+                current.append(char)
+        if current:
+            parts.append("".join(current))
+        for part in parts:
+            subtree = _parse_use_tree(part)
+            for alias, path in subtree.items():
+                result[alias] = base + path
+        return result
+    if " as " in text:
+        path, alias = text.split(" as ", 1)
+        return {alias.strip(): tuple(path.strip().split("::"))}
+    segments = tuple(segment for segment in text.split("::") if segment)
+    return {segments[-1]: segments} if segments else {}
+
+
+def _normalize_use_path(
+    path: tuple[str, ...], module: tuple[str, ...]
+) -> tuple[str, ...]:
+    if not path:
+        return path
+    if path[0] == "crate":
+        return path[1:]
+    if path[0] == "self":
+        return module + path[1:]
+    if path[0] == "super":
+        base = module
+        index = 0
+        while index < len(path) and path[index] == "super":
+            base = base[:-1]
+            index += 1
+        return base + path[index:]
+    return path
+
+
+def _impl_header(
+    tokens: list[Token], index: int, end: int
+) -> tuple[str | None, str | None, int]:
+    """(trait name, type name, opening brace index) for an ``impl`` item."""
+    j = index + 1
+    angle = 0
+    if j < len(tokens) and tokens[j].text == "<":
+        angle = 1
+        j += 1
+        while j < len(tokens) and angle:
+            if tokens[j].text == "<":
+                angle += 1
+            elif tokens[j].text == ">":
+                angle -= 1
+            elif tokens[j].text == ">>":
+                angle -= 2
+            j += 1
+    header_start = j
+    brace = -1
+    for_at = -1
+    angle = 0
+    k = j
+    while k < end:
+        text = tokens[k].text
+        if text == "<":
+            angle += 1
+        elif text == ">":
+            angle -= 1
+        elif text == "for" and angle == 0 and for_at == -1:
+            for_at = k
+        elif text == "{" and angle == 0:
+            brace = k
+            break
+        elif text == ";" and angle == 0:
+            return None, None, -1
+        k += 1
+    if brace == -1:
+        return None, None, -1
+
+    def last_type_name(start: int, stop: int) -> str | None:
+        name: str | None = None
+        k = start
+        while k < stop:
+            if tokens[k].kind == "ident":
+                name = tokens[k].text
+                if k + 1 < stop and tokens[k + 1].text == "::":
+                    k += 2
+                    continue
+                break
+            k += 1
+        return name
+
+    trait = last_type_name(header_start, for_at) if for_at != -1 else None
+    type_name = last_type_name(for_at + 1 if for_at != -1 else header_start, brace)
+    return trait, type_name, brace
+
+
+
+def _skip_modifiers(tokens: list[Token], index: int, end: int) -> int:
+    """Skip visibility/qualifier tokens between attributes and an item."""
+    i = index
+    while i < end and tokens[i].text in {"pub", "unsafe", "async", "const", "extern", "default"}:
+        i += 1
+        if i < end and tokens[i].text == "(":
+            depth = 0
+            while i < end:
+                if tokens[i].text == "(":
+                    depth += 1
+                elif tokens[i].text == ")":
+                    depth -= 1
+                    if depth == 0:
+                        i += 1
+                        break
+                i += 1
+    return i
+
+
+def _collect_items(
+    tokens: list[Token],
+    start: int,
+    end: int,
+    module: tuple[str, ...],
+    package: CargoPackage,
+    source_path: str,
+    workspace: Path,
+    build: dict,
+    inherited_cfg: str,
+    uses: dict[str, tuple[str, ...]],
+    items: list[RustItem],
+    raw: str = "",
+) -> None:
+    i = start
+    while i < end:
+        attrs, next_index = _read_attributes(tokens, i, raw)
+        if next_index != i:
+            i = next_index
+        i = _skip_modifiers(tokens, i, end)
+        if i >= end:
+            break
+        token = tokens[i]
+        text = token.text
+
+        if text == "mod" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            j = i + 2
+            if j < end and tokens[j].text == "{":
+                close = _matching_brace(tokens, j)
+                cfg = _item_cfg(attrs, build)
+                child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+                child_uses = dict(uses)
+                _collect_items(
+                    tokens, j + 1, close, module + (name,), package, source_path,
+                    workspace, build, child_cfg, child_uses, items, raw,
+                )
+                # A `use` inside an inline module belongs to that module; the
+                # outer scope does not inherit it.
+                i = close + 1
+                continue
+            i = j + 1
+            continue
+
+        if text == "use":
+            j = i + 1
+            statement: list[Token] = []
+            depth = 0
+            while j < end:
+                if tokens[j].text == "{":
+                    depth += 1
+                elif tokens[j].text == "}":
+                    depth -= 1
+                elif tokens[j].text == ";" and depth == 0:
+                    break
+                statement.append(tokens[j])
+                j += 1
+            rendered = "".join(t.text for t in statement)
+            for alias, path in _parse_use_tree(rendered).items():
+                normalized = _normalize_use_path(path, module)
+                if alias == "*":
+                    uses.setdefault("*", normalized)
+                else:
+                    uses[alias] = normalized
+            i = j + 1
+            continue
+
+        if text == "impl":
+            trait, owner, brace = _impl_header(tokens, i, end)
+            if brace != -1:
+                close = _matching_brace(tokens, brace)
+                if owner is not None:
+                    cfg = _item_cfg(attrs, build)
+                    child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+                    _collect_impl_methods(
+                        tokens, brace + 1, close, module, owner, trait, package,
+                        source_path, build, child_cfg, uses, items, raw,
+                    )
+                i = close + 1
+                continue
+
+        if text == "trait" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            j = i + 2
+            angle = 0
+            brace = -1
+            while j < end:
+                if tokens[j].text == "<":
+                    angle += 1
+                elif tokens[j].text == ">":
+                    angle -= 1
+                elif tokens[j].text == "{" and angle == 0:
+                    brace = j
+                    break
+                elif tokens[j].text == ";" and angle == 0:
+                    break
+                j += 1
+            if brace != -1:
+                close = _matching_brace(tokens, brace)
+                cfg = _item_cfg(attrs, build)
+                child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+                _collect_trait_methods(
+                    tokens, brace + 1, close, module, name, package, source_path,
+                    build, child_cfg, uses, items, raw,
+                )
+                i = close + 1
+                continue
+
+        if text == "fn" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            body = _find_body(tokens, i + 2, end)
+            cfg = _item_cfg(attrs, build)
+            child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+            if body != -1:
+                close = _matching_brace(tokens, body)
+                items.append(
+                    RustItem(
+                        package=package,
+                        module=module,
+                        name=name,
+                        owner=None,
+                        trait=None,
+                        kind="free-function",
+                        tokens=tokens,
+                        source_path=source_path,
+                        line=token.line,
+                        start=body,
+                        end=close,
+                        sig_start=i,
+                        syntax_hash=_method_syntax_hash(tokens, body, close),
+                        cfg_state=child_cfg,
+                        uses=dict(uses),
+                        attributes=tuple(name for name, _ in attrs),
+                    )
+                )
+                i = close + 1
+                continue
+            i = body if body != -1 else i + 1
+            continue
+
+        if text in ("struct", "enum", "union", "type", "const", "static"):
+            j = i + 1
+            depth = 0
+            while j < end:
+                if tokens[j].text == "{":
+                    close = _matching_brace(tokens, j)
+                    j = close + 1
+                    break
+                if tokens[j].text == ";" and depth == 0:
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+
+        i += 1
+
+
+def _collect_impl_methods(
+    tokens: list[Token],
+    start: int,
+    end: int,
+    module: tuple[str, ...],
+    owner: str,
+    trait: str | None,
+    package: CargoPackage,
+    source_path: str,
+    build: dict,
+    inherited_cfg: str,
+    uses: dict[str, tuple[str, ...]],
+    items: list[RustItem],
+    raw: str = "",
+) -> None:
+    i = start
+    while i < end:
+        attrs, next_index = _read_attributes(tokens, i, raw)
+        if next_index != i:
+            i = next_index
+        i = _skip_modifiers(tokens, i, end)
+        if i >= end:
+            break
+        if tokens[i].text == "fn" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            body = _find_body(tokens, i + 2, end)
+            cfg = _item_cfg(attrs, build)
+            child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+            if body != -1:
+                close = _matching_brace(tokens, body)
+                items.append(
+                    RustItem(
+                        package=package,
+                        module=module,
+                        name=name,
+                        owner=owner,
+                        trait=trait,
+                        kind="trait-impl-method" if trait else "inherent-method",
+                        tokens=tokens,
+                        source_path=source_path,
+                        line=tokens[i].line,
+                        start=body,
+                        end=close,
+                        sig_start=i,
+                        syntax_hash=_method_syntax_hash(tokens, body, close),
+                        cfg_state=child_cfg,
+                        uses=dict(uses),
+                        attributes=tuple(name for name, _ in attrs),
+                    )
+                )
+                i = close + 1
+                continue
+            i = body if body != -1 else i + 1
+            continue
+        if tokens[i].text in ("{",):
+            i = _matching_brace(tokens, i) + 1
+            continue
+        i += 1
+
+
+def _collect_trait_methods(
+    tokens: list[Token],
+    start: int,
+    end: int,
+    module: tuple[str, ...],
+    trait: str,
+    package: CargoPackage,
+    source_path: str,
+    build: dict,
+    inherited_cfg: str,
+    uses: dict[str, tuple[str, ...]],
+    items: list[RustItem],
+    raw: str = "",
+) -> None:
+    i = start
+    while i < end:
+        attrs, next_index = _read_attributes(tokens, i, raw)
+        if next_index != i:
+            i = next_index
+        i = _skip_modifiers(tokens, i, end)
+        if i >= end:
+            break
+        if tokens[i].text == "fn" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            body = _find_body(tokens, i + 2, end)
+            cfg = _item_cfg(attrs, build)
+            child_cfg = inherited_cfg if cfg == "enabled" else ("disabled" if cfg == "disabled" or inherited_cfg == "disabled" else "unknown")
+            if body != -1:
+                close = _matching_brace(tokens, body)
+                items.append(
+                    RustItem(
+                        package=package,
+                        module=module,
+                        name=name,
+                        owner=trait,
+                        trait=trait,
+                        kind="trait-method",
+                        tokens=tokens,
+                        source_path=source_path,
+                        line=tokens[i].line,
+                        start=body,
+                        end=close,
+                        sig_start=i,
+                        syntax_hash=_method_syntax_hash(tokens, body, close),
+                        cfg_state=child_cfg,
+                        uses=dict(uses),
+                        attributes=tuple(name for name, _ in attrs),
+                    )
+                )
+                i = close + 1
+                continue
+            i = body if body != -1 else i + 1
+            continue
+        i += 1
+
+
+def build_index(
+    workspace: Path, descriptor: dict, crate_dirs: list[str], build: dict
+) -> ScopeIndex:
+    packages: list[CargoPackage] = []
+    items: list[RustItem] = []
+    by_identifier: dict[str, list[CargoPackage]] = {}
+    for crate_dir in crate_dirs:
+        package = _cargo_package(crate_dir, workspace)
+        packages.append(package)
+        by_identifier.setdefault(package.crate, []).append(package)
+        root = workspace / crate_dir
+        for path in sorted(root.glob("**/*.rs")):
+            if not path.is_file():
+                continue
+            try:
+                rel = PurePosixPath(path.relative_to(root).as_posix())
+                text = path.read_text()
+            except (OSError, UnicodeDecodeError) as exc:
+                raise ScopeError(f"cannot read Rust source {path}: {exc}") from exc
+            source_path = (Path(crate_dir) / rel).as_posix()
+            tokens = tokenize(strip_noncode(text))
+            module = _file_module(rel)
+            target_kind, target_name = _target_for_source(rel, package)
+            target_package = CargoPackage(
+                package.crate_dir, package.package, package.crate, target_kind, target_name
+            )
+            _collect_items(
+                tokens, 0, len(tokens), module, target_package, source_path,
+                workspace, build, "enabled", {}, items, text,
+            )
+    return ScopeIndex(items, packages, by_identifier)
+
+
+# ---------------------------------------------------------------------------
+# Selector resolution and ownership
+# ---------------------------------------------------------------------------
+
+
+def _module_matches(item: RustItem, prefix: tuple[str, ...]) -> bool:
+    return item.module[: len(prefix)] == prefix
+
+
+def resolve_selector(index: ScopeIndex, selector: str) -> list[RustItem]:
+    """Resolve one declaration selector to concrete items.
+
+    An exact item selector must match exactly one item. A selector ending in
+    ``::*`` expands every item under that module. A bare module path expands
+    only when it matches no exact item -- so a module selector can never
+    silently win over a same-named item."""
+    if not isinstance(selector, str) or not selector.strip():
+        raise ScopeError("scope selector is empty")
+    if not _FUNCTION_RE.fullmatch(selector.rstrip("*").rstrip(":")) and not selector.endswith("::*"):
+        raise ScopeError(f"scope selector {selector!r} is not a Rust path")
+    segments = tuple(segment for segment in selector.split("::") if segment)
+    if not segments:
+        raise ScopeError(f"scope selector {selector!r} names nothing")
+    crate = segments[0]
+    packages = index.crates_by_identifier.get(crate) or []
+    if not packages:
+        raise ScopeError(
+            f"scope selector {selector!r} names crate {crate!r}, which is not one of this "
+            "cluster's Cargo packages"
+        )
+    if len(packages) > 1:
+        raise ScopeError(
+            f"scope selector {selector!r} names crate identifier {crate!r}, which is ambiguous "
+            "across the cluster's Cargo packages"
+        )
+    rest = segments[1:]
+    wildcard = bool(rest and rest[-1] == "*")
+    if wildcard:
+        rest = rest[:-1]
+    candidates = [item for item in index.by_crate(crate)]
+    if rest:
+        exact = [item for item in candidates if tuple(item.rust_path.split("::")) == rest]
+        if exact and not wildcard:
+            if len(exact) != 1:
+                raise ScopeError(
+                    f"scope selector {selector!r} resolves to {len(exact)} same-named items; "
+                    "the selector is ambiguous rather than a unique Rust item"
+                )
+            return exact
+        module = [item for item in candidates if _module_matches(item, rest)]
+        if module:
+            return module
+        raise ScopeError(
+            f"scope selector {selector!r} resolves to no concrete item under the pinned source "
+            "and build configuration"
+        )
+    # A crate-root selector is only meaningful when used as a module group.
+    if wildcard or candidates:
+        return candidates
+    raise ScopeError(f"scope selector {selector!r} resolves to no concrete item")
+
+
+def _owned_by(manifests: dict[str, dict], index: ScopeIndex) -> dict[str, set[str]]:
+    owners: dict[str, set[str]] = {}
+    for work_package, manifest in manifests.items():
+        for function in manifest.get("functions") or []:
+            if not isinstance(function, str):
+                continue
+            try:
+                resolved = resolve_selector(index, function)
+            except ScopeError:
+                continue
+            for item in resolved:
+                owners.setdefault(item.identity, set()).add(work_package)
+    return owners
+
+
+def _resolve_boundary_contracts(
+    workspace: Path, descriptor: dict, crate_dirs: list[str]
+) -> dict[str, dict]:
+    from validate_boundary_contracts import load_boundaries_by_id
+
+    boundaries: dict[str, dict] = {}
+    duplicate: set[str] = set()
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        crate_dir = canonical_path(crate.get("crate_dir", "")).as_posix()
+        if crate_dir not in crate_dirs:
+            continue
+        directory = (workspace / crate_dir / "specs" / "_boundaries").resolve()
+        lookup = load_boundaries_by_id(directory, workspace_root=workspace)
+        for boundary_id, data in lookup.items():
+            if boundary_id in boundaries:
+                duplicate.add(boundary_id)
+            else:
+                boundaries[boundary_id] = data
+    for boundary_id in duplicate:
+        boundaries.pop(boundary_id, None)
+    return boundaries
+
+
+@dataclass
+class ValidatedBoundary:
+    boundary_id: str
+    caller: RustItem
+    callee: RustItem
+    guarantees: tuple[str, ...]
+    command: str
+    evidence_path: str
+    evidence_sha256: str
+    contract_path: str
+    contract_sha256: str
+
+
+def _boundary_contract_path(
+    workspace: Path, crate_dirs: list[str], boundary_id: str
+) -> Path:
+    for crate_dir in crate_dirs:
+        directory = workspace / crate_dir / "specs" / "_boundaries"
+        if not directory.is_dir():
+            continue
+        for path in sorted(directory.glob("*.json")):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(data, dict) and data.get("boundary_id") == boundary_id:
+                return path
+    raise ScopeError(
+        f"scope boundary {boundary_id!r} has no contract file in the cluster crates"
+    )
+
+
+def _validate_boundaries(
+    declaration: dict,
+    index: ScopeIndex,
+    workspace: Path,
+    descriptor: dict,
+    crate_dirs: list[str],
+) -> list[ValidatedBoundary]:
+    requested = declaration.get("boundaries") or []
+    if not requested:
+        return []
+    contracts = _resolve_boundary_contracts(workspace, descriptor, crate_dirs)
+    validated: list[ValidatedBoundary] = []
+    for entry in requested:
+        if not isinstance(entry, dict):
+            raise ScopeError("scope.boundaries entry is not an object")
+        boundary_id = entry.get("boundary_id")
+        contract = contracts.get(boundary_id)
+        if contract is None:
+            raise ScopeError(
+                f"scope boundary {boundary_id!r} does not resolve to a valid, reviewed boundary "
+                "contract in one of this cluster's crates"
+            )
+        callers = resolve_selector(index, entry.get("caller", ""))
+        callees = resolve_selector(index, entry.get("callee", ""))
+        if len(callers) != 1 or len(callees) != 1:
+            raise ScopeError(
+                f"scope boundary {boundary_id!r} caller/callee must each resolve to exactly one "
+                "concrete Rust item"
+            )
+        caller, callee = callers[0], callees[0]
+        for item, label in ((caller, "caller"), (callee, "callee")):
+            role = item.role
+            if role is None:
+                raise ScopeError(
+                    f"scope boundary {boundary_id!r} {label} {item.selector!r} is not a method; "
+                    "a boundary contract names a concept method, not a free function"
+                )
+        for item, side in ((caller, "caller"), (callee, "callee")):
+            declared_role = contract.get(side) or {}
+            if declared_role.get("concept") != item.owner or declared_role.get("method") != item.name:
+                raise ScopeError(
+                    f"scope boundary {boundary_id!r} {side} role disagrees with the resolved "
+                    f"item {item.selector!r}"
+                )
+        check = entry.get("check") or {}
+        evidence = Path(str(check.get("path") or ""))
+        if not str(evidence):
+            raise ScopeError(f"scope boundary {boundary_id!r} has no reproducible check evidence")
+        evidence_path = evidence if evidence.is_absolute() else workspace / evidence
+        if not evidence_path.is_file():
+            raise ScopeError(
+                f"scope boundary {boundary_id!r} check evidence {evidence_path} does not exist"
+            )
+        actual = sha256_file(evidence_path)
+        if actual != check.get("sha256"):
+            raise ScopeError(
+                f"scope boundary {boundary_id!r} check evidence {evidence_path} has hash {actual}, "
+                f"not the declared {check.get('sha256')!r}"
+            )
+        command = check.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ScopeError(f"scope boundary {boundary_id!r} has no reproducible check command")
+        guarantees = tuple(
+            entry for entry in contract.get("callee_guarantees") or [] if isinstance(entry, str)
+        )
+        contract_path = _boundary_contract_path(workspace, crate_dirs, boundary_id)
+        validated.append(
+            ValidatedBoundary(
+                boundary_id=boundary_id,
+                caller=caller,
+                callee=callee,
+                guarantees=guarantees,
+                command=command,
+                evidence_path=evidence.as_posix(),
+                evidence_sha256=actual,
+                contract_path=contract_path.relative_to(workspace).as_posix(),
+                contract_sha256=sha256_file(contract_path),
+            )
+        )
+    return validated
+
+
+# ---------------------------------------------------------------------------
+# Call-site walk
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class CallSite:
+    caller: RustItem
+    target: RustItem | None
+    callee_name: str | None
+    expression: str
+    line: int
+    syntax_hash: str
+    kind: str  # direct | ambiguous | indirect | external
+
+
+@dataclass
+class ItemAnalysis:
+    calls: list[CallSite] = field(default_factory=list)
+    uncertainty: list[str] = field(default_factory=list)
+
+
+def _path_segments(tokens: list[Token], head_index: int) -> tuple[str, ...]:
+    segments = [tokens[head_index].text]
+    index = head_index
+    while index >= 2 and tokens[index - 1].text == "::" and tokens[index - 2].kind == "ident":
+        segments.insert(0, tokens[index - 2].text)
+        index -= 2
+    return tuple(segments)
+
+
+def _resolve_use(
+    index: ScopeIndex, item: RustItem, path: tuple[str, ...]
+) -> list[RustItem]:
+    if not path:
+        return []
+    crate = item.package.crate
+    normalized = path
+    if path[0] in ("crate", "self", "super"):
+        relative = _normalize_use_path(path, item.module)
+        normalized = (crate, *relative)
+    elif path[0] not in index.crates_by_identifier and len(path) > 1:
+        # A relative path whose first segment is a local module, not a crate.
+        normalized = (crate, *path)
+    selector = "::".join(normalized)
+    try:
+        return resolve_selector(index, selector)
+    except ScopeError:
+        return []
+
+
+def _resolve_bare(index: ScopeIndex, item: RustItem, name: str) -> list[RustItem]:
+    if name in item.uses:
+        return _resolve_use(index, item, item.uses[name])
+    wildcard = item.uses.get("*")
+    if wildcard:
+        resolved = _resolve_use(index, item, (*wildcard, name))
+        if resolved:
+            return resolved
+    same_module = [
+        candidate
+        for candidate in index.items
+        if candidate.package.crate == item.package.crate
+        and candidate.kind == "free-function"
+        and candidate.module == item.module
+        and candidate.name == name
+    ]
+    if same_module:
+        return same_module
+    crate_root = [
+        candidate
+        for candidate in index.items
+        if candidate.package.crate == item.package.crate
+        and candidate.kind == "free-function"
+        and candidate.module == ()
+        and candidate.name == name
+    ]
+    if crate_root:
+        return crate_root
+    anywhere = [
+        candidate
+        for candidate in index.items
+        if candidate.package.crate == item.package.crate
+        and candidate.kind == "free-function"
+        and candidate.name == name
+    ]
+    return anywhere if len(anywhere) == 1 else []
+
+
+def _resolve_method(
+    index: ScopeIndex, item: RustItem, owner: str | None, method: str
+) -> list[RustItem]:
+    if owner in (None, "Self", "self"):
+        owner = item.owner
+    if owner is None:
+        return []
+    owner_name = owner.split("::")[-1]
+    candidates = [
+        candidate
+        for candidate in index.items
+        if candidate.package.crate == item.package.crate
+        and candidate.owner == owner_name
+        and candidate.name == method
+    ]
+    if not candidates:
+        return []
+    same_module = [candidate for candidate in candidates if candidate.module == item.module]
+    if len(same_module) == 1:
+        return same_module
+    return candidates if len(candidates) == 1 else []
+
+
+def _calls_in_item(index: ScopeIndex, item: RustItem) -> ItemAnalysis:
+    analysis = ItemAnalysis()
+    tokens = item.tokens
+    attributes = attribute_ranges(tokens)
+    bindings = _local_bindings(tokens, _span_for(item))
+    for i in range(item.start + 1, item.end):
+        if tokens[i].text != "(" or _in_ranges(i, attributes):
+            continue
+        head_index = _walk_back_turbofish(tokens, i - 1)
+        if head_index < 0:
+            continue
+        head = tokens[head_index]
+        expression = _expression_text(tokens, head_index, i)
+        if tokens[i - 1].text == "!":
+            continue
+        if head.kind != "ident" or head.text in NON_CALL_IDENTS:
+            continue
+        previous = tokens[head_index - 1].text if head_index >= 1 else ""
+        if previous in ITEM_KEYWORDS:
+            continue
+        name = head.text
+
+        if previous == "::":
+            path = _path_segments(tokens, head_index)
+            if not path:
+                continue
+            if path[0] == "Self":
+                targets = _resolve_method(index, item, item.owner, name)
+            elif len(path) == 2:
+                targets = _resolve_method(index, item, path[0], name)
+                if not targets:
+                    targets = _resolve_use(index, item, path)
+            else:
+                targets = _resolve_use(index, item, path)
+            if len(targets) == 1:
+                analysis.calls.append(
+                    CallSite(item, targets[0], targets[0].name, expression, head.line,
+                             item.syntax_hash, "direct")
+                )
+            elif len(targets) > 1:
+                analysis.calls.append(
+                    CallSite(item, None, name, expression, head.line, item.syntax_hash, "ambiguous")
+                )
+                analysis.uncertainty.append(
+                    f"{item.selector}: call {expression!r} resolves to {len(targets)} same-named items"
+                )
+            else:
+                analysis.calls.append(
+                    CallSite(item, None, name, expression, head.line, item.syntax_hash, "external")
+                )
+            continue
+
+        if previous == ".":
+            receiver = tokens[head_index - 2] if head_index >= 2 else None
+            if receiver is not None and receiver.text in ("self", "Self"):
+                targets = _resolve_method(index, item, item.owner, name)
+            else:
+                targets = []
+            if len(targets) == 1:
+                analysis.calls.append(
+                    CallSite(item, targets[0], targets[0].name, expression, head.line,
+                             item.syntax_hash, "direct")
+                )
+            elif len(targets) > 1:
+                analysis.calls.append(
+                    CallSite(item, None, name, expression, head.line, item.syntax_hash, "ambiguous")
+                )
+                analysis.uncertainty.append(
+                    f"{item.selector}: receiver method {name!r} is ambiguous"
+                )
+            else:
+                analysis.calls.append(
+                    CallSite(item, None, name, expression, head.line, item.syntax_hash, "indirect")
+                )
+                analysis.uncertainty.append(
+                    f"{item.selector}: dynamic/indirect call {expression!r} cannot be bounded "
+                    "without compiler-backed analysis"
+                )
+            continue
+
+        if name in bindings:
+            analysis.calls.append(
+                CallSite(item, None, name, expression, head.line, item.syntax_hash, "indirect")
+            )
+            analysis.uncertainty.append(
+                f"{item.selector}: call through value {name!r} is an unbounded indirect target"
+            )
+            continue
+        targets = _resolve_bare(index, item, name)
+        if len(targets) == 1:
+            analysis.calls.append(
+                CallSite(item, targets[0], targets[0].name, expression, head.line,
+                         item.syntax_hash, "direct")
+            )
+        elif len(targets) > 1:
+            analysis.calls.append(
+                CallSite(item, None, name, expression, head.line, item.syntax_hash, "ambiguous")
+            )
+            analysis.uncertainty.append(
+                f"{item.selector}: call {name!r} matches {len(targets)} local free functions"
+            )
+        else:
+            analysis.calls.append(
+                CallSite(item, None, name, expression, head.line, item.syntax_hash, "external")
+            )
+
+    macro_count = sum(
+        1
+        for i in range(item.start + 1, item.end)
+        if tokens[i].text == "!"
+        and tokens[i - 1].kind == "ident"
+        and i + 1 < item.end
+        and tokens[i + 1].text in {"(", "[", "{"}
+        and not _in_ranges(i, attributes)
+    )
+    if macro_count:
+        analysis.uncertainty.append(
+            f"{item.selector}: {macro_count} macro invocation(s) may expand to calls absent from "
+            "the token stream"
+        )
+    body_cfg = 0
+    for i in range(item.start + 1, item.end):
+        if tokens[i].text != "#" or _in_ranges(i, attributes):
+            continue
+        j = i + 1
+        if j < item.end and tokens[j].text == "!":
+            j += 1
+        if j >= item.end or tokens[j].text != "[":
+            continue
+        depth = 0
+        k = j
+        while k < item.end:
+            if tokens[k].text == "[":
+                depth += 1
+            elif tokens[k].text == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            k += 1
+        if any(tokens[n].text == "cfg" for n in range(j + 1, k)):
+            body_cfg += 1
+    if body_cfg:
+        analysis.uncertainty.append(
+            f"{item.selector}: {body_cfg} cfg-gated body region(s) cannot be fully attributed "
+            "by the syntactic walk"
+        )
+    return analysis
+
+
+class _Span:
+    def __init__(self, item: RustItem):
+        self.sig_start = item.sig_start
+        self.start = item.start
+        self.end = item.end
+
+
+def _span_for(item: RustItem) -> _Span:
+    return _Span(item)
+
+
+# ---------------------------------------------------------------------------
+# Compiler evidence
+# ---------------------------------------------------------------------------
+
+_COMPILER_REQUIRED = {
+    "schema_version",
+    "kind",
+    "tool",
+    "completeness_claim",
+    "supported_call_forms",
+    "unsupported_call_forms",
+    "unresolved_sites",
+    "source",
+    "build",
+    "covered_items",
+}
+
+
+def _load_compiler_evidence(
+    path: Path, index: ScopeIndex, source_digest: str, build: dict, crate_dirs: list[str]
+) -> dict:
+    if not path.is_file():
+        raise ScopeError(f"compiler evidence {path} does not exist")
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ScopeError(f"compiler evidence {path} is not readable JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ScopeError(f"compiler evidence {path} is not a JSON object")
+    missing = sorted(_COMPILER_REQUIRED - set(data))
+    if missing:
+        raise ScopeError(
+            f"compiler evidence {path} is missing {', '.join(missing)}; an evidence file without "
+            "these cannot establish exclusion"
+        )
+    if data.get("schema_version") != "1.0" or data.get("kind") != "compiler-analysis":
+        raise ScopeError(
+            f"compiler evidence {path} must declare schema_version '1.0' and kind "
+            "'compiler-analysis'"
+        )
+    tool = data.get("tool")
+    if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not isinstance(tool.get("version"), str):
+        raise ScopeError(f"compiler evidence {path} has no tool name/version identity")
+    source = data.get("source")
+    if not isinstance(source, dict) or source.get("digest") != source_digest:
+        raise ScopeError(
+            f"compiler evidence {path} is stale: its source digest "
+            f"{source.get('digest') if isinstance(source, dict) else None!r} does not match this "
+            f"run's {source_digest!r}"
+        )
+    evidence_build = data.get("build")
+    if evidence_build != build:
+        raise ScopeError(
+            f"compiler evidence {path} was produced for build {evidence_build!r}, but this run's "
+            f"pinned build is {build!r}"
+        )
+    if data.get("completeness_claim") != "sound-for-supported-forms":
+        raise ScopeError(
+            f"compiler evidence {path} claims {data.get('completeness_claim')!r}; only "
+            "'sound-for-supported-forms' can establish exclusion"
+        )
+    supported = data.get("supported_call_forms")
+    if not isinstance(supported, list) or not supported:
+        raise ScopeError(f"compiler evidence {path} declares no supported call forms")
+    unsupported = data.get("unsupported_call_forms")
+    if not isinstance(unsupported, list):
+        raise ScopeError(f"compiler evidence {path} has no unsupported_call_forms list")
+    unresolved = data.get("unresolved_sites")
+    if not isinstance(unresolved, int) or unresolved < 0:
+        raise ScopeError(f"compiler evidence {path} has no non-negative unresolved_sites count")
+    covered_raw = data.get("covered_items")
+    reachable_raw = data.get("reachable_items") or []
+    if not isinstance(covered_raw, list) or not isinstance(reachable_raw, list):
+        raise ScopeError(f"compiler evidence {path} covered_items/reachable_items must be arrays")
+    package_crates = {package.crate for package in index.packages}
+    covered = []
+    reachable = []
+    for selector in covered_raw:
+        try:
+            items = resolve_selector(index, selector)
+        except ScopeError as exc:
+            raise ScopeError(f"compiler evidence {path}: {exc}") from exc
+        for item in items:
+            if item.package.crate not in package_crates:
+                raise ScopeError(
+                    f"compiler evidence {path} covers {item.selector!r} outside this cluster's "
+                    "Cargo packages; a sibling package's evidence cannot establish exclusion here"
+                )
+            covered.append(item)
+    for selector in reachable_raw:
+        try:
+            items = resolve_selector(index, selector)
+        except ScopeError as exc:
+            raise ScopeError(f"compiler evidence {path}: {exc}") from exc
+        for item in items:
+            if item.package.crate not in package_crates:
+                raise ScopeError(
+                    f"compiler evidence {path} reaches {item.selector!r} outside this cluster's "
+                    "Cargo packages"
+                )
+            reachable.append(item)
+    complete = not unsupported and unresolved == 0
+    return {
+        "path": path,
+        "sha256": sha256_file(path),
+        "tool": {"name": tool["name"], "version": tool["version"]},
+        "completeness_claim": data["completeness_claim"],
+        "supported_call_forms": list(supported),
+        "unsupported_call_forms": list(unsupported),
+        "unresolved_sites": unresolved,
+        "covered": covered,
+        "reachable": reachable,
+        "complete": complete,
+        "source": source,
+        "build": evidence_build,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Source binding
+# ---------------------------------------------------------------------------
+
+
+def _source_binding(workspace: Path, crate_dirs: list[str], build: dict) -> dict:
+    crates = []
+    for crate_dir in crate_dirs:
+        root = workspace / crate_dir
+        files = []
+        for path in sorted(root.glob("**/*.rs")):
+            if not path.is_file():
+                continue
+            relative = PurePosixPath(path.relative_to(root).as_posix())
+            files.append(
+                {
+                    "path": (Path(crate_dir) / relative).as_posix(),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                }
+            )
+        crates.append({"crate_dir": crate_dir, "source_files": files})
+    normalized = {
+        "scope_source_binding": RESULT_SCHEMA_VERSION,
+        "build": {
+            "target": build["target"],
+            "features": sorted(build["features"]),
+            "cfg": sorted(build["cfg"]),
+            "toolchain": build["toolchain"],
+        },
+        "crates": crates,
+    }
+    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return {
+        "algorithm": "sha256",
+        "digest": "sha256:" + hashlib.sha256(encoded).hexdigest(),
+        "file_count": sum(len(crate["source_files"]) for crate in crates),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Computation
+# ---------------------------------------------------------------------------
+
+
+def _load_cluster_profile(workspace: Path, cluster: str) -> tuple[Path, dict]:
+    artifacts = load_cluster_artifacts(workspace)
+    entry = artifacts.get(cluster, {}).get("profile")
+    if entry is None:
+        raise ScopeError(
+            f"no valid closure profile for cluster {cluster!r} exists in specs/_closure"
+        )
+    return entry
+
+
+def _declared_scope(profile: dict) -> dict:
+    scope = profile.get("scope")
+    if scope is None:
+        raise ScopeError(
+            f"cluster {profile.get('cluster')!r} has no promoted `scope` declaration; "
+            "reachability cannot be inferred from work-package functions alone"
+        )
+    if not isinstance(scope, dict):
+        raise ScopeError(f"cluster {profile.get('cluster')!r} scope declaration is not an object")
+    return scope
+
+
+def _other_profiles(workspace: Path, cluster: str) -> list[tuple[Path, dict]]:
+    artifacts = load_cluster_artifacts(workspace)
+    others = []
+    for name, kinds in artifacts.items():
+        if name == cluster:
+            continue
+        entry = kinds.get("profile")
+        if entry is not None:
+            others.append(entry)
+    return others
+
+
+def _validate_other_root_conflicts(
+    workspace: Path,
+    profile: dict,
+    scope: dict,
+    index: ScopeIndex,
+    workspace_manifests: dict[str, dict],
+) -> None:
+    own_roots: dict[str, RustItem] = {}
+    for entry in scope.get("roots") or []:
+        for item in resolve_selector(index, entry.get("selector", "")):
+            own_roots[item.identity] = item
+    verifier = ((profile.get("conditions") or {}).get("owning_verifier"))
+    for path, other in _other_profiles(workspace, profile.get("cluster")):
+        other_scope = other.get("scope")
+        if not isinstance(other_scope, dict):
+            continue
+        other_verifier = ((other.get("conditions") or {}).get("owning_verifier"))
+        for entry in other_scope.get("roots") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                items = resolve_selector(index, entry.get("selector", ""))
+            except ScopeError:
+                continue
+            for item in items:
+                if item.identity in own_roots and (
+                    other.get("cluster") != profile.get("cluster")
+                    or other_verifier != verifier
+                ):
+                    raise ScopeError(
+                        f"conflicting proof owners for {item.selector!r}: this cluster "
+                        f"{profile.get('cluster')!r} ({verifier}) and {other.get('cluster')!r} "
+                        f"({other_verifier}) both declare it as a root"
+                    )
+
+
+def _validate_declaration(
+    profile: dict,
+    scope: dict,
+    index: ScopeIndex,
+    owners: dict[str, set[str]],
+    workspace_manifests: dict[str, dict],
+) -> tuple[list[dict], list[dict]]:
+    cluster_packages = {work_package for work_package in profile.get("work_packages") or []}
+    roots: list[dict] = []
+    seen_roots: dict[str, str] = {}
+    for entry in scope.get("roots") or []:
+        if not isinstance(entry, dict):
+            raise ScopeError("scope.roots entry is not an object")
+        selector = entry.get("selector")
+        work_package = entry.get("work_package")
+        if not isinstance(work_package, str) or not _WP_RE.fullmatch(work_package):
+            raise ScopeError(f"scope root {selector!r} has no valid work_package owner")
+        if work_package not in cluster_packages:
+            raise ScopeError(
+                f"scope root {selector!r} declares owner {work_package!r}, which is not a work "
+                "package of this cluster"
+            )
+        items = resolve_selector(index, selector)
+        for item in items:
+            if item.cfg_state == "disabled":
+                raise ScopeError(
+                    f"scope root {selector!r} resolves to {item.selector!r}, which is disabled "
+                    "under the pinned cfg set"
+                )
+            if item.cfg_state == "unknown":
+                raise ScopeError(
+                    f"scope root {selector!r} resolves to {item.selector!r}, whose cfg gate cannot "
+                    "be evaluated under the pinned cfg set"
+                )
+            if item.identity in seen_roots and seen_roots[item.identity] != work_package:
+                raise ScopeError(
+                    f"scope root {item.selector!r} is declared twice with conflicting owners "
+                    f"{seen_roots[item.identity]!r} and {work_package!r}"
+                )
+            seen_roots[item.identity] = work_package
+            declared_owners = owners.get(item.identity) or set()
+            if declared_owners != {work_package}:
+                raise ScopeError(
+                    f"scope root {item.selector!r} has conflicting proof owners: declared "
+                    f"{work_package!r}, manifest-derived {', '.join(sorted(declared_owners)) or '(none)'} "
+                    "-- a root must resolve to exactly one item owned by exactly one cluster package"
+                )
+        roots.append(
+            {
+                "declared": selector,
+                "resolved": [item.ref() for item in items],
+                "work_packages": [work_package],
+            }
+        )
+
+    supporting: list[dict] = []
+    for entry in scope.get("supporting") or []:
+        if not isinstance(entry, dict):
+            raise ScopeError("scope.supporting entry is not an object")
+        selector = entry.get("selector")
+        items = resolve_selector(index, selector)
+        requested = entry.get("work_packages") or []
+        if not isinstance(requested, list) or any(
+            not isinstance(work_package, str) or not _WP_RE.fullmatch(work_package)
+            for work_package in requested
+        ):
+            raise ScopeError(f"scope supporting {selector!r} has an invalid work_packages list")
+        for work_package in requested:
+            if work_package not in workspace_manifests:
+                raise ScopeError(
+                    f"scope supporting {selector!r} names work package {work_package!r}, which "
+                    "has no schema-valid manifest"
+                )
+            for item in items:
+                if work_package not in (owners.get(item.identity) or set()):
+                    raise ScopeError(
+                        f"scope supporting {selector!r} declares owner {work_package!r}, but that "
+                        f"package's manifest functions do not resolve to {item.selector!r}"
+                    )
+        for item in items:
+            derived = owners.get(item.identity) or set()
+            supporting.append(
+                {
+                    "declared": selector,
+                    "resolved": [item.ref()],
+                    "work_packages": sorted(requested or derived),
+                }
+            )
+    return roots, supporting
+
+
+def compute_scope(
+    workspace: Path,
+    cluster: str,
+    *,
+    descriptor: dict | None = None,
+    compiler_evidence_path: Path | None = None,
+) -> dict:
+    """Compute one cluster's fresh scope result, or raise ScopeError.
+
+    Fails closed on every unresolved selector, build disagreement, ambiguous
+    identity, stale evidence or absent declaration. The result never claims
+    ``outside`` from a missing observation."""
+    workspace = workspace.resolve()
+    profile_path, profile = _load_cluster_profile(workspace, cluster)
+    scope = _declared_scope(profile)
+    workspace_manifests = _load_manifests(workspace)
+    if descriptor is None:
+        from project_descriptor import load_project_descriptor
+
+        descriptor = load_project_descriptor(workspace / "project-descriptor.json")
+    build = _resolve_build(profile, workspace_manifests)
+    extra_selectors = [
+        entry.get("selector")
+        for entry in (scope.get("roots") or []) + (scope.get("supporting") or [])
+        if isinstance(entry, dict)
+    ]
+    crate_dirs = _crate_dirs_for_cluster(
+        profile, workspace_manifests, descriptor, extra_selectors
+    )
+    index = build_index(workspace, descriptor, crate_dirs, build)
+    owners = _owned_by(workspace_manifests, index)
+    _validate_other_root_conflicts(workspace, profile, scope, index, workspace_manifests)
+    roots, supporting = _validate_declaration(
+        profile, scope, index, owners, workspace_manifests
+    )
+    boundaries = _validate_boundaries(
+        scope, index, workspace, descriptor, crate_dirs
+    )
+    binding = _source_binding(workspace, crate_dirs, build)
+    compiler = None
+    if compiler_evidence_path is not None:
+        compiler = _load_compiler_evidence(
+            compiler_evidence_path, index, binding["digest"], build, crate_dirs
+        )
+
+    analyses = {item.identity: _calls_in_item(index, item) for item in index.items}
+    by_identity = {item.identity: item for item in index.items}
+    root_items = [
+        item
+        for entry in roots
+        for ref in entry["resolved"]
+        for item in [by_identity[ref["identity"]]]
+    ]
+    boundary_map = {
+        (boundary.caller.identity, boundary.callee.identity): boundary
+        for boundary in boundaries
+    }
+
+    reachable: set[str] = {item.identity for item in root_items}
+    reachable_from: dict[str, set[str]] = {}
+    for item in root_items:
+        reachable_from.setdefault(item.identity, set()).add(item.identity)
+    uncertainty: list[str] = []
+    for identity, analysis in analyses.items():
+        if identity in reachable:
+            uncertainty.extend(analysis.uncertainty)
+
+    frontier = list(reachable)
+    boundary_sealed: set[str] = set()
+    while frontier:
+        identity = frontier.pop(0)
+        item = by_identity.get(identity)
+        if item is None:
+            continue
+        analysis = analyses.get(identity)
+        if analysis is None:
+            continue
+        for call in analysis.calls:
+            target = call.target
+            if target is None:
+                continue
+            if (item.identity, target.identity) in boundary_map:
+                boundary_sealed.add(target.identity)
+                continue
+            if target.cfg_state == "disabled":
+                continue
+            if target.cfg_state == "unknown":
+                uncertainty.append(
+                    f"{target.selector}: cfg gate cannot be evaluated under the pinned cfg set, "
+                    "so its reachability is indeterminate"
+                )
+                continue
+            if target.identity not in reachable:
+                reachable.add(target.identity)
+                frontier.append(target.identity)
+                reachable_from.setdefault(target.identity, set()).update(
+                    reachable_from.get(item.identity, {item.identity})
+                )
+                uncertainty.extend(analyses[target.identity].uncertainty)
+
+    # A boundary seals a body only when that body is not independently
+    # reachable. Descendants reached only through a sealed body are outside
+    # too, because the sealed body's own contract replaces it.
+    sealed_descendants: set[str] = set()
+    sealed_frontier = [identity for identity in boundary_sealed if identity not in reachable]
+    sealed_seen = set(sealed_frontier)
+    while sealed_frontier:
+        identity = sealed_frontier.pop()
+        sealed_descendants.add(identity)
+        for call in analyses.get(identity, ItemAnalysis()).calls:
+            target = call.target
+            if target is None:
+                continue
+            if target.identity not in reachable and target.identity not in sealed_seen:
+                sealed_seen.add(target.identity)
+                sealed_frontier.append(target.identity)
+
+    compiler_reachable: set[str] = set()
+    compiler_outside: set[str] = set()
+    if compiler is not None:
+        if compiler["complete"]:
+            compiler_reachable = {item.identity for item in compiler["reachable"]}
+            reachable |= compiler_reachable
+            covered = {item.identity for item in compiler["covered"]}
+            compiler_outside = covered - reachable
+        else:
+            uncertainty.append(
+                "compiler evidence is incomplete (unsupported call forms or unresolved sites), "
+                "so it cannot establish exclusion"
+            )
+
+    boundary_outside = sealed_descendants - reachable
+    if boundary_outside and compiler is not None and not compiler["complete"]:
+        boundary_outside = set()
+    # A macro or indirect call in a reachable body could itself reach a
+    # boundary callee without going through the declared edge. Unless fresh
+    # compiler coverage resolves that uncertainty, a boundary cannot
+    # establish the body's absence from the closure.
+    if boundary_outside and compiler is None:
+        reachable_uncertainty = [
+            reason
+            for identity in reachable
+            for reason in analyses.get(identity, ItemAnalysis()).uncertainty
+        ]
+        if reachable_uncertainty:
+            boundary_outside = set()
+            uncertainty.append(
+                "boundary exclusion withheld: indirect/macro/cfg uncertainty in a reachable "
+                "caller could reach the sealed body without the declared boundary edge"
+            )
+    outside = boundary_outside | compiler_outside
+    for identity in sorted(analyses):
+        if identity in reachable or identity in outside:
+            continue
+
+    caller_records = []
+    for item in index.items:
+        if item.identity in reachable:
+            classification = REACHABLE
+            reason = "caller is a declared root or a body reached by walking direct calls from one"
+            evidence = {
+                "kind": "syntactic-walk",
+                "identity": item.syntax_hash,
+                "description": f"reachable bodies: {', '.join(sorted(reachable_from.get(item.identity, {item.identity})))}",
+            }
+        elif item.identity in boundary_outside:
+            boundary = next(
+                (value for (caller, callee), value in boundary_map.items() if callee == item.identity),
+                None,
+            )
+            identity_evidence = (
+                f"{boundary.boundary_id}:{boundary.evidence_sha256}"
+                if boundary is not None
+                else "validated-boundary"
+            )
+            classification = OUTSIDE
+            guarantees = boundary.guarantees if boundary is not None else ()
+            reason = (
+                "reached only through a validated, reviewed boundary whose reproducible check "
+                "matches the declared digest, so the callee body is outside this cluster's closure"
+                + (
+                    f"; the boundary discharges {', '.join(guarantees)}"
+                    if guarantees
+                    else "; the boundary contract explicitly declares no callee guarantee"
+                )
+            )
+            evidence = {
+                "kind": "validated-boundary",
+                "identity": identity_evidence,
+                "description": "boundary seals the body; its descendants are not part of this closure",
+            }
+        elif item.identity in compiler_outside:
+            classification = OUTSIDE
+            reason = (
+                "a fresh compiler-backed analysis with sound supported-form coverage and zero "
+                "unresolved sites covers this item and does not reach it from the declared roots"
+            )
+            evidence = {
+                "kind": "compiler-analysis",
+                "identity": compiler["sha256"],
+                "description": f"{compiler['tool']['name']} {compiler['tool']['version']}",
+            }
+        else:
+            classification = INDETERMINATE
+            reason = (
+                "the caller is not reachable by the syntactic walk, and no fresh compiler-backed "
+                "coverage or validated boundary establishes that the closure cannot reach it"
+            )
+            evidence = {
+                "kind": "syntactic-walk",
+                "identity": item.syntax_hash,
+                "description": "absence of an observed path is not absence of a path",
+            }
+        record = {
+            "item": item.ref(),
+            "classification": classification,
+            "reason": reason,
+            "evidence": evidence,
+        }
+        if item.identity in reachable_from:
+            record["reachable_from"] = sorted(reachable_from[item.identity])
+        caller_records.append(record)
+
+    site_records = []
+    for item in index.items:
+        caller_record = next(
+            (record for record in caller_records if record["item"]["identity"] == item.identity),
+            None,
+        )
+        if caller_record is None:
+            continue
+        for call in analyses[item.identity].calls:
+            site_key = canonical_json_digest(
+                {"caller": item.identity, "line": call.line, "expression": call.expression}
+            )
+            site_records.append(
+                {
+                    "site_id": "SITE-" + site_key.removeprefix("sha256:")[:12],
+                    "caller": item.ref(),
+                    "callee": call.target.ref() if call.target is not None else None,
+                    "callee_name": call.callee_name,
+                    "expression": call.expression,
+                    "source": {
+                        "path": item.source_path,
+                        "symbol": item.symbol,
+                        "line": call.line,
+                        "syntax_hash": call.syntax_hash,
+                    },
+                    "classification": caller_record["classification"],
+                    "reason": caller_record["reason"],
+                    "evidence": caller_record["evidence"],
+                }
+            )
+    site_records.sort(key=lambda record: (record["source"]["path"], record["source"]["line"], record["site_id"]))
+
+    boundary_records = [
+        {
+            "boundary_id": boundary.boundary_id,
+            "caller": boundary.caller.ref(),
+            "callee": boundary.callee.ref(),
+            "guarantees": list(boundary.guarantees),
+            "contract": {
+                "path": boundary.contract_path,
+                "sha256": boundary.contract_sha256,
+            },
+            "check": {
+                "command": boundary.command,
+                "path": boundary.evidence_path,
+                "sha256": boundary.evidence_sha256,
+            },
+        }
+        for boundary in boundaries
+    ]
+    compiler_record = None
+    if compiler is not None:
+        compiler_record = {
+            "path": compiler["path"].as_posix(),
+            "sha256": compiler["sha256"],
+            "tool": compiler["tool"],
+            "completeness_claim": compiler["completeness_claim"],
+            "supported_call_forms": compiler["supported_call_forms"],
+            "unsupported_call_forms": compiler["unsupported_call_forms"],
+            "unresolved_sites": compiler["unresolved_sites"],
+            "covered": [item.ref() for item in compiler["covered"]],
+            "reachable": [item.ref() for item in compiler["reachable"]],
+            "source": compiler["source"],
+            "build": compiler["build"],
+        }
+
+    def counts(records: list[dict]) -> dict:
+        return {
+            classification: sum(
+                1 for record in records if record["classification"] == classification
+            )
+            for classification in CLASSIFICATIONS
+        }
+
+    result = {
+        "schema_version": RESULT_SCHEMA_VERSION,
+        "cluster": cluster,
+        "binding": {
+            "manifests": sorted(
+                (
+                    {
+                        "work_package": work_package,
+                        "path": f"ci/manifest/{work_package}.json",
+                        "sha256": sha256_file(workspace / "ci" / "manifest" / f"{work_package}.json"),
+                    }
+                    for work_package in profile.get("work_packages") or []
+                ),
+                key=lambda entry: entry["work_package"],
+            ),
+            "declaration": {
+                "path": (
+                    profile_path.relative_to(workspace).as_posix()
+                    if profile_path.is_relative_to(workspace)
+                    else profile_path.as_posix()
+                ),
+                "sha256": sha256_file(profile_path),
+                "digest": declaration_digest(profile),
+            },
+            "build": build,
+            "source": binding,
+        },
+        "extractor": {
+            "name": EXTRACTOR_NAME,
+            "version": EXTRACTOR_VERSION,
+            "backing": EXTRACTOR_BACKING,
+            "completeness_claim": COMPLETENESS_CLAIM,
+        },
+        "packages": [
+            {
+                "crate_dir": package.crate_dir,
+                "package": package.package,
+                "target": {"kind": package.target_kind, "name": package.target_name},
+            }
+            for package in index.packages
+        ],
+        "roots": roots,
+        "supporting": supporting,
+        "boundaries": boundary_records,
+        "compiler_evidence": compiler_record,
+        "callers": caller_records,
+        "sites": site_records,
+        "uncertainty": sorted(set(uncertainty)),
+        "summary": {"callers": counts(caller_records), "sites": counts(site_records)},
+    }
+    validate_result_data(result)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Result validation / staleness
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Finding:
+    gate: str
+    path: Path
+    reason: str
+    severity: str = "error"
+
+    def __str__(self) -> str:
+        return f"[{self.gate}/{self.severity}] {self.path}: {self.reason}"
+
+
+def _result_validator():
+    schema = json.loads(resources.resource_path("docs", "scope-result-schema.json").read_text())
+    return make_validator(schema)
+
+
+def validate_result_data(result: dict) -> None:
+    errors = list(_result_validator().iter_errors(result))
+    if errors:
+        raise ScopeError(
+            "scope result does not satisfy docs/scope-result-schema.json: "
+            + "; ".join(error.message for error in errors[:5])
+        )
+
+
+def validate_scope_result(
+    workspace: Path,
+    cluster: str,
+    result_path: Path | None = None,
+    *,
+    descriptor: dict | None = None,
+) -> list[Finding]:
+    """Re-open a stored result and fail closed on any stale binding.
+
+    This is the freshness check a future G14 consumer (#220) needs. It
+    recomputes the declaration digest, source digest and build, and rechecks
+    every evidence identity the result used. It does not re-run the walk: a
+    matching binding means the same inputs; staleness is a mismatch, not an
+    age heuristic."""
+    workspace = workspace.resolve()
+    path = result_path or result_path_for(workspace, cluster)
+    findings: list[Finding] = []
+    try:
+        result = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [Finding("scope", path, f"result is not readable JSON: {exc}")]
+    try:
+        validate_result_data(result)
+    except ScopeError as exc:
+        return [Finding("scope", path, str(exc))]
+    if result.get("cluster") != cluster:
+        findings.append(
+            Finding("scope", path, f"result declares cluster {result.get('cluster')!r}, not {cluster!r}")
+        )
+    try:
+        profile_path, profile = _load_cluster_profile(workspace, cluster)
+    except ScopeError as exc:
+        return findings + [Finding("scope", path, str(exc))]
+    binding = result.get("binding") or {}
+    declaration = binding.get("declaration") or {}
+    if declaration.get("digest") != declaration_digest(profile):
+        findings.append(
+            Finding("scope", path, "stale declaration binding: the promoted scope declaration changed")
+        )
+    if declaration.get("sha256") != sha256_file(profile_path):
+        findings.append(
+            Finding("scope", path, "stale declaration bytes: the closure profile file changed")
+        )
+    workspace_manifests = _load_manifests(workspace)
+    try:
+        build = _resolve_build(profile, workspace_manifests)
+    except ScopeError as exc:
+        return findings + [Finding("scope", path, str(exc))]
+    if binding.get("build") != build:
+        findings.append(
+            Finding(
+                "scope", path,
+                f"stale build binding: result was computed for {binding.get('build')!r}, current "
+                f"pinned build is {build!r}",
+            )
+        )
+    if descriptor is None:
+        from project_descriptor import load_project_descriptor
+
+        try:
+            descriptor = load_project_descriptor(workspace / "project-descriptor.json")
+        except Exception as exc:  # noqa: BLE001 -- descriptor errors become scope findings
+            return findings + [Finding("scope", path, f"cannot load project descriptor: {exc}")]
+    try:
+        scope_block = profile.get("scope") if isinstance(profile.get("scope"), dict) else {}
+        extra_selectors = [
+            entry.get("selector")
+            for entry in (scope_block.get("roots") or []) + (scope_block.get("supporting") or [])
+            if isinstance(entry, dict)
+        ]
+        crate_dirs = _crate_dirs_for_cluster(
+            profile, workspace_manifests, descriptor, extra_selectors
+        )
+    except ScopeError as exc:
+        return findings + [Finding("scope", path, str(exc))]
+    current_source = _source_binding(workspace, crate_dirs, build)
+    if binding.get("source") != current_source:
+        findings.append(
+            Finding("scope", path, "stale source binding: the scanned Rust sources or build config changed")
+        )
+    for record in binding.get("manifests") or []:
+        path = Path(str(record.get("path") or ""))
+        path = path if path.is_absolute() else workspace / path
+        if not path.is_file():
+            findings.append(Finding("scope", path, "bound work-package manifest no longer exists"))
+        elif sha256_file(path) != record.get("sha256"):
+            findings.append(
+                Finding("scope", path, "stale manifest binding: work-package ownership changed")
+            )
+    for boundary in result.get("boundaries") or []:
+        contract = boundary.get("contract") or {}
+        path = Path(str(contract.get("path") or ""))
+        path = path if path.is_absolute() else workspace / path
+        if not path.is_file():
+            findings.append(
+                Finding(
+                    "scope", path,
+                    f"boundary {boundary.get('boundary_id')!r} contract no longer exists",
+                )
+            )
+        elif sha256_file(path) != contract.get("sha256"):
+            findings.append(
+                Finding(
+                    "scope", path,
+                    f"boundary {boundary.get('boundary_id')!r} contract changed after the result",
+                )
+            )
+    compiler = result.get("compiler_evidence")
+    if compiler is not None:
+        evidence_path = Path(str(compiler.get("path") or ""))
+        evidence_path = evidence_path if evidence_path.is_absolute() else workspace / evidence_path
+        if not evidence_path.is_file():
+            findings.append(
+                Finding("scope", path, f"compiler evidence {evidence_path} no longer exists")
+            )
+        elif sha256_file(evidence_path) != compiler.get("sha256"):
+            findings.append(
+                Finding("scope", path, f"compiler evidence {evidence_path} changed after the result")
+            )
+    for boundary in result.get("boundaries") or []:
+        check = boundary.get("check") or {}
+        evidence_path = Path(str(check.get("path") or ""))
+        evidence_path = evidence_path if evidence_path.is_absolute() else workspace / evidence_path
+        if not evidence_path.is_file():
+            findings.append(
+                Finding(
+                    "scope", path,
+                    f"boundary {boundary.get('boundary_id')!r} check evidence {evidence_path} no longer exists",
+                )
+            )
+        elif sha256_file(evidence_path) != check.get("sha256"):
+            findings.append(
+                Finding(
+                    "scope", path,
+                    f"boundary {boundary.get('boundary_id')!r} check evidence changed after the result",
+                )
+            )
+    return findings
+
+
+def write_scope_result(
+    workspace: Path, cluster: str, result: dict, out_path: Path | None = None
+) -> Path:
+    from atomic_write import write_atomically
+
+    path = out_path or result_path_for(workspace, cluster)
+    write_atomically(path, json.dumps(result, indent=2, sort_keys=False) + "\n")
+    return path
+
+
+def main(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--workspace", type=Path, default=Path("."))
+    parser.add_argument("--cluster", required=True)
+    parser.add_argument("--descriptor", type=Path, default=None)
+    parser.add_argument("--compiler-evidence", type=Path, default=None)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--out", type=Path, default=None)
+    args = parser.parse_args(argv)
+    workspace = args.workspace.resolve()
+    descriptor = None
+    if args.descriptor is not None:
+        from project_descriptor import load_project_descriptor
+
+        descriptor = load_project_descriptor(args.descriptor)
+    if args.check:
+        findings = validate_scope_result(
+            workspace, args.cluster, args.out, descriptor=descriptor
+        )
+        if findings:
+            for finding in findings:
+                print(f"FAIL: {finding}")
+            return 1
+        print(f"OK: scope result for {args.cluster} is fresh and internally consistent")
+        return 0
+    try:
+        result = compute_scope(
+            workspace,
+            args.cluster,
+            descriptor=descriptor,
+            compiler_evidence_path=args.compiler_evidence,
+        )
+    except ScopeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    path = write_scope_result(workspace, args.cluster, result, args.out)
+    print(
+        f"wrote {path}: {result['summary']['sites']['reachable']} reachable, "
+        f"{result['summary']['sites']['outside']} outside, "
+        f"{result['summary']['sites']['indeterminate']} indeterminate site(s)"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

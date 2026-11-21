@@ -409,6 +409,8 @@ import configure_crate_profile  # noqa: E402
 from callsite_decisions import CallsiteDecisionError  # noqa: E402
 from extract_c_static import ExtractionError  # noqa: E402
 from extract_c_static import extract_crate as extract_c_static_crate  # noqa: E402
+import scope_analysis  # noqa: E402
+from scope_analysis import ScopeError  # noqa: E402
 from gate_g14 import gate_workspace as gate_g14_workspace  # noqa: E402
 from gate_g18 import gate_workspace as gate_g18_workspace  # noqa: E402
 from gate_g18 import report_findings as report_g18_findings  # noqa: E402
@@ -1494,6 +1496,48 @@ def cmd_extract_c_static(args: argparse.Namespace) -> int:
             f"{coverage['unresolved']} unresolved "
             f"({report['coverage_scope']['completeness_claim']})"
         )
+    return 0
+
+
+def cmd_extract_scope(args: argparse.Namespace) -> int:
+    """Stage 8A: compute one cluster's reviewed scope result (plan.md §8.6,
+    chainlink #218).
+
+    The promoted declaration lives in the cluster's closure profile; this
+    command only computes its source/config-bound counterpart. With
+    ``--check`` it re-opens an existing result and fails closed on any
+    stale declaration, source, build or evidence binding; it never rewrites
+    one in that mode.
+    """
+    descriptor = load_project_descriptor(args.descriptor, args.workspace)
+    workspace = _require_workspace_root_exists(args.workspace)
+    if args.check:
+        findings = scope_analysis.validate_scope_result(
+            workspace, args.cluster, args.out, descriptor=descriptor
+        )
+        if findings:
+            print(f"FAIL: {len(findings)} finding(s)")
+            for finding in findings:
+                print(f"  - {finding}")
+            return 1
+        print(f"OK: scope result for {args.cluster} is fresh and internally consistent")
+        return 0
+    try:
+        result = scope_analysis.compute_scope(
+            workspace,
+            args.cluster,
+            descriptor=descriptor,
+            compiler_evidence_path=args.compiler_evidence,
+        )
+        path = scope_analysis.write_scope_result(workspace, args.cluster, result, args.out)
+    except ScopeError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"wrote {path}: {result['summary']['sites']['reachable']} reachable, "
+        f"{result['summary']['sites']['outside']} outside, "
+        f"{result['summary']['sites']['indeterminate']} indeterminate site(s)"
+    )
     return 0
 
 
@@ -4048,6 +4092,37 @@ def build_parser() -> argparse.ArgumentParser:
     extract_c_static_p.add_argument("--feature", action="append", default=[])
     extract_c_static_p.add_argument("--cfg", action="append", default=[])
     extract_c_static_p.set_defaults(func=cmd_extract_c_static)
+
+    extract_scope_p = sub.add_parser(
+        "extract-scope",
+        help=(
+            "Stage 8A: compute one cluster's reviewed scope/reachability result from its "
+            "closure profile (plan.md §8.6, chainlink #218)"
+        ),
+    )
+    extract_scope_p.add_argument(
+        "--cluster", required=True,
+        help="closure profile cluster whose promoted `scope` declaration is computed",
+    )
+    extract_scope_p.add_argument(
+        "--compiler-evidence", type=Path, default=None,
+        help=(
+            "fresh compiler-backed analysis JSON used to establish `outside`; without it the "
+            "syntactic walk can only report reachable/indeterminate"
+        ),
+    )
+    extract_scope_p.add_argument(
+        "--check", action="store_true",
+        help=(
+            "re-open the existing result and fail closed on a stale declaration, source, build "
+            "or evidence binding; writes nothing"
+        ),
+    )
+    extract_scope_p.add_argument(
+        "--out", type=Path, default=None,
+        help="write/read the result here instead of ci/results/scope/<cluster>.json",
+    )
+    extract_scope_p.set_defaults(func=cmd_extract_scope)
 
     validate_callsites_p = sub.add_parser(
         "validate-callsites",

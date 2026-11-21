@@ -1,0 +1,761 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/scope-result-schema.json",
+  "title": "Reviewed cluster scope result \u2014 v1.0",
+  "description": "plan.md \u00a78.6 steps 1-2 (chainlink #218). A generated, source- and configuration-bound reachability observation for one closure profile's declared scope. The promoted declaration lives in specs/_closure/<cluster>.json's `scope` block; this result is the computed counterpart and is never reviewed or promoted. A caller is `reachable` when it is a declared root or a body reached by walking direct calls from one, `outside` only when a fresh compiler-backed analysis with sound supported-form coverage or an enforced reviewed boundary with a matching reproducible-check digest establishes the closure cannot reach it, and `indeterminate` otherwise. Missing observations, unmatched callers, a sibling package, unbounded indirect targets, macro expansions and cfg gaps never establish exclusion. The result is bound to the declaration, every scanned source file, and the pinned target/features/cfg/toolchain used to compute it; a changed binding makes the result stale rather than quietly reusable.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "cluster",
+    "binding",
+    "extractor",
+    "packages",
+    "roots",
+    "supporting",
+    "boundaries",
+    "compiler_evidence",
+    "callers",
+    "sites",
+    "uncertainty",
+    "summary"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "cluster": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "Must equal the closure profile this result was computed for."
+    },
+    "binding": {
+      "type": "object",
+      "required": [
+        "manifests",
+        "declaration",
+        "build",
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "declaration": {
+          "type": "object",
+          "required": [
+            "path",
+            "sha256",
+            "digest"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            },
+            "digest": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          },
+          "description": "The promoted closure profile file (path and current bytes) plus a canonical digest over the reviewed scope-bearing fields (cluster, work packages, closure kind, owning verifier and `scope`). Reapproval that changes any of those makes the result stale."
+        },
+        "build": {
+          "$ref": "#/$defs/build"
+        },
+        "source": {
+          "$ref": "#/$defs/source_binding"
+        },
+        "manifests": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "work_package",
+              "path",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "work_package": {
+                "type": "string",
+                "minLength": 1
+              },
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          },
+          "description": "The cluster's work-package manifests, pinned by bytes. A change to functions/provenance makes a stored result stale, because ownership and the build pin are read from these manifests."
+        }
+      }
+    },
+    "extractor": {
+      "type": "object",
+      "required": [
+        "name",
+        "version",
+        "backing",
+        "completeness_claim"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "const": "syntactic-scope-walk"
+        },
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        },
+        "backing": {
+          "type": "string",
+          "const": "syntactic"
+        },
+        "completeness_claim": {
+          "type": "string",
+          "const": "discovered-lower-bound"
+        }
+      },
+      "description": "The walk itself is syntactic. It can establish reachability it observed; it cannot establish absence, which is why `outside` needs separate compiler-backed or boundary evidence."
+    },
+    "packages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/package"
+      },
+      "description": "Canonical Cargo package/target identities of every crate the cluster's work packages own, resolved from Cargo.toml under the pinned configuration."
+    },
+    "roots": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/resolved_selector"
+      },
+      "description": "The declared entry points, each resolved to exactly one concrete Rust item."
+    },
+    "supporting": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/resolved_selector"
+      },
+      "description": "Additional shared or helper items the reviewed declaration names. Supporting code may be reachable from more than one cluster; it need not be owned by a work package. An item absent here is still reachable if a root calls it."
+    },
+    "boundaries": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/boundary"
+      },
+      "description": "Validated boundaries used while walking. A boundary stops traversal into the callee body and may place that body (and bodies reachable only from it) outside the closure, but only when its reproducible check digest matches the current file."
+    },
+    "compiler_evidence": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/compiler_evidence"
+        }
+      ],
+      "description": "Fresh compiler-backed coverage, if any. Syntactic reachability alone can never produce an `outside` classification."
+    },
+    "callers": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/caller_classification"
+      },
+      "description": "One classification per concrete Rust item that owns at least one observed call site, plus every root and every item a compiler analysis covered. A caller not reachable and not covered by exclusion evidence is `indeterminate`, never silently `outside`."
+    },
+    "sites": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/site"
+      },
+      "description": "Every call-shaped site observed inside an indexed item, with the same classification as its caller. Site evidence identity pins the caller body and the exclusion evidence, when one exists."
+    },
+    "uncertainty": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Reasons this walk could not see the whole graph: indirect calls, macro expansions, cfg coverage gaps, ambiguous identities or incomplete compiler evidence. These are recorded even when no site classification depends on them yet."
+    },
+    "summary": {
+      "type": "object",
+      "required": [
+        "callers",
+        "sites"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "callers": {
+          "$ref": "#/$defs/counts"
+        },
+        "sites": {
+          "$ref": "#/$defs/counts"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "build": {
+      "type": "object",
+      "required": [
+        "target",
+        "features",
+        "cfg",
+        "toolchain"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "target": {
+          "type": "string",
+          "minLength": 1
+        },
+        "features": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "cfg": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "toolchain": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "source_binding": {
+      "type": "object",
+      "required": [
+        "algorithm",
+        "digest",
+        "file_count"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "algorithm": {
+          "type": "string",
+          "const": "sha256"
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "file_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "package": {
+      "type": "object",
+      "required": [
+        "crate_dir",
+        "package",
+        "target"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "crate_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "package": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "lib",
+                "bin",
+                "test",
+                "example",
+                "bench"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "item_ref": {
+      "type": "object",
+      "required": [
+        "selector",
+        "identity",
+        "package",
+        "target"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "selector": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The qualified Rust path as declared or resolved, e.g. crate_ident::module::Type::method."
+        },
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical workspace identity combining Cargo package, target kind/name and qualified item path, so same-named items in different packages or targets cannot collide."
+        },
+        "package": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "lib",
+                "bin",
+                "test",
+                "example",
+                "bench"
+              ]
+            },
+            "name": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "free-function",
+            "inherent-method",
+            "trait-method",
+            "trait-impl-method"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "role": {
+          "type": "object",
+          "required": [
+            "concept",
+            "method"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "concept": {
+              "type": "string",
+              "pattern": "^[A-Z][A-Za-z0-9]*$"
+            },
+            "method": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_]*$"
+            }
+          },
+          "description": "The C_static {concept, method} role when this item is a method, so a later gate can join a scope classification to an unresolved call-site observation without re-inventing the identity. Free functions deliberately have no role."
+        }
+      }
+    },
+    "resolved_selector": {
+      "type": "object",
+      "required": [
+        "declared",
+        "resolved"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "declared": {
+          "type": "string",
+          "minLength": 1
+        },
+        "resolved": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/item_ref"
+          }
+        },
+        "work_packages": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "For a root this is exactly its declared owner. For supporting code it names every work package that declares the item; empty means an explicitly reviewed unowned helper."
+        }
+      }
+    },
+    "boundary": {
+      "type": "object",
+      "required": [
+        "boundary_id",
+        "caller",
+        "callee",
+        "guarantees",
+        "contract",
+        "check"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "boundary_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caller": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "callee": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "check": {
+          "type": "object",
+          "required": [
+            "command",
+            "path",
+            "sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
+        "guarantees": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The callee guarantees the reviewed boundary contract declares. When non-empty, the boundary is what lets the walk stop at this edge and rely on the discharged guarantee instead of reading the callee body."
+        },
+        "contract": {
+          "type": "object",
+          "required": [
+            "path",
+            "sha256"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          },
+          "description": "The reviewed boundary contract file itself. Its bytes are pinned so a later edit to the contract makes the stored scope result stale instead of silently reusing the old exclusion."
+        }
+      }
+    },
+    "compiler_evidence": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "tool",
+        "completeness_claim",
+        "supported_call_forms",
+        "unsupported_call_forms",
+        "unresolved_sites",
+        "covered",
+        "reachable",
+        "source",
+        "build"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "tool": {
+          "type": "object",
+          "required": [
+            "name",
+            "version"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "completeness_claim": {
+          "type": "string",
+          "const": "sound-for-supported-forms"
+        },
+        "supported_call_forms": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unsupported_call_forms": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "unresolved_sites": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "covered": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item_ref"
+          }
+        },
+        "reachable": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/item_ref"
+          }
+        },
+        "source": {
+          "$ref": "#/$defs/source_binding"
+        },
+        "build": {
+          "$ref": "#/$defs/build"
+        }
+      }
+    },
+    "caller_classification": {
+      "type": "object",
+      "required": [
+        "item",
+        "classification",
+        "reason",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "item": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "classification": {
+          "$ref": "#/$defs/classification"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence_identity"
+        },
+        "reachable_from": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Root identities through which a `reachable` caller was reached."
+        }
+      }
+    },
+    "site": {
+      "type": "object",
+      "required": [
+        "site_id",
+        "caller",
+        "source",
+        "classification",
+        "reason",
+        "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "site_id": {
+          "type": "string",
+          "pattern": "^SITE-[0-9a-f]{12}$"
+        },
+        "caller": {
+          "$ref": "#/$defs/item_ref"
+        },
+        "callee": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/item_ref"
+            }
+          ]
+        },
+        "callee_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "expression": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source": {
+          "$ref": "#/$defs/source"
+        },
+        "classification": {
+          "$ref": "#/$defs/classification"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence_identity"
+        }
+      }
+    },
+    "classification": {
+      "type": "string",
+      "enum": [
+        "reachable",
+        "outside",
+        "indeterminate"
+      ]
+    },
+    "evidence_identity": {
+      "type": "object",
+      "required": [
+        "kind",
+        "identity"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "syntactic-walk",
+            "compiler-analysis",
+            "validated-boundary"
+          ]
+        },
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "path",
+        "symbol",
+        "line",
+        "syntax_hash"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "symbol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "syntax_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "reachable",
+        "outside",
+        "indeterminate"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reachable": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outside": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "indeterminate": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  }
+}

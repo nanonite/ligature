@@ -1,0 +1,804 @@
+"""Reviewed cluster scope and Rust caller attribution (chainlink #218).
+
+plan.md §8.6 steps 1-2. The tests below pin the decisions the issue names
+explicitly: free functions and same-named items resolve as distinct Rust
+items, reachable unowned helpers stay in scope, overlapping ownership is
+accepted for shared supporting code but refused for a root, indirect/macro/cfg
+gaps stay indeterminate, stale evidence fails closed, and a sibling package or
+unmatched caller can never establish exclusion.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import pipeline
+import scope_analysis
+from scope_analysis import (
+    ScopeError,
+    compute_scope,
+    validate_scope_result,
+)
+
+TARGET = "x86_64-unknown-linux-gnu"
+TOOLCHAIN = "nightly-2026-05-01"
+REVIEW = {"reviewer": "alice", "reviewed_at": "2026-11-20"}
+
+
+def manifest(work_package: str, functions: list[str]) -> dict:
+    return {
+        "schema": "work-package-manifest/1.0",
+        "work_package": work_package,
+        "issue": "chainlink:218",
+        "depends_on": [],
+        "coupling_notes": [],
+        "scheduling_rule": "reverse-dependency-order",
+        "functions": functions,
+        "obligations": [],
+        "provenance": {
+            "base_commit": "a1b2c3d",
+            "promotion_id": "PROM-SCOPE-001",
+            "artifact_set_hash": "sha256:" + "2" * 64,
+            "toolchain": TOOLCHAIN,
+            "target": TARGET,
+            "features": ["default"],
+        },
+        "gate_integrity": [
+            {"runner": "scripts/gate_g14.py", "hash": "sha256:" + "3" * 64}
+        ],
+        "write_policy": {
+            "allowed_write_set": ["crates/demo/src/"],
+            "protected_write_set": ["crates/*/specs/**"],
+            "on_conflict": "raise_change_request",
+        },
+        "definition_of_done": {
+            "provided_guarantees": [],
+            "required_preconditions_to_establish": [],
+            "required_guarantees": [],
+            "trusted_assumptions": [],
+        },
+        "gates": [{"id": "prove", "runner": "cargo", "args": ["creusot"]}],
+        "failure_policy": {
+            "verifier_timeout": "raise_change_request(kind=budget_or_assumption)",
+            "obligation_unprovable": "raise_change_request(kind=contract_revision)",
+            "missing_callee_guarantee": "raise_change_request(kind=missing_contract)",
+            "unintended_call_edge": "raise_change_request(kind=interaction_revision)",
+            "unresolved_callsite": "raise_change_request(kind=callsite_unresolved)",
+            "forbidden": ["weaken_or_delete_contract"],
+        },
+        "report": {
+            "emit": f"ci/results/{work_package}.json",
+            "per_obligation_assurance_record": True,
+        },
+    }
+
+
+class Workspace:
+    def __init__(self, root: Path):
+        self.root = root
+        self.descriptor = {
+            "crates": [
+                {
+                    "crate_dir": "crates/demo",
+                    "contracts_crate": "contracts",
+                    "specs_search_root": "crates/demo/specs",
+                }
+            ]
+        }
+
+    def write(self, relative: str, text: str) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def crate(self, name: str = "demo", package: str | None = None) -> None:
+        package = package or name
+        self.write(
+            f"crates/{name}/Cargo.toml",
+            f'[package]\nname = "{package}"\nversion = "0.1.0"\n[lib]\nname = "{name}"\n',
+        )
+
+    def profile(self, scope: dict, cluster: str = "demo-cluster", verifier: str = "creusot") -> None:
+        data = {
+            "schema_version": "1.0",
+            "cluster": cluster,
+            "closure_kind": "deductive",
+            "work_packages": ["WP-DEMO-001"],
+            "conditions": {
+                "single_verifier_system": True,
+                "owning_verifier": verifier,
+                "protocol_class_all_pairwise": True,
+                "unresolved_indirect_calls_at_or_above_medium": 0,
+                "generic_callees_type_universal_or_creusot_owned": True,
+                "transitive_assumptions_within_policy": True,
+                "scc_wellfoundedness_discharged": "not-applicable",
+            },
+            "scope": scope,
+            "review": dict(REVIEW),
+        }
+        self.write(f"specs/_closure/{cluster}.json", json.dumps(data))
+
+    def add_profile(self, scope: dict, cluster: str, verifier: str) -> None:
+        data = json.loads((self.root / "specs/_closure/demo-cluster.json").read_text())
+        data["cluster"] = cluster
+        data["conditions"]["owning_verifier"] = verifier
+        data["closure_kind"] = "bounded" if verifier == "kani" else "deductive"
+        data["scope"] = scope
+        self.write(f"specs/_closure/{cluster}.json", json.dumps(data))
+
+    def manifests(self, *manifests: dict) -> None:
+        for item in manifests:
+            self.write(f"ci/manifest/{item['work_package']}.json", json.dumps(item))
+
+    def descriptor_file(self) -> None:
+        descriptor = {
+            "schema_version": "1.0",
+            "project": {"name": "scope-fixture", "crate_naming_convention": "demo"},
+            "mode": "greenfield",
+            "crates": self.descriptor["crates"],
+            "verifier_policy": {"default": "creusot", "clusters": {"demo-cluster": "creusot"}},
+            "compatibility_policy": {"reliance_policy_path": "docs/reliance-policy.md"},
+            "write_set": {
+                "allowed_roots": ["crates/demo/src"],
+                "protected_roots": ["specs/**", "ci/**"],
+            },
+            "gate_integrity": [],
+            "review": dict(REVIEW),
+        }
+        self.write("project-descriptor.json", json.dumps(descriptor))
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.ws = Workspace(Path(self._tmp.name))
+        self.ws.crate()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def compute(self, compiler: Path | None = None, cluster: str = "demo-cluster") -> dict:
+        return compute_scope(
+            self.ws.root,
+            cluster,
+            descriptor=self.ws.descriptor,
+            compiler_evidence_path=compiler,
+        )
+
+    def callers(self, result: dict) -> dict[str, str]:
+        return {
+            record["item"]["selector"]: record["classification"]
+            for record in result["callers"]
+        }
+
+    def sites(self, result: dict) -> list[dict]:
+        return result["sites"]
+
+    def compiler_evidence(self, reaches: list[str], covered: list[str], **overrides) -> Path:
+        build = {
+            "target": TARGET,
+            "features": ["default"],
+            "cfg": [],
+            "toolchain": TOOLCHAIN,
+        }
+        source = scope_analysis._source_binding(self.ws.root, ["crates/demo"], build)
+        data = {
+            "schema_version": "1.0",
+            "kind": "compiler-analysis",
+            "tool": {"name": "rustc-callgraph", "version": "1.0"},
+            "completeness_claim": "sound-for-supported-forms",
+            "supported_call_forms": ["direct", "method", "closure"],
+            "unsupported_call_forms": [],
+            "unresolved_sites": 0,
+            "covered_items": covered,
+            "reachable_items": reaches,
+            "source": source,
+            "build": build,
+        }
+        data.update(overrides)
+        path = self.ws.root / "ci/results/compiler-evidence.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return path
+
+
+class FreeFunctionIdentityTest(Base):
+    def test_free_function_roots_reachable_helpers_and_same_named_items(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub mod left {
+    pub fn run() -> u32 { helper() }
+    fn helper() -> u32 { 1 }
+}
+pub mod right {
+    pub fn run() -> u32 { 2 }
+    fn helper() -> u32 { 3 }
+}
+pub fn root() -> u32 { left::run() }
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+
+        result = self.compute()
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::root"], "reachable")
+        self.assertEqual(callers["demo::left::run"], "reachable")
+        self.assertEqual(callers["demo::left::helper"], "reachable")
+        # Same-named items in another module are distinct identities and are
+        # not silently pulled in by the root's `left::run()`.
+        self.assertEqual(callers["demo::right::run"], "indeterminate")
+        self.assertEqual(callers["demo::right::helper"], "indeterminate")
+        selectors = {record["item"]["selector"] for record in result["callers"]}
+        self.assertIn("demo::left::run", selectors)
+        self.assertIn("demo::right::run", selectors)
+
+    def test_ambiguous_same_named_selector_is_refused(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub mod left { pub fn run() {} }
+pub mod right { pub fn run() {} }
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::run", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::left::run"]))
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("no concrete item", str(raised.exception))
+
+    def test_module_selector_expands_to_concrete_identities(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub mod api { pub fn one() {} pub fn two() {} }
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::api::*", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::api::one", "demo::api::two"]))
+        result = self.compute()
+        resolved = {
+            item["selector"] for item in result["roots"][0]["resolved"]
+        }
+        self.assertEqual(resolved, {"demo::api::one", "demo::api::two"})
+
+
+class OwnershipTest(Base):
+    def test_reachable_unowned_helper_is_in_scope(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() { shared_helper() }
+fn shared_helper() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::shared_helper"], "reachable")
+
+    def test_overlapping_ownership_is_allowed_for_supporting_code(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() { helper() }
+pub fn helper() {}
+""",
+        )
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "supporting": [{"selector": "demo::helper"}],
+            }
+        )
+        self.ws.manifests(
+            manifest("WP-DEMO-001", ["demo::root", "demo::helper"]),
+            manifest("WP-DEMO-002", ["demo::helper"]),
+        )
+        result = self.compute()
+        supporting = result["supporting"][0]
+        self.assertEqual(
+            supporting["work_packages"], ["WP-DEMO-001", "WP-DEMO-002"]
+        )
+
+    def test_shared_supporting_code_may_live_in_a_sibling_crate(self):
+        self.ws.crate("sibling")
+        self.ws.descriptor["crates"].append(
+            {
+                "crate_dir": "crates/sibling",
+                "contracts_crate": "contracts",
+                "specs_search_root": "crates/sibling/specs",
+            }
+        )
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() { sibling::shared(); }\n",
+        )
+        self.ws.write(
+            "crates/sibling/src/lib.rs",
+            "pub fn shared() {}\n",
+        )
+        self.ws.profile(
+            {
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+                "supporting": [
+                    {
+                        "selector": "sibling::shared",
+                        "work_packages": ["WP-SIB-001"],
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(
+            manifest("WP-DEMO-001", ["demo::root"]),
+            manifest("WP-SIB-001", ["sibling::shared"]),
+        )
+        result = self.compute()
+        self.assertEqual(self.callers(result)["sibling::shared"], "reachable")
+        self.assertEqual(
+            result["supporting"][0]["work_packages"], ["WP-SIB-001"]
+        )
+        self.assertEqual(
+            result["packages"][1]["crate_dir"], "crates/sibling"
+        )
+
+    def test_conflicting_ownership_is_refused_for_a_root(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(
+            manifest("WP-DEMO-001", ["demo::root"]),
+            manifest("WP-DEMO-002", ["demo::root"]),
+        )
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("conflicting proof owners", str(raised.exception))
+
+
+class UncertainGapTest(Base):
+    def test_indirect_macro_and_cfg_gaps_never_become_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root(cb: fn()) {
+    cb();
+    format!("{}", 1);
+}
+#[cfg(feature = "unmodeled")]
+pub fn gated() {}
+pub fn unrelated() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::root"], "reachable")
+        self.assertEqual(callers["demo::unrelated"], "indeterminate")
+        self.assertEqual(callers["demo::gated"], "indeterminate")
+        self.assertNotEqual(callers["demo::unrelated"], "outside")
+        self.assertTrue(any("indirect target" in reason for reason in result["uncertainty"]))
+        self.assertTrue(any("macro invocation" in reason for reason in result["uncertainty"]))
+
+    def test_cfg_enabled_root_is_resolved_and_cfg_disabled_root_is_refused(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+#[cfg(feature = "default")]
+pub fn enabled_root() {}
+#[cfg(feature = "off")]
+pub fn disabled_root() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::enabled_root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::enabled_root"]))
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::enabled_root"], "reachable")
+
+        self.ws.profile(
+            {"roots": [{"selector": "demo::disabled_root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::disabled_root"]))
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("disabled under the pinned cfg", str(raised.exception))
+
+
+class ExclusionEvidenceTest(Base):
+    def test_sibling_package_and_unmatched_caller_do_not_establish_exclusion(self):
+        self.ws.crate("sibling")
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\npub fn not_reached() {}\n",
+        )
+        self.ws.write(
+            "crates/sibling/src/lib.rs",
+            "pub fn sibling_only() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::not_reached"], "indeterminate")
+        self.assertNotIn("sibling::sibling_only", self.callers(result))
+
+    def test_compiler_coverage_establishes_outside_and_reachability(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub fn root() { reachable_helper(); }
+fn reachable_helper() {}
+fn not_reached() {}
+""",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root", "demo::reachable_helper"],
+            covered=["demo::root", "demo::reachable_helper", "demo::not_reached"],
+        )
+        result = self.compute(compiler=evidence)
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::reachable_helper"], "reachable")
+        self.assertEqual(callers["demo::not_reached"], "outside")
+        outside = [
+            record for record in result["callers"] if record["classification"] == "outside"
+        ]
+        self.assertEqual(outside[0]["evidence"]["kind"], "compiler-analysis")
+
+    def test_incomplete_compiler_evidence_cannot_establish_outside(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\nfn not_reached() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        evidence = self.compiler_evidence(
+            reaches=["demo::root"],
+            covered=["demo::root", "demo::not_reached"],
+            unsupported_call_forms=["dynamic-trait"],
+            unresolved_sites=1,
+        )
+        result = self.compute(compiler=evidence)
+        self.assertEqual(self.callers(result)["demo::not_reached"], "indeterminate")
+        self.assertTrue(any("incomplete" in reason for reason in result["uncertainty"]))
+
+    def test_validated_boundary_seals_callee_body_only(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() { self.internal(); } fn internal() {} }
+pub fn unrelated() {}
+""",
+        )
+        check = self.ws.write("checks/boundary.txt", "ok\n")
+        check_hash = scope_analysis.sha256_file(check)
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C001"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "cargo test --test boundary_outer_inner",
+                            "path": "checks/boundary.txt",
+                            "sha256": check_hash,
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        result = self.compute()
+        callers = self.callers(result)
+        self.assertEqual(callers["demo::Outer::run"], "reachable")
+        self.assertEqual(callers["demo::Inner::work"], "outside")
+        self.assertEqual(callers["demo::Inner::internal"], "outside")
+        self.assertEqual(callers["demo::unrelated"], "indeterminate")
+        self.assertEqual(result["boundaries"][0]["guarantees"], ["Inner.C001"])
+        self.assertEqual(
+            result["boundaries"][0]["caller"]["role"],
+            {"concept": "Outer", "method": "run"},
+        )
+        outside = next(
+            record
+            for record in result["callers"]
+            if record["item"]["selector"] == "demo::Inner::work"
+        )
+        self.assertIn("Inner.C001", outside["reason"])
+
+    def test_macro_uncertainty_withholds_a_boundary_exclusion(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { format!("{}", 1); Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        check = self.ws.write("checks/boundary.txt", "ok\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": [],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "cargo test boundary",
+                            "path": "checks/boundary.txt",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "indeterminate")
+        self.assertTrue(
+            any("boundary exclusion withheld" in reason for reason in result["uncertainty"])
+        )
+
+    def test_boundary_with_stale_check_digest_is_refused(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() {} }
+""",
+        )
+        check = self.ws.write("checks/boundary.txt", "ok\n")
+        self.ws.write(
+            "crates/demo/specs/_boundaries/outer_run__to__inner_work.json",
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "boundary_id": "outer_run__to__inner_work",
+                    "caller": {"concept": "Outer", "method": "run"},
+                    "callee": {"concept": "Inner", "method": "work"},
+                    "callee_guarantees": ["Inner.C001"],
+                    "review": dict(REVIEW),
+                }
+            ),
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": "cargo test boundary",
+                            "path": "checks/boundary.txt",
+                            "sha256": "sha256:" + "0" * 64,
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::Outer::run"]))
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("has hash", str(raised.exception))
+        self.assertNotEqual(check, None)
+
+
+class BuildAndFreshnessTest(Base):
+    def test_build_disagreement_between_declaration_and_manifests_is_refused(self):
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {
+                "build": {
+                    "target": TARGET,
+                    "features": ["different"],
+                    "cfg": [],
+                    "toolchain": TOOLCHAIN,
+                },
+                "roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}],
+            }
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("features disagrees", str(raised.exception))
+
+    def test_source_change_makes_stored_result_stale(self):
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        path = scope_analysis.write_scope_result(
+            self.ws.root, "demo-cluster", result
+        )
+        self.assertEqual(
+            validate_scope_result(self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor), []
+        )
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() { let _ = 1; }\n")
+        findings = validate_scope_result(self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor)
+        self.assertTrue(any("stale source binding" in str(finding) for finding in findings))
+
+    def test_declaration_change_makes_stored_result_stale(self):
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            "pub fn root() {}\npub fn other() {}\n",
+        )
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        path = scope_analysis.write_scope_result(
+            self.ws.root, "demo-cluster", result
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::root", "work_package": "WP-DEMO-001"},
+                    {"selector": "demo::other", "work_package": "WP-DEMO-001"},
+                ]
+            }
+        )
+        findings = validate_scope_result(self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor)
+        self.assertTrue(any("stale declaration" in str(finding) for finding in findings))
+
+    def test_manifest_ownership_change_makes_stored_result_stale(self):
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        result = self.compute()
+        path = scope_analysis.write_scope_result(self.ws.root, "demo-cluster", result)
+        changed = manifest("WP-DEMO-001", ["demo::root"])
+        changed["coupling_notes"] = ["ownership changed after the result"]
+        self.ws.manifests(changed)
+        findings = validate_scope_result(
+            self.ws.root, "demo-cluster", path, descriptor=self.ws.descriptor
+        )
+        self.assertTrue(any("stale manifest binding" in str(finding) for finding in findings))
+
+    def test_cross_cluster_root_conflict_is_refused(self):
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.add_profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]},
+            "other-cluster",
+            "kani",
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        with self.assertRaises(ScopeError) as raised:
+            self.compute()
+        self.assertIn("conflicting proof owners", str(raised.exception))
+
+
+class CommandTest(Base):
+    def test_extract_scope_writes_a_fresh_result_and_check_detects_staleness(self):
+        self.ws.descriptor_file()
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() {}\n")
+        self.ws.profile(
+            {"roots": [{"selector": "demo::root", "work_package": "WP-DEMO-001"}]}
+        )
+        self.ws.manifests(manifest("WP-DEMO-001", ["demo::root"]))
+        code = pipeline.main(
+            [
+                "--workspace",
+                str(self.ws.root),
+                "extract-scope",
+                "--cluster",
+                "demo-cluster",
+            ]
+        )
+        self.assertEqual(code, 0)
+        path = scope_analysis.result_path_for(self.ws.root, "demo-cluster")
+        self.assertTrue(path.is_file())
+        self.assertEqual(result_json(path)["cluster"], "demo-cluster")
+        code = pipeline.main(
+            [
+                "--workspace",
+                str(self.ws.root),
+                "extract-scope",
+                "--cluster",
+                "demo-cluster",
+                "--check",
+            ]
+        )
+        self.assertEqual(code, 0)
+        self.ws.write("crates/demo/src/lib.rs", "pub fn root() { let _ = 1; }\n")
+        code = pipeline.main(
+            [
+                "--workspace",
+                str(self.ws.root),
+                "extract-scope",
+                "--cluster",
+                "demo-cluster",
+                "--check",
+            ]
+        )
+        self.assertEqual(code, 1)
+
+
+def result_json(path: Path) -> dict:
+    return json.loads(Path(path).read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

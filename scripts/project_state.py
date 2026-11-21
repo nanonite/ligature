@@ -92,6 +92,7 @@ _ARTIFACT_KINDS: dict[str, tuple[str, bool, str]] = {
     "conflict-resolution": ("docs/conflict-resolution-schema.json", False, "conflict_id"),
     "gold-set": ("docs/gold-set-schema.json", True, "cluster"),
     "callsites": ("docs/callsite-schema.json", False, "report_id"),
+    "scope": ("docs/scope-result-schema.json", False, "cluster"),
     "promotion": ("docs/promotion-receipt-schema.json", False, "promotion_id"),
     "work-package": ("docs/work-package-manifest-schema.json", False, "work_package"),
 }
@@ -132,6 +133,7 @@ _WORKSPACE_ARTIFACT_DIRS = (
     ("specs/_promotions", "promotion"),
     ("evidence", "evidence"),
     ("ci/results/c_static", "callsites"),
+    ("ci/results/scope", "scope"),
     ("ci/manifest", "work-package"),
 )
 
@@ -719,6 +721,7 @@ def _discover_artifact_files(workspace: Path, descriptor: dict | None) -> list[t
     _walk(workspace / "specs" / "_gold_sets", "gold-set")
     _walk(workspace / "specs" / "_promotions", "promotion")
     _walk(workspace / "ci" / "results" / "c_static", "callsites")
+    _walk(workspace / "ci" / "results" / "scope", "scope")
     # ci/manifest/ holds work-package manifests AND the ownership manifest
     # `ligature init` installs at ci/manifest/installation.json; only the
     # former are work-package artifacts. A file that parses but is

@@ -47,6 +47,7 @@ ligature accept-fixture-value --path <descriptor-field> --reviewer <name>  # #14
 ligature promote-evidence <target>           # #79 -- mechanically promote a staged evidence draft
 ligature record-ruling --reviewer <name> --verdict ratified|rejected --artifact <path>  # #82 -- the human-ruling gate accept-promotion enforces
 ligature decide-callsites --decisions <file> --reviewer <name> [--issuer-kind human] [--decided-at YYYY-MM-DD]  # #211 -- record Stage 8A human risk tiers and their provenance
+ligature extract-scope --cluster <name> [--compiler-evidence <path>] [--out <path>] [--check]  # #218 -- compute one cluster's reviewed scope/reachability result; --check fails closed on stale evidence
 ligature record-assurance <work-package> --proof <obligation>=<path> [...]  # #87 -- assemble a work package's assurance report from verifier evidence
 ligature record-assurance <work-package> --bridges-only  # #141 -- assemble a no-guarantee package report from passing G9 bridge records
 ligature record-assurance <work-package> --verus-json <output.json> --verus-function <obligation>=<func-details-key> [...]  # #129 -- ingest Verus's official per-function JSON results
@@ -1996,7 +1997,7 @@ gate, §5 approve, §6 report). An alias:
 resolution, which reserves the bare name for project state from the
 first release rather than treating it as an alias with a removal floor.
 
-## 10. Legacy command → disposition (complete, 54/54)
+## 10. Legacy command → disposition (complete, 55/55)
 
 Every command `scripts/pipeline.py:build_parser()` registers today,
 mapped to exactly one disposition. `tests/test_cli_contract.py` asserts
@@ -2046,6 +2047,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `generate-feature-ledger` | alias → `report feature-ledger` |
 | `generate-contact-sheet` | alias → `report contact-sheet` |
 | `extract-c-static` | internal operation `check` may recommend, never runs (§7) |
+| `extract-scope` | generator; computes one cluster's reviewed scope/reachability result from its promoted closure `scope` declaration (plan.md §8.6, #218), writing `ci/results/scope/<cluster>.json`. Resolves Cargo package/target and qualified Rust item identities, walks declared roots through reachable helper bodies, and emits `reachable`/`outside`/`indeterminate` with a reason and evidence identity per site. Exclusion is accepted only from fresh compiler-backed coverage with sound supported-form completeness and zero unresolved sites, or from a valid reviewed boundary whose reproducible-check file hashes to the declared digest; a sibling package, unmatched caller, indirect target, macro expansion or cfg gap stays indeterminate. The result is bound to the declaration, scanned source bytes, target/features/cfg/toolchain and evidence identities. `--check` re-opens the existing result and fails closed on a stale binding without writing. Never routed through draft/approve: the declaration is the promoted profile, the result is an observation |
 | `check-bridges` | internal operation `check` may recommend, never runs (§7); the command itself dispatches each generated harness to its configured verifier and prints per-harness progress |
 | `render-witness` | internal operation `check` may recommend, never runs (§7) |
 | `status` | stable project-state query (#56, §8); does not rerun Kani by default, while `--revalidate` opts into G14 Kani reruns (#166) |
@@ -2061,7 +2063,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `contract` | stable; prints the exact `docs/cli-contract.md` shipped in this executable, without requiring a checkout or installation. `--json` emits `ligature.cli-contract.v1` with grammar version, SHA-256, and the complete contract text (#167) |
 
 No command from today's registered set is deliberately unsupported —
-every one of the 54 has a nested home, an internal-operation classification,
+every one of the 55 has a nested home, an internal-operation classification,
 or (for `status`) a documented retirement. This table is exhaustive by
 construction: `tests/test_cli_contract.py` fails if
 `pipeline.registered_commands()` ever contains a name absent from it, or

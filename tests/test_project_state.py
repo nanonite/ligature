@@ -82,6 +82,7 @@ ARTIFACT_BODIES = {
     "conflict-resolution": {"conflict_id": "c"},
     "promotion": {"promotion_id": "PROM-C-001"},
     "callsites": {"report_id": "r"},
+    "scope": {"cluster": "c"},
     "work-package": {"work_package": "WP-1"},
 }
 

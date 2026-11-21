@@ -65,6 +65,12 @@ its four report-ids write a generated projection file; only
 writes the one artifact `gate g14` reads, a work package's assurance
 report at its manifest's own `report.emit` path (see §5).
 
+`extract-scope` (#218) is **not** in this read-only list: it writes
+`ci/results/scope/<cluster>.json`, a generated observation, from the
+promoted closure profile's `scope` declaration. Its `--check` mode is
+read-only and verifies the stored result's declaration/source/build/evidence
+binding without rewriting it.
+
 `authorize-write` (#114) is **not** in this read-only list either — it
 appends one capability record to `ci/results/protected-writes.jsonl` and
 nothing else. It is the only command that issues a grant, so it is a human

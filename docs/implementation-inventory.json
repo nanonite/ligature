@@ -210,6 +210,11 @@
   ],
   "cli_commands": [
     {
+      "name": "extract-scope",
+      "func": "cmd_extract_scope",
+      "stable_mapping": "generator; computes one cluster's reviewed scope/reachability result bound to its promoted closure scope declaration and current source/build (plan.md \u00a78.6, chainlink #218). `--check` re-opens the existing result and fails closed on stale evidence without writing."
+    },
+    {
       "name": "validate",
       "func": "cmd_validate",
       "stable_mapping": "validate boundary"
@@ -878,6 +883,12 @@
       "role": "generator",
       "disposition": "runtime-required",
       "summary": "chainlink #87/#129/#132/#133/#141: assembles a work package's assurance report from why3find proof certificates, official whole-crate Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves the manifest's bare kani_... function to one qualified identity using fresh feature-selected compiler metadata, records scoped Rust-source/harness hashes and bounded input_domain, and G14 repeats the resolution and proof; broader minimum_scope requirements remain unmet rather than being copied into the record. For packages with no provided guarantees, `--bridges-only` requires clean G9 validation and copies only current records for the manifest's required bridges."
+    },
+    {
+      "path": "scripts/scope_analysis.py",
+      "role": "generator",
+      "disposition": "runtime-required",
+      "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities, walks declared roots, and derives reachable/outside/indeterminate classifications from fresh source- and configuration-bound evidence (plan.md \u00a78.6, chainlink #218)."
     }
   ],
   "schemas": [
@@ -1050,6 +1061,10 @@
       "path": "docs/verifier-compatibility-matrix.json",
       "disposition": "runtime-required",
       "summary": "Measured verifier/Rust/solver/platform pins and retained evidence links published by this Ligature release."
+    },
+    {
+      "path": "docs/scope-result-schema.json",
+      "disposition": "runtime-required"
     }
   ],
   "schema_examples": [
@@ -1491,6 +1506,11 @@
       "path": "tests/test_callsite_decisions.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_scope_analysis.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1645,16 +1665,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 115,
+      "runtime-required": 117,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 83,
+      "test-only": 84,
       "vendored-runtime": 1
     },
-    "total_entries": 219,
-    "test_count": 69,
-    "registered_cli_command_count": 54
+    "total_entries": 222,
+    "test_count": 70,
+    "registered_cli_command_count": 55
   },
   "documentation_and_templates": [
     {

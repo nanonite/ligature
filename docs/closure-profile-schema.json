@@ -25,6 +25,42 @@
       "items": { "type": "string", "minLength": 1 },
       "description": "The work-package manifests whose definition_of_done makes up this cluster (ci/manifest/<id>.json). An addition to plan.md §4's worked example, which names a cluster without saying what is in it: G14's transitive closure has to start somewhere, and deriving cluster membership by guesswork is exactly the kind of implicit scoping the rest of this pipeline refuses. The closure itself is NOT limited to these -- a required guarantee provided by a work package outside the cluster is followed and checked like any other, which is the whole point of a transitive closure."
     },
+    "scope": {
+      "type": "object",
+      "required": ["roots"],
+      "additionalProperties": false,
+      "description": "plan.md §8.6 steps 1-2 (chainlink #218): the promoted, human-reviewed declaration of the cluster's entry points, shared supporting code and checked boundaries, under a pinned build configuration. This is the declaration half; the computed reachability result lives in ci/results/scope/<cluster>.json (docs/scope-result-schema.json) and is bound back to these bytes. Every selector must resolve to concrete Rust items against the current source and build configuration -- an unresolved selector is a refusal, not a scope reduction. A module selector ending in `::*` may group several concrete items for one review entry. Supporting code may be reachable from several clusters and need not be owned by a work package; roots must resolve to exactly one item owned by exactly one of this profile's work packages, and the same item cannot be a root of another cluster with a different proof owner.",
+      "properties": {
+        "build": {
+          "type": "object",
+          "required": ["target", "features", "cfg", "toolchain"],
+          "additionalProperties": false,
+          "description": "The pinned configuration call-site scope is computed under. When present it must equal every cluster work package's manifest provenance target/features/toolchain (cfg is declaration-only), so the declaration cannot silently widen or narrow the build the evidence was produced under. When absent the gate derives it from those manifests and refuses a disagreement; cfg then defaults to empty.",
+          "properties": {
+            "target": { "type": "string", "minLength": 1 },
+            "features": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+            "cfg": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+            "toolchain": { "type": "string", "minLength": 1 }
+          }
+        },
+        "roots": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/scope_root" },
+          "description": "Entry points from which call-site reachability is walked. Each root names the work package that owns it, so a root cannot be smuggled into the cluster without an ownership declaration."
+        },
+        "supporting": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scope_supporting" },
+          "description": "Additional shared supporting code named for review. Supporting code may be reachable from several clusters and may be unowned; it is included when a root reaches it regardless of whether it appears here."
+        },
+        "boundaries": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scope_boundary" },
+          "description": "Boundaries at which a body may soundly be replaced by an explicit contract. The named boundary contract must be valid and reviewed in one of the cluster's crates, the caller/callee selectors must resolve, and the check evidence must hash to the declared bytes. A boundary without a matching reproducible-check digest cannot establish exclusion."
+        }
+      }
+    },
     "expected_obligations": {
       "type": "array",
       "uniqueItems": true,
@@ -117,6 +153,67 @@
       "type": "string",
       "pattern": "^[A-Z][A-Za-z0-9]*\\.[A-Z][0-9]+$",
       "description": "<Concept>.<id>, the same shape as a boundary contract's callee_guarantees entries and a work-package manifest's own obligation_id."
+    },
+    "scope_selector": {
+      "type": "string",
+      "minLength": 1,
+      "description": "A Rust item selector in the same crate_identifier::module::item vocabulary work-package manifests use, optionally ending in `::*` to group every concrete item under a module. Selection is resolved against the pinned source; an exact selector matching no item, or more than one same-named item, is refused rather than guessed."
+    },
+    "scope_root": {
+      "type": "object",
+      "required": ["selector", "work_package"],
+      "additionalProperties": false,
+      "properties": {
+        "selector": { "$ref": "#/$defs/scope_selector" },
+        "work_package": {
+          "type": "string",
+          "pattern": "^WP-[A-Z][A-Z0-9-]*$",
+          "description": "The one work package that owns this root. It must be a member of this profile and its manifest functions must resolve to the selected item; overlapping or foreign ownership is a conflicting proof owner, not a wider root."
+        }
+      }
+    },
+    "scope_supporting": {
+      "type": "object",
+      "required": ["selector"],
+      "additionalProperties": false,
+      "properties": {
+        "selector": { "$ref": "#/$defs/scope_selector" },
+        "work_packages": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^WP-[A-Z][A-Z0-9-]*$" },
+          "description": "Optional declared owners for a shared supporting item. Several owners are allowed here because supporting code may be reachable from several clusters; when omitted, every manifest-derived owner is recorded and an unowned helper is still explicitly included by the reviewed declaration."
+        }
+      }
+    },
+    "scope_boundary": {
+      "type": "object",
+      "required": ["boundary_id", "caller", "callee", "check"],
+      "additionalProperties": false,
+      "properties": {
+        "boundary_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_]+$",
+          "description": "A boundary contract in one of the cluster crates' specs/_boundaries directory (its id is the contract filename stem). It must be schema-valid, reviewed and its caller/callee roles must agree with the resolved selectors."
+        },
+        "caller": { "$ref": "#/$defs/scope_selector" },
+        "callee": { "$ref": "#/$defs/scope_selector" },
+        "check": {
+          "type": "object",
+          "required": ["command", "path", "sha256"],
+          "additionalProperties": false,
+          "description": "The reproducible check backing the boundary. The file's hash is recomputed on every read, so replacing the evidence without re-promoting the declaration is stale rather than trusted.",
+          "properties": {
+            "command": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The exact command a reviewer/CI can rerun to reproduce the boundary result."
+            },
+            "path": { "type": "string", "minLength": 1 },
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        }
+      }
     },
     "review": {
       "type": "object",

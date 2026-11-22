@@ -379,7 +379,7 @@ class PipelineCommandTest(VerifierRunFixture):
             pipeline.main([
                 "--workspace", str(self.root),
                 "run-verifier", "--work-package", "WP-DEMO",
-                "--check", str(run.record_path),
+                "--check", str(run.record_path.relative_to(self.root)),
             ]),
             0,
         )

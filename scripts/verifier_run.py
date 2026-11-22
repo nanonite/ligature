@@ -30,14 +30,12 @@ import argparse
 import hashlib
 import json
 import os
-import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import tomllib
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -908,6 +906,10 @@ def execute_verifier_run(
         exit_code = None
         stdout = ""
         stderr = f"verifier run could not be executed: {exc}"
+    except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+        exit_code = None
+        stdout = ""
+        stderr = f"verifier run failed before completion: {exc}"
     ended_at = _now()
 
     after = _input_hashes(
@@ -1105,7 +1107,8 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     workspace = args.workspace.resolve()
     if args.check is not None:
-        errors = validate_verifier_run(workspace, args.check)
+        check_path = args.check if args.check.is_absolute() else workspace / args.check
+        errors = validate_verifier_run(workspace, check_path)
         if args.json:
             print(json.dumps({"valid": not errors, "errors": errors}, indent=2, sort_keys=True))
         elif errors:
@@ -1117,7 +1120,10 @@ def main(argv: list[str]) -> int:
         return 1 if errors else 0
     descriptor = None
     if args.descriptor is not None:
-        descriptor = load_project_descriptor(args.descriptor)
+        descriptor_path = (
+            args.descriptor if args.descriptor.is_absolute() else workspace / args.descriptor
+        )
+        descriptor = load_project_descriptor(descriptor_path)
     try:
         run = resolve_verifier_run(
             workspace,

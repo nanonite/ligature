@@ -540,7 +540,8 @@ workspace with no stored result keeps the legacy conservative crate-wide
 handling. `gate-g14 --json` reports the state, result path/hash, counts,
 per-site observations and scope uncertainty under each cluster's
 `callsite_scope`; `ligature status` reports the state, counts and attributed
-caller names.
+caller names, and `ligature check --json` carries the same per-cluster
+`callsite_scope` entries alongside its blocking findings.
 
 A degradation record may release a cluster only once its OWN acceptance
 is provenanced and ruled on (chainlink #97, shared with

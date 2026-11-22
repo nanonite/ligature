@@ -2978,7 +2978,8 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
     run record. `--check` revalidates a published record without running."""
     workspace = _require_workspace_root_exists(args.workspace)
     if args.check is not None:
-        findings = verifier_run.validate_verifier_run(workspace, args.check)
+        check_path = args.check if args.check.is_absolute() else workspace / args.check
+        findings = verifier_run.validate_verifier_run(workspace, check_path)
         if getattr(args, "json", False):
             print(json.dumps(
                 {"valid": not findings, "errors": findings},

@@ -2577,6 +2577,14 @@ def build_consolidated_check(workspace: Path, descriptor_path: Path, *, issue: i
         "mutated_workspace": False,
         "gates": analysis.gate_runs,
         "findings": consolidated,
+        "callsite_scope": [
+            {
+                "cluster": cluster["cluster"],
+                **cluster["callsite_scope"],
+            }
+            for cluster in analysis.clusters
+            if isinstance(cluster.get("callsite_scope"), dict)
+        ],
         "next_action": next_action,
         "change_request_stubs": _change_request_stubs(analysis),
         "result": {

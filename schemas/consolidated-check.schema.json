@@ -39,6 +39,51 @@
       "items": { "$ref": "#/$defs/consolidated_finding" }
     },
 
+    "callsite_scope": {
+      "type": "array",
+      "description": "chainlink #220: per-cluster attribution produced by the G14 scope result. Present entries mirror the same state/counts/caller names `ligature status` reports; findings remain the blocking surface.",
+      "items": {
+        "type": "object",
+        "required": [
+          "cluster", "state", "result", "counts", "uncertainty",
+          "in_scope_callers", "excluded_callers", "indeterminate_callers"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "cluster": { "type": "string", "minLength": 1 },
+          "state": { "type": "string", "enum": ["absent", "invalid", "validated"] },
+          "result": {
+            "oneOf": [
+              { "type": "null" },
+              {
+                "type": "object",
+                "required": ["path", "sha256"],
+                "additionalProperties": false,
+                "properties": {
+                  "path": { "type": "string", "minLength": 1 },
+                  "sha256": { "type": "string", "minLength": 1 }
+                }
+              }
+            ]
+          },
+          "counts": {
+            "type": "object",
+            "required": ["in_scope", "excluded", "indeterminate"],
+            "additionalProperties": false,
+            "properties": {
+              "in_scope": { "type": "integer", "minimum": 0 },
+              "excluded": { "type": "integer", "minimum": 0 },
+              "indeterminate": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "uncertainty": { "type": "array", "items": { "type": "string" } },
+          "in_scope_callers": { "type": "array", "items": { "type": "string" } },
+          "excluded_callers": { "type": "array", "items": { "type": "string" } },
+          "indeterminate_callers": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+
     "next_action": {
       "oneOf": [
         { "type": "null" },

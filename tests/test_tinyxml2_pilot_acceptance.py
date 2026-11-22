@@ -55,7 +55,10 @@ class Tinyxml2PilotAcceptanceTest(unittest.TestCase):
         return {outcome.cluster: outcome for outcome in outcomes}, workspace_findings
 
     def test_c5a378d_baseline_preserves_37_medium_and_cg3_scopes(self):
-        head = _head(PILOT)
+        try:
+            head = _head(PILOT)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            self.skipTest(f"cannot read the pilot's Git HEAD: {exc}")
         if not head.startswith(BASELINE):
             self.skipTest(f"pilot is no longer at the unmodified {BASELINE} baseline ({head})")
         outcomes, workspace_findings = self.outcomes()

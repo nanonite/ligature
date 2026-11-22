@@ -48,6 +48,7 @@ from gate_g14 import (  # noqa: E402
 import assumption_registry  # noqa: E402
 import callsite_decisions  # noqa: E402
 import pipeline  # noqa: E402
+import project_state  # noqa: E402
 import record_assurance as record_assurance_module  # noqa: E402
 import review_checkpoint  # noqa: E402
 import scope_analysis  # noqa: E402
@@ -1173,6 +1174,20 @@ class ScopeCallsiteAttributionTest(GateTestCase):
             self.errors(outcome),
         )
 
+    def test_an_unreadable_stored_scope_result_is_an_error_not_an_absence(self):
+        self.set_unresolved(0)
+        path = self.ws.root / "ci/results/scope/scheduler-core.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("{not json")
+        outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["state"], "invalid")
+        self.assertTrue(
+            any("is not readable JSON" in error for error in self.errors(outcome)),
+            self.errors(outcome),
+        )
+
     def test_scope_uncertainty_is_reported_even_when_the_site_is_excluded(self):
         self.set_unresolved(1)
         outcome, _ = self.gate_with_scope(
@@ -1185,6 +1200,21 @@ class ScopeCallsiteAttributionTest(GateTestCase):
             outcome.callsite_scope["uncertainty"],
             ["macro expansions in reachable bodies were not enumerated"],
         )
+
+    def test_check_report_exposes_the_same_scope_attribution_as_status(self):
+        self.set_unresolved(2)
+        self.write_scope_result("outside")
+        with patch("scope_analysis.validate_scope_result", return_value=[]):
+            document = project_state.build_consolidated_check(
+                self.ws.root, self.ws.root / "project-descriptor.json"
+            )
+        entry = next(
+            item for item in document["callsite_scope"]
+            if item["cluster"] == "scheduler-core"
+        )
+        self.assertEqual(entry["state"], "validated")
+        self.assertEqual(entry["counts"]["excluded"], 2)
+        self.assertEqual(entry["excluded_callers"], ["Scheduler::dispatch"])
 
 
 class G14ScopeEvidenceReportTest(GateTestCase):

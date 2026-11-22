@@ -876,6 +876,34 @@ class ExecutionTest(VerifierRunFixture):
 
         self.assertEqual(verifier_run._cache_entries(cache), before)
 
+    def test_ancestor_cargo_configs_are_hashed_and_changes_are_detected(self):
+        ancestor_config = self.root / "ancestor-cargo-config.toml"
+        ancestor_config.write_text("[build]\n# ancestor config\n")
+        with patch(
+            "verifier_run._ancestor_cargo_configs",
+            return_value=[ancestor_config.resolve()],
+        ):
+            run = self.fake_run(self.resolve(run_id="run-ancestor-config"))
+            self.assertIn("ancestor-cargo-config.toml", run.input_hashes)
+
+            ancestor_config.write_text("[build]\n# changed ancestor config\n")
+            with self.assertRaises(verifier_run.VerifierRunError) as raised:
+                verifier_run.execute_verifier_run(
+                    run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+                )
+        self.assertEqual(raised.exception.code, "input-changed")
+
+    def test_an_interrupted_run_leaves_incomplete_without_run_json(self):
+        run = self.fake_run(self.resolve(run_id="run-interrupt"))
+
+        def runner(*_args, **_kwargs):
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            verifier_run.execute_verifier_run(run, runner=runner)
+        self.assertTrue((run.run_root / ".incomplete").is_file())
+        self.assertFalse(run.record_path.exists())
+
     def test_execute_scrubs_ambient_cargo_and_rust_environment(self):
         captured = {}
 

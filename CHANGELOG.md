@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- #219 ancestor Cargo configs and interruption: ancestor `.cargo/config.toml`/`config` files are hashed as run inputs, and an interrupted run leaves `.incomplete` without a `run.json` by design (retry with a fresh run id).
 - #219 solver binary pins: `Z3_EXE` and `VERUS_Z3_PATH` must resolve to executable files; their SHA-256 is recorded in `run.json` while the path values stay redacted, and `--check` refuses a changed or missing binary. The run rechecks the hash before executing.
 - #219 path-dependency/module-tree pinning: verifier runs now collect every reachable workspace/path-dependency package (including `[patch]` paths) and hash each compiled target's Rust module tree, following `mod`, `#[path]` and statically resolvable `include!`/`include_str!`/`include_bytes!` edges plus `build.rs`. An unresolvable tree falls back to the whole source directory with the reason recorded in `run.json`; registry dependencies remain pinned by `Cargo.lock` and the cache digest, never by source.
 - #219 pinned Cargo cache: `run-verifier --fetch-cache` explicitly runs `cargo fetch --locked` with the selected toolchain into `ci/cache/cargo-home/<lockfile-sha256>/`. Default runs require that cache (`cache-missing` refuses, no network fallback), copy it into the per-run `CARGO_HOME`, and run offline. `run.json` records the cache key, path, file count and a names-and-sizes listing digest that `--check` revalidates; runs never write the shared cache.

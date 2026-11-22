@@ -615,6 +615,22 @@ def _audit_drift(workspace: Path, descriptor: dict, crate_dir: str) -> list[str]
     return relevant
 
 
+def _ancestor_cargo_configs(start: Path) -> list[Path]:
+    """Cargo reads .cargo/config.toml from every ancestor of its cwd."""
+    configs: list[Path] = []
+    current = start.resolve()
+    while True:
+        for name in (".cargo/config.toml", ".cargo/config"):
+            candidate = current / name
+            if candidate.is_file():
+                configs.append(candidate.resolve())
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return configs
+
+
 def _source_files(
     workspace: Path,
     crate_dir: str,
@@ -1332,6 +1348,7 @@ def resolve_verifier_run(
     proof_dir = run_root / "proof"
     config_file = run_root / "config" / "cargo-config.toml"
     cwd = workspace / crate_dir if selected == "creusot" else workspace
+    config_files.extend(_ancestor_cargo_configs(cwd))
     command = _verifier_command(
         cargo=cargo_argv,
         verifier=selected,
@@ -1551,6 +1568,7 @@ def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
         )
         if (run.workspace / path).is_file()
     ]
+    config_paths.extend(_ancestor_cargo_configs(run.cwd))
     output_root = _run_output_root(run)
     source_files = [
         Path(path) if Path(path).is_absolute() else run.workspace / path

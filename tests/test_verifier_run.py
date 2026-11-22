@@ -1,5 +1,6 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
 import dataclasses
+import io
 import json
 import os
 import subprocess
@@ -8,6 +9,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
 
@@ -142,6 +144,18 @@ class VerifierRunFixture(unittest.TestCase):
             "args = sys.argv[1:]\n"
             "if mode == 'mutate':\n"
             "    (root / 'crates/demo/src/lib.rs').write_text('pub fn run() { /* changed */ }\\n')\n"
+            "if mode == 'source-noise':\n"
+            "    noise = [\n"
+            "        root / 'ci/results/verifier-runs/WP-OTHER/creusot/run-2/existing.rs',\n"
+            "        root / 'ci/results/verifier-runs/WP-DEMO/creusot/run-1/inside.rs',\n"
+            "        root / '.git/hidden.rs',\n"
+            "        root / 'vendor/v.rs',\n"
+            "        root / 'node_modules/n.rs',\n"
+            "        root / 'target/t.rs',\n"
+            "    ]\n"
+            "    for path in noise:\n"
+            "        path.parent.mkdir(parents=True, exist_ok=True)\n"
+            "        path.write_text('// noise\\n')\n"
             "for index, arg in enumerate(args):\n"
             "    if arg == '--output-dir' and index + 1 < len(args):\n"
             "        path = pathlib.Path(args[index + 1])\n"
@@ -208,6 +222,18 @@ class ResolutionTest(VerifierRunFixture):
             self.resolve("verus", run_id="run-1")
         self.assertEqual(raised.exception.code, "verifier-mismatch")
 
+    def test_an_unknown_inferred_harness_is_refused_before_any_run(self):
+        manifest = _manifest()
+        guarantee = manifest["definition_of_done"]["provided_guarantees"][0]
+        guarantee["harness"] = "external-proptest"
+        guarantee["required_assurance"]["accepted_evidence_kinds"] = ["external-proptest"]
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(json.dumps(manifest))
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            self.resolve(run_id="run-1")
+        self.assertEqual(raised.exception.code, "verifier-unsupported")
+        self.assertIn("external-proptest", raised.exception.message)
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
     def test_kani_command_uses_its_own_exact_output_mode(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
             json.dumps(_manifest(harness="kani_demo"))
@@ -244,6 +270,67 @@ class ResolutionTest(VerifierRunFixture):
                 self.resolve(run_id="run-1")
         self.assertEqual(raised.exception.code, "build-file-drift")
 
+    def test_a_corrupt_audit_ledger_refuses_instead_of_failing_open(self):
+        ledger = self.root / "ci/results/protected-writes.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("{not json\n")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            self.resolve(run_id="run-1")
+        self.assertEqual(raised.exception.code, "build-file-audit-unreadable")
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
+    def test_audit_drift_matches_an_exact_crate_path_not_a_substring(self):
+        descriptor = _descriptor()
+        with patch(
+            "configure_crate_profile.profile_build_file_errors",
+            return_value=["crates/demo (cargo-creusot): build file drift"],
+        ):
+            self.assertEqual(verifier_run._audit_drift(self.root, descriptor, "a"), [])
+            self.assertEqual(
+                verifier_run._audit_drift(self.root, descriptor, "crates/demo"),
+                ["crates/demo (cargo-creusot): build file drift"],
+            )
+
+
+class CargoAndToolchainIdentityTest(VerifierRunFixture):
+    def test_an_explicit_symlinked_cargo_keeps_its_argv_path(self):
+        real = self.root / "real-cargo"
+        real.write_text("#!/bin/sh\nexit 0\n")
+        real.chmod(0o755)
+        link = self.root / "cargo-link"
+        os.symlink(real, link)
+
+        argv, hash_path = verifier_run._resolve_cargo(self.root, str(link))
+
+        self.assertEqual(argv, str(link.absolute()))
+        self.assertTrue(Path(argv).is_symlink())
+        self.assertEqual(hash_path, real.resolve())
+
+    def test_toolchain_channels_compare_by_normalised_equality(self):
+        path = self.root / "rust-toolchain.toml"
+
+        def write(channel: str) -> None:
+            path.write_text(f'[toolchain]\nchannel = "{channel}"\n')
+
+        for pinned, channel in (
+            ("nightly", "nightly-2024-05-01"),
+            ("1.7", "1.75.0"),
+            ("1.75.0", "1.75.1"),
+        ):
+            with self.subTest(pinned=pinned, channel=channel):
+                write(channel)
+                with self.assertRaises(verifier_run.VerifierRunError) as raised:
+                    verifier_run._check_toolchain_file(path, pinned)
+                self.assertEqual(raised.exception.code, "toolchain-mismatch")
+
+        for pinned, channel in (
+            ("1.75.0", "1.75.0-x86_64-unknown-linux-gnu"),
+            ("nightly-2026-04-21", "nightly-2026-04-21-aarch64-apple-darwin"),
+        ):
+            with self.subTest(pinned=pinned, channel=channel):
+                write(channel)
+                verifier_run._check_toolchain_file(path, pinned)
+
 
 class ExecutionTest(VerifierRunFixture):
     def test_execute_publishes_an_atomic_schema_valid_record(self):
@@ -260,6 +347,66 @@ class ExecutionTest(VerifierRunFixture):
         errors = list(make_validator(schema).iter_errors(record))
         self.assertEqual(errors, [], [error.message for error in errors])
         self.assertEqual(verifier_run.validate_verifier_run(self.root, run.record_path), [])
+
+    def test_execute_scrubs_ambient_cargo_and_rust_environment(self):
+        captured = {}
+
+        def runner(argv, **kwargs):
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+        with patch.dict(
+            os.environ,
+            {
+                "RUSTFLAGS": "--cfg hostile",
+                "CARGO_BUILD_TARGET": "wasm32-unknown-unknown",
+            },
+            clear=False,
+        ):
+            run = self.fake_run(self.resolve(run_id="run-env"))
+            record = verifier_run.execute_verifier_run(run, runner=runner)
+
+        environment = captured["env"]
+        self.assertNotIn("RUSTFLAGS", environment)
+        self.assertNotIn("CARGO_BUILD_TARGET", environment)
+        self.assertTrue(environment["CARGO_HOME"].endswith("cargo-home"))
+        self.assertEqual(environment["CARGO_TARGET_DIR"], str(run.build_dir))
+        self.assertTrue("HOME" in environment or "RUSTUP_HOME" in environment)
+        self.assertEqual(record["configuration"]["environment"], environment)
+
+    def test_a_lockfile_changed_between_resolve_and_execute_is_refused(self):
+        run = self.fake_run(self.resolve(run_id="run-lock"))
+        lockfile = self.root / "crates/demo/Cargo.lock"
+        lockfile.write_text(lockfile.read_text() + "# changed after resolve\n")
+
+        def runner(*_args, **_kwargs):
+            self.fail("the verifier must not run after a pinned input changed")
+
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(run, runner=runner)
+        self.assertEqual(raised.exception.code, "input-changed")
+        self.assertFalse(run.run_root.exists())
+
+    def test_timeout_keeps_byte_output_tails_and_uses_a_new_session(self):
+        run = self.fake_run(self.resolve(run_id="run-timeout"))
+        captured = {}
+
+        def runner(argv, **kwargs):
+            captured.update(kwargs)
+            raise subprocess.TimeoutExpired(
+                argv,
+                1,
+                output=b"partial stdout bytes",
+                stderr=b"partial stderr bytes",
+            )
+
+        record = verifier_run.execute_verifier_run(run, runner=runner, timeout=1)
+
+        self.assertTrue(captured["start_new_session"])
+        self.assertTrue(record["process"]["timed_out"])
+        self.assertIsNone(record["process"]["exit_code"])
+        self.assertIn("partial stdout bytes", record["process"]["stdout_tail"])
+        self.assertIn("partial stderr bytes", record["process"]["stderr_tail"])
 
     def test_failed_run_is_recorded_and_a_retry_gets_a_fresh_root(self):
         self.set_mode("fail")
@@ -356,6 +503,63 @@ class ExecutionTest(VerifierRunFixture):
         self.assertTrue(any("input crates/demo/src/lib.rs changed" in error for error in errors), errors)
 
 
+class DotCrateSourceIsolationTest(VerifierRunFixture):
+    def setUp(self):
+        super().setUp()
+        (self.root / "src").mkdir()
+        (self.root / "src/lib.rs").write_text("pub fn run() {}\n")
+        (self.root / "Cargo.toml").write_text(
+            '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\nname = "demo"\npath = "src/lib.rs"\n'
+        )
+        descriptor = _descriptor()
+        descriptor["crates"] = [
+            {
+                "crate_dir": ".",
+                "contracts_crate": "contracts",
+                "specs_search_root": "specs",
+            }
+        ]
+        (self.root / "project-descriptor.json").write_text(json.dumps(descriptor))
+        subprocess.run(
+            [
+                "cargo",
+                "generate-lockfile",
+                "--offline",
+                "--manifest-path",
+                str(self.root / "Cargo.toml"),
+            ],
+            check=True,
+            capture_output=True,
+        )
+
+    def test_a_dot_crate_run_ignores_run_roots_and_excluded_trees(self):
+        second = (
+            self.root / "ci/results/verifier-runs/WP-OTHER/creusot/run-2/existing.rs"
+        )
+        second.parent.mkdir(parents=True, exist_ok=True)
+        second.write_text("// a concurrent run root\n")
+        self.set_mode("source-noise")
+
+        run = self.fake_run(self.resolve(run_id="run-1"))
+        record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "completed")
+        self.assertTrue((run.proof_dir / "proof.json").is_file())
+        self.assertFalse(
+            any(
+                "verifier-runs" in path and path.endswith(".rs")
+                for path in record["input_hashes"]
+            ),
+            sorted(record["input_hashes"]),
+        )
+        for excluded in (".git", "vendor", "node_modules", "target"):
+            self.assertFalse(
+                any(excluded in Path(path).parts for path in record["input_hashes"]),
+                sorted(record["input_hashes"]),
+            )
+
+
 class PipelineCommandTest(VerifierRunFixture):
     def test_pipeline_dry_run_creates_nothing_and_reports_the_command(self):
         import pipeline
@@ -370,7 +574,7 @@ class PipelineCommandTest(VerifierRunFixture):
         )
         self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
-    def test_pipeline_check_revalidates_a_completed_run(self):
+    def test_pipeline_check_revalidates_a_completed_run_without_work_package(self):
         import pipeline
 
         run = self.fake_run(self.resolve(run_id="run-1"))
@@ -378,11 +582,23 @@ class PipelineCommandTest(VerifierRunFixture):
         self.assertEqual(
             pipeline.main([
                 "--workspace", str(self.root),
-                "run-verifier", "--work-package", "WP-DEMO",
+                "run-verifier",
                 "--check", str(run.record_path.relative_to(self.root)),
             ]),
             0,
         )
+
+    def test_pipeline_requires_work_package_without_check(self):
+        import pipeline
+
+        buffer = io.StringIO()
+        with redirect_stderr(buffer):
+            code = pipeline.main([
+                "--workspace", str(self.root),
+                "run-verifier", "--dry-run",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("--work-package is required unless --check is used", buffer.getvalue())
 
 
 if __name__ == "__main__":

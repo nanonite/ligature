@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/verifier-run-schema.json",
   "title": "Isolated verifier run record - v1.0",
-  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation and every input hash, and identifies the run's own build/proof/config roots. The run.json file is published atomically only after the command completes; a shared input that changes during the run makes the run fail instead of producing a clean record.",
+  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation, explicit --config file, allowlisted child environment and every input hash, and identifies the run's own build/proof/config/cargo-home roots. Ambient CARGO_*/RUSTFLAGS/RUSTC_WRAPPER/CARGO_BUILD_* values are not inherited; HOME and RUSTUP_HOME are passed deliberately for rustup. The run.json file is published atomically only after the command completes; a shared input that changes before or during the run makes the run refuse/fail instead of producing a clean record.",
   "type": "object",
   "required": [
     "schema_version",

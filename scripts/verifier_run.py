@@ -30,7 +30,9 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import signal
 import subprocess
 import sys
 import tomllib
@@ -51,6 +53,34 @@ RUN_SCHEMA_VERSION = "1.0"
 RUN_KIND = "verifier-run"
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 VERIFIERS = ("creusot", "verus", "kani")
+_EXCLUDED_SOURCE_DIRS = {".git", "vendor", "node_modules", "target", "verifier-runs", "verif"}
+_AMBIENT_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "RUSTUP_HOME",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "ALL_PROXY",
+    "CC",
+    "CXX",
+    "AR",
+    "CFLAGS",
+    "CXXFLAGS",
+    "LDFLAGS",
+    "PKG_CONFIG_PATH",
+)
+_TARGET_TRIPLE_SUFFIX = re.compile(
+    r"-(?:x86_64|aarch64|i686|armv7|riscv64|powerpc64|s390x|wasm32|loongarch64)-.+$"
+)
 _TARGET_SELECTORS = {
     "lib": "--lib",
     "bin": "--bin",
@@ -85,6 +115,7 @@ class VerifierRun:
     verifier: str
     run_id: str
     run_root: Path
+    output_root: str
     package: str
     crate_dir: str
     target_kind: str
@@ -160,7 +191,10 @@ def _resolve_cargo(workspace: Path, cargo: str) -> tuple[str, Path]:
                 f"the selected Cargo executable {path} does not exist",
                 [str(path)],
             )
-        return str(path.resolve()), path.resolve()
+        # Keep the path the caller named (a symlinked rustup proxy
+        # dispatches on argv[0]); resolve only for hashing the real target.
+        absolute = path.absolute()
+        return str(absolute), absolute.resolve()
     found = shutil.which(cargo)
     if found is None:
         raise VerifierRunError(
@@ -204,10 +238,11 @@ def _load_manifest(workspace: Path, work_package: str) -> tuple[Path, dict]:
     return path, data
 
 
-def _manifest_verifiers(manifest: dict) -> set[str]:
+def _manifest_verifiers(manifest: dict) -> tuple[set[str], list[str]]:
     from bridge_harness import verifier_for_manifest_harness
 
     verifiers: set[str] = set()
+    unknown: list[str] = []
     guarantees = (
         manifest.get("definition_of_done", {}).get("provided_guarantees") or []
     )
@@ -215,13 +250,24 @@ def _manifest_verifiers(manifest: dict) -> set[str]:
         if not isinstance(entry, dict):
             continue
         harness = entry.get("harness")
-        if isinstance(harness, str) and harness:
-            verifiers.add(verifier_for_manifest_harness(harness))
-    return verifiers
+        if not isinstance(harness, str) or not harness:
+            continue
+        verifier = verifier_for_manifest_harness(harness)
+        if verifier in VERIFIERS:
+            verifiers.add(verifier)
+        else:
+            unknown.append(harness)
+    return verifiers, unknown
 
 
 def _selected_verifier(manifest: dict, verifier: str | None) -> str:
-    declared = _manifest_verifiers(manifest)
+    declared, unknown = _manifest_verifiers(manifest)
+    if unknown:
+        raise VerifierRunError(
+            "verifier-unsupported",
+            "the manifest declares unrecognized guarantee harness(es) "
+            f"{', '.join(sorted(unknown))}; expected creusot, verus or a kani_* harness",
+        )
     if verifier is not None:
         if verifier not in VERIFIERS:
             raise VerifierRunError(
@@ -236,7 +282,13 @@ def _selected_verifier(manifest: dict, verifier: str | None) -> str:
             )
         return verifier
     if len(declared) == 1:
-        return next(iter(declared))
+        inferred = next(iter(declared))
+        if inferred not in VERIFIERS:
+            raise VerifierRunError(
+                "verifier-unsupported",
+                f"the manifest's inferred verifier {inferred!r} is not supported",
+            )
+        return inferred
     if not declared:
         raise VerifierRunError(
             "verifier-required",
@@ -271,6 +323,9 @@ def _manifest_crate_dir(
     workspace: Path, manifest: dict, descriptor: dict
 ) -> tuple[str, Path]:
     declared = _crate_directories(descriptor)
+    all_directories = {
+        directory for matches in declared.values() for directory in matches
+    }
     directories: set[str] = set()
     for function in manifest.get("functions") or []:
         if not isinstance(function, str):
@@ -278,6 +333,12 @@ def _manifest_crate_dir(
         identifier = function.split("::", 1)[0]
         matches = declared.get(identifier)
         if not matches:
+            if "." in all_directories:
+                # A single-crate workspace can declare its crate at the
+                # workspace root. The manifest function's crate identifier is
+                # then the package/target name, not a directory basename.
+                directories.add(".")
+                continue
             raise VerifierRunError(
                 "crate-unresolved",
                 f"manifest function {function!r} names crate identifier {identifier!r}, "
@@ -290,6 +351,16 @@ def _manifest_crate_dir(
                 f"but the descriptor crates {', '.join(matches)} all normalize to it",
             )
         directories.add(matches[0])
+    if not directories:
+        all_directories = {
+            directory for matches in declared.values() for directory in matches
+        }
+        if "." in all_directories:
+            # A single-crate workspace can declare its crate at the workspace
+            # root. The manifest function's crate identifier is then the
+            # package/target name, not a directory basename; accept "." when
+            # that is the only declared root.
+            directories.add(".")
     if len(directories) != 1:
         raise VerifierRunError(
             "crate-ambiguous",
@@ -403,6 +474,18 @@ def _toolchain_file(workspace: Path, crate_dir: str, metadata: dict) -> Path | N
     return None
 
 
+def _normalise_channel(channel: str) -> str:
+    """A toolchain channel without a host-target suffix.
+
+    Rust distribution files spell the same pin both ways:
+    ``1.75.0`` and ``1.75.0-x86_64-unknown-linux-gnu``. The suffix is a host
+    detail, not a different pin, so strip it before comparing. Everything else
+    must match exactly: ``1.7`` is not ``1.75.0`` and ``nightly`` is not a
+    dated nightly.
+    """
+    return _TARGET_TRIPLE_SUFFIX.sub("", channel.strip())
+
+
 def _check_toolchain_file(path: Path | None, toolchain: str) -> None:
     if path is None:
         return
@@ -415,7 +498,7 @@ def _check_toolchain_file(path: Path | None, toolchain: str) -> None:
     channel = data.get("toolchain", {}).get("channel") if isinstance(data.get("toolchain"), dict) else None
     if not isinstance(channel, str) or not channel:
         return
-    if toolchain != channel and toolchain not in channel and channel not in toolchain:
+    if _normalise_channel(toolchain) != _normalise_channel(channel):
         raise VerifierRunError(
             "toolchain-mismatch",
             f"manifest provenance pins toolchain {toolchain!r}, but {path} names channel "
@@ -447,30 +530,72 @@ def _matrix_entry(
     )
 
 
+def _path_token_matches(text: str, value: str) -> bool:
+    """Whether `value` appears as a path, not as an arbitrary substring."""
+    pattern = r"(?<![\w./-])" + re.escape(value) + r"(?![\w./-])"
+    return re.search(pattern, text) is not None
+
+
+def _basename_token_matches(text: str, name: str) -> bool:
+    """Whether a file basename appears inside a path, not as a substring."""
+    pattern = r"(?<![\w.-])" + re.escape(name) + r"(?![\w.-])"
+    return re.search(pattern, text) is not None
+
+
 def _audit_drift(workspace: Path, descriptor: dict, crate_dir: str) -> list[str]:
     try:
         from configure_crate_profile import profile_build_file_errors
-    except Exception:  # noqa: BLE001 -- audit support is optional, never a run blocker
-        return []
+    except Exception as exc:  # noqa: BLE001 -- an unavailable audit is a refusal, not a pass
+        raise VerifierRunError(
+            "build-file-audit-unavailable",
+            f"cannot load the configure-crate audit reader: {exc}",
+        ) from exc
     try:
         errors = profile_build_file_errors(workspace, descriptor)
-    except Exception:  # noqa: BLE001 -- same: a missing ledger is not a run input
+    except FileNotFoundError:
+        # The only genuinely absent input is an absent ledger, which the
+        # reader already represents as an empty event list. A race here is
+        # still "no audit". Any other exception is a damaged audit and must
+        # not silently authorize a run.
         return []
+    except Exception as exc:  # noqa: BLE001
+        raise VerifierRunError(
+            "build-file-audit-unreadable",
+            f"cannot read the configure-crate audit ledger: {exc}",
+        ) from exc
     relevant = []
     for error in errors:
-        if crate_dir in error or "Cargo.lock" in error or "rust-toolchain" in error:
+        if crate_dir in (".", ""):
+            relevant.append(error)
+            continue
+        if (
+            error.startswith(f"{crate_dir} (")
+            or _path_token_matches(error, crate_dir)
+            or _basename_token_matches(error, "Cargo.lock")
+            or _basename_token_matches(error, "rust-toolchain.toml")
+            or _basename_token_matches(error, "rust-toolchain")
+        ):
             relevant.append(error)
     return relevant
 
 
-def _source_files(workspace: Path, crate_dir: str) -> list[Path]:
-    root = workspace / crate_dir
+def _source_files(
+    workspace: Path,
+    crate_dir: str,
+    output_root: Path | None = None,
+) -> list[Path]:
+    root = (workspace / crate_dir).resolve()
+    excluded_root = output_root.resolve() if output_root is not None else None
     files: list[Path] = []
     for path in sorted(root.rglob("*.rs")):
         if not path.is_file() or path.is_symlink():
             continue
-        relative = path.relative_to(root).as_posix()
-        if relative.startswith(("target/", "verif/")):
+        relative = path.relative_to(root)
+        if any(part in _EXCLUDED_SOURCE_DIRS for part in relative.parts):
+            continue
+        if excluded_root is not None and (
+            path == excluded_root or excluded_root in path.parents
+        ):
             continue
         files.append(path)
     return files
@@ -484,6 +609,7 @@ def _input_hashes(
     toolchain_file: Path | None,
     cargo_path: Path,
     config_files: list[Path],
+    output_root: Path | None = None,
 ) -> dict[str, str]:
     paths: list[Path] = [
         manifest_path,
@@ -503,7 +629,7 @@ def _input_hashes(
     build_script = workspace / crate_dir / "build.rs"
     if build_script.is_file():
         paths.append(build_script)
-    paths.extend(_source_files(workspace, crate_dir))
+    paths.extend(_source_files(workspace, crate_dir, output_root))
     hashes: dict[str, str] = {}
     for path in paths:
         if path.is_file() and not path.is_symlink():
@@ -542,11 +668,54 @@ def _configuration_payload(
     }
 
 
+def _configuration_payload_for_run(run: "VerifierRun") -> dict:
+    return _configuration_payload(
+        package=run.package,
+        crate_dir=run.crate_dir,
+        target_kind=run.target_kind,
+        target_name=run.target_name,
+        cargo_manifest=run.cargo_manifest,
+        target=run.target,
+        features=run.features,
+        cfg=run.cfg,
+        toolchain=run.toolchain,
+        lockfile=run.lockfile,
+        lockfile_sha256=run.lockfile_sha256,
+        cargo=run.cargo,
+        matrix_entry=run.matrix_entry,
+    )
+
+
+def _isolated_environment(run_root: Path, **extra: str) -> dict[str, str]:
+    """Build the child environment from an explicit allowlist.
+
+    Ambient ``CARGO_*``/rustc variables (``RUSTFLAGS``, ``CARGO_BUILD_TARGET``,
+    ``RUSTC_WRAPPER``, ...) are deliberately not copied. ``PATH``, ``HOME`` and
+    ``RUSTUP_HOME`` are the deliberate exceptions rustup needs; they are
+    recorded in the run's environment. ``CARGO_HOME`` is a fresh per-run
+    directory so the user's ``~/.cargo/config.toml`` cannot change the build.
+    """
+    environment = {
+        name: os.environ[name]
+        for name in _AMBIENT_ALLOWLIST
+        if name in os.environ
+    }
+    source = os.environ.get("CARGO_HOME")
+    if source is None and environment.get("HOME"):
+        source = str(Path(environment["HOME"]) / ".cargo")
+    if source:
+        environment["LIGATURE_CARGO_HOME_SOURCE"] = source
+    environment["CARGO_HOME"] = str(run_root / "cargo-home")
+    environment.update(extra)
+    return environment
+
+
 def _verifier_command(
     *,
     cargo: str,
     verifier: str,
     toolchain: str,
+    config_file: Path,
     cargo_manifest: str,
     package: str,
     target_kind: str,
@@ -557,7 +726,13 @@ def _verifier_command(
     features: tuple[str, ...],
     extra_args: tuple[str, ...],
 ) -> list[str]:
-    argv = [cargo, f"+{toolchain}", verifier]
+    argv = [
+        cargo,
+        f"+{toolchain}",
+        "--config",
+        str(config_file),
+        verifier,
+    ]
     if verifier == "kani":
         argv.extend(["-Z", "unstable-options"])
     elif verifier == "verus":
@@ -679,10 +854,12 @@ def resolve_verifier_run(
             config_files.append(candidate)
     build_dir = run_root / "target"
     proof_dir = run_root / "proof"
+    config_file = run_root / "config" / "cargo-config.toml"
     command = _verifier_command(
         cargo=cargo_argv,
         verifier=selected,
         toolchain=toolchain,
+        config_file=config_file,
         cargo_manifest=_display_path(workspace, cargo_manifest),
         package=str(package["name"]),
         target_kind=target["kind"],
@@ -708,17 +885,16 @@ def resolve_verifier_run(
         cargo=cargo_argv,
         matrix_entry=matrix_entry,
     )
-    environment = {
-        "CARGO_TARGET_DIR": str(build_dir),
-        "TMPDIR": str(run_root / "tmp"),
-        "LIGATURE_RUN_ID": run_id,
-        "LIGATURE_RUN_ROOT": str(run_root),
-        "LIGATURE_VERIFIER": selected,
-        "LIGATURE_WORK_PACKAGE": work_package,
-    }
-    if selected == "creusot":
-        environment["OUTPUT_DIR"] = str(proof_dir)
-    config_file = run_root / "config" / "cargo-config.toml"
+    environment = _isolated_environment(
+        run_root,
+        CARGO_TARGET_DIR=str(build_dir),
+        TMPDIR=str(run_root / "tmp"),
+        LIGATURE_RUN_ID=run_id,
+        LIGATURE_RUN_ROOT=str(run_root),
+        LIGATURE_VERIFIER=selected,
+        LIGATURE_WORK_PACKAGE=work_package,
+        **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
+    )
     input_hashes = _input_hashes(
         workspace,
         manifest_path,
@@ -727,6 +903,7 @@ def resolve_verifier_run(
         toolchain_file,
         cargo_path,
         config_files,
+        output_root=root,
     )
     return VerifierRun(
         workspace=workspace,
@@ -741,6 +918,7 @@ def resolve_verifier_run(
         verifier=selected,
         run_id=run_id,
         run_root=run_root,
+        output_root=_display_path(workspace, root),
         package=str(package["name"]),
         crate_dir=crate_dir,
         target_kind=target["kind"],
@@ -835,6 +1013,71 @@ def _record(
     }
 
 
+def _run_output_root(run: VerifierRun) -> Path:
+    path = Path(run.output_root)
+    return path if path.is_absolute() else run.workspace / path
+
+
+def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
+    config_paths = [
+        run.workspace / path
+        for path in (
+            ".cargo/config.toml",
+            ".cargo/config",
+            f"{run.crate_dir}/.cargo/config.toml",
+            f"{run.crate_dir}/.cargo/config",
+        )
+        if (run.workspace / path).is_file()
+    ]
+    return _input_hashes(
+        run.workspace,
+        run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
+        run.crate_dir,
+        run.workspace / run.lockfile,
+        run.workspace / run.toolchain_file if run.toolchain_file else None,
+        Path(run.cargo).resolve(),
+        config_paths,
+        output_root=_run_output_root(run),
+    )
+
+
+def _as_text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _run_process(
+    command: list[str],
+    *,
+    workspace: Path,
+    environment: dict[str, str],
+    timeout: int,
+) -> tuple[int | None, str, str, bool]:
+    """Run in a new session and kill the whole process group on timeout."""
+    process = subprocess.Popen(
+        command,
+        cwd=workspace,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+        start_new_session=True,
+    )
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+        return process.returncode, _as_text(stdout), _as_text(stderr), False
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+        stdout, stderr = process.communicate()
+        return None, _as_text(stdout), _as_text(stderr), True
+
+
 def execute_verifier_run(
     run: VerifierRun,
     *,
@@ -847,10 +1090,53 @@ def execute_verifier_run(
             "run-root-exists",
             f"refusing to reuse the existing verifier run root {run.run_root}",
         )
+    # B4: enforce the pins taken at resolve time BEFORE creating anything or
+    # invoking the verifier. A changed lockfile/configuration is a refusal,
+    # not a run that later reports "input changed".
+    current = _current_input_hashes(run)
+    if current != run.input_hashes:
+        changed = sorted(
+            path for path in set(current) & set(run.input_hashes)
+            if current[path] != run.input_hashes[path]
+        )
+        added = sorted(set(current) - set(run.input_hashes))
+        removed = sorted(set(run.input_hashes) - set(current))
+        raise VerifierRunError(
+            "input-changed",
+            "a pinned verifier input changed between resolve and execute"
+            + (f": changed {', '.join(changed)}" if changed else "")
+            + (f"; added {', '.join(added)}" if added else "")
+            + (f"; removed {', '.join(removed)}" if removed else ""),
+        )
+    if _sha256_file(run.workspace / run.lockfile) != run.lockfile_sha256:
+        raise VerifierRunError(
+            "input-changed",
+            f"the pinned lockfile {run.lockfile} changed between resolve and execute",
+        )
+    if _canonical_digest(_configuration_payload_for_run(run)) != run.config_digest:
+        raise VerifierRunError(
+            "configuration-changed",
+            "the resolved verifier configuration no longer matches its pinned digest",
+        )
     run.run_root.mkdir(parents=True)
     (run.run_root / ".incomplete").write_text("verifier run in progress\n")
     for directory in (run.build_dir, run.proof_dir, run.temp_dir, run.local_config_dir):
         directory.mkdir(parents=True, exist_ok=True)
+    cargo_home = Path(run.environment.get("CARGO_HOME") or (run.run_root / "cargo-home"))
+    cargo_home.mkdir(parents=True, exist_ok=True)
+    source_cargo_home = run.environment.get("LIGATURE_CARGO_HOME_SOURCE")
+    if source_cargo_home:
+        for name in ("registry", "git", "bin"):
+            source = Path(source_cargo_home) / name
+            target = cargo_home / name
+            if source.exists() and not target.exists():
+                try:
+                    os.symlink(source, target, target_is_directory=True)
+                except OSError as exc:
+                    raise VerifierRunError(
+                        "cargo-home-isolation-failed",
+                        f"cannot isolate CARGO_HOME from {source}: {exc}",
+                    ) from exc
     config_path = run.run_root / "config" / "cargo-config.toml"
     write_atomically(
         config_path,
@@ -858,78 +1144,51 @@ def execute_verifier_run(
         f"target-dir = {json.dumps(str(run.build_dir))}\n"
         f"# ligature verifier run {run.run_id}\n",
     )
-    before = _input_hashes(
-        run.workspace,
-        run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
-        run.crate_dir,
-        run.workspace / run.lockfile,
-        run.workspace / run.toolchain_file if run.toolchain_file else None,
-        Path(run.cargo).resolve(),
-        [
-            run.workspace / path
-            for path in (
-                ".cargo/config.toml",
-                ".cargo/config",
-                f"{run.crate_dir}/.cargo/config.toml",
-                f"{run.crate_dir}/.cargo/config",
-            )
-            if (run.workspace / path).is_file()
-        ],
-    )
+    before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
     started_at = _now()
-    timed_out = False
+    environment = dict(run.environment)
     if runner is subprocess.run:
-        environment = dict(os.environ)
-        environment.update(run.environment)
-    else:
-        environment = dict(run.environment)
-    try:
-        completed = runner(
+        exit_code, stdout, stderr, timed_out = _run_process(
             list(run.command),
-            cwd=run.workspace,
-            capture_output=True,
-            text=True,
+            workspace=run.workspace,
+            environment=environment,
             timeout=timeout,
-            env=environment,
         )
-        exit_code = completed.returncode
-        stdout = completed.stdout or ""
-        stderr = completed.stderr or ""
-    except subprocess.TimeoutExpired as exc:
-        timed_out = True
-        exit_code = None
-        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
-        stderr += f"\nverifier run timed out after {timeout}s"
-    except OSError as exc:
-        exit_code = None
-        stdout = ""
-        stderr = f"verifier run could not be executed: {exc}"
-    except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
-        exit_code = None
-        stdout = ""
-        stderr = f"verifier run failed before completion: {exc}"
+    else:
+        timed_out = False
+        try:
+            completed = runner(
+                list(run.command),
+                cwd=run.workspace,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                env=environment,
+                start_new_session=True,
+            )
+            exit_code = completed.returncode
+            stdout = _as_text(completed.stdout)
+            stderr = _as_text(completed.stderr)
+        except subprocess.TimeoutExpired as exc:
+            timed_out = True
+            exit_code = None
+            stdout = _as_text(
+                exc.stdout if getattr(exc, "stdout", None) is not None else getattr(exc, "output", None)
+            )
+            stderr = _as_text(exc.stderr)
+            stderr += f"\nverifier run timed out after {timeout}s"
+        except OSError as exc:
+            exit_code = None
+            stdout = ""
+            stderr = f"verifier run could not be executed: {exc}"
+        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+            exit_code = None
+            stdout = ""
+            stderr = f"verifier run failed before completion: {exc}"
     ended_at = _now()
 
-    after = _input_hashes(
-        run.workspace,
-        run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
-        run.crate_dir,
-        run.workspace / run.lockfile,
-        run.workspace / run.toolchain_file if run.toolchain_file else None,
-        Path(run.cargo).resolve(),
-        [
-            run.workspace / path
-            for path in (
-                ".cargo/config.toml",
-                ".cargo/config",
-                f"{run.crate_dir}/.cargo/config.toml",
-                f"{run.crate_dir}/.cargo/config",
-            )
-            if (run.workspace / path).is_file()
-        ],
-    )
+    after = _current_input_hashes(run)
     after[run.config_file] = _sha256_file(config_path)
     changed = sorted(
         path for path in set(before) & set(after) if before[path] != after[path]
@@ -1094,7 +1353,11 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", type=Path, default=Path("."))
     parser.add_argument("--descriptor", type=Path, default=None)
-    parser.add_argument("--work-package", required=True)
+    parser.add_argument(
+        "--work-package",
+        default=None,
+        help="work-package manifest id; required unless --check is used",
+    )
     parser.add_argument("--verifier", choices=VERIFIERS, default=None)
     parser.add_argument("--run-id", default=None)
     parser.add_argument("--output-root", type=Path, default=None)
@@ -1118,6 +1381,9 @@ def main(argv: list[str]) -> int:
         else:
             print(f"OK: {args.check} is fresh and internally consistent")
         return 1 if errors else 0
+    if not args.work_package:
+        print("error: --work-package is required unless --check is used", file=sys.stderr)
+        return 2
     descriptor = None
     if args.descriptor is not None:
         descriptor_path = (

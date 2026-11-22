@@ -2993,6 +2993,12 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
         else:
             print(f"OK: {args.check} is fresh and internally consistent")
         return 1 if findings else 0
+    if not args.work_package:
+        print(
+            "error: --work-package is required unless --check is used",
+            file=sys.stderr,
+        )
+        return 2
     descriptor = load_project_descriptor(args.descriptor, workspace)
     try:
         run = verifier_run.resolve_verifier_run(
@@ -4223,8 +4229,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     run_verifier_p.add_argument(
-        "--work-package", required=True,
-        help="work-package manifest id (ci/manifest/<id>.json) whose verifier run to resolve",
+        "--work-package", default=None,
+        help=(
+            "work-package manifest id (ci/manifest/<id>.json) whose verifier run to resolve; "
+            "required unless --check is used"
+        ),
     )
     run_verifier_p.add_argument(
         "--verifier", choices=verifier_run.VERIFIERS, default=None,

@@ -809,15 +809,38 @@ def _toml_path_dependencies(manifest: Path) -> list[Path]:
     except (OSError, tomllib.TOMLDecodeError):
         return []
     dependencies: list[Path] = []
-    for table in _dependency_tables(data):
-        for entry in table.values():
-            if not isinstance(entry, dict):
-                continue
-            path = entry.get("path")
-            if isinstance(path, str) and path:
-                candidate = (manifest.parent / path / "Cargo.toml").resolve()
-                if candidate.is_file():
-                    dependencies.append(candidate)
+    bases: list[tuple[dict, Path]] = [(data, manifest.parent)]
+    configs = [
+        manifest.parent / ".cargo/config.toml",
+        manifest.parent / ".cargo/config",
+    ]
+    configs.extend(_ancestor_cargo_configs(manifest.parent))
+    seen_configs: set[Path] = set()
+    for config in configs:
+        config = config.resolve()
+        if config in seen_configs or not config.is_file():
+            continue
+        seen_configs.add(config)
+        try:
+            config_data = tomllib.loads(config.read_text())
+        except (OSError, tomllib.TOMLDecodeError):
+            continue
+        bases.append((config_data, config.parent))
+    for data, base in bases:
+        for table in _dependency_tables(data):
+            for entry in table.values():
+                if not isinstance(entry, dict):
+                    continue
+                path = entry.get("path")
+                if not isinstance(path, str) or not path:
+                    continue
+                for candidate in (
+                    (base / path / "Cargo.toml").resolve(),
+                    (manifest.parent / path / "Cargo.toml").resolve(),
+                ):
+                    if candidate.is_file():
+                        dependencies.append(candidate)
+                        break
     return dependencies
 
 

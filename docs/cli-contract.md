@@ -518,6 +518,25 @@ rather than reading zero or borrowing a sibling's report. An
 note itself -- is a reported state, never a `limitations=` entry in
 `ligature status`; only findings that still limit the cluster are.
 
+When the cluster has a stored call-site scope result at
+`ci/results/scope/<cluster>.json`, `gate g14` recomputes it from the current
+promoted declaration, source and pinned build before using it (chainlink
+#220). A fresh result classifies the unresolved C_static callers that the
+crate-wide attribution above assigned to this closure: `outside` callers are
+reported as justified exclusions with their evidence identity and no longer
+count toward `unresolved_indirect_calls_at_or_above_medium` or a bridge's
+`all-discovered-resolved` demand; `reachable` callers remain subject to
+R1/G16's risk policy; `indeterminate` callers are a separate, UNTAGGED
+blocker naming the caller, crate and missing evidence. A caller absent from
+the scope result is indeterminate, never outside. A stored result that is
+stale, altered, unreadable or not reproducible is an error and establishes
+no exclusion, even when the crate-wide count would otherwise be zero. A
+workspace with no stored result keeps the legacy conservative crate-wide
+handling. `gate-g14 --json` reports the state, result path/hash, counts,
+per-site observations and scope uncertainty under each cluster's
+`callsite_scope`; `ligature status` reports the state, counts and attributed
+caller names.
+
 A degradation record may release a cluster only once its OWN acceptance
 is provenanced and ruled on (chainlink #97, shared with
 `accept-promotion` via `scripts/degradation_review.py`): its `review`

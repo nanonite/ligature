@@ -1045,14 +1045,41 @@ def _clusters(
                 # accepted ones.
                 if condition and getattr(finding, "severity", "error") != "info":
                     limitations.append(str(condition))
-        result.append(
-            {
-                "cluster": cluster,
-                "closure_kind": closure_kind,
-                "state": state,
-                "limitations": limitations,
+        scope = getattr(outcome, "callsite_scope", None) if outcome is not None else None
+        entry = {
+            "cluster": cluster,
+            "closure_kind": closure_kind,
+            "state": state,
+            "limitations": limitations,
+        }
+        if isinstance(scope, dict):
+            observations = [
+                observation
+                for observation in scope.get("observations") or []
+                if isinstance(observation, dict)
+            ]
+            entry["callsite_scope"] = {
+                "state": scope.get("state", "absent"),
+                "result": scope.get("result"),
+                "counts": dict(scope.get("counts") or {}),
+                "uncertainty": list(scope.get("uncertainty") or []),
+                "in_scope_callers": sorted({
+                    str(observation.get("caller"))
+                    for observation in observations
+                    if observation.get("classification") == "reachable"
+                }),
+                "excluded_callers": sorted({
+                    str(observation.get("caller"))
+                    for observation in observations
+                    if observation.get("classification") == "outside"
+                }),
+                "indeterminate_callers": sorted({
+                    str(observation.get("caller"))
+                    for observation in observations
+                    if observation.get("classification") == "indeterminate"
+                }),
             }
-        )
+        result.append(entry)
     result.sort(key=lambda c: c["cluster"])
     return result
 

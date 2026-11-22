@@ -257,6 +257,46 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Free-text per docs/degradation-record-schema.json's failed_conditions when state is 'degraded' or 'blocked'; empty array (not omitted) when 'closes' or 'unknown'."
+        },
+        "callsite_scope": {
+          "type": "object",
+          "description": "chainlink #220: this cluster's recomputed call-site scope attribution, present when gate-g14 produced an outcome for it.",
+          "required": [
+            "state", "result", "counts", "uncertainty",
+            "in_scope_callers", "excluded_callers", "indeterminate_callers"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "state": { "type": "string", "enum": ["absent", "invalid", "validated"] },
+            "result": {
+              "oneOf": [
+                { "type": "null" },
+                {
+                  "type": "object",
+                  "required": ["path", "sha256"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "path": { "type": "string", "minLength": 1 },
+                    "sha256": { "type": "string", "minLength": 1 }
+                  }
+                }
+              ]
+            },
+            "counts": {
+              "type": "object",
+              "required": ["in_scope", "excluded", "indeterminate"],
+              "additionalProperties": false,
+              "properties": {
+                "in_scope": { "type": "integer", "minimum": 0 },
+                "excluded": { "type": "integer", "minimum": 0 },
+                "indeterminate": { "type": "integer", "minimum": 0 }
+              }
+            },
+            "uncertainty": { "type": "array", "items": { "type": "string" } },
+            "in_scope_callers": { "type": "array", "items": { "type": "string" } },
+            "excluded_callers": { "type": "array", "items": { "type": "string" } },
+            "indeterminate_callers": { "type": "array", "items": { "type": "string" } }
+          }
         }
       }
     },

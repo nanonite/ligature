@@ -50,6 +50,7 @@ import callsite_decisions  # noqa: E402
 import pipeline  # noqa: E402
 import record_assurance as record_assurance_module  # noqa: E402
 import review_checkpoint  # noqa: E402
+import scope_analysis  # noqa: E402
 import validate_closure  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from generate_promotion_receipt import compute_artifact_manifest  # noqa: E402
@@ -987,6 +988,203 @@ class ScopedObligationCountsTest(GateTestCase):
         self.assertEqual(outcome.evaluated_bridge_record_count, 0)
         self.assertIn("no obligation or bridge scope declared", outcome.summary())
         self.assertEqual(outcome.as_dict()["scope"]["kind"], "empty")
+
+
+class ScopeCallsiteAttributionTest(GateTestCase):
+    """chainlink #220: a recomputed scope result decides which C_static
+    unresolved sites can affect this closure. Legacy inputs without a result
+    keep the conservative crate-wide count; invalid or indeterminate scope is
+    a blocker, never a silent exclusion."""
+
+    def set_unresolved(self, count=2, risk_tier="medium"):
+        self.ws.write(
+            "ci/results/c_static/crates_scheduler.json",
+            callsite_report(unresolved=count, risk_tier=risk_tier),
+        )
+
+    def write_scope_result(
+        self,
+        classification="outside",
+        *,
+        reason=None,
+        evidence=None,
+        uncertainty=(),
+        include_caller=True,
+    ):
+        reason = reason or f"fixture: the caller is classified {classification}"
+        evidence = evidence or {
+            "kind": "validated-boundary",
+            "identity": "fixture:boundary-check",
+            "description": "fixture evidence",
+        }
+        callers = []
+        if include_caller:
+            callers.append({
+                "item": {
+                    "selector": "scheduler::Scheduler::dispatch",
+                    "identity": "fixture::scheduler::Scheduler::dispatch",
+                    "package": "scheduler",
+                    "target": {"kind": "lib", "name": "scheduler"},
+                    "kind": "inherent-method",
+                    "role": {"concept": "Scheduler", "method": "dispatch"},
+                },
+                "classification": classification,
+                "reason": reason,
+                "evidence": evidence,
+            })
+        result = {
+            "schema_version": "1.0",
+            "cluster": "scheduler-core",
+            "binding": {},
+            "extractor": {},
+            "packages": [
+                {
+                    "crate_dir": "crates/scheduler",
+                    "package": "scheduler",
+                    "target": {"kind": "lib", "name": "scheduler"},
+                }
+            ],
+            "roots": [],
+            "supporting": [],
+            "boundaries": [],
+            "compiler_evidence": None,
+            "callers": callers,
+            "sites": [],
+            "uncertainty": list(uncertainty),
+            "summary": {
+                "callers": {"reachable": 0, "outside": 0, "indeterminate": 0},
+                "sites": {"reachable": 0, "outside": 0, "indeterminate": 0},
+            },
+        }
+        self.ws.write("ci/results/scope/scheduler-core.json", result)
+        return result
+
+    def gate_with_scope(self, classification, **kwargs):
+        self.write_scope_result(classification, **kwargs)
+        with patch("scope_analysis.validate_scope_result", return_value=[]):
+            return self.ws.cluster()
+
+    def test_validated_outside_scope_excludes_unresolved_sites_with_evidence(self):
+        self.set_unresolved(2)
+        outcome, _ = self.gate_with_scope("outside")
+
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+        self.assertEqual(outcome.callsite_scope["state"], "validated")
+        self.assertEqual(
+            outcome.callsite_scope["counts"],
+            {"in_scope": 0, "excluded": 2, "indeterminate": 0},
+        )
+        observation = outcome.callsite_scope["observations"][0]
+        self.assertEqual(observation["caller"], "Scheduler::dispatch")
+        self.assertEqual(observation["classification"], "outside")
+        self.assertEqual(observation["evidence"]["kind"], "validated-boundary")
+        self.assertIn("2 excluded with evidence", outcome.summary())
+        # The bridge's stricter all-discovered-resolved demand sees the
+        # justified exclusions, not the raw crate-wide count.
+        self.assertFalse(
+            any("all discovered call sites resolved" in error for error in self.errors(outcome))
+        )
+
+    def test_reachable_scope_keeps_the_medium_site_blocking(self):
+        self.set_unresolved(2)
+        outcome, _ = self.gate_with_scope("reachable")
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["counts"]["in_scope"], 2)
+        self.assertTrue(
+            any(
+                f.condition == "unresolved_indirect_calls_at_or_above_medium"
+                and "2 unresolved call site(s)" in str(f)
+                for f in outcome.findings
+            ),
+            [str(f) for f in outcome.findings],
+        )
+
+    def test_indeterminate_scope_is_its_own_blocker(self):
+        self.set_unresolved(2)
+        outcome, _ = self.gate_with_scope(
+            "indeterminate",
+            reason="a macro expansion could synthesize an unseen call",
+        )
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["counts"]["indeterminate"], 2)
+        scope_finding = next(
+            f for f in outcome.findings if "call-site scope is indeterminate" in str(f)
+        )
+        self.assertEqual(scope_finding.severity, "error")
+        self.assertIsNone(scope_finding.condition)
+        self.assertIn("macro expansion", scope_finding.reason)
+        # The in-scope medium count is zero, so this blocker is visibly not
+        # the ordinary risk-tier condition.
+        self.assertFalse(
+            any(
+                f.condition == "unresolved_indirect_calls_at_or_above_medium"
+                for f in outcome.findings
+            )
+        )
+
+    def test_missing_caller_in_the_scope_result_is_indeterminate(self):
+        self.set_unresolved(1)
+        outcome, _ = self.gate_with_scope("outside", include_caller=False)
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["counts"]["indeterminate"], 1)
+        self.assertIn(
+            "no caller record",
+            outcome.callsite_scope["observations"][0]["reason"],
+        )
+
+    def test_no_stored_scope_result_keeps_the_legacy_conservative_count(self):
+        self.set_unresolved(2)
+        outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["state"], "absent")
+        self.assertEqual(outcome.callsite_scope["counts"]["in_scope"], 0)
+        self.assertTrue(
+            any(
+                f.condition == "unresolved_indirect_calls_at_or_above_medium"
+                and "2 unresolved call site(s)" in str(f)
+                for f in outcome.findings
+            ),
+            [str(f) for f in outcome.findings],
+        )
+
+    def test_an_invalid_stored_scope_result_blocks_even_with_no_unresolved_sites(self):
+        self.set_unresolved(0)
+        self.write_scope_result("outside")
+        stale = scope_analysis.Finding(
+            "scope",
+            Path("ci/results/scope/scheduler-core.json"),
+            "stale source binding: the scanned Rust sources changed",
+        )
+        with patch("scope_analysis.validate_scope_result", return_value=[stale]):
+            outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["state"], "invalid")
+        self.assertTrue(
+            any(
+                "is not usable and cannot establish any exclusion" in error
+                for error in self.errors(outcome)
+            ),
+            self.errors(outcome),
+        )
+
+    def test_scope_uncertainty_is_reported_even_when_the_site_is_excluded(self):
+        self.set_unresolved(1)
+        outcome, _ = self.gate_with_scope(
+            "outside",
+            uncertainty=["macro expansions in reachable bodies were not enumerated"],
+        )
+
+        self.assertEqual(outcome.status, "closes")
+        self.assertEqual(
+            outcome.callsite_scope["uncertainty"],
+            ["macro expansions in reachable bodies were not enumerated"],
+        )
 
 
 class G14ScopeEvidenceReportTest(GateTestCase):

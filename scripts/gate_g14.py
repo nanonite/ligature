@@ -154,6 +154,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
 import assumption_registry  # noqa: E402
+import scope_analysis  # noqa: E402
 from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
     verifier_for_manifest_harness,  # noqa: E402
@@ -2129,6 +2130,9 @@ def callsite_observation_for_closure(
     invalid_crate_dirs: set[str],
     unattributable_invalid: bool,
     descriptor: dict | None,
+    *,
+    collected: list[dict] | None = None,
+    check_risk: bool = True,
 ) -> tuple[int | None, int | None, str]:
     """The cluster's own `(unresolved, at-or-above-medium, problem)` from the
     C_static reports its closure owns, or `(None, None, reason)` when that
@@ -2300,16 +2304,320 @@ def callsite_observation_for_closure(
                     )
                 # `in_scope`, or the crate has no sibling package to
                 # attribute it to. Count the site; never drop it.
-                unresolved += 1
-                above = callsite_risk_at_or_above_medium(callsite)
-                if above is None:
-                    return None, None, (
-                        f"the unresolved caller {label} in crate {crate!r} has no readable "
-                        "risk_tier, so its at-or-above-medium classification cannot be established"
+                if collected is not None:
+                    collected.append(
+                        {
+                            "crate_dir": crate,
+                            "callsite": callsite,
+                            "identity": identity,
+                            "label": label,
+                        }
                     )
-                if above:
-                    medium_plus += 1
+                unresolved += 1
+                if check_risk:
+                    above = callsite_risk_at_or_above_medium(callsite)
+                    if above is None:
+                        return None, None, (
+                            f"the unresolved caller {label} in crate {crate!r} has no readable "
+                            "risk_tier, so its at-or-above-medium classification cannot be established"
+                        )
+                    if above:
+                        medium_plus += 1
     return unresolved, medium_plus, ""
+
+
+@dataclass
+class CallsiteScopeObservation:
+    """The cluster's unresolved C_static sites after a validated scope result
+    has classified their callers.
+
+    ``state`` is ``absent`` for a legacy workspace with no stored result,
+    ``invalid`` when a result exists but cannot be reproduced, and
+    ``validated`` when the result was recomputed from the current declaration,
+    source and build. Only ``validated`` changes the count G14 applies; an
+    invalid result is an error and a absent one keeps the pre-#220 conservative
+    crate-wide count."""
+
+    state: str
+    unresolved: int | None
+    medium_plus: int | None
+    problem: str
+    result_path: str | None = None
+    result_sha256: str | None = None
+    observations: list[dict] = field(default_factory=list)
+    counts: dict = field(
+        default_factory=lambda: {"in_scope": 0, "excluded": 0, "indeterminate": 0}
+    )
+    indeterminate: list[dict] = field(default_factory=list)
+    uncertainty: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        return {
+            "state": self.state,
+            "result": (
+                {"path": self.result_path, "sha256": self.result_sha256}
+                if self.result_path is not None
+                else None
+            ),
+            "counts": dict(self.counts),
+            "observations": [dict(record) for record in self.observations],
+            "uncertainty": list(self.uncertainty),
+        }
+
+
+def _scope_display_path(workspace: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(workspace.resolve()).as_posix()
+    except (OSError, ValueError):
+        return str(path)
+
+
+def load_cluster_scope_result(
+    workspace: Path,
+    cluster: str,
+    descriptor: dict | None,
+) -> tuple[dict | None, list[Finding], str, str | None, str | None]:
+    """Load and RECOMPUTE a cluster's stored call-site scope result.
+
+    A stored result is an observation, not an authority: its classifications
+    are accepted only when ``scope_analysis.validate_scope_result`` reproduces
+    them from the current promoted declaration, source and pinned build. The
+    return value is ``(result, findings, state, path, sha256)``.
+
+    ``state`` is ``absent`` when the cluster has no result at all -- legacy
+    workspaces keep the conservative crate-wide C_static count. A present but
+    unreadable, stale or altered result is ``invalid`` and produces an error:
+    it is not silently ignored, because a result that cannot be trusted is
+    missing evidence, not an absent optional file."""
+    path = scope_analysis.result_path_for(workspace, cluster)
+    if not path.is_file():
+        return None, [], "absent", None, None
+    display = _scope_display_path(workspace, path)
+    try:
+        digest = scope_analysis.sha256_file(path)
+        result = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return None, [
+            Finding(
+                "G14",
+                cluster,
+                f"the stored call-site scope result {display} is not readable JSON: {exc}",
+            )
+        ], "invalid", display, None
+    if not isinstance(result, dict):
+        return None, [
+            Finding(
+                "G14",
+                cluster,
+                f"the stored call-site scope result {display} is not a JSON object",
+            )
+        ], "invalid", display, digest
+    try:
+        findings = scope_analysis.validate_scope_result(
+            workspace, cluster, path, descriptor=descriptor
+        )
+    except Exception as exc:  # noqa: BLE001 -- a gate must report, not traceback
+        return None, [
+            Finding(
+                "G14",
+                cluster,
+                f"the stored call-site scope result {display} could not be revalidated: {exc}",
+            )
+        ], "invalid", display, digest
+    if findings:
+        reasons = "; ".join(str(finding) for finding in findings)
+        return None, [
+            Finding(
+                "G14",
+                cluster,
+                f"the stored call-site scope result {display} is not usable and cannot "
+                f"establish any exclusion: {reasons}",
+            )
+        ], "invalid", display, digest
+    return result, [], "validated", display, digest
+
+
+def _scope_packages_by_crate(result: dict) -> dict[str, set[str]]:
+    packages: dict[str, set[str]] = {}
+    for package in result.get("packages") or []:
+        if not isinstance(package, dict):
+            continue
+        crate_dir = canonical_crate_directory(package.get("crate_dir"))
+        name = package.get("package")
+        if crate_dir is not None and isinstance(name, str) and name:
+            packages.setdefault(crate_dir, set()).add(name)
+    return packages
+
+
+def _scope_callers_by_role(result: dict) -> dict[tuple[str, str, str], list[dict]]:
+    callers: dict[tuple[str, str, str], list[dict]] = {}
+    for record in result.get("callers") or []:
+        if not isinstance(record, dict):
+            continue
+        item = record.get("item")
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        package = item.get("package")
+        if not isinstance(role, dict) or not isinstance(package, str):
+            continue
+        concept, method = role.get("concept"), role.get("method")
+        if not isinstance(concept, str) or not isinstance(method, str):
+            continue
+        callers.setdefault((package, concept, method), []).append(record)
+    return callers
+
+
+def _scope_caller_classification(
+    crate_dir: str,
+    identity: tuple[str, str],
+    packages_by_crate: dict[str, set[str]],
+    callers_by_role: dict[tuple[str, str, str], list[dict]],
+) -> tuple[str, str, dict | None]:
+    """Classify one C_static caller role against the validated scope result.
+
+    A missing package mapping or caller record is ``indeterminate``, never
+    ``outside``: the scope result covering a crate is not the same thing as
+    the result having observed every item in it. Conflicting classifications
+    across a crate's targets are likewise indeterminate rather than first-wins.
+    """
+    concept, method = identity
+    label = f"{concept}::{method}"
+    packages = packages_by_crate.get(crate_dir)
+    if not packages:
+        return (
+            "indeterminate",
+            f"the scope result covers no Cargo package in crate directory {crate_dir!r}",
+            None,
+        )
+    records: list[dict] = []
+    for package in sorted(packages):
+        records.extend(callers_by_role.get((package, concept, method), []))
+    if not records:
+        return (
+            "indeterminate",
+            f"the scope result has no caller record for {label} in crate directory "
+            f"{crate_dir!r}",
+            None,
+        )
+    classifications = {
+        record.get("classification") for record in records if isinstance(record, dict)
+    }
+    if len(classifications) != 1:
+        return (
+            "indeterminate",
+            f"the scope result classifies caller {label} in crate directory {crate_dir!r} "
+            f"differently across Cargo targets: {sorted(str(c) for c in classifications)}",
+            None,
+        )
+    classification = classifications.pop()
+    if classification not in scope_analysis.CLASSIFICATIONS:
+        return (
+            "indeterminate",
+            f"the scope result has an unrecognized classification {classification!r} for "
+            f"caller {label} in crate directory {crate_dir!r}",
+            None,
+        )
+    record = records[0]
+    reason = record.get("reason")
+    evidence = record.get("evidence")
+    return (
+        str(classification),
+        str(reason) if isinstance(reason, str) and reason else "no reason recorded",
+        evidence if isinstance(evidence, dict) else None,
+    )
+
+
+def callsite_observation_with_scope(
+    closure: Closure,
+    manifests: dict[str, dict],
+    reports: list[tuple[Path, dict]],
+    invalid_crate_dirs: set[str],
+    unattributable_invalid: bool,
+    descriptor: dict | None,
+    scope_result: dict,
+    *,
+    result_path: str | None,
+    result_sha256: str | None,
+) -> CallsiteScopeObservation:
+    """Apply a validated scope result to the cluster's unresolved C_static
+    sites (plan.md §8.6 step 4, chainlink #220).
+
+    The crate-wide attribution from ``callsite_observation_for_closure`` is
+    reused as the honest observation of which sites belong to this closure.
+    The scope result then decides each caller: ``outside`` sites are justified
+    exclusions, ``reachable`` sites stay subject to R1/G16's risk policy, and
+    ``indeterminate`` sites are retained as their own blocker. A site whose
+    caller the result never observed is indeterminate, not excluded.
+    """
+    collected: list[dict] = []
+    _unresolved, _medium, problem = callsite_observation_for_closure(
+        closure,
+        manifests,
+        reports,
+        invalid_crate_dirs,
+        unattributable_invalid,
+        descriptor,
+        collected=collected,
+        check_risk=False,
+    )
+    observation = CallsiteScopeObservation(
+        state="validated",
+        unresolved=None if problem else 0,
+        medium_plus=None if problem else 0,
+        problem=problem,
+        result_path=result_path,
+        result_sha256=result_sha256,
+        uncertainty=[
+            str(reason)
+            for reason in (scope_result.get("uncertainty") or [])
+            if isinstance(reason, str)
+        ],
+    )
+    if problem:
+        return observation
+
+    packages_by_crate = _scope_packages_by_crate(scope_result)
+    callers_by_role = _scope_callers_by_role(scope_result)
+    for entry in collected:
+        crate_dir = entry["crate_dir"]
+        identity = entry["identity"]
+        callsite = entry["callsite"]
+        classification, reason, evidence = _scope_caller_classification(
+            crate_dir, identity, packages_by_crate, callers_by_role
+        )
+        record = {
+            "callsite_id": callsite.get("callsite_id"),
+            "caller": f"{identity[0]}::{identity[1]}",
+            "crate_dir": crate_dir,
+            "risk_tier": callsite.get("risk_tier"),
+            "classification": classification,
+            "reason": reason,
+            "evidence": evidence,
+        }
+        observation.observations.append(record)
+        if classification == scope_analysis.OUTSIDE:
+            observation.counts["excluded"] += 1
+            continue
+        if classification == scope_analysis.INDETERMINATE:
+            observation.counts["indeterminate"] += 1
+            observation.indeterminate.append(record)
+            continue
+        observation.counts["in_scope"] += 1
+        observation.unresolved += 1
+        above = callsite_risk_at_or_above_medium(callsite)
+        if above is None:
+            observation.unresolved = None
+            observation.medium_plus = None
+            observation.problem = (
+                f"the unresolved caller {identity[0]}::{identity[1]} in crate {crate_dir!r} "
+                "is in scope but has no readable risk_tier, so its at-or-above-medium "
+                "classification cannot be established"
+            )
+            return observation
+        if above:
+            observation.medium_plus += 1
+    return observation
 
 
 def generic_callees_verification(
@@ -2670,6 +2978,28 @@ class ClusterOutcome:
     unexpected_obligations: list[str] = field(default_factory=list)
     degradation_ceiling: str | None = None
     degraded_conditions: tuple[str, ...] = ()
+    callsite_scope: dict = field(
+        default_factory=lambda: {
+            "state": "absent",
+            "result": None,
+            "counts": {"in_scope": 0, "excluded": 0, "indeterminate": 0},
+            "observations": [],
+            "uncertainty": [],
+        }
+    )
+
+    def _callsite_scope_note(self) -> str:
+        state = self.callsite_scope.get("state")
+        if state == "validated":
+            counts = self.callsite_scope.get("counts") or {}
+            return (
+                f"; call-site scope: {counts.get('in_scope', 0)} in scope, "
+                f"{counts.get('excluded', 0)} excluded with evidence, "
+                f"{counts.get('indeterminate', 0)} indeterminate"
+            )
+        if state == "invalid":
+            return "; call-site scope evidence is present but not usable"
+        return ""
 
     def summary(self) -> str:
         scope_note = (
@@ -2694,6 +3024,7 @@ class ClusterOutcome:
                 f"cluster {self.cluster!r} closes: closure_kind={self.closure_kind}, "
                 f"{self.work_packages} work package(s), {counts}, "
                 f"{len(self.cycles)} cycle(s) discharged; {scope_pin_note}{scope_note}"
+                f"{self._callsite_scope_note()}"
             )
         if self.status == "degraded":
             ceiling = (
@@ -2709,11 +3040,11 @@ class ClusterOutcome:
             return (
                 f"cluster {self.cluster!r} does NOT close: degraded{ceiling}{conditions} "
                 f"(declared closure_kind={self.closure_kind!r}); {counts}; "
-                f"{scope_pin_note}{scope_note}"
+                f"{scope_pin_note}{scope_note}{self._callsite_scope_note()}"
             )
         return (
             f"cluster {self.cluster!r} is BLOCKED: closure not established; "
-            f"{counts}; {scope_pin_note}{scope_note}"
+            f"{counts}; {scope_pin_note}{scope_note}{self._callsite_scope_note()}"
         )
 
     def as_dict(self) -> dict:
@@ -2755,6 +3086,13 @@ class ClusterOutcome:
                 "provided_obligations": list(self.provided_obligation_scope),
                 "required_obligations": list(self.required_obligation_scope),
                 "expected_obligations": expected_scope,
+            },
+            "callsite_scope": {
+                "state": self.callsite_scope.get("state", "absent"),
+                "result": self.callsite_scope.get("result"),
+                "counts": dict(self.callsite_scope.get("counts") or {}),
+                "observations": list(self.callsite_scope.get("observations") or []),
+                "uncertainty": list(self.callsite_scope.get("uncertainty") or []),
             },
             "evaluated_obligation_records": list(self.evaluated_obligation_records),
             "required_bridges": list(self.required_bridge_scope),
@@ -3059,6 +3397,11 @@ def gate_cluster(
     unattributable_callsite_invalid: bool,
     descriptor: dict | None = None,
     revalidate_kani: bool = True,
+    scope_result: dict | None = None,
+    scope_state: str = "absent",
+    scope_result_path: str | None = None,
+    scope_result_sha256: str | None = None,
+    scope_findings: list[Finding] | None = None,
 ) -> ClusterOutcome:
     """Gate one cluster. `degradation` is the (path, record) pair
     validate_closure's own load_cluster_artifacts_with_invalid() returns
@@ -3069,6 +3412,7 @@ def gate_cluster(
     dict."""
 
     findings: list[Finding] = []
+    findings.extend(scope_findings or [])
 
     # chainlink #97: establish whether this cluster's degradation record
     # is ACCEPTED at all before anything downstream consults it. The
@@ -3121,18 +3465,77 @@ def gate_cluster(
     # all-discovered-resolved demand. An unattributable or missing
     # observation stays None and fails closed; see
     # callsite_observation_for_closure().
-    (
-        callsite_unresolved,
-        unresolved_medium_plus,
-        callsite_problem,
-    ) = callsite_observation_for_closure(
-        scope,
-        manifests,
-        callsite_reports,
-        invalid_callsite_crate_dirs,
-        unattributable_callsite_invalid,
-        descriptor,
-    )
+    #
+    # chainlink #220: when a fresh, recomputed scope result exists, it
+    # classifies those same attributable callers. `outside` sites are
+    # justified exclusions; `reachable` sites stay subject to R1/G16's risk
+    # policy; `indeterminate` sites remain a separate blocker. A legacy
+    # workspace with no result keeps the conservative crate-wide count.
+    if scope_result is None:
+        (
+            callsite_unresolved,
+            unresolved_medium_plus,
+            callsite_problem,
+        ) = callsite_observation_for_closure(
+            scope,
+            manifests,
+            callsite_reports,
+            invalid_callsite_crate_dirs,
+            unattributable_callsite_invalid,
+            descriptor,
+        )
+        scope_observation = CallsiteScopeObservation(
+            state=scope_state,
+            unresolved=callsite_unresolved,
+            medium_plus=unresolved_medium_plus,
+            problem=callsite_problem,
+            result_path=scope_result_path,
+            result_sha256=scope_result_sha256,
+        )
+    else:
+        scope_observation = callsite_observation_with_scope(
+            scope,
+            manifests,
+            callsite_reports,
+            invalid_callsite_crate_dirs,
+            unattributable_callsite_invalid,
+            descriptor,
+            scope_result,
+            result_path=scope_result_path,
+            result_sha256=scope_result_sha256,
+        )
+        callsite_unresolved = scope_observation.unresolved
+        unresolved_medium_plus = scope_observation.medium_plus
+        callsite_problem = scope_observation.problem
+        if scope_observation.indeterminate:
+            grouped: dict[tuple[str, str, str], int] = {}
+            for record in scope_observation.indeterminate:
+                key = (
+                    str(record.get("crate_dir")),
+                    str(record.get("caller")),
+                    str(record.get("reason")),
+                )
+                grouped[key] = grouped.get(key, 0) + 1
+            for (crate_dir, caller, reason), count in sorted(grouped.items()):
+                findings.append(
+                    Finding(
+                        "G14",
+                        f"{cluster} ({caller} in {crate_dir})",
+                        f"call-site scope is indeterminate for {count} unresolved call "
+                        f"site(s): {reason}. The reviewed scope result cannot establish "
+                        "that this caller is outside the cluster, so G14 cannot apply the "
+                        "risk policy or claim all discovered sites resolved.",
+                    )
+                )
+    bridge_callsite_unresolved = callsite_unresolved
+    bridge_callsite_problem = callsite_problem
+    if scope_observation.indeterminate:
+        bridge_callsite_unresolved = None
+        bridge_callsite_problem = (
+            "the reviewed scope result leaves "
+            f"{len(scope_observation.indeterminate)} unresolved call site(s) indeterminate, "
+            "so it cannot establish that every discovered call site is resolved"
+        )
 
     # chainlink #92: re-open every certificate a record points at, and
     # re-derive every field record-assurance derives from the manifest,
@@ -3167,8 +3570,8 @@ def gate_cluster(
         manifests,
         reports,
         bridges,
-        callsite_unresolved,
-        callsite_problem,
+        bridge_callsite_unresolved,
+        bridge_callsite_problem,
     )
     findings.extend(bridge_findings)
 
@@ -3474,6 +3877,7 @@ def gate_cluster(
         degraded_conditions=tuple(
             sorted({finding.condition for finding in degraded if finding.condition is not None})
         ),
+        callsite_scope=scope_observation.as_dict(),
     )
 
 
@@ -3674,6 +4078,17 @@ def gate_workspace(
         # check_degradation_record_validity() below, so neither can read
         # as the other.
         degradation = records.valid.get(cluster)
+        # chainlink #220: a stored scope result is an observation and must be
+        # recomputed here before G14 applies any exclusion. A present but
+        # stale/altered result becomes an error; an absent one keeps the
+        # legacy conservative C_static count.
+        (
+            scope_result,
+            scope_findings,
+            scope_state,
+            scope_path,
+            scope_sha256,
+        ) = load_cluster_scope_result(workspace, cluster, descriptor)
         outcomes.append(
             gate_cluster(
                 workspace,
@@ -3688,6 +4103,11 @@ def gate_workspace(
                 unattributable_callsite_invalid,
                 descriptor,
                 revalidate_kani,
+                scope_result=scope_result,
+                scope_state=scope_state,
+                scope_result_path=scope_path,
+                scope_result_sha256=scope_sha256,
+                scope_findings=scope_findings,
             )
         )
     workspace_findings.extend(

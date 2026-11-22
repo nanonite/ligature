@@ -33,6 +33,7 @@
         "closure_kind": { "type": "string", "enum": ["deductive", "bounded", "partial"] },
         "work_packages": { "type": "array", "items": { "type": "string" } },
         "scope": { "$ref": "#/$defs/scope" },
+        "callsite_scope": { "$ref": "#/$defs/callsite_scope" },
         "evaluated_obligation_records": {
           "type": "array",
           "items": { "$ref": "#/$defs/record_reference" }
@@ -66,6 +67,73 @@
         "provided_obligations": { "type": "array", "items": { "$ref": "#/$defs/obligation_scope" } },
         "required_obligations": { "type": "array", "items": { "$ref": "#/$defs/obligation_scope" } },
         "expected_obligations": { "$ref": "#/$defs/expected_scope" }
+      }
+    },
+    "callsite_scope": {
+      "type": "object",
+      "required": ["state", "result", "counts", "observations", "uncertainty"],
+      "additionalProperties": false,
+      "properties": {
+        "state": { "type": "string", "enum": ["absent", "invalid", "validated"] },
+        "result": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["path", "sha256"],
+              "additionalProperties": false,
+              "properties": {
+                "path": { "type": "string", "minLength": 1 },
+                "sha256": { "type": "string", "minLength": 1 }
+              }
+            }
+          ]
+        },
+        "counts": {
+          "type": "object",
+          "required": ["in_scope", "excluded", "indeterminate"],
+          "additionalProperties": false,
+          "properties": {
+            "in_scope": { "type": "integer", "minimum": 0 },
+            "excluded": { "type": "integer", "minimum": 0 },
+            "indeterminate": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "observations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/callsite_scope_observation" }
+        },
+        "uncertainty": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "callsite_scope_observation": {
+      "type": "object",
+      "required": [
+        "callsite_id", "caller", "crate_dir", "risk_tier", "classification", "reason", "evidence"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "callsite_id": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+        "caller": { "type": "string", "minLength": 1 },
+        "crate_dir": { "type": "string", "minLength": 1 },
+        "risk_tier": { "oneOf": [{ "type": "string" }, { "type": "null" }] },
+        "classification": { "type": "string", "enum": ["reachable", "outside", "indeterminate"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "evidence": {
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["kind", "identity"],
+              "additionalProperties": true,
+              "properties": {
+                "kind": { "type": "string", "minLength": 1 },
+                "identity": { "type": "string", "minLength": 1 },
+                "description": { "type": "string" }
+              }
+            }
+          ]
+        }
       }
     },
     "counts": {

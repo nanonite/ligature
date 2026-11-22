@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/verifier-run-schema.json",
   "title": "Isolated verifier run record - v1.0",
-  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation, explicit --config file, allowlisted child environment and every input hash, and identifies the run's own build/proof/config/cargo-home roots. Ambient CARGO_*/RUSTFLAGS/RUSTC_WRAPPER/CARGO_BUILD_* values are not inherited; HOME and RUSTUP_HOME are passed deliberately for rustup. Verifier-tool variables are passed only from the documented per-verifier list and their names (not values) are recorded in environment_passthrough; XDG directories are per-run and RUSTUP_TOOLCHAIN is deliberately dropped in favor of the explicit +toolchain. cargo_config_note records when a user CARGO_HOME config was dropped, never its contents. The run.json file is published atomically only after the command completes; a shared input that changes before or during the run makes the run refuse/fail instead of producing a clean record.",
+  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation, explicit --config file, allowlisted child environment and every input hash, and identifies the run's own build/proof/config/cargo-home roots. Ambient CARGO_*/RUSTFLAGS/RUSTC_WRAPPER/CARGO_BUILD_* values are not inherited; HOME and RUSTUP_HOME are passed deliberately for rustup. cargo-kani 0.67 has no --target and ignores CARGO_BUILD_TARGET, so a Kani run refuses a provenance target that is not the Cargo host instead of recording an environment pin that does nothing. Verifier-tool variables are passed only from the documented per-verifier list and their names (not values) are recorded in environment_passthrough; XDG directories are per-run and RUSTUP_TOOLCHAIN is deliberately dropped in favor of the explicit +toolchain. For Creusot, why3find binds the stable verif/why3find.json source hash to the crate-root copy cargo-creusot reads; the staged copy may be removed after the proof without invalidating the record. cargo_config_note records when a user CARGO_HOME config was dropped, never its contents. The run.json file is published atomically only after the command completes; a shared input that changes before or during the run makes the run refuse/fail instead of producing a clean record.",
   "type": "object",
   "required": [
     "schema_version",
@@ -127,6 +127,11 @@
         "cargo_manifest": { "type": "string", "minLength": 1 },
         "target_triple": { "type": "string", "minLength": 1 },
         "features": { "type": "array", "items": { "type": "string" } },
+        "extra_args": {
+          "type": "array",
+          "description": "Explicit --extra-arg values appended by the command builder; omitted when empty.",
+          "items": { "type": "string" }
+        },
         "cfg": { "type": "array", "items": { "type": "string" } },
         "toolchain": { "type": "string", "minLength": 1 },
         "lockfile": {
@@ -151,7 +156,23 @@
           "description": "Set when the user's CARGO_HOME config was dropped by per-run isolation; its contents are never copied into the record."
         },
         "config_file": { "type": "string", "minLength": 1 },
-        "config_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        "config_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "command_shape": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Version of the recorded invocation shape. Records from an older shape are rejected by --check with a re-run message instead of a flag mismatch."
+        },
+        "why3find": {
+          "type": "object",
+          "description": "Creusot only: the stable verif/why3find.json source pinned in input_hashes and the crate-root copy cargo-creusot reads. The staged copy must equal the source when execution starts but may be removed after the proof.",
+          "required": ["source", "staged", "sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "source": { "type": "string", "minLength": 1 },
+            "staged": { "type": "string", "minLength": 1 },
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        }
       }
     },
     "input_hashes": {

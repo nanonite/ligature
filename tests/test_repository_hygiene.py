@@ -7,6 +7,7 @@ former; a fetched cache must not be committed either. This is about this
 checkout's ignore rules only -- no workspace template or configure-crate path
 writes a ``.gitignore`` (verified by ``git grep``).
 """
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -20,6 +21,10 @@ class RepositoryHygieneTest(unittest.TestCase):
         self.assertIn("ci/cache/", ignored)
         self.assertIn("ci/results/", ignored)
 
+    @unittest.skipUnless(
+        shutil.which("git") is not None and (ROOT / ".git").exists(),
+        "git and a work tree are required for git check-ignore",
+    )
     def test_git_check_ignore_accepts_the_runtime_paths(self):
         for relative in (
             "ci/cache/cargo-home/" + "0" * 64 + "/registry/index/seed",

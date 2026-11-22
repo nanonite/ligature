@@ -9,6 +9,18 @@ Cargo happens to discover in the current directory:
   manifest's own ``functions[]`` name;
 * the toolchain, target triple and feature set come from the manifest's
   ``provenance`` block and are passed explicitly;
+* every run starts in the crate directory, so the crate's
+  ``.cargo/config.toml`` is both applied by Cargo and pinned as an input;
+* a Creusot run requires the crate-root ``why3find.json`` that cargo-creusot
+  checks for (why3find has no config-path flag). The stable
+  ``verif/why3find.json`` source is pinned by SHA-256; the crate-root copy must
+  match it when execution starts, but is not itself pinned, so the pilot's
+  documented cleanup after the proof does not invalidate the record. The run
+  refuses with a clear error when the source or staged copy is absent or they
+  differ; the shared crate directory is never written;
+* cargo-kani 0.67 has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
+  (verified experimentally), so a Kani run whose provenance target is not the
+  Cargo host triple is refused instead of recording a pin that does nothing;
 * the lockfile, runner executable, Cargo manifests/configuration and source
   files are pinned by SHA-256 in the run's evidence record;
 * every run gets its own build, proof/output, temporary and verifier-config
@@ -53,6 +65,10 @@ from validate_work_package import gate_g1a, load_validator  # noqa: E402
 
 RUN_SCHEMA_VERSION = "1.0"
 RUN_KIND = "verifier-run"
+# Bumped whenever the recorded invocation shape changes. A record published
+# under another shape cannot be compared with the current command builder, so
+# --check asks for a re-run instead of reporting a misleading flag mismatch.
+RUN_COMMAND_SHAPE = 2
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 CACHE_ROOT = Path("ci/cache/cargo-home")
 VERIFIERS = ("creusot", "verus", "kani")
@@ -151,6 +167,7 @@ class VerifierRun:
     toolchain_file: str | None
     matrix_entry: str | None
     command: tuple[str, ...]
+    extra_args: tuple[str, ...]
     environment: dict[str, str]
     passthrough_names: tuple[str, ...]
     passthrough_hashes: dict[str, str]
@@ -164,6 +181,7 @@ class VerifierRun:
     input_hashes: dict[str, str]
     config_digest: str
     config_file: str
+    why3find: dict | None = None
 
     @property
     def build_dir(self) -> Path:
@@ -232,6 +250,40 @@ def _resolve_cargo(workspace: Path, cargo: str) -> tuple[str, Path]:
         )
     path = Path(found)
     return found, path.resolve()
+
+
+def _host_target_triple(cargo: str) -> str:
+    """The target triple of the Cargo executable's own host.
+
+    cargo-kani 0.67 has no ``--target`` and, as an experiment on a scratch
+    crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds for the
+    host triple of the selected Cargo/toolchain. A Kani run whose manifest
+    provenance names a different triple therefore cannot be honoured.
+    """
+    try:
+        completed = subprocess.run(
+            [cargo, "-vV"],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except OSError as exc:
+        raise VerifierRunError(
+            "target-unsupported",
+            f"cannot determine the Cargo host target from {cargo!r}: {exc}",
+        ) from exc
+    if completed.returncode == 0:
+        for line in completed.stdout.splitlines():
+            if line.startswith("host:"):
+                host = line.split(":", 1)[1].strip()
+                if host:
+                    return host
+    raise VerifierRunError(
+        "target-unsupported",
+        f"cannot determine the Cargo host target from {cargo!r}: "
+        + (completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"),
+    )
 
 
 def _load_manifest(workspace: Path, work_package: str) -> tuple[Path, dict]:
@@ -629,6 +681,98 @@ def _ancestor_cargo_configs(start: Path) -> list[Path]:
             break
         current = parent
     return configs
+
+
+def _pinned_cargo_configs(
+    workspace: Path, crate_dir: str, cwd: Path
+) -> list[Path]:
+    """The Cargo config files that apply to a run started in ``cwd``.
+
+    Every verifier run starts in the crate directory, so the crate's
+    ``.cargo/config.toml`` is loaded by Cargo and is pinned alongside the
+    workspace layer and any ancestor configs. Pinning a crate-dir config for a
+    run that started elsewhere would hash a file Cargo never read.
+    """
+    configs: list[Path] = []
+    seen: set[Path] = set()
+    candidates = [
+        workspace / ".cargo" / "config.toml",
+        workspace / ".cargo" / "config",
+        workspace / crate_dir / ".cargo" / "config.toml",
+        workspace / crate_dir / ".cargo" / "config",
+        *_ancestor_cargo_configs(cwd),
+    ]
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        configs.append(resolved)
+    return configs
+
+
+def _creusot_why3find_paths(workspace: Path, crate_dir: str) -> tuple[Path, Path]:
+    """The stable Creusot config source and the crate-root copy cargo-creusot reads.
+
+    cargo-creusot 0.12 checks the crate-root ``why3find.json`` before it invokes
+    the prover, and why3find has no config-path flag. The pilot's documented
+    procedure copies ``verif/why3find.json`` there for the proof and removes the
+    copy afterwards. The source file is therefore the stable pinned input; the
+    root copy must equal it when the run starts but is not itself pinned, so a
+    completed run still validates after the documented cleanup.
+    """
+    crate = workspace / crate_dir
+    return crate / "verif" / "why3find.json", crate / "why3find.json"
+
+
+def _creusot_why3find_state(workspace: Path, crate_dir: str) -> dict:
+    """Record the why3find source/staged pair without requiring either file."""
+    source, staged = _creusot_why3find_paths(workspace, crate_dir)
+    digest = (
+        _sha256_file(source)
+        if source.is_file() and not source.is_symlink()
+        else None
+    )
+    return {
+        "source": _display_path(workspace, source),
+        "staged": _display_path(workspace, staged),
+        "sha256": digest,
+    }
+
+
+def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
+    """Refuse unless the crate-root copy currently matches the stable source."""
+    source, staged = _creusot_why3find_paths(workspace, crate_dir)
+    source_rel = _display_path(workspace, source)
+    staged_rel = _display_path(workspace, staged)
+    if not source.is_file() or source.is_symlink():
+        raise VerifierRunError(
+            "why3find-config-missing",
+            f"Creusot requires the regular file {source_rel} (the stable source "
+            "config) before it can run why3find. Add the crate's verif/why3find.json "
+            "to the shared crate directory; run-verifier never writes it.",
+            [source_rel, staged_rel],
+        )
+    if not staged.is_file() or staged.is_symlink():
+        raise VerifierRunError(
+            "why3find-config-missing",
+            f"Creusot requires the regular file {staged_rel} at the crate root: "
+            "cargo-creusot 0.12 checks for it before it runs why3find, and why3find "
+            f"has no config-path flag. Stage it with `cp {source_rel} {staged_rel}` "
+            "before the run (the pilot's documented step); run-verifier never writes "
+            "into the shared crate directory.",
+            [staged_rel, source_rel],
+        )
+    if _sha256_file(source) != _sha256_file(staged):
+        raise VerifierRunError(
+            "why3find-config-mismatch",
+            f"{staged_rel} does not match the stable source {source_rel}; refresh "
+            f"the staged copy with `cp {source_rel} {staged_rel}` before the run.",
+            [staged_rel, source_rel],
+        )
+    return source
 
 
 def _source_files(
@@ -1065,8 +1209,10 @@ def _configuration_payload(
     lockfile_sha256: str,
     cargo: str,
     matrix_entry: str | None,
+    extra_args: tuple[str, ...] = (),
+    why3find: dict | None = None,
 ) -> dict:
-    return {
+    payload = {
         "package": package,
         "crate_dir": crate_dir,
         "target": {"kind": target_kind, "name": target_name},
@@ -1079,6 +1225,13 @@ def _configuration_payload(
         "cargo": cargo,
         "matrix_entry": matrix_entry,
     }
+    # Only explicit --extra-arg values are recorded; an ordinary run keeps the
+    # same digest shape as before this field existed.
+    if extra_args:
+        payload["extra_args"] = list(extra_args)
+    if why3find is not None:
+        payload["why3find"] = dict(why3find)
+    return payload
 
 
 def _configuration_payload_for_run(run: "VerifierRun") -> dict:
@@ -1096,6 +1249,8 @@ def _configuration_payload_for_run(run: "VerifierRun") -> dict:
         lockfile_sha256=run.lockfile_sha256,
         cargo=run.cargo,
         matrix_entry=run.matrix_entry,
+        extra_args=run.extra_args,
+        why3find=run.why3find,
     )
 
 
@@ -1300,6 +1455,10 @@ def resolve_verifier_run(
     if descriptor is None:
         descriptor = load_project_descriptor(workspace / "project-descriptor.json")
     crate_dir, cargo_manifest = _manifest_crate_dir(workspace, manifest, descriptor)
+    # Canonicalise once: the command and the record must carry the same form,
+    # otherwise a symlinked crate directory makes --check compare the resolved
+    # record path with an unresolved command path.
+    cargo_manifest = cargo_manifest.resolve()
     if not cargo_manifest.is_file():
         raise VerifierRunError(
             "cargo-manifest-missing",
@@ -1326,6 +1485,20 @@ def resolve_verifier_run(
             "provenance-missing", "manifest provenance.features must be an array of strings"
         )
     features = tuple(sorted(set(features_value)))
+    if selected == "kani":
+        host_target = _host_target_triple(cargo_argv)
+        if target_triple != host_target:
+            # cargo-kani 0.67 has no --target flag and does not honour
+            # CARGO_BUILD_TARGET (verified experimentally); the environment pin
+            # would silently do nothing, so refuse instead of recording it.
+            raise VerifierRunError(
+                "target-unsupported",
+                "cargo-kani 0.67 cannot build the manifest's provenance target "
+                f"{target_triple!r}: it has no --target option and ignores "
+                f"CARGO_BUILD_TARGET, so it always builds for its host target "
+                f"{host_target!r}. Run Kani on a host-target manifest or use a "
+                "Kani version that accepts --target.",
+            )
     lockfile = _lockfile(workspace, metadata, crate_dir)
     lockfile_sha = _sha256_file(lockfile)
     cache_key, cache_root, cache_entries, cache_digest = _cache_state(workspace, lockfile_sha)
@@ -1361,26 +1534,30 @@ def resolve_verifier_run(
             f"refusing to reuse the existing verifier run root {_display_path(workspace, run_root)}",
         )
 
-    config_files: list[Path] = []
-    for candidate in (
-        workspace / ".cargo" / "config.toml",
-        workspace / ".cargo" / "config",
-        workspace / crate_dir / ".cargo" / "config.toml",
-        workspace / crate_dir / ".cargo" / "config",
-    ):
-        if candidate.is_file():
-            config_files.append(candidate)
+    # Without a --target flag cargo-kani always builds for its own host, so a
+    # non-host provenance target is refused above. All verifiers start in the
+    # crate directory; the manifest is passed as its canonical absolute path.
+    cwd = workspace / crate_dir
+    config_files = _pinned_cargo_configs(workspace, crate_dir, cwd)
+    why3find: dict | None = None
+    why3find_source: Path | None = None
+    if selected == "creusot":
+        # Resolve even when the requirement is not met: --dry-run and
+        # --fetch-cache must still report the pending requirement, and the
+        # missing/stale crate-root copy is refused only when executing.
+        why3find = _creusot_why3find_state(workspace, crate_dir)
+        source, _staged = _creusot_why3find_paths(workspace, crate_dir)
+        if source.is_file() and not source.is_symlink():
+            why3find_source = source
     build_dir = run_root / "target"
     proof_dir = run_root / "proof"
     config_file = run_root / "config" / "cargo-config.toml"
-    cwd = workspace / crate_dir if selected == "creusot" else workspace
-    config_files.extend(_ancestor_cargo_configs(cwd))
     command = _verifier_command(
         cargo=cargo_argv,
         verifier=selected,
         toolchain=toolchain,
         config_file=config_file,
-        cargo_manifest=_display_path(workspace, cargo_manifest),
+        cargo_manifest=str(cargo_manifest),
         package=str(package["name"]),
         target_kind=target["kind"],
         target_name=target["name"],
@@ -1403,6 +1580,8 @@ def resolve_verifier_run(
         lockfile_sha256=lockfile_sha,
         cargo=cargo_argv,
         matrix_entry=matrix_entry,
+        extra_args=extra_args,
+        why3find=why3find,
     )
     passthrough = tuple(
         name
@@ -1432,6 +1611,8 @@ def resolve_verifier_run(
         else workspace / record["manifest"]
         for record in source_scan["packages"]
     ]
+    if why3find_source is not None:
+        package_manifests.append(why3find_source)
     input_hashes = _input_hashes(
         workspace,
         manifest_path,
@@ -1476,6 +1657,7 @@ def resolve_verifier_run(
         ),
         matrix_entry=matrix_entry,
         command=tuple(command),
+        extra_args=tuple(extra_args),
         environment=environment,
         passthrough_names=passthrough,
         passthrough_hashes=passthrough_hashes,
@@ -1489,6 +1671,7 @@ def resolve_verifier_run(
         input_hashes=input_hashes,
         config_digest=_canonical_digest(config_payload),
         config_file=_display_path(workspace, config_file),
+        why3find=why3find,
     )
 
 
@@ -1560,6 +1743,7 @@ def _record(
             "lockfile": {"path": run.lockfile, "sha256": run.lockfile_sha256},
             "cargo": run.cargo,
             "matrix_entry": run.matrix_entry,
+            **({"extra_args": list(run.extra_args)} if run.extra_args else {}),
             "command": list(run.command),
             "cwd": _display_path(run.workspace, run.cwd),
             "environment": {
@@ -1570,6 +1754,8 @@ def _record(
             "cargo_config_note": run.cargo_config_note,
             "config_file": run.config_file,
             "config_digest": run.config_digest,
+            "command_shape": RUN_COMMAND_SHAPE,
+            **({"why3find": dict(run.why3find)} if run.why3find is not None else {}),
         },
         "input_hashes": dict(input_hashes),
         "outputs": outputs,
@@ -1583,17 +1769,7 @@ def _run_output_root(run: VerifierRun) -> Path:
 
 
 def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
-    config_paths = [
-        run.workspace / path
-        for path in (
-            ".cargo/config.toml",
-            ".cargo/config",
-            f"{run.crate_dir}/.cargo/config.toml",
-            f"{run.crate_dir}/.cargo/config",
-        )
-        if (run.workspace / path).is_file()
-    ]
-    config_paths.extend(_ancestor_cargo_configs(run.cwd))
+    config_paths = _pinned_cargo_configs(run.workspace, run.crate_dir, run.cwd)
     output_root = _run_output_root(run)
     source_files = [
         Path(path) if Path(path).is_absolute() else run.workspace / path
@@ -1612,6 +1788,10 @@ def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
         for package in run.source_scan.get("packages") or []
         if isinstance(package, dict) and isinstance(package.get("manifest"), str)
     ]
+    if run.verifier == "creusot":
+        source, _staged = _creusot_why3find_paths(run.workspace, run.crate_dir)
+        if source.is_file() and not source.is_symlink():
+            extra_files.append(source)
     return _input_hashes(
         run.workspace,
         run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
@@ -1723,6 +1903,11 @@ def execute_verifier_run(
             "configuration-changed",
             "the resolved verifier configuration no longer matches its pinned digest",
         )
+    if run.verifier == "creusot":
+        # The stable verif/why3find.json is the pinned input, but cargo-creusot
+        # reads the crate-root copy. Require the documented staged copy now,
+        # and only now: --dry-run/--fetch-cache report it as pending instead.
+        _require_creusot_why3find(run.workspace, run.crate_dir)
     try:
         current_passthrough = _passthrough_binary_hashes(
             run.workspace, run.environment, run.passthrough_names
@@ -1784,10 +1969,9 @@ def execute_verifier_run(
     if runner is subprocess.run:
         timed_out = False
         try:
-            # Cargo discovers `.cargo/config.toml` from its working directory,
-            # not from `--manifest-path`. A Creusot run is resolved with the
-            # crate directory as its cwd so the crate's `[patch.crates-io]`
-            # applies; running from the workspace root would silently drop it.
+            # All verifiers run from the crate directory, so Cargo discovers
+            # that crate's `.cargo/config.toml` (a `[patch.crates-io]` entry,
+            # for example) and the pinned configuration is actually applied.
             exit_code, stdout, stderr, timed_out = _run_process(
                 list(run.command),
                 workspace=run.cwd,
@@ -1897,6 +2081,69 @@ def _run_root_for_record(workspace: Path, record: dict) -> Path:
     return path if path.is_absolute() else workspace / path
 
 
+def _expected_command(
+    workspace: Path,
+    verifier: str,
+    configuration: dict,
+    run_root: Path,
+) -> list[str]:
+    """Rebuild the exact invocation the command builder emits for a record.
+
+    ``_verifier_command`` is the single source of truth for each verifier's
+    flag set and flag order. ``--check`` compares the recorded command with
+    this rebuilt command using exact string values, so dropping a flag or
+    changing a value (Creusot's --offline/--no-default-features, Kani's
+    output mode, any pinned target) is a finding rather than a substring hit.
+    The record's explicit --extra-arg values are replayed from the record.
+
+    Derivable state is derived rather than trusted from the record: the build
+    directory and --config file come from ``run_root`` and the manifest comes
+    from ``crate_dir``. Editing those record fields consistently can therefore
+    not hide a changed invocation.
+    """
+    build_dir = run_root / "target"
+    config_file = run_root / "config" / "cargo-config.toml"
+    crate_dir = configuration.get("crate_dir")
+    if not isinstance(crate_dir, str) or not crate_dir:
+        raise VerifierRunError(
+            "run-record-invalid", "the record has no readable crate_dir"
+        )
+    manifest_path = (workspace / crate_dir / "Cargo.toml").resolve()
+    target = configuration.get("target")
+    if not isinstance(target, dict):
+        raise VerifierRunError(
+            "run-record-invalid", "the record has no readable target"
+        )
+    features = configuration.get("features")
+    if not isinstance(features, list) or any(
+        not isinstance(feature, str) for feature in features
+    ):
+        raise VerifierRunError(
+            "run-record-invalid", "the record has no readable feature set"
+        )
+    extra_args = configuration.get("extra_args") or []
+    if not isinstance(extra_args, list) or any(
+        not isinstance(argument, str) for argument in extra_args
+    ):
+        raise VerifierRunError(
+            "run-record-invalid", "the record has no readable extra-argument set"
+        )
+    return _verifier_command(
+        cargo=str(configuration.get("cargo")),
+        verifier=verifier,
+        toolchain=str(configuration.get("toolchain")),
+        config_file=config_file,
+        cargo_manifest=str(manifest_path),
+        package=str(configuration.get("package")),
+        target_kind=str(target.get("kind")),
+        target_name=str(target.get("name")),
+        target=str(configuration.get("target_triple")),
+        build_dir=build_dir,
+        features=tuple(features),
+        extra_args=tuple(extra_args),
+    )
+
+
 def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     """Revalidate a published run against its current inputs and outputs."""
     workspace = workspace.resolve()
@@ -1911,23 +2158,43 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     if errors:
         return [f"{path} is not a valid verifier-run record: {error.message}" for error in errors[:5]]
     configuration = record.get("configuration") or {}
-    expected_digest = _canonical_digest({
-        "package": configuration.get("package"),
-        "crate_dir": configuration.get("crate_dir"),
-        "target": configuration.get("target"),
-        "cargo_manifest": configuration.get("cargo_manifest"),
-        "target_triple": configuration.get("target_triple"),
-        "features": configuration.get("features"),
-        "cfg": configuration.get("cfg"),
-        "toolchain": configuration.get("toolchain"),
-        "lockfile": configuration.get("lockfile"),
-        "cargo": configuration.get("cargo"),
-        "matrix_entry": configuration.get("matrix_entry"),
-    })
+    # A record published by an older command builder cannot be compared with
+    # the current one. Say so explicitly instead of reporting a misleading
+    # flag mismatch or digest failure; the record must be re-published.
+    recorded_shape = configuration.get("command_shape")
+    if recorded_shape != RUN_COMMAND_SHAPE:
+        return [
+            (
+                f"{path} predates the current verifier command shape "
+                f"(record command_shape {recorded_shape!r}, current "
+                f"{RUN_COMMAND_SHAPE!r}); re-run the verifier to publish a current record"
+            )
+        ]
+    target = configuration.get("target") if isinstance(configuration.get("target"), dict) else {}
+    lockfile = configuration.get("lockfile") if isinstance(configuration.get("lockfile"), dict) else {}
+    expected_digest = _canonical_digest(
+        _configuration_payload(
+            package=configuration.get("package"),
+            crate_dir=configuration.get("crate_dir"),
+            target_kind=target.get("kind"),
+            target_name=target.get("name"),
+            cargo_manifest=configuration.get("cargo_manifest"),
+            target=configuration.get("target_triple"),
+            features=tuple(configuration.get("features") or ()),
+            cfg=tuple(configuration.get("cfg") or ()),
+            toolchain=configuration.get("toolchain"),
+            lockfile=lockfile.get("path"),
+            lockfile_sha256=lockfile.get("sha256"),
+            cargo=configuration.get("cargo"),
+            matrix_entry=configuration.get("matrix_entry"),
+            extra_args=tuple(configuration.get("extra_args") or ()),
+            why3find=configuration.get("why3find"),
+        )
+    )
     if configuration.get("config_digest") != expected_digest:
         errors.append("configuration digest does not match the record's own configuration")
+    run_root = _run_root_for_record(workspace, record)
     cache = record.get("cache") if isinstance(record.get("cache"), dict) else {}
-    lockfile = configuration.get("lockfile") if isinstance(configuration.get("lockfile"), dict) else {}
     lockfile_sha = lockfile.get("sha256")
     if isinstance(lockfile_sha, str):
         expected_key = _cache_key(lockfile_sha)
@@ -1945,52 +2212,89 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
             if _cache_listing_digest(entries) != cache.get("listing_sha256"):
                 errors.append(f"pinned Cargo cache {cache_path} changed after the run")
     command = configuration.get("command")
+    environment = configuration.get("environment")
     if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
         errors.append("the record has no readable verifier command")
+    elif not isinstance(environment, dict):
+        errors.append("the record has no readable environment")
     else:
-        # Each verifier has its own accepted Cargo shape. cargo-kani 0.67
-        # rejects --target and --locked and resolves the lock through the
-        # manifest instead, so demanding Creusot's flags would reject every
-        # Kani record this same module publishes.
-        required = [
-            f"+{configuration.get('toolchain')}",
-            "--package",
-            str(configuration.get("package")),
-            "--target-dir",
-        ]
-        if record.get("verifier") == "kani":
-            required.extend(
-                ["--manifest-path", "--output-format", "--output-into-files"]
-            )
-        elif record.get("verifier") == "verus":
-            # cargo-verus rejects a bare --target and pins it through the
-            # Cargo config it recognises instead.
-            required.extend(["--manifest-path", "--locked"])
-            target = str(configuration.get("target_triple"))
-            if not any(
-                token.startswith("build.target=") and target in token
-                for token in command
-            ):
-                required.append(f"build.target={target}")
-        else:
-            required.extend(
-                ["--target", str(configuration.get("target_triple")), "--locked"]
-            )
-        missing = [token for token in required if token not in command]
-        if missing:
+        derived_build_dir = run_root / "target"
+        derived_config_file = run_root / "config" / "cargo-config.toml"
+        if environment.get("CARGO_TARGET_DIR") != str(derived_build_dir):
             errors.append(
-                "the recorded invocation does not pin " + ", ".join(missing)
+                "CARGO_TARGET_DIR is not the run root's target directory"
             )
-        environment = configuration.get("environment")
-        if not isinstance(environment, dict):
-            errors.append("the record has no readable environment")
-        elif "--target-dir" in command:
+        if configuration.get("config_file") != _display_path(
+            workspace, derived_config_file
+        ):
+            errors.append(
+                "config_file is not the run root's cargo-config.toml"
+            )
+        crate_dir = configuration.get("crate_dir")
+        if isinstance(crate_dir, str) and crate_dir:
+            derived_manifest = (workspace / crate_dir / "Cargo.toml").resolve()
+            if configuration.get("cargo_manifest") != _display_path(
+                workspace, derived_manifest
+            ):
+                errors.append(
+                    "cargo_manifest is not the manifest of the recorded crate_dir"
+                )
+        try:
+            expected = _expected_command(
+                workspace,
+                str(record.get("verifier")),
+                configuration,
+                run_root,
+            )
+        except VerifierRunError as exc:
+            errors.append(exc.message)
+        else:
+            # Compare list positions, not substrings: the rebuilt command is
+            # exactly what _verifier_command emits, including the recorded
+            # --extra-arg values. A dropped, reordered, re-valued or appended
+            # flag fails. The executable itself is pinned separately
+            # (configuration.cargo and its input hash); position 0 is skipped
+            # so a test or wrapper that substitutes argv[0] still validates.
+            if command[1:] != expected[1:]:
+                errors.append(
+                    "the recorded invocation does not pin the "
+                    f"{record.get('verifier')} command builder's flags exactly: "
+                    "expected " + " ".join(expected)
+                )
+        if "--target-dir" in command:
             index = command.index("--target-dir")
             if index + 1 >= len(command):
                 errors.append("the recorded invocation has no --target-dir value")
             elif environment.get("CARGO_TARGET_DIR") != command[index + 1]:
                 errors.append(
                     "CARGO_TARGET_DIR does not match the recorded --target-dir"
+                )
+    if record.get("verifier") == "creusot":
+        why3find = configuration.get("why3find")
+        crate_dir = configuration.get("crate_dir")
+        if not isinstance(why3find, dict):
+            errors.append("the Creusot record has no why3find source/staged binding")
+        elif not isinstance(crate_dir, str) or not crate_dir:
+            errors.append("the Creusot record has no readable crate_dir")
+        else:
+            source, staged = _creusot_why3find_paths(workspace, crate_dir)
+            source_rel = _display_path(workspace, source)
+            if why3find.get("source") != source_rel:
+                errors.append(
+                    "the why3find binding is not the crate's verif/why3find.json"
+                )
+            if why3find.get("staged") != _display_path(workspace, staged):
+                errors.append(
+                    "the why3find binding is not the crate root's why3find.json"
+                )
+            pinned = (record.get("input_hashes") or {}).get(source_rel)
+            if pinned is None:
+                errors.append(
+                    f"the record does not pin the why3find source {source_rel}"
+                )
+            elif why3find.get("sha256") != pinned:
+                errors.append(
+                    "the why3find source hash does not match its pinned input"
                 )
     passthrough_hashes = record.get("environment_passthrough_hashes") or {}
     if isinstance(passthrough_hashes, dict):
@@ -2033,7 +2337,6 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
                 errors.append(
                     "the work-package manifest's obligation set changed after the run"
                 )
-    run_root = _run_root_for_record(workspace, record)
     for output in record.get("outputs") or []:
         relative = output.get("path") if isinstance(output, dict) else None
         expected = output.get("sha256") if isinstance(output, dict) else None
@@ -2081,6 +2384,12 @@ def _cache_warm_command(run: VerifierRun, target_dir: Path) -> tuple[list[str], 
         unsupported = [feature for feature in run.features if feature != "default"]
         if unsupported:
             return None
+        # The warm step starts in the same crate directory as the run, so the
+        # manifest is re-anchored and canonicalised to its absolute path.
+        manifest_path = Path(run.cargo_manifest)
+        if not manifest_path.is_absolute():
+            manifest_path = run.workspace / manifest_path
+        manifest_path = manifest_path.resolve()
         command = [
             run.cargo,
             f"+{run.toolchain}",
@@ -2089,14 +2398,14 @@ def _cache_warm_command(run: VerifierRun, target_dir: Path) -> tuple[list[str], 
             "unstable-options",
             "--only-codegen",
             "--manifest-path",
-            run.cargo_manifest,
+            str(manifest_path),
             "--package",
             run.package,
             *target_args,
             "--target-dir",
             str(target_dir),
         ]
-        return command, run.workspace
+        return command, run.cwd
     return None
 
 
@@ -2113,12 +2422,13 @@ def fetch_cargo_cache(
     """
     cache_root = run.workspace / run.cache_path
     cache_root.mkdir(parents=True, exist_ok=True)
-    # `run.cargo_manifest` is workspace-relative for the record. The fetch
-    # runs in `run.cwd`, so pass an absolute path rather than one that only
-    # resolves from the workspace root.
+    # `run.cargo_manifest` is the canonical record path (workspace-relative or
+    # absolute). Re-anchor it to the workspace and resolve it because the fetch
+    # starts in `run.cwd`, not the workspace root.
     manifest_path = Path(run.cargo_manifest)
     if not manifest_path.is_absolute():
         manifest_path = run.workspace / manifest_path
+    manifest_path = manifest_path.resolve()
     command = [
         run.cargo,
         f"+{run.toolchain}",
@@ -2263,6 +2573,15 @@ def main(argv: list[str]) -> int:
         print(json.dumps(cache, indent=2, sort_keys=True))
         return 0
     if args.dry_run:
+        warnings = []
+        if run.verifier == "creusot":
+            try:
+                _require_creusot_why3find(run.workspace, run.crate_dir)
+            except VerifierRunError as exc:
+                # Resolution is still useful (and --fetch-cache may run), so a
+                # missing/stale staged copy is reported as a pending
+                # requirement here and refused only when executing.
+                warnings.append({"code": exc.code, "message": exc.message})
         payload = {
             "work_package": run.work_package,
             "verifier": run.verifier,
@@ -2281,7 +2600,9 @@ def main(argv: list[str]) -> int:
                 "lockfile_sha256": run.lockfile_sha256,
                 "config_digest": run.config_digest,
                 "matrix_entry": run.matrix_entry,
+                "why3find": run.why3find,
             },
+            "warnings": warnings,
             "input_hashes": run.input_hashes,
         }
         print(json.dumps(payload, indent=2, sort_keys=True))

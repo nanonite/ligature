@@ -11,7 +11,7 @@ import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,7 +22,7 @@ import verifier_run  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
 
-def _manifest(harness="creusot", features=("default",)):
+def _manifest(harness="creusot", features=("default",), target="x86_64-unknown-linux-gnu"):
     evidence_kind = {
         "creusot": "creusot-deductive-check",
         "verus": "verus-deductive-check",
@@ -42,7 +42,7 @@ def _manifest(harness="creusot", features=("default",)):
             "promotion_id": "PROM-DEMO-001",
             "artifact_set_hash": "sha256:" + "2" * 64,
             "toolchain": "nightly-2026-05-01",
-            "target": "x86_64-unknown-linux-gnu",
+            "target": target,
             "features": list(features),
         },
         "gate_integrity": [{"runner": "scripts/gate_g14.py", "hash": "sha256:" + "3" * 64}],
@@ -116,6 +116,12 @@ class VerifierRunFixture(unittest.TestCase):
             '[lib]\nname = "demo"\n'
         )
         (self.root / "crates/demo/src/lib.rs").write_text("pub fn run() {}\n")
+        # cargo-creusot 0.12 only looks for a crate-root why3find.json (the
+        # pilot's documented copy of verif/why3find.json). The verif/ file is
+        # the stable pinned source; the root copy is staged for the run.
+        (self.root / "crates/demo/verif").mkdir(parents=True)
+        (self.root / "crates/demo/verif/why3find.json").write_text("{}\n")
+        (self.root / "crates/demo/why3find.json").write_text("{}\n")
         (self.root / "ci/manifest/WP-DEMO.json").write_text(json.dumps(_manifest()))
         (self.root / "project-descriptor.json").write_text(json.dumps(_descriptor()))
         subprocess.run(
@@ -259,10 +265,15 @@ class ResolutionTest(VerifierRunFixture):
         run = self.resolve("kani", run_id="run-kani-smoke")
         command = list(run.command)
 
-        self.assertEqual(run.cwd, self.root)
+        # Every verifier starts in the crate directory so the crate's
+        # .cargo/config.toml is loaded rather than merely hashed.
+        self.assertEqual(run.cwd, self.root / "crates/demo")
         self.assertIn("--target-dir", command)
         self.assertIn("--output-format", command)
         self.assertIn("--output-into-files", command)
+        manifest = command[command.index("--manifest-path") + 1]
+        self.assertTrue(Path(manifest).is_absolute(), manifest)
+        self.assertEqual(Path(manifest), self.root / "crates/demo/Cargo.toml")
         for flag in (
             "--target",
             "--locked",
@@ -328,6 +339,56 @@ class ResolutionTest(VerifierRunFixture):
         self.assertNotIn("--output-dir", command)
         self.assertNotIn("--target", command)
         self.assertNotIn("--locked", command)
+
+    def test_creusot_requires_the_crate_root_why3find_config_when_executing(self):
+        why3find = self.root / "crates/demo/why3find.json"
+        why3find.unlink()
+
+        # Resolution still succeeds so --dry-run/--fetch-cache can report the
+        # pending requirement; execution refuses before creating a run root.
+        run = self.resolve(run_id="run-no-why3find")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+
+        self.assertEqual(raised.exception.code, "why3find-config-missing")
+        self.assertIn("verif/why3find.json", raised.exception.message)
+        self.assertIn("crates/demo/why3find.json", raised.exception.message)
+        self.assertIn("crates/demo/why3find.json", raised.exception.required_inputs)
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
+    def test_creusot_pins_the_stable_why3find_source_not_the_staged_copy(self):
+        run = self.resolve(run_id="run-why3find")
+        self.assertIn("crates/demo/verif/why3find.json", run.input_hashes)
+        self.assertNotIn("crates/demo/why3find.json", run.input_hashes)
+        self.assertEqual(
+            run.why3find["source"], "crates/demo/verif/why3find.json"
+        )
+
+        (self.root / "crates/demo/verif/why3find.json").write_text(
+            '{"changed": true}\n'
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "input-changed")
+        self.assertIn("crates/demo/verif/why3find.json", raised.exception.message)
+
+    def test_creusot_refuses_a_staged_why3find_copy_that_differs(self):
+        (self.root / "crates/demo/why3find.json").write_text('{"stale": true}\n')
+        run = self.resolve(run_id="run-why3find-stale")
+
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+
+        self.assertEqual(raised.exception.code, "why3find-config-mismatch")
+        self.assertIn("crates/demo/why3find.json", raised.exception.message)
+        self.assertIn("crates/demo/verif/why3find.json", raised.exception.message)
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
     def test_missing_descriptor_toolchain_selection_is_refused(self):
         self.root.joinpath("project-descriptor.json").write_text(json.dumps(_descriptor(
@@ -646,11 +707,88 @@ class ExecutionTest(VerifierRunFixture):
             record = verifier_run.execute_verifier_run(run)
 
         self.assertEqual(record["status"], "completed")
-        # A Creusot run resolves its cwd to the crate directory so Cargo sees
-        # that directory's `.cargo/config.toml`; the workspace root for a Kani
-        # run is the workspace itself.
+        # Every verifier run resolves its cwd to the crate directory so Cargo
+        # sees that directory's `.cargo/config.toml`.
         self.assertEqual(captured["workspace"], run.cwd)
         self.assertEqual(run.cwd, self.root / "crates/demo")
+
+    def test_kani_runs_in_the_crate_dir_and_pins_its_cargo_config(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        config = self.root / "crates/demo/.cargo/config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text("[build]\n# crate config\n")
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-cwd"
+            )
+        )
+
+        self.assertEqual(run.cwd, self.root / "crates/demo")
+        self.assertNotIn("CARGO_BUILD_TARGET", run.environment)
+        self.assertIn("crates/demo/.cargo/config.toml", run.input_hashes)
+
+        captured = {}
+
+        def fake_process(command, *, workspace, environment, timeout):
+            captured["workspace"] = workspace
+            return 0, "ok\n", "", False
+
+        with patch("verifier_run._run_process", side_effect=fake_process):
+            record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(captured["workspace"], run.cwd)
+
+        # The same file is a pinned input: changing it after resolve refuses.
+        changed = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-cwd-2"
+            )
+        )
+        config.write_text("[build]\n# changed crate config\n")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                changed, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "input-changed")
+        self.assertIn("crates/demo/.cargo/config.toml", raised.exception.message)
+
+    def test_kani_fetch_and_warm_start_in_the_crate_directory(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-fetch"
+            )
+        )
+        captured = []
+
+        def fetch_runner(command, **kwargs):
+            captured.append((command, kwargs))
+            if "fetch" in command:
+                cache = Path(kwargs["env"]["CARGO_HOME"])
+                (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+                (cache / "registry" / "index" / "fetched.txt").write_text("fetched\n")
+            return subprocess.CompletedProcess(command, 0, "fetched\n", "")
+
+        verifier_run.fetch_cargo_cache(run, runner=fetch_runner)
+        self.assertTrue(captured)
+        for command, kwargs in captured:
+            self.assertEqual(kwargs["cwd"], run.cwd)
+            if "--manifest-path" in command:
+                manifest = command[command.index("--manifest-path") + 1]
+                self.assertTrue(Path(manifest).is_absolute(), manifest)
+                self.assertEqual(Path(manifest), self.root / "crates/demo/Cargo.toml")
+
+        warm = verifier_run._cache_warm_command(run, self.root / "warm-target")
+        self.assertIsNotNone(warm)
+        warm_command, warm_cwd = warm
+        self.assertEqual(warm_cwd, run.cwd)
+        manifest = warm_command[warm_command.index("--manifest-path") + 1]
+        self.assertEqual(Path(manifest), self.root / "crates/demo/Cargo.toml")
+
 
     def test_execute_publishes_an_atomic_schema_valid_record(self):
         run = self.fake_run(self.resolve(run_id="run-1"))
@@ -874,6 +1012,46 @@ class ExecutionTest(VerifierRunFixture):
             Path(manifest).resolve(),
             (run.workspace / run.cargo_manifest).resolve(),
         )
+
+    def test_fetch_cache_does_not_require_the_staged_why3find_copy(self):
+        (self.root / "crates/demo/why3find.json").unlink()
+        shutil.rmtree(self.root / "ci/cache")
+        run = self.resolve(run_id="run-fetch-no-why3find")
+        captured = []
+
+        def fetch_runner(command, **kwargs):
+            captured.append((command, kwargs))
+            if "fetch" in command:
+                cache = Path(kwargs["env"]["CARGO_HOME"])
+                (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+                (cache / "registry" / "index" / "fetched.txt").write_text("fetched\n")
+            return subprocess.CompletedProcess(command, 0, "fetched\n", "")
+
+        cache = verifier_run.fetch_cargo_cache(run, runner=fetch_runner)
+
+        self.assertTrue(cache["file_count"] > 0)
+        self.assertTrue(any("--dry-run-why3find" in call[0] for call in captured))
+
+    def test_dry_run_reports_a_missing_why3find_stage_as_a_warning(self):
+        (self.root / "crates/demo/why3find.json").unlink()
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--work-package", "WP-DEMO",
+                "--verifier", "creusot",
+                "--run-id", "run-dry-no-why3find",
+                "--dry-run",
+            ])
+
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(
+            [warning["code"] for warning in payload["warnings"]],
+            ["why3find-config-missing"],
+        )
+        self.assertIn("crates/demo/why3find.json", payload["warnings"][0]["message"])
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
     def test_a_fetched_cache_is_copied_and_the_run_is_offline(self):
         shutil.rmtree(self.root / "ci/cache")
@@ -1158,6 +1336,100 @@ class ExecutionTest(VerifierRunFixture):
             verifier_run.validate_verifier_run(self.root, run.record_path), []
         )
 
+    def test_check_survives_the_documented_removal_of_the_staged_why3find_copy(self):
+        run = self.fake_run(self.resolve(run_id="run-why3find-check"))
+        record = verifier_run.execute_verifier_run(run)
+
+        self.assertIn("crates/demo/verif/why3find.json", record["input_hashes"])
+        self.assertNotIn("crates/demo/why3find.json", record["input_hashes"])
+        self.assertEqual(
+            record["configuration"]["why3find"]["source"],
+            "crates/demo/verif/why3find.json",
+        )
+
+        # The pilot's documented procedure removes the crate-root copy after
+        # the proof; the pinned stable source still makes the record fresh.
+        (self.root / "crates/demo/why3find.json").unlink()
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        (self.root / "crates/demo/verif/why3find.json").write_text(
+            '{"changed": true}\n'
+        )
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any("verif/why3find.json" in error and "changed" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_check_derives_build_dir_and_config_file_from_the_run_root(self):
+        run = self.fake_run(self.resolve(run_id="run-derived-locations"))
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        configuration = record["configuration"]
+        command = configuration["command"]
+        other_target = str(run.run_root / "other-target")
+        other_config = run.run_root / "config" / "other.toml"
+        command[command.index("--target-dir") + 1] = other_target
+        command[command.index("--config") + 1] = str(other_config)
+        configuration["environment"]["CARGO_TARGET_DIR"] = other_target
+        configuration["config_file"] = verifier_run._display_path(
+            self.root, other_config
+        )
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("CARGO_TARGET_DIR is not the run root's target directory" in error
+                for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("config_file is not the run root's cargo-config.toml" in error
+                for error in errors),
+            errors,
+        )
+        self.assertTrue(any("does not pin" in error for error in errors), errors)
+
+    def test_check_canonicalises_a_symlinked_crate_manifest(self):
+        host = verifier_run._host_target_triple("cargo")
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=(), target=host))
+        )
+        real = self.root / "crates/demo-real"
+        (self.root / "crates/demo").rename(real)
+        os.symlink("demo-real", self.root / "crates/demo")
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-symlinked-crate"
+            )
+        )
+
+        self.assertEqual(run.cargo_manifest, "crates/demo-real/Cargo.toml")
+        manifest_arg = run.command[run.command.index("--manifest-path") + 1]
+        self.assertEqual(Path(manifest_arg), real / "Cargo.toml")
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_check_reports_a_record_that_predates_the_command_shape(self):
+        run = self.fake_run(self.resolve(run_id="run-old-shape"))
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        del record["configuration"]["command_shape"]
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("predates the current verifier command shape", errors[0])
+        self.assertIn("re-run", errors[0])
+
     def test_check_still_refuses_a_creusot_record_without_its_pinned_flags(self):
         run = self.fake_run(self.resolve(run_id="run-creusot-check"))
         verifier_run.execute_verifier_run(run)
@@ -1170,6 +1442,182 @@ class ExecutionTest(VerifierRunFixture):
 
         self.assertTrue(any("does not pin" in error for error in errors), errors)
         self.assertTrue(any("--locked" in error for error in errors), errors)
+
+    def test_check_refuses_a_kani_record_with_dropped_or_revalued_flags(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-check-flags"
+            )
+        )
+        verifier_run.execute_verifier_run(run)
+
+        def record_with(mutate):
+            record = json.loads(run.record_path.read_text())
+            mutate(record["configuration"]["command"])
+            run.record_path.write_text(json.dumps(record))
+            return verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        def change_output_mode(command):
+            command[command.index("--output-format") + 1] = "terse"
+
+        def drop_unstable(command):
+            index = command.index("-Z")
+            del command[index:index + 2]
+
+        def drop_output_into_files(command):
+            command.remove("--output-into-files")
+
+        def append_override(command):
+            command.extend(["--output-format", "old"])
+
+        for label, mutate in (
+            ("changed --output-format value", change_output_mode),
+            ("dropped -Z unstable-options", drop_unstable),
+            ("dropped --output-into-files", drop_output_into_files),
+            ("appended an unrecorded flag", append_override),
+        ):
+            with self.subTest(label=label):
+                errors = record_with(mutate)
+                self.assertTrue(
+                    any("does not pin the kani command builder's flags exactly" in error
+                        for error in errors),
+                    errors,
+                )
+
+    def test_kani_refuses_a_provenance_target_that_differs_from_the_host(self):
+        host = verifier_run._host_target_triple("cargo")
+        other = (
+            "aarch64-unknown-linux-gnu"
+            if host != "aarch64-unknown-linux-gnu"
+            else "x86_64-unknown-linux-gnu"
+        )
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=(), target=other))
+        )
+
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-other-target"
+            )
+
+        self.assertEqual(raised.exception.code, "target-unsupported")
+        self.assertIn("CARGO_BUILD_TARGET", raised.exception.message)
+        self.assertIn(host, raised.exception.message)
+        self.assertIn(other, raised.exception.message)
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
+    def test_kani_accepts_the_host_target_without_an_environment_pin(self):
+        host = verifier_run._host_target_triple("cargo")
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=(), target=host))
+        )
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "kani", run_id="run-kani-host-target"
+            )
+        )
+
+        self.assertEqual(run.target, host)
+        self.assertNotIn("CARGO_BUILD_TARGET", run.environment)
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_check_refuses_a_creusot_record_without_offline_or_no_default_features(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-check-flags"))
+        verifier_run.execute_verifier_run(run)
+
+        for flag in ("--offline", "--no-default-features"):
+            with self.subTest(flag=flag):
+                record = json.loads(run.record_path.read_text())
+                record["configuration"]["command"].remove(flag)
+                run.record_path.write_text(json.dumps(record))
+                errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+                self.assertTrue(
+                    any("does not pin the creusot command builder's flags exactly" in error
+                        for error in errors),
+                    errors,
+                )
+
+    def test_check_refuses_a_changed_pinned_target_value(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-target"))
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        command = record["configuration"]["command"]
+        command[command.index("--target") + 1] = "aarch64-unknown-linux-gnu"
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("does not pin the creusot command builder's flags exactly" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_check_refuses_a_changed_verus_build_target(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "verus", run_id="run-verus-target"
+            )
+        )
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        command = record["configuration"]["command"]
+        index = next(
+            index for index, token in enumerate(command)
+            if token.startswith("build.target=")
+        )
+        command[index] = 'build.target="aarch64-unknown-linux-gnu"'
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("does not pin the verus command builder's flags exactly" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_check_replays_the_recorded_extra_arguments_exactly(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        extra = ("--harness", "proofs::kani_get_str_bounded")
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root,
+                "WP-DEMO",
+                "kani",
+                run_id="run-kani-extra",
+                extra_args=extra,
+            )
+        )
+        record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["configuration"]["extra_args"], list(extra))
+        self.assertEqual(run.command[-2:], extra)
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        tampered = json.loads(run.record_path.read_text())
+        tampered["configuration"]["extra_args"] = ["--harness", "proofs::other"]
+        run.record_path.write_text(json.dumps(tampered))
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any("does not pin the kani command builder's flags exactly" in error
+                for error in errors),
+            errors,
+        )
 
     def test_check_detects_tampered_output_and_changed_input(self):
         run = self.fake_run(self.resolve(run_id="run-1"))
@@ -1196,6 +1644,9 @@ class DotCrateSourceIsolationTest(VerifierRunFixture):
             '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
             '[lib]\nname = "demo"\npath = "src/lib.rs"\n'
         )
+        (self.root / "verif").mkdir()
+        (self.root / "verif/why3find.json").write_text("{}\n")
+        (self.root / "why3find.json").write_text("{}\n")
         descriptor = _descriptor()
         descriptor["crates"] = [
             {

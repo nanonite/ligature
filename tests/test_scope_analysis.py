@@ -2158,6 +2158,104 @@ impl Inner { pub fn work() { self.internal(); } fn internal() {} }
             runner.calls, [["checks/fake-runner.py", "outer_run__to__inner_work"]]
         )
 
+    def test_a_real_pinned_check_runner_reproduces_boundary_exclusion(self):
+        """#218 acceptance: exclusion comes from executing the reviewed
+        boundary check, not from a runner-shaped fixture or a stored receipt.
+
+        The positive control above injects a fake runner. This test writes an
+        executable check and calls ``compute_scope`` without a runner override,
+        so ``subprocess.run`` really executes the pinned script. A stored
+        receipt, a matching file hash, or the same command text without an
+        execution still establishes nothing.
+        """
+        self.ws.write(
+            "crates/demo/src/lib.rs",
+            """
+pub struct Outer;
+pub struct Inner;
+impl Outer { pub fn run(&self) { Inner::work(); } }
+impl Inner { pub fn work() { self.internal(); } fn internal() {} }
+""",
+        )
+        receipt = self.boundary_receipt(
+            "outer_run__to__inner_work", "demo::Outer::run", "demo::Inner::work"
+        )
+        check = self.ws.write("checks/boundary.json", json.dumps(receipt) + "\n")
+        runner = self.ws.write(
+            "checks/real-runner.py",
+            "#!/usr/bin/env python3\n"
+            "import pathlib\n"
+            "import sys\n"
+            "sys.stdout.write(pathlib.Path('checks/boundary.json').read_text())\n",
+        )
+        runner.chmod(0o755)
+        runner_pin = {
+            "path": "checks/real-runner.py",
+            "sha256": scope_analysis.sha256_file(runner),
+        }
+        self.ws.write_boundary(
+            "outer_run__to__inner_work",
+            {
+                "schema_version": "1.0",
+                "boundary_id": "outer_run__to__inner_work",
+                "caller": {"concept": "Outer", "method": "run"},
+                "callee": {"concept": "Inner", "method": "work"},
+                "callee_guarantees": ["Inner.C001"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.profile(
+            {
+                "roots": [
+                    {"selector": "demo::Outer::run", "work_package": "WP-DEMO-001"}
+                ],
+                "boundaries": [
+                    {
+                        "boundary_id": "outer_run__to__inner_work",
+                        "caller": "demo::Outer::run",
+                        "callee": "demo::Inner::work",
+                        "check": {
+                            "command": [
+                                "checks/real-runner.py",
+                                "outer_run__to__inner_work",
+                            ],
+                            "runner": runner_pin,
+                            "path": "checks/boundary.json",
+                            "sha256": scope_analysis.sha256_file(check),
+                        },
+                    }
+                ],
+            }
+        )
+        self.ws.manifests(
+            manifest(
+                "WP-DEMO-001",
+                ["demo::Outer::run"],
+                required_guarantees=[
+                    {
+                        "obligation_id": "Inner.C001",
+                        "assume_during_check": True,
+                        "required_assurance": required_assurance(),
+                    }
+                ],
+            ),
+            self.provider_manifest(),
+        )
+        self.write_assurance_report(
+            "WP-INNER-001", "ci/results/WP-INNER-001.json", "Inner.C001"
+        )
+
+        # No runner= injection: this executes checks/real-runner.py for real.
+        result = self.compute()
+        self.assertEqual(self.callers(result)["demo::Inner::work"], "outside")
+        self.assertEqual(len(result["boundaries"]), 1)
+        self.assertEqual(result["boundaries"][0]["guarantees"], ["Inner.C001"])
+        self.assertEqual(
+            result["uncertainty"],
+            [],
+            "the reproduced boundary must not leave an uncertainty that withholds exclusion",
+        )
+
 
 class BuildAndFreshnessTest(Base):
     def test_build_disagreement_between_declaration_and_manifests_is_refused(self):

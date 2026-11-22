@@ -4,6 +4,7 @@ import dataclasses
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -176,6 +177,15 @@ class VerifierRunFixture(unittest.TestCase):
             "print('synthetic verifier completed')\n"
         )
         self.fake.chmod(0o755)
+        self.seed_cache()
+
+    def seed_cache(self, lockfile=None):
+        lockfile = lockfile or (self.root / "crates/demo/Cargo.lock")
+        key = verifier_run._sha256_file(lockfile).removeprefix("sha256:")
+        cache = self.root / "ci/cache/cargo-home" / key
+        (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+        (cache / "registry" / "index" / "seed.txt").write_text("pinned cache seed\n")
+        return cache
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -650,6 +660,83 @@ class ExecutionTest(VerifierRunFixture):
             "host cargo configuration that must not be copied", json.dumps(record)
         )
 
+    def test_a_missing_pinned_cache_refuses_without_running(self):
+        run = self.fake_run(self.resolve(run_id="run-no-cache"))
+        shutil.rmtree(self.root / "ci/cache")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "cache-missing")
+        self.assertIn("--fetch-cache", raised.exception.message)
+        self.assertFalse(run.run_root.exists())
+
+    def test_a_fetched_cache_is_copied_and_the_run_is_offline(self):
+        shutil.rmtree(self.root / "ci/cache")
+        run = self.fake_run(self.resolve(run_id="run-fetch"))
+        captured = []
+
+        def fetch_runner(command, **kwargs):
+            captured.append((command, kwargs))
+            if "fetch" in command:
+                cache = Path(kwargs["env"]["CARGO_HOME"])
+                (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+                (cache / "registry" / "index" / "fetched.txt").write_text("fetched\\n")
+            return subprocess.CompletedProcess(command, 0, "fetched\\n", "")
+
+        fetched = verifier_run.fetch_cargo_cache(run, runner=fetch_runner)
+        fetch_call = next(call for call in captured if "fetch" in call[0])
+        self.assertEqual(fetch_call[1]["env"]["RUSTFLAGS"], "--cfg creusot")
+        self.assertTrue(
+            any("creusot" in command and "--dry-run-why3find" in command for command, _ in captured)
+        )
+        self.assertEqual(fetched["key"], run.cache_key)
+        self.assertGreater(fetched["file_count"], 0)
+
+        run = self.fake_run(self.resolve(run_id="run-fetch"))
+        executed = {}
+
+        def run_runner(command, **kwargs):
+            executed["command"] = command
+            executed["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(command, 0, "verified\\n", "")
+
+        record = verifier_run.execute_verifier_run(run, runner=run_runner)
+        self.assertEqual(record["status"], "completed")
+        self.assertIn("--offline", executed["command"])
+        self.assertEqual(executed["env"]["CARGO_NET_OFFLINE"], "true")
+        self.assertEqual(record["cache"]["key"], run.cache_key)
+        self.assertEqual(record["cache"]["listing_sha256"], run.cache_listing_sha256)
+        self.assertTrue(
+            (run.run_root / "cargo-home/registry/index/fetched.txt").is_file()
+        )
+
+    def test_a_cache_mutated_after_the_run_fails_check(self):
+        run = self.fake_run(self.resolve(run_id="run-cache-check"))
+        verifier_run.execute_verifier_run(
+            run, runner=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
+        )
+        cache_root = self.root / run.cache_path
+        (cache_root / "registry" / "index" / "added.txt").write_text("changed\\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("changed after the run" in error for error in errors), errors
+        )
+
+    def test_a_run_never_writes_to_the_shared_cache(self):
+        cache = self.root / "ci/cache/cargo-home" / verifier_run._cache_key(
+            verifier_run._sha256_file(self.root / "crates/demo/Cargo.lock")
+        )
+        before = verifier_run._cache_entries(cache)
+        run = self.fake_run(self.resolve(run_id="run-cache-readonly"))
+        verifier_run.execute_verifier_run(
+            run, runner=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
+        )
+
+        self.assertEqual(verifier_run._cache_entries(cache), before)
+
     def test_execute_scrubs_ambient_cargo_and_rust_environment(self):
         captured = {}
 
@@ -841,6 +928,7 @@ class DotCrateSourceIsolationTest(VerifierRunFixture):
             check=True,
             capture_output=True,
         )
+        self.seed_cache(self.root / "Cargo.lock")
 
     def test_a_dot_crate_run_ignores_run_roots_and_excluded_trees(self):
         second = (

@@ -35,6 +35,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import tomllib
 import uuid
 from dataclasses import dataclass
@@ -52,6 +53,7 @@ from validate_work_package import gate_g1a, load_validator  # noqa: E402
 RUN_SCHEMA_VERSION = "1.0"
 RUN_KIND = "verifier-run"
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
+CACHE_ROOT = Path("ci/cache/cargo-home")
 VERIFIERS = ("creusot", "verus", "kani")
 _EXCLUDED_ROOT_DIRS = {".git", "vendor", "node_modules", "target", "verif"}
 _EXCLUDED_ANYWHERE_DIRS = {"verifier-runs"}
@@ -141,6 +143,10 @@ class VerifierRun:
     environment: dict[str, str]
     passthrough_names: tuple[str, ...]
     cargo_config_note: str | None
+    cache_key: str
+    cache_path: str
+    cache_listing_sha256: str | None
+    cache_file_count: int
     input_hashes: dict[str, str]
     config_digest: str
     config_file: str
@@ -616,6 +622,41 @@ def _source_files(
     return files
 
 
+def _cache_key(lockfile_sha256: str) -> str:
+    return lockfile_sha256.removeprefix("sha256:")
+
+
+def _cache_root_for(workspace: Path, cache_key: str) -> Path:
+    return workspace / CACHE_ROOT / cache_key
+
+
+def _cache_entries(cache_root: Path) -> list[dict]:
+    entries: list[dict] = []
+    if not cache_root.is_dir():
+        return entries
+    for path in sorted(cache_root.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        entries.append(
+            {
+                "path": path.relative_to(cache_root).as_posix(),
+                "size": path.stat().st_size,
+            }
+        )
+    return entries
+
+
+def _cache_listing_digest(entries: list[dict]) -> str:
+    return _canonical_digest(entries)
+
+
+def _cache_state(workspace: Path, lockfile_sha256: str) -> tuple[str, Path, list[dict], str | None]:
+    key = _cache_key(lockfile_sha256)
+    root = _cache_root_for(workspace, key)
+    entries = _cache_entries(root)
+    return key, root, entries, (_cache_listing_digest(entries) if root.is_dir() else None)
+
+
 def _input_hashes(
     workspace: Path,
     manifest_path: Path,
@@ -802,6 +843,7 @@ def _verifier_command(
             "--target", target,
             "--target-dir", str(build_dir),
             "--locked",
+            "--offline",
             "--no-default-features",
         ]
         if features:
@@ -837,6 +879,7 @@ def _verifier_command(
         "--target", target,
         "--target-dir", str(build_dir),
         "--locked",
+        "--offline",
         "--no-default-features",
     ])
     if features:
@@ -891,6 +934,8 @@ def resolve_verifier_run(
         )
     features = tuple(sorted(set(features_value)))
     lockfile = _lockfile(workspace, metadata, crate_dir)
+    lockfile_sha = _sha256_file(lockfile)
+    cache_key, cache_root, cache_entries, cache_digest = _cache_state(workspace, lockfile_sha)
     toolchain_file = _toolchain_file(workspace, crate_dir, metadata)
     _check_toolchain_file(toolchain_file, toolchain)
     matrix_entry = _matrix_entry(descriptor, crate_dir, selected)
@@ -962,7 +1007,7 @@ def resolve_verifier_run(
         cfg=(),
         toolchain=toolchain,
         lockfile=_display_path(workspace, lockfile),
-        lockfile_sha256=_sha256_file(lockfile),
+        lockfile_sha256=lockfile_sha,
         cargo=cargo_argv,
         matrix_entry=matrix_entry,
     )
@@ -981,6 +1026,7 @@ def resolve_verifier_run(
         LIGATURE_RUN_ROOT=str(run_root),
         LIGATURE_VERIFIER=selected,
         LIGATURE_WORK_PACKAGE=work_package,
+        CARGO_NET_OFFLINE="true",
         **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
     input_hashes = _input_hashes(
@@ -1019,7 +1065,7 @@ def resolve_verifier_run(
         cfg=(),
         toolchain=toolchain,
         lockfile=_display_path(workspace, lockfile),
-        lockfile_sha256=_sha256_file(lockfile),
+        lockfile_sha256=lockfile_sha,
         toolchain_file=(
             _display_path(workspace, toolchain_file) if toolchain_file is not None else None
         ),
@@ -1028,6 +1074,10 @@ def resolve_verifier_run(
         environment=environment,
         passthrough_names=passthrough,
         cargo_config_note=_cargo_config_note(),
+        cache_key=cache_key,
+        cache_path=_display_path(workspace, cache_root),
+        cache_listing_sha256=cache_digest,
+        cache_file_count=len(cache_entries),
         input_hashes=input_hashes,
         config_digest=_canonical_digest(config_payload),
         config_file=_display_path(workspace, config_file),
@@ -1082,6 +1132,12 @@ def _record(
         "ended_at": ended_at,
         "run_root": _display_path(run.workspace, run.run_root),
         "environment_passthrough": list(run.passthrough_names),
+        "cache": {
+            "key": run.cache_key,
+            "path": run.cache_path,
+            "listing_sha256": run.cache_listing_sha256,
+            "file_count": run.cache_file_count,
+        },
         "configuration": {
             "package": run.package,
             "crate_dir": run.crate_dir,
@@ -1236,6 +1292,21 @@ def execute_verifier_run(
             "configuration-changed",
             "the resolved verifier configuration no longer matches its pinned digest",
         )
+    cache_root = run.workspace / run.cache_path
+    if not cache_root.is_dir() or run.cache_listing_sha256 is None:
+        raise VerifierRunError(
+            "cache-missing",
+            f"no pinned Cargo cache exists for lockfile {run.lockfile_sha256} at "
+            f"{run.cache_path}; run `ligature run-verifier --fetch-cache "
+            f"--work-package {run.work_package} --verifier {run.verifier}` first",
+        )
+    cache_entries = _cache_entries(cache_root)
+    if _cache_listing_digest(cache_entries) != run.cache_listing_sha256:
+        raise VerifierRunError(
+            "cache-changed",
+            f"the pinned Cargo cache {run.cache_path} changed after resolve; "
+            "re-run the command or refresh it with --fetch-cache",
+        )
     run.run_root.mkdir(parents=True)
     (run.run_root / ".incomplete").write_text("verifier run in progress\n")
     for directory in (
@@ -1250,19 +1321,13 @@ def execute_verifier_run(
         directory.mkdir(parents=True, exist_ok=True)
     cargo_home = Path(run.environment.get("CARGO_HOME") or (run.run_root / "cargo-home"))
     cargo_home.mkdir(parents=True, exist_ok=True)
-    source_cargo_home = run.environment.get("LIGATURE_CARGO_HOME_SOURCE")
-    if source_cargo_home:
-        for name in ("registry", "git", "bin"):
-            source = Path(source_cargo_home) / name
-            target = cargo_home / name
-            if source.exists() and not target.exists():
-                try:
-                    os.symlink(source, target, target_is_directory=True)
-                except OSError as exc:
-                    raise VerifierRunError(
-                        "cargo-home-isolation-failed",
-                        f"cannot isolate CARGO_HOME from {source}: {exc}",
-                    ) from exc
+    try:
+        shutil.copytree(cache_root, cargo_home, dirs_exist_ok=True)
+    except OSError as exc:
+        raise VerifierRunError(
+            "cache-copy-failed",
+            f"cannot seed the per-run CARGO_HOME from {run.cache_path}: {exc}",
+        ) from exc
     config_path = run.run_root / "config" / "cargo-config.toml"
     write_atomically(
         config_path,
@@ -1415,6 +1480,24 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     })
     if configuration.get("config_digest") != expected_digest:
         errors.append("configuration digest does not match the record's own configuration")
+    cache = record.get("cache") if isinstance(record.get("cache"), dict) else {}
+    lockfile = configuration.get("lockfile") if isinstance(configuration.get("lockfile"), dict) else {}
+    lockfile_sha = lockfile.get("sha256")
+    if isinstance(lockfile_sha, str):
+        expected_key = _cache_key(lockfile_sha)
+        if cache.get("key") != expected_key:
+            errors.append("cache key does not match the recorded lockfile sha256")
+    cache_path = cache.get("path")
+    if not isinstance(cache_path, str) or not cache_path:
+        errors.append("the record has no pinned cache path")
+    else:
+        cache_root = workspace / cache_path
+        if not cache_root.is_dir():
+            errors.append(f"pinned Cargo cache {cache_path} is missing")
+        else:
+            entries = _cache_entries(cache_root)
+            if _cache_listing_digest(entries) != cache.get("listing_sha256"):
+                errors.append(f"pinned Cargo cache {cache_path} changed after the run")
     command = configuration.get("command")
     if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
         errors.append("the record has no readable verifier command")
@@ -1485,6 +1568,145 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     return errors
 
 
+def _cache_warm_command(run: VerifierRun, target_dir: Path) -> tuple[list[str], Path] | None:
+    selector = _TARGET_SELECTORS.get(run.target_kind)
+    if selector is None:
+        return None
+    target_args = [selector]
+    if run.target_kind != "lib":
+        target_args.append(run.target_name)
+    if run.verifier == "creusot":
+        command = [
+            run.cargo,
+            f"+{run.toolchain}",
+            "creusot",
+            "--dry-run-why3find",
+            "--",
+            "--package",
+            run.package,
+            *target_args,
+            "--target",
+            run.target,
+            "--target-dir",
+            str(target_dir),
+            "--locked",
+            "--no-default-features",
+        ]
+        if run.features:
+            command.extend(["--features", ",".join(run.features)])
+        return command, run.cwd
+    if run.verifier == "kani":
+        unsupported = [feature for feature in run.features if feature != "default"]
+        if unsupported:
+            return None
+        command = [
+            run.cargo,
+            f"+{run.toolchain}",
+            "kani",
+            "-Z",
+            "unstable-options",
+            "--only-codegen",
+            "--manifest-path",
+            run.cargo_manifest,
+            "--package",
+            run.package,
+            *target_args,
+            "--target-dir",
+            str(target_dir),
+        ]
+        return command, run.workspace
+    return None
+
+
+def fetch_cargo_cache(
+    run: VerifierRun,
+    *,
+    runner=subprocess.run,
+    timeout: int = 3600,
+) -> dict:
+    """Explicitly fetch the selected package's dependencies into the shared cache.
+
+    This is the only network-capable step. It writes only under
+    ``ci/cache/cargo-home/<lockfile-sha256>/`` and never into a run root.
+    """
+    cache_root = run.workspace / run.cache_path
+    cache_root.mkdir(parents=True, exist_ok=True)
+    command = [
+        run.cargo,
+        f"+{run.toolchain}",
+        "fetch",
+        "--locked",
+        "--manifest-path",
+        run.cargo_manifest,
+        "--target",
+        run.target,
+    ]
+    environment = dict(os.environ)
+    environment["CARGO_HOME"] = str(cache_root)
+    environment["RUSTFLAGS"] = f"--cfg {run.verifier}"
+    environment.pop("CARGO_NET_OFFLINE", None)
+    try:
+        completed = runner(
+            command,
+            cwd=run.workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise VerifierRunError(
+            "cache-fetch-failed", f"cargo fetch could not be executed: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        raise VerifierRunError(
+            "cache-fetch-failed",
+            "cargo fetch --locked failed: "
+            + (completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"),
+        )
+    # `cargo fetch` does not enable optional, verifier-only dependencies
+    # (Creusot's uuid is one). A compile-only warm step downloads exactly what
+    # the selected verifier will compile, still into the shared cache, with a
+    # disposable target directory outside it.
+    with tempfile.TemporaryDirectory(prefix="ligature-cache-warm-") as warm_target:
+        warm = _cache_warm_command(run, Path(warm_target))
+        if warm is not None:
+            warm_command, warm_cwd = warm
+            warm_env = dict(os.environ)
+            warm_env["CARGO_HOME"] = str(cache_root)
+            warm_env.pop("CARGO_NET_OFFLINE", None)
+            if run.verifier == "creusot":
+                warm_env["OUTPUT_DIR"] = str(Path(warm_target) / "proof")
+            try:
+                warmed = runner(
+                    warm_command,
+                    cwd=warm_cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=warm_env,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise VerifierRunError(
+                    "cache-fetch-failed", f"cache warm step could not run: {exc}"
+                ) from exc
+            if warmed.returncode != 0:
+                raise VerifierRunError(
+                    "cache-fetch-failed",
+                    "cache warm step failed: "
+                    + (warmed.stderr.strip() or warmed.stdout.strip() or f"exit {warmed.returncode}"),
+                )
+    entries = _cache_entries(cache_root)
+    return {
+        "key": run.cache_key,
+        "path": run.cache_path,
+        "listing_sha256": _cache_listing_digest(entries),
+        "file_count": len(entries),
+        "stdout_tail": _as_text(completed.stdout)[-4000:],
+        "stderr_tail": _as_text(completed.stderr)[-4000:],
+    }
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", type=Path, default=Path("."))
@@ -1500,6 +1722,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("--extra-arg", action="append", default=[])
     parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--fetch-cache", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--check", type=Path, default=None)
     parser.add_argument("--json", action="store_true")
@@ -1540,6 +1763,14 @@ def main(argv: list[str]) -> int:
     except VerifierRunError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.fetch_cache:
+        try:
+            cache = fetch_cargo_cache(run, timeout=args.timeout)
+        except VerifierRunError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(cache, indent=2, sort_keys=True))
+        return 0
     if args.dry_run:
         payload = {
             "work_package": run.work_package,

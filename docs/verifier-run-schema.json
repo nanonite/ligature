@@ -39,6 +39,18 @@
       "description": "Names (never values) of verifier-tool variables passed through from the parent environment for this run.",
       "items": { "type": "string", "minLength": 1 }
     },
+    "cache": {
+      "type": "object",
+      "description": "The shared pinned Cargo registry/git cache this run was seeded from. The listing digest covers names and sizes only.",
+      "required": ["key", "path", "listing_sha256", "file_count"],
+      "additionalProperties": false,
+      "properties": {
+        "key": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "listing_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "file_count": { "type": "integer", "minimum": 0 }
+      }
+    },
     "configuration": {
       "type": "object",
       "required": [

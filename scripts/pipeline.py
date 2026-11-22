@@ -3011,6 +3011,16 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
             cargo=args.cargo,
             extra_args=tuple(args.extra_arg),
         )
+        if args.fetch_cache:
+            cache = verifier_run.fetch_cargo_cache(run, timeout=args.timeout)
+            if getattr(args, "json", False):
+                print(json.dumps(cache, indent=2, sort_keys=True))
+            else:
+                print(
+                    f"fetched Cargo cache for {run.work_package} ({run.verifier}) "
+                    f"at {cache['path']} ({cache['file_count']} file(s))"
+                )
+            return 0
         if args.dry_run:
             print(json.dumps(
                 {
@@ -4261,6 +4271,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_verifier_p.add_argument(
         "--timeout", type=int, default=3600,
         help="verifier command timeout in seconds (default: 3600)",
+    )
+    run_verifier_p.add_argument(
+        "--fetch-cache", action="store_true",
+        help=(
+            "explicitly run cargo fetch --locked into ci/cache/cargo-home/<lockfile-sha256>/ "
+            "and exit; default runs never fetch"
+        ),
     )
     run_verifier_p.add_argument(
         "--dry-run", action="store_true",

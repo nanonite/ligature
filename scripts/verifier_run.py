@@ -47,6 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
 from project_descriptor import load_project_descriptor  # noqa: E402
+from extract_c_static import strip_noncode  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from validate_work_package import gate_g1a, load_validator  # noqa: E402
 
@@ -84,6 +85,15 @@ _AMBIENT_ALLOWLIST = (
 _TARGET_TRIPLE_SUFFIX = re.compile(
     r"-(?:x86_64|aarch64|i686|armv7|riscv64|powerpc64|s390x|wasm32|loongarch64)-.+$"
 )
+_MOD_DECL = re.compile(
+    r'(?:#\s*\[\s*path\s*=\s*"(?P<path>[^"]+)"\s*\]\s*)?'
+    r'(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*;'
+)
+_INCLUDE_CALL = re.compile(
+    r'\binclude(?:_str|_bytes)?!\s*\(\s*"(?P<path>[^"]+)"\s*\)'
+)
+_NONLITERAL_PATH_ATTR = re.compile(r'#\s*\[\s*path\s*=\s*[^"\s]')
+_NONLITERAL_INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*[^"\s)]')
 _VERIFIER_PASSTHROUGH = {
     "creusot": ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"),
     "verus": ("VERUS_Z3_PATH", "Z3_EXE", "LD_LIBRARY_PATH"),
@@ -147,6 +157,8 @@ class VerifierRun:
     cache_path: str
     cache_listing_sha256: str | None
     cache_file_count: int
+    source_files: tuple[str, ...]
+    source_scan: dict
     input_hashes: dict[str, str]
     config_digest: str
     config_file: str
@@ -454,7 +466,11 @@ def _package_for_manifest(metadata: dict, manifest_path: Path) -> tuple[dict, di
             "target-unresolved", f"Cargo package {name!r} has an unreadable target record"
         )
     kind = "lib" if "lib" in selected["kind"] else "bin"
-    return package, {"kind": kind, "name": selected["name"]}
+    return package, {
+        "kind": kind,
+        "name": selected["name"],
+        "src_path": selected.get("src_path"),
+    }
 
 
 def _lockfile(workspace: Path, metadata: dict, crate_dir: str) -> Path:
@@ -657,6 +673,300 @@ def _cache_state(workspace: Path, lockfile_sha256: str) -> tuple[str, Path, list
     return key, root, entries, (_cache_listing_digest(entries) if root.is_dir() else None)
 
 
+
+def _is_code_position(stripped: str, index: int) -> bool:
+    return index < len(stripped) and stripped[index] not in (" ", "\n", "\t", "\r")
+
+
+def _module_base(file: Path) -> Path:
+    if file.name in ("lib.rs", "main.rs", "mod.rs"):
+        return file.parent
+    return file.parent / file.stem
+
+
+def _resolve_module_file(
+    current: Path, name: str, path_attr: str | None
+) -> Path | None:
+    if path_attr:
+        candidate = current.parent / path_attr
+        choices = [candidate]
+        if not candidate.suffix:
+            choices.extend([candidate.with_suffix(".rs"), candidate / "mod.rs"])
+        for choice in choices:
+            if choice.is_file():
+                return choice.resolve()
+        return None
+    base = _module_base(current)
+    for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _module_tree_files(start: Path, package_root: Path) -> tuple[set[Path], str | None]:
+    """Follow statically resolvable `mod`/`include!` edges from one target."""
+    files: set[Path] = set()
+    stack = [start.resolve()]
+    fallback: str | None = None
+    while stack:
+        file = stack.pop()
+        if file in files:
+            continue
+        if not file.is_file():
+            fallback = f"module target {file} does not exist"
+            break
+        files.add(file)
+        try:
+            text = file.read_text()
+        except (OSError, UnicodeDecodeError) as exc:
+            fallback = f"cannot read {file}: {exc}"
+            break
+        stripped = strip_noncode(text)
+        if _NONLITERAL_PATH_ATTR.search(stripped):
+            fallback = f"{file} has a non-literal #[path] attribute"
+            break
+        if _NONLITERAL_INCLUDE.search(stripped):
+            fallback = f"{file} has a non-literal include! target"
+            break
+        if re.search(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
+            fallback = f"{file} contains an inline module whose submodules are not statically followed"
+            break
+        for match in _MOD_DECL.finditer(text):
+            if not _is_code_position(stripped, match.start()):
+                continue
+            resolved = _resolve_module_file(
+                file, match.group("name"), match.group("path")
+            )
+            if resolved is None:
+                fallback = (
+                    f"{file} declares mod {match.group('name')} but no source file "
+                    "resolves statically"
+                )
+                break
+            stack.append(resolved)
+        if fallback:
+            break
+        for match in _INCLUDE_CALL.finditer(text):
+            if not _is_code_position(stripped, match.start()):
+                continue
+            included = (file.parent / match.group("path")).resolve()
+            if not included.is_file():
+                fallback = f"{file} includes {match.group('path')} but it does not exist"
+                break
+            files.add(included)
+    return files, fallback
+
+
+def _dependency_tables(data: dict) -> list[dict]:
+    tables: list[dict] = []
+    for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+        value = data.get(key)
+        if isinstance(value, dict):
+            tables.append(value)
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for entry in targets.values():
+            if not isinstance(entry, dict):
+                continue
+            for key in ("dependencies", "dev-dependencies", "build-dependencies"):
+                value = entry.get(key)
+                if isinstance(value, dict):
+                    tables.append(value)
+    workspace = data.get("workspace")
+    if isinstance(workspace, dict):
+        value = workspace.get("dependencies")
+        if isinstance(value, dict):
+            tables.append(value)
+    patch = data.get("patch")
+    if isinstance(patch, dict):
+        for value in patch.values():
+            if isinstance(value, dict):
+                tables.append(value)
+    return tables
+
+
+def _toml_path_dependencies(manifest: Path) -> list[Path]:
+    try:
+        data = tomllib.loads(manifest.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return []
+    dependencies: list[Path] = []
+    for table in _dependency_tables(data):
+        for entry in table.values():
+            if not isinstance(entry, dict):
+                continue
+            path = entry.get("path")
+            if isinstance(path, str) and path:
+                candidate = (manifest.parent / path / "Cargo.toml").resolve()
+                if candidate.is_file():
+                    dependencies.append(candidate)
+    return dependencies
+
+
+def _toml_package(manifest: Path) -> dict:
+    data = tomllib.loads(manifest.read_text())
+    package = data.get("package") if isinstance(data.get("package"), dict) else {}
+    name = package.get("name") if isinstance(package.get("name"), str) else manifest.parent.name
+    lib = data.get("lib") if isinstance(data.get("lib"), dict) else {}
+    lib_path = lib.get("path") if isinstance(lib.get("path"), str) else "src/lib.rs"
+    source = (manifest.parent / lib_path).resolve()
+    targets = []
+    if source.is_file():
+        targets.append(
+            {
+                "kind": ["lib"],
+                "name": lib.get("name") if isinstance(lib.get("name"), str) else name,
+                "src_path": str(source),
+            }
+        )
+    build_value = package.get("build")
+    if isinstance(build_value, str) and build_value:
+        build_path = (manifest.parent / build_value).resolve()
+    else:
+        build_path = manifest.parent / "build.rs"
+    return {
+        "name": name,
+        "manifest_path": str(manifest.resolve()),
+        "targets": targets,
+        "build_path": str(build_path) if build_path.is_file() else None,
+    }
+
+
+def _collect_path_packages(
+    workspace: Path, metadata: dict, selected_package: dict
+) -> list[dict]:
+    by_manifest = {
+        str(Path(package["manifest_path"]).resolve()): package
+        for package in metadata.get("packages") or []
+        if isinstance(package, dict) and isinstance(package.get("manifest_path"), str)
+    }
+    packages: list[dict] = []
+    seen: set[str] = set()
+
+    def add(package: dict) -> None:
+        manifest = str(Path(package["manifest_path"]).resolve())
+        if manifest in seen:
+            return
+        seen.add(manifest)
+        packages.append(package)
+        for dependency in package.get("dependencies") or []:
+            if not isinstance(dependency, dict):
+                continue
+            path = dependency.get("path")
+            if not isinstance(path, str) or not path:
+                continue
+            dependency_manifest = (Path(manifest).parent / path / "Cargo.toml").resolve()
+            if not dependency_manifest.is_file():
+                continue
+            dependency_package = by_manifest.get(str(dependency_manifest))
+            if dependency_package is None:
+                dependency_package = _toml_package(dependency_manifest)
+            add(dependency_package)
+
+    add(selected_package)
+    # A path dependency outside the selected package's workspace is not in
+    # `cargo metadata --no-deps`; recurse through its TOML tables.
+    index = 0
+    while index < len(packages):
+        package = packages[index]
+        index += 1
+        manifest = Path(package["manifest_path"]).resolve()
+        for dependency_manifest in _toml_path_dependencies(manifest):
+            if str(dependency_manifest) in seen:
+                continue
+            dependency_package = by_manifest.get(str(dependency_manifest))
+            if dependency_package is None:
+                try:
+                    dependency_package = _toml_package(dependency_manifest)
+                except (OSError, tomllib.TOMLDecodeError):
+                    continue
+            add(dependency_package)
+    return packages
+
+
+def _source_scan(
+    workspace: Path,
+    metadata: dict,
+    selected_package: dict,
+    selected_target: dict,
+    output_root: Path,
+) -> tuple[list[Path], dict]:
+    packages = _collect_path_packages(workspace, metadata, selected_package)
+    files: set[Path] = set()
+    records: list[dict] = []
+    fallbacks: list[dict] = []
+    for package in packages:
+        manifest = Path(package["manifest_path"]).resolve()
+        package_root = manifest.parent
+        if package is selected_package:
+            targets = [selected_target]
+        else:
+            targets = [
+                target
+                for target in package.get("targets") or []
+                if isinstance(target, dict)
+                and any(kind in ("lib", "proc-macro") for kind in target.get("kind") or [])
+            ]
+        if not targets:
+            targets = [
+                target for target in package.get("targets") or [] if isinstance(target, dict)
+            ][:1]
+        package_files: set[Path] = set()
+        fallback: str | None = None
+        for target in targets:
+            source = target.get("src_path")
+            if not isinstance(source, str) or not Path(source).is_file():
+                fallback = f"{package.get('name')} has no resolvable target source"
+                break
+            target_files, target_fallback = _module_tree_files(
+                Path(source), package_root
+            )
+            package_files.update(target_files)
+            if target_fallback:
+                fallback = target_fallback
+                break
+        build_path = package.get("build_path")
+        if fallback is None and isinstance(build_path, str) and Path(build_path).is_file():
+            build_files, build_fallback = _module_tree_files(
+                Path(build_path), package_root
+            )
+            package_files.update(build_files)
+            if build_fallback:
+                fallback = build_fallback
+        if fallback is not None:
+            package_files = set(
+                _source_files(workspace, str(package_root), output_root)
+            )
+            if isinstance(build_path, str) and Path(build_path).is_file():
+                package_files.add(Path(build_path).resolve())
+            fallbacks.append(
+                {"package": str(package.get("name")), "reason": fallback}
+            )
+        files.update(package_files)
+        records.append(
+            {
+                "package": str(package.get("name")),
+                "manifest": _display_path(workspace, manifest),
+                "crate_dir": _display_path(workspace, package_root),
+                "files": sorted(
+                    _display_path(workspace, path) for path in package_files
+                ),
+                "fallback": fallback,
+            }
+        )
+    if fallbacks and len(fallbacks) == len(records):
+        mode = "directory-fallback"
+    elif fallbacks:
+        mode = "mixed"
+    else:
+        mode = "module-tree"
+    return sorted(files), {
+        "mode": mode,
+        "packages": records,
+        "fallbacks": fallbacks,
+    }
+
+
 def _input_hashes(
     workspace: Path,
     manifest_path: Path,
@@ -666,6 +976,8 @@ def _input_hashes(
     cargo_path: Path,
     config_files: list[Path],
     output_root: Path | None = None,
+    source_files: list[Path] | None = None,
+    extra_files: list[Path] | None = None,
 ) -> dict[str, str]:
     paths: list[Path] = [
         manifest_path,
@@ -685,7 +997,11 @@ def _input_hashes(
     build_script = workspace / crate_dir / "build.rs"
     if build_script.is_file():
         paths.append(build_script)
-    paths.extend(_source_files(workspace, crate_dir, output_root))
+    if source_files is None:
+        paths.extend(_source_files(workspace, crate_dir, output_root))
+    else:
+        paths.extend(source_files)
+    paths.extend(extra_files or [])
     hashes: dict[str, str] = {}
     for path in paths:
         if path.is_file() and not path.is_symlink():
@@ -1029,6 +1345,15 @@ def resolve_verifier_run(
         CARGO_NET_OFFLINE="true",
         **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
+    source_files, source_scan = _source_scan(
+        workspace, metadata, package, target, root
+    )
+    package_manifests = [
+        Path(record["manifest"])
+        if Path(record["manifest"]).is_absolute()
+        else workspace / record["manifest"]
+        for record in source_scan["packages"]
+    ]
     input_hashes = _input_hashes(
         workspace,
         manifest_path,
@@ -1038,6 +1363,8 @@ def resolve_verifier_run(
         cargo_path,
         config_files,
         output_root=root,
+        source_files=source_files,
+        extra_files=package_manifests,
     )
     return VerifierRun(
         workspace=workspace,
@@ -1078,6 +1405,8 @@ def resolve_verifier_run(
         cache_path=_display_path(workspace, cache_root),
         cache_listing_sha256=cache_digest,
         cache_file_count=len(cache_entries),
+        source_files=tuple(_display_path(workspace, path) for path in source_files),
+        source_scan=source_scan,
         input_hashes=input_hashes,
         config_digest=_canonical_digest(config_payload),
         config_file=_display_path(workspace, config_file),
@@ -1138,6 +1467,7 @@ def _record(
             "listing_sha256": run.cache_listing_sha256,
             "file_count": run.cache_file_count,
         },
+        "source_scan": run.source_scan,
         "configuration": {
             "package": run.package,
             "crate_dir": run.crate_dir,
@@ -1183,6 +1513,24 @@ def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
         )
         if (run.workspace / path).is_file()
     ]
+    output_root = _run_output_root(run)
+    source_files = [
+        Path(path) if Path(path).is_absolute() else run.workspace / path
+        for path in run.source_files
+    ]
+    for package in run.source_scan.get("packages") or []:
+        if not isinstance(package, dict) or package.get("fallback") is None:
+            continue
+        crate_dir = package.get("crate_dir")
+        if isinstance(crate_dir, str) and crate_dir:
+            source_files.extend(_source_files(run.workspace, crate_dir, output_root))
+    extra_files = [
+        Path(package["manifest"])
+        if Path(package["manifest"]).is_absolute()
+        else run.workspace / package["manifest"]
+        for package in run.source_scan.get("packages") or []
+        if isinstance(package, dict) and isinstance(package.get("manifest"), str)
+    ]
     return _input_hashes(
         run.workspace,
         run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
@@ -1191,7 +1539,9 @@ def _current_input_hashes(run: VerifierRun) -> dict[str, str]:
         run.workspace / run.toolchain_file if run.toolchain_file else None,
         Path(run.cargo).resolve(),
         config_paths,
-        output_root=_run_output_root(run),
+        output_root=output_root,
+        source_files=source_files,
+        extra_files=extra_files,
     )
 
 

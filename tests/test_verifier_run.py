@@ -424,6 +424,96 @@ class ResolutionTest(VerifierRunFixture):
             )
 
 
+class PathDependencyAndModuleTreeTest(VerifierRunFixture):
+    def add_path_dependency(self):
+        support = self.root / "crates/support"
+        (support / "src").mkdir(parents=True)
+        (support / "Cargo.toml").write_text(
+            '[package]\nname = "support"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\nname = "support"\npath = "src/lib.rs"\n'
+        )
+        (support / "src/lib.rs").write_text("pub fn helper() -> u32 { 1 }\n")
+        demo_manifest = self.root / "crates/demo/Cargo.toml"
+        demo_manifest.write_text(
+            demo_manifest.read_text()
+            + '\n[dependencies]\nsupport = { path = "../support" }\n'
+        )
+        subprocess.run(
+            [
+                "cargo",
+                "generate-lockfile",
+                "--offline",
+                "--manifest-path",
+                str(demo_manifest),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        return support / "src/lib.rs"
+
+    def test_editing_a_sibling_path_dependency_is_an_input_change(self):
+        support_source = self.add_path_dependency()
+        run = self.fake_run(self.resolve(run_id="run-path-dep"))
+        self.assertIn("crates/support/src/lib.rs", run.input_hashes)
+        self.assertIn("support", [p["package"] for p in run.source_scan["packages"]])
+
+        support_source.write_text("pub fn helper() -> u32 { 2 }\n")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "input-changed")
+        self.assertIn("crates/support/src/lib.rs", raised.exception.message)
+
+    def test_module_tree_pins_declared_src_target_and_ignores_unreached_files(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(source.read_text() + "\nmod target;\n")
+        target = self.root / "crates/demo/src/target.rs"
+        target.write_text("pub mod spec;\n")
+        spec = self.root / "crates/demo/src/target/spec.rs"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("pub fn nested() -> u32 { 1 }\n")
+        unreached = self.root / "crates/demo/src/unused.rs"
+        unreached.write_text("pub fn unused() {}\n")
+
+        run = self.resolve(run_id="run-module-tree")
+
+        self.assertEqual(run.source_scan["mode"], "module-tree")
+        self.assertIn("crates/demo/src/target/spec.rs", run.input_hashes)
+        self.assertIn("crates/demo/src/target.rs", run.input_hashes)
+        self.assertNotIn("crates/demo/src/unused.rs", run.input_hashes)
+
+    def test_registry_dependencies_are_not_walked_as_path_sources(self):
+        package = {
+            "name": "demo",
+            "manifest_path": str(self.root / "crates/demo/Cargo.toml"),
+            "targets": [],
+            "dependencies": [
+                {"name": "itoa", "path": None, "source": "registry+https://github.com/rust-lang/crates.io-index"},
+            ],
+        }
+        packages = verifier_run._collect_path_packages(
+            self.root, {"packages": [package]}, package
+        )
+        self.assertEqual([item["name"] for item in packages], ["demo"])
+
+    def test_unresolvable_module_falls_back_and_records_the_reason(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            source.read_text()
+            + '\n#[path = concat!("hidden", ".rs")]\nmod hidden;\n'
+        )
+        extra = self.root / "crates/demo/src/unreached.rs"
+        extra.write_text("pub fn extra() {}\n")
+
+        run = self.resolve(run_id="run-fallback")
+
+        self.assertIn(run.source_scan["mode"], ("directory-fallback", "mixed"))
+        self.assertTrue(run.source_scan["fallbacks"])
+        self.assertIn("non-literal #[path]", run.source_scan["fallbacks"][0]["reason"])
+        self.assertIn("crates/demo/src/unreached.rs", run.input_hashes)
+
+
 class CargoAndToolchainIdentityTest(VerifierRunFixture):
     def test_an_explicit_symlinked_cargo_keeps_its_argv_path(self):
         real = self.root / "real-cargo"
@@ -500,6 +590,12 @@ class ExecutionTest(VerifierRunFixture):
         self.assertEqual(verifier_run.validate_verifier_run(self.root, run.record_path), [])
 
     def test_nested_src_directories_are_pinned_not_excluded(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            source.read_text() + "\nmod target;\nmod verif;\nmod vendor;\n"
+        )
+        for module in ("target", "verif", "vendor"):
+            (self.root / f"crates/demo/src/{module}.rs").write_text("pub mod spec;\n")
         for relative in (
             "crates/demo/src/target/spec.rs",
             "crates/demo/src/verif/spec.rs",

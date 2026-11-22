@@ -51,6 +51,42 @@
         "file_count": { "type": "integer", "minimum": 0 }
       }
     },
+    "source_scan": {
+      "type": "object",
+      "description": "How the selected package and its reachable path-dependency packages were pinned: statically followed Rust module trees, or a whole-source-directory fallback with the reason recorded.",
+      "required": ["mode", "packages", "fallbacks"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["module-tree", "directory-fallback", "mixed"] },
+        "packages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["package", "manifest", "crate_dir", "files", "fallback"],
+            "additionalProperties": false,
+            "properties": {
+              "package": { "type": "string", "minLength": 1 },
+              "manifest": { "type": "string", "minLength": 1 },
+              "crate_dir": { "type": "string", "minLength": 1 },
+              "files": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+              "fallback": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] }
+            }
+          }
+        },
+        "fallbacks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["package", "reason"],
+            "additionalProperties": false,
+            "properties": {
+              "package": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      }
+    },
     "configuration": {
       "type": "object",
       "required": [

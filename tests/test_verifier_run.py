@@ -1,6 +1,5 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
 import copy
-import dataclasses
 import io
 import json
 import os
@@ -109,6 +108,15 @@ class VerifierRunFixture(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
+        # Kani resolution probes the selected toolchain's host. Tests must not
+        # need a real cargo/toolchain for that; a single test below exercises
+        # the real probe and skips when cargo cannot run the default toolchain.
+        self.host_target = "x86_64-unknown-linux-gnu"
+        self._host_probe = patch(
+            "verifier_run._host_target_triple", return_value=self.host_target
+        )
+        self._host_probe.start()
+        self.addCleanup(self._host_probe.stop)
         (self.root / "crates/demo/src").mkdir(parents=True)
         (self.root / "ci/manifest").mkdir(parents=True)
         (self.root / "crates/demo/Cargo.toml").write_text(
@@ -208,9 +216,106 @@ class VerifierRunFixture(unittest.TestCase):
         )
 
     def fake_run(self, run):
-        return dataclasses.replace(
-            run, command=(str(self.fake), *run.command[1:])
+        return run.with_command_executable(str(self.fake))
+
+
+class HostTargetProbeTest(unittest.TestCase):
+    """The Kani host probe must mirror the real invocation exactly."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.cwd = self.root / "crates/demo"
+        self.cwd.mkdir(parents=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_probe_uses_toolchain_cwd_and_the_isolated_environment(self):
+        run_root = self.root / "run"
+        environment = verifier_run._isolated_environment(
+            run_root, verifier="kani", passthrough=()
         )
+        # A caller-supplied ambient leak must not reach the probe: the real
+        # run drops RUSTUP_TOOLCHAIN, so a probe that kept it could report a
+        # different host than the verifier actually uses.
+        environment["RUSTUP_TOOLCHAIN"] = "leaked-toolchain"
+        completed = subprocess.CompletedProcess(
+            [], 0, "host: aarch64-unknown-linux-gnu\n", ""
+        )
+        with patch.dict(
+            os.environ, {"RUSTUP_TOOLCHAIN": "leaked-toolchain"}
+        ), patch(
+            "verifier_run.subprocess.run", return_value=completed
+        ) as probed:
+            host = verifier_run._host_target_triple(
+                "/opt/cargo",
+                "nightly-2026-05-01",
+                cwd=self.cwd,
+                environment=environment,
+            )
+
+        self.assertEqual(host, "aarch64-unknown-linux-gnu")
+        args, kwargs = probed.call_args
+        self.assertEqual(
+            args[0], ["/opt/cargo", "+nightly-2026-05-01", "-vV"]
+        )
+        self.assertEqual(kwargs["cwd"], str(self.cwd))
+        self.assertNotIn("RUSTUP_TOOLCHAIN", kwargs["env"])
+        self.assertEqual(
+            kwargs["env"]["CARGO_HOME"], str(run_root / "cargo-home")
+        )
+        self.assertIsNot(kwargs["env"], os.environ)
+
+    def test_a_hung_probe_is_a_structured_refusal(self):
+        environment = {"PATH": "/bin"}
+        with patch(
+            "verifier_run.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(
+                ["cargo", "+stable", "-vV"], 120
+            ),
+        ), self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run._host_target_triple(
+                "cargo",
+                "stable",
+                cwd=self.cwd,
+                environment=environment,
+            )
+
+        self.assertEqual(raised.exception.code, "target-unsupported")
+        self.assertIn("toolchain 'stable'", raised.exception.message)
+        self.assertIn("timed out", raised.exception.message)
+
+    @unittest.skipUnless(
+        shutil.which("cargo"), "cargo is required to probe a real host"
+    )
+    def test_the_real_probe_reports_the_default_toolchain_host(self):
+        toolchain = "stable"
+        rustup = shutil.which("rustup")
+        if rustup:
+            completed = subprocess.run(
+                [rustup, "show", "active-toolchain"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            words = completed.stdout.split()
+            if completed.returncode == 0 and words:
+                toolchain = words[0]
+        environment = verifier_run._isolated_environment(
+            self.root / "run", verifier="kani", passthrough=()
+        )
+        try:
+            host = verifier_run._host_target_triple(
+                shutil.which("cargo"),
+                toolchain,
+                cwd=self.cwd,
+                environment=environment,
+            )
+        except verifier_run.VerifierRunError as exc:
+            self.skipTest(f"the default toolchain cannot run the probe: {exc.message}")
+
+        self.assertRegex(host, r"^[A-Za-z0-9_]+-[A-Za-z0-9_]+-")
 
 
 class ResolutionTest(VerifierRunFixture):
@@ -281,6 +386,21 @@ class ResolutionTest(VerifierRunFixture):
             "--features",
         ):
             self.assertNotIn(flag, command)
+
+    def test_kani_probes_the_host_with_the_run_toolchain_cwd_and_environment(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        with patch(
+            "verifier_run._host_target_triple", return_value=self.host_target
+        ) as probed:
+            run = self.resolve("kani", run_id="run-kani-probe")
+
+        args, kwargs = probed.call_args
+        self.assertEqual(args[0], run.cargo)
+        self.assertEqual(args[1], run.toolchain)
+        self.assertEqual(kwargs["cwd"], run.cwd)
+        self.assertEqual(kwargs["environment"], run.environment)
 
     def test_verus_command_puts_cargo_options_before_the_target_selector(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -681,9 +801,7 @@ class ExecutionTest(VerifierRunFixture):
         not_executable = self.root / "not-executable"
         not_executable.write_text("#!/bin/sh\nexit 0\n")
         not_executable.chmod(0o644)
-        run = dataclasses.replace(
-            run, command=(str(not_executable), *run.command[1:])
-        )
+        run = run.with_command_executable(str(not_executable))
 
         record = verifier_run.execute_verifier_run(run)
 
@@ -1394,8 +1512,47 @@ class ExecutionTest(VerifierRunFixture):
         )
         self.assertTrue(any("does not pin" in error for error in errors), errors)
 
+    def test_check_refuses_a_swapped_executable(self):
+        run = self.fake_run(self.resolve(run_id="run-swapped-executable"))
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(
+            record["configuration"]["command"][0],
+            record["configuration"]["cargo"],
+        )
+
+        record["configuration"]["command"][0] = "/some/other/cargo"
+        run.record_path.write_text(json.dumps(record))
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("executable is not configuration.cargo" in error
+                for error in errors),
+            errors,
+        )
+        self.assertTrue(
+            any("does not pin the creusot command builder's flags exactly" in error
+                for error in errors),
+            errors,
+        )
+
+    def test_check_refuses_a_record_that_did_not_run_in_the_crate_dir(self):
+        run = self.fake_run(self.resolve(run_id="run-cwd-check"))
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        record["configuration"]["cwd"] = verifier_run._display_path(
+            self.root, self.root
+        )
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("cwd is not the recorded crate_dir" in error for error in errors),
+            errors,
+        )
+
     def test_check_canonicalises_a_symlinked_crate_manifest(self):
-        host = verifier_run._host_target_triple("cargo")
+        host = self.host_target
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
             json.dumps(_manifest(harness="kani_demo", features=(), target=host))
         )
@@ -1488,7 +1645,7 @@ class ExecutionTest(VerifierRunFixture):
                 )
 
     def test_kani_refuses_a_provenance_target_that_differs_from_the_host(self):
-        host = verifier_run._host_target_triple("cargo")
+        host = self.host_target
         other = (
             "aarch64-unknown-linux-gnu"
             if host != "aarch64-unknown-linux-gnu"
@@ -1510,7 +1667,7 @@ class ExecutionTest(VerifierRunFixture):
         self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
     def test_kani_accepts_the_host_target_without_an_environment_pin(self):
-        host = verifier_run._host_target_triple("cargo")
+        host = self.host_target
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
             json.dumps(_manifest(harness="kani_demo", features=(), target=host))
         )

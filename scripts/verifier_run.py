@@ -50,7 +50,7 @@ import sys
 import tempfile
 import tomllib
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
@@ -203,6 +203,33 @@ class VerifierRun:
     def record_path(self) -> Path:
         return self.run_root / "run.json"
 
+    def with_command_executable(self, executable: str) -> VerifierRun:
+        """Return a copy whose recorded argv[0] is ``executable``.
+
+        Test harnesses and embedding callers that substitute a runner use this
+        hook instead of editing ``command[0]`` behind ``--check``'s back. The
+        substitution becomes part of the record: ``cargo`` (which ``--check``
+        compares against ``command[0]``) and the executable input hash both
+        name the substituted program, and the configuration digest is
+        recomputed over it.
+        """
+        argv, hash_path = _resolve_cargo(self.workspace, executable)
+        command = (argv, *self.command[1:])
+        input_hashes = dict(self.input_hashes)
+        old_key = _display_path(self.workspace, Path(self.cargo).resolve())
+        input_hashes.pop(old_key, None)
+        new_key = _display_path(self.workspace, hash_path)
+        if hash_path.is_file() and not hash_path.is_symlink():
+            input_hashes[new_key] = _sha256_file(hash_path)
+        candidate = replace(
+            self,
+            cargo=argv,
+            command=command,
+            input_hashes=input_hashes,
+        )
+        digest = _canonical_digest(_configuration_payload_for_run(candidate))
+        return replace(candidate, config_digest=digest)
+
 
 def _sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -252,26 +279,45 @@ def _resolve_cargo(workspace: Path, cargo: str) -> tuple[str, Path]:
     return found, path.resolve()
 
 
-def _host_target_triple(cargo: str) -> str:
+def _host_target_triple(
+    cargo: str,
+    toolchain: str,
+    *,
+    cwd: Path,
+    environment: dict[str, str],
+) -> str:
     """The target triple of the Cargo executable's own host.
 
     cargo-kani 0.67 has no ``--target`` and, as an experiment on a scratch
     crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds for the
     host triple of the selected Cargo/toolchain. A Kani run whose manifest
     provenance names a different triple therefore cannot be honoured.
+
+    The probe mirrors the real run exactly: it selects ``+toolchain``, starts
+    in the crate directory and uses the isolated allowlisted environment, not
+    the ambient one, so a different toolchain or a leaked ``RUSTUP_TOOLCHAIN``
+    cannot report a host the verifier would not actually use.
     """
+    probe_environment = {
+        name: value
+        for name, value in environment.items()
+        if name != "RUSTUP_TOOLCHAIN"
+    }
     try:
         completed = subprocess.run(
-            [cargo, "-vV"],
+            [cargo, f"+{toolchain}", "-vV"],
+            cwd=str(cwd),
+            env=probe_environment,
             capture_output=True,
             text=True,
             timeout=120,
             check=False,
         )
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise VerifierRunError(
             "target-unsupported",
-            f"cannot determine the Cargo host target from {cargo!r}: {exc}",
+            f"cannot determine the Cargo host target from {cargo!r} with "
+            f"toolchain {toolchain!r}: {exc}",
         ) from exc
     if completed.returncode == 0:
         for line in completed.stdout.splitlines():
@@ -281,7 +327,8 @@ def _host_target_triple(cargo: str) -> str:
                     return host
     raise VerifierRunError(
         "target-unsupported",
-        f"cannot determine the Cargo host target from {cargo!r}: "
+        f"cannot determine the Cargo host target from {cargo!r} with "
+        f"toolchain {toolchain!r}: "
         + (completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"),
     )
 
@@ -1485,20 +1532,6 @@ def resolve_verifier_run(
             "provenance-missing", "manifest provenance.features must be an array of strings"
         )
     features = tuple(sorted(set(features_value)))
-    if selected == "kani":
-        host_target = _host_target_triple(cargo_argv)
-        if target_triple != host_target:
-            # cargo-kani 0.67 has no --target flag and does not honour
-            # CARGO_BUILD_TARGET (verified experimentally); the environment pin
-            # would silently do nothing, so refuse instead of recording it.
-            raise VerifierRunError(
-                "target-unsupported",
-                "cargo-kani 0.67 cannot build the manifest's provenance target "
-                f"{target_triple!r}: it has no --target option and ignores "
-                f"CARGO_BUILD_TARGET, so it always builds for its host target "
-                f"{host_target!r}. Run Kani on a host-target manifest or use a "
-                "Kani version that accepts --target.",
-            )
     lockfile = _lockfile(workspace, metadata, crate_dir)
     lockfile_sha = _sha256_file(lockfile)
     cache_key, cache_root, cache_entries, cache_digest = _cache_state(workspace, lockfile_sha)
@@ -1602,6 +1635,27 @@ def resolve_verifier_run(
         **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
     passthrough_hashes = _passthrough_binary_hashes(workspace, environment, passthrough)
+    if selected == "kani":
+        # Probe exactly as the real Kani run will run: the pinned toolchain,
+        # the crate directory and the isolated environment. cargo-kani 0.67 has
+        # no --target flag and does not honour CARGO_BUILD_TARGET (verified
+        # experimentally); the environment pin would silently do nothing, so
+        # refuse instead of recording it.
+        host_target = _host_target_triple(
+            cargo_argv,
+            toolchain,
+            cwd=cwd,
+            environment=environment,
+        )
+        if target_triple != host_target:
+            raise VerifierRunError(
+                "target-unsupported",
+                "cargo-kani 0.67 cannot build the manifest's provenance target "
+                f"{target_triple!r}: it has no --target option and ignores "
+                f"CARGO_BUILD_TARGET, so it always builds for its host target "
+                f"{host_target!r}. Run Kani on a host-target manifest or use a "
+                "Kani version that accepts --target.",
+            )
     source_files, source_scan = _source_scan(
         workspace, metadata, package, target, root
     )
@@ -2239,6 +2293,12 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
                 errors.append(
                     "cargo_manifest is not the manifest of the recorded crate_dir"
                 )
+            derived_cwd = (workspace / crate_dir).resolve()
+            if configuration.get("cwd") != _display_path(workspace, derived_cwd):
+                errors.append(
+                    "cwd is not the recorded crate_dir, so the run did not "
+                    "start where Cargo applies that crate's configuration"
+                )
         try:
             expected = _expected_command(
                 workspace,
@@ -2249,13 +2309,19 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
         except VerifierRunError as exc:
             errors.append(exc.message)
         else:
-            # Compare list positions, not substrings: the rebuilt command is
-            # exactly what _verifier_command emits, including the recorded
-            # --extra-arg values. A dropped, reordered, re-valued or appended
-            # flag fails. The executable itself is pinned separately
-            # (configuration.cargo and its input hash); position 0 is skipped
-            # so a test or wrapper that substitutes argv[0] still validates.
-            if command[1:] != expected[1:]:
+            # Compare list positions and values, not substrings: the rebuilt
+            # command is exactly what _verifier_command emits, including the
+            # recorded --extra-arg values. A dropped, reordered, re-valued or
+            # appended flag fails, and position 0 must be the executable
+            # recorded as configuration.cargo (the same argv the input hash
+            # pins). A substituted runner must be recorded through
+            # VerifierRun.with_command_executable, not hidden from --check.
+            if command[0] != configuration.get("cargo"):
+                errors.append(
+                    "the recorded invocation's executable is not "
+                    "configuration.cargo"
+                )
+            if command != expected:
                 errors.append(
                     "the recorded invocation does not pin the "
                     f"{record.get('verifier')} command builder's flags exactly: "

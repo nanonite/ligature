@@ -1536,6 +1536,11 @@
       "path": "tests/test_scope_analysis.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_repository_hygiene.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1694,11 +1699,11 @@
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 86,
+      "test-only": 87,
       "vendored-runtime": 1
     },
-    "total_entries": 226,
-    "test_count": 72,
+    "total_entries": 227,
+    "test_count": 73,
     "registered_cli_command_count": 56
   },
   "documentation_and_templates": [

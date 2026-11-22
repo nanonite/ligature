@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 ci/results/
+ci/cache/
 dist/
 *.pyz
 .chainlink/

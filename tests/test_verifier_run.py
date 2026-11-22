@@ -132,6 +132,7 @@ class VerifierRunFixture(unittest.TestCase):
         self.fake.write_text(
             "#!/usr/bin/env python3\n"
             "import json\n"
+            "import os\n"
             "import pathlib\n"
             "import sys\n"
             "import time\n"
@@ -157,15 +158,21 @@ class VerifierRunFixture(unittest.TestCase):
             "    for path in noise:\n"
             "        path.parent.mkdir(parents=True, exist_ok=True)\n"
             "        path.write_text('// noise\\n')\n"
+            "proof = None\n"
             "for index, arg in enumerate(args):\n"
             "    if arg == '--output-dir' and index + 1 < len(args):\n"
-            "        path = pathlib.Path(args[index + 1])\n"
-            "        path.mkdir(parents=True, exist_ok=True)\n"
-            "        (path / 'proof.json').write_text(json.dumps({'proved': True}) + '\\n')\n"
+            "        proof = args[index + 1]\n"
             "    if arg == '--output-json' and index + 1 < len(args):\n"
             "        path = pathlib.Path(args[index + 1])\n"
             "        path.parent.mkdir(parents=True, exist_ok=True)\n"
             "        path.write_text(json.dumps({'verified': 1}) + '\\n')\n"
+            "run_root = os.environ.get('LIGATURE_RUN_ROOT')\n"
+            "if proof is None and run_root:\n"
+            "    proof = str(pathlib.Path(run_root) / 'proof')\n"
+            "if proof is not None:\n"
+            "    path = pathlib.Path(proof)\n"
+            "    path.mkdir(parents=True, exist_ok=True)\n"
+            "    (path / 'proof.json').write_text(json.dumps({'proved': True}) + '\\n')\n"
             "print('synthetic verifier completed')\n"
         )
         self.fake.chmod(0o755)
@@ -199,9 +206,9 @@ class ResolutionTest(VerifierRunFixture):
         self.assertEqual(run.lockfile, "crates/demo/Cargo.lock")
         self.assertTrue(run.lockfile_sha256.startswith("sha256:"))
         command = list(run.command)
+        self.assertEqual(run.cwd, self.root / "crates/demo")
         self.assertIn("+nightly-2026-05-01", command)
-        self.assertIn("--manifest-path", command)
-        self.assertIn("crates/demo/Cargo.toml", command)
+        self.assertIn("--", command)
         self.assertIn("--package", command)
         self.assertIn("--lib", command)
         self.assertIn("--target", command)
@@ -211,12 +218,53 @@ class ResolutionTest(VerifierRunFixture):
         self.assertIn("default", command)
         self.assertIn("--target-dir", command)
         self.assertIn(str(run.build_dir), command)
-        self.assertIn("--output-dir", command)
-        self.assertIn(str(run.proof_dir), command)
+        # cargo-creusot 0.12 cannot redirect proof output and still run
+        # why3find; proof output remains in the crate's verif/ directory.
+        self.assertNotIn("--output-dir", command)
         self.assertIn("crates/demo/src/lib.rs", run.input_hashes)
         self.assertIn("crates/demo/Cargo.toml", run.input_hashes)
         self.assertIn("crates/demo/Cargo.lock", run.input_hashes)
         self.assertIn("ci/manifest/WP-DEMO.json", run.input_hashes)
+
+    def test_creusot_smoke_command_uses_cargo_flags_after_the_separator(self):
+        run = self.resolve(run_id="run-creusot-smoke")
+        command = list(run.command)
+
+        self.assertEqual(run.cwd, self.root / "crates/demo")
+        self.assertIn("creusot", command)
+        separator = command.index("--")
+        self.assertLess(command.index("creusot"), separator)
+        for flag in ("--package", "--target-dir", "--locked", "--no-default-features"):
+            self.assertGreater(command.index(flag), separator)
+        self.assertNotIn("--output-dir", command)
+        self.assertEqual(run.environment["OUTPUT_DIR"], str(run.proof_dir))
+
+    def test_kani_smoke_command_omits_unsupported_cargo_flags(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        run = self.resolve("kani", run_id="run-kani-smoke")
+        command = list(run.command)
+
+        self.assertEqual(run.cwd, self.root)
+        self.assertIn("--target-dir", command)
+        self.assertIn("--output-format", command)
+        self.assertIn("--output-into-files", command)
+        for flag in (
+            "--target",
+            "--locked",
+            "--no-default-features",
+            "--features",
+        ):
+            self.assertNotIn(flag, command)
+
+    def test_kani_refuses_a_non_default_feature_set_it_cannot_pass(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=("extra",)))
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            self.resolve("kani", run_id="run-kani-features")
+        self.assertEqual(raised.exception.code, "features-unsupported")
 
     def test_verifier_mismatch_is_refused_before_any_run(self):
         with self.assertRaises(verifier_run.VerifierRunError) as raised:
@@ -247,6 +295,8 @@ class ResolutionTest(VerifierRunFixture):
         self.assertIn("regular", command)
         self.assertIn("--output-into-files", command)
         self.assertNotIn("--output-dir", command)
+        self.assertNotIn("--target", command)
+        self.assertNotIn("--locked", command)
 
     def test_missing_descriptor_toolchain_selection_is_refused(self):
         self.root.joinpath("project-descriptor.json").write_text(json.dumps(_descriptor(

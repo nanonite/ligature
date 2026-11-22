@@ -122,6 +122,7 @@ class VerifierRun:
     run_id: str
     run_root: Path
     output_root: str
+    cwd: Path
     package: str
     crate_dir: str
     target_kind: str
@@ -782,34 +783,68 @@ def _verifier_command(
         argv.extend(["-Z", "unstable-options"])
     elif verifier == "verus":
         argv.append("verify")
-    argv.extend(["--manifest-path", cargo_manifest, "--package", package])
     selector = _TARGET_SELECTORS.get(target_kind)
     if selector is None:
         raise VerifierRunError(
             "target-unsupported", f"unsupported target kind {target_kind!r} for a verifier run"
         )
-    argv.append(selector)
+    target_args = [selector]
     if target_kind != "lib":
-        argv.append(target_name)
+        target_args.append(target_name)
+    if verifier == "creusot":
+        # cargo-creusot 0.12 takes its own options before `--` and forwards
+        # Cargo flags after it. It does not accept --output-dir together with
+        # its why3find step, so proof output remains in the crate's verif/
+        # directory; that limitation is recorded in the run.
+        cargo_flags = [
+            "--package", package,
+            *target_args,
+            "--target", target,
+            "--target-dir", str(build_dir),
+            "--locked",
+            "--no-default-features",
+        ]
+        if features:
+            cargo_flags.extend(["--features", ",".join(features)])
+        argv.extend(["--", *cargo_flags, *extra_args])
+        return argv
+    if verifier == "kani":
+        # cargo-kani 0.67 does not accept --target, --locked or feature flags.
+        # A non-default feature set cannot be passed explicitly, so refuse it
+        # instead of silently running a different configuration.
+        unsupported = [feature for feature in features if feature != "default"]
+        if unsupported:
+            raise VerifierRunError(
+                "features-unsupported",
+                "cargo-kani 0.67 cannot select feature(s) "
+                f"{', '.join(unsupported)} explicitly; run the package with its "
+                "default feature set or use a Kani version that accepts --features",
+            )
+        argv.extend([
+            "--manifest-path", cargo_manifest,
+            "--package", package,
+            *target_args,
+            "--target-dir", str(build_dir),
+            "--output-format", "regular",
+            "--output-into-files",
+        ])
+        argv.extend(extra_args)
+        return argv
     argv.extend([
-        "--target",
-        target,
-        "--target-dir",
-        str(build_dir),
+        "--manifest-path", cargo_manifest,
+        "--package", package,
+        *target_args,
+        "--target", target,
+        "--target-dir", str(build_dir),
         "--locked",
         "--no-default-features",
     ])
     if features:
         argv.extend(["--features", ",".join(features)])
-    if verifier == "creusot":
-        argv.extend(["--output-dir", str(proof_dir)])
-    elif verifier == "verus":
+    if verifier == "verus":
         argv.extend(["--output-json", str(proof_dir / "verus.json")])
-    elif verifier == "kani":
-        argv.extend(["--output-format", "regular", "--output-into-files"])
     argv.extend(extra_args)
     return argv
-
 
 def resolve_verifier_run(
     workspace: Path,
@@ -900,6 +935,7 @@ def resolve_verifier_run(
     build_dir = run_root / "target"
     proof_dir = run_root / "proof"
     config_file = run_root / "config" / "cargo-config.toml"
+    cwd = workspace / crate_dir if selected == "creusot" else workspace
     command = _verifier_command(
         cargo=cargo_argv,
         verifier=selected,
@@ -971,6 +1007,7 @@ def resolve_verifier_run(
         run_id=run_id,
         run_root=run_root,
         output_root=_display_path(workspace, root),
+        cwd=cwd,
         package=str(package["name"]),
         crate_dir=crate_dir,
         target_kind=target["kind"],
@@ -1058,6 +1095,7 @@ def _record(
             "cargo": run.cargo,
             "matrix_entry": run.matrix_entry,
             "command": list(run.command),
+            "cwd": _display_path(run.workspace, run.cwd),
             "environment": {
                 name: value
                 for name, value in run.environment.items()
@@ -1258,7 +1296,7 @@ def execute_verifier_run(
         try:
             completed = runner(
                 list(run.command),
-                cwd=run.workspace,
+                cwd=run.cwd,
                 capture_output=True,
                 text=True,
                 timeout=timeout,
@@ -1509,6 +1547,7 @@ def main(argv: list[str]) -> int:
             "run_id": run.run_id,
             "run_root": _display_path(workspace, run.run_root),
             "command": list(run.command),
+            "cwd": _display_path(run.workspace, run.cwd),
             "environment": run.environment,
             "configuration": {
                 "package": run.package,

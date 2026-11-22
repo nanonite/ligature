@@ -365,6 +365,45 @@ class ResolutionTest(VerifierRunFixture):
         self.assertEqual(crate_dir, ".")
         self.assertEqual(cargo_manifest, self.root / "Cargo.toml")
 
+    def test_an_unresolvable_executable_passthrough_refuses(self):
+        with patch.dict(os.environ, {"Z3_EXE": str(self.root / "missing-z3")}, clear=False):
+            with self.assertRaises(verifier_run.VerifierRunError) as raised:
+                self.resolve(run_id="run-z3-missing")
+        self.assertEqual(raised.exception.code, "passthrough-unresolved")
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
+    def test_executable_passthrough_hash_detects_change_and_deletion(self):
+        z3 = self.root / "z3-stub"
+        z3.write_text("#!/bin/sh\nexit 0\n")
+        z3.chmod(0o755)
+        captured = {}
+
+        def runner(command, **kwargs):
+            captured["env"] = kwargs["env"]
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with patch.dict(os.environ, {"Z3_EXE": str(z3)}, clear=False):
+            run = self.fake_run(self.resolve(run_id="run-z3"))
+            self.assertIn("Z3_EXE", run.passthrough_hashes)
+            record = verifier_run.execute_verifier_run(run, runner=runner)
+            self.assertEqual(
+                record["environment_passthrough_hashes"]["Z3_EXE"],
+                run.passthrough_hashes["Z3_EXE"],
+            )
+            self.assertEqual(verifier_run.validate_verifier_run(self.root, run.record_path), [])
+
+            z3.write_text("#!/bin/sh\nexit 1\n")
+            errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+            self.assertTrue(
+                any("Z3_EXE executable hash changed" in error for error in errors), errors
+            )
+
+            z3.unlink()
+            errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+            self.assertTrue(
+                any("Z3_EXE no longer resolves" in error for error in errors), errors
+            )
+
     def test_audited_build_file_drift_refuses_before_cargo_runs(self):
         with patch(
             "configure_crate_profile.profile_build_file_errors",
@@ -694,9 +733,12 @@ class ExecutionTest(VerifierRunFixture):
                 self.assertEqual(process.calls, [1, 5])
 
     def test_verifier_tool_passthrough_records_names_not_values(self):
+        z3 = self.root / "z3-stub"
+        z3.write_text("#!/bin/sh\nexit 0\n")
+        z3.chmod(0o755)
         passthrough_env = {
             "WHY3CONFIG": "/host/why3.conf",
-            "Z3_EXE": "/host/z3",
+            "Z3_EXE": str(z3),
             "LD_LIBRARY_PATH": "/host/lib",
             "RUSTFLAGS": "--cfg hostile",
         }
@@ -722,8 +764,9 @@ class ExecutionTest(VerifierRunFixture):
             self.assertNotIn(name, recorded)
         self.assertNotIn("RUSTFLAGS", run.environment)
         blob = json.dumps(record)
-        for value in ("/host/why3.conf", "/host/z3", "/host/lib", "hostile"):
+        for value in ("/host/why3.conf", str(z3), "/host/lib", "hostile"):
             self.assertNotIn(value, blob)
+        self.assertIn("Z3_EXE", record["environment_passthrough_hashes"])
         self.assertTrue(
             run.environment["XDG_CONFIG_HOME"].endswith("xdg/config")
         )

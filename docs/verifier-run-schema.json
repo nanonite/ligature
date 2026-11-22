@@ -39,6 +39,11 @@
       "description": "Names (never values) of verifier-tool variables passed through from the parent environment for this run.",
       "items": { "type": "string", "minLength": 1 }
     },
+    "environment_passthrough_hashes": {
+      "type": "object",
+      "description": "SHA-256 of each passthrough variable that names an executable solver (Z3_EXE, VERUS_Z3_PATH). The path value itself remains redacted.",
+      "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+    },
     "cache": {
       "type": "object",
       "description": "The shared pinned Cargo registry/git cache this run was seeded from. The listing digest covers names and sizes only.",

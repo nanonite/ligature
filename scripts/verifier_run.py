@@ -94,6 +94,7 @@ _INCLUDE_CALL = re.compile(
 )
 _NONLITERAL_PATH_ATTR = re.compile(r'#\s*\[\s*path\s*=\s*[^"\s]')
 _NONLITERAL_INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*[^"\s)]')
+_EXECUTABLE_PASSTHROUGH = {"Z3_EXE", "VERUS_Z3_PATH"}
 _VERIFIER_PASSTHROUGH = {
     "creusot": ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"),
     "verus": ("VERUS_Z3_PATH", "Z3_EXE", "LD_LIBRARY_PATH"),
@@ -152,6 +153,7 @@ class VerifierRun:
     command: tuple[str, ...]
     environment: dict[str, str]
     passthrough_names: tuple[str, ...]
+    passthrough_hashes: dict[str, str]
     cargo_config_note: str | None
     cache_key: str
     cache_path: str
@@ -1058,6 +1060,39 @@ def _configuration_payload_for_run(run: "VerifierRun") -> dict:
     )
 
 
+def _resolve_executable(workspace: Path, value: str) -> Path | None:
+    candidate = Path(value)
+    if candidate.is_absolute() or "/" in value:
+        path = candidate if candidate.is_absolute() else workspace / candidate
+        path = path.resolve()
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+    found = shutil.which(value)
+    if found is None:
+        return None
+    path = Path(found).resolve()
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _passthrough_binary_hashes(
+    workspace: Path, environment: dict[str, str], names: tuple[str, ...]
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
+    for name in names:
+        if name not in _EXECUTABLE_PASSTHROUGH:
+            continue
+        value = environment.get(name)
+        if value is None:
+            continue
+        path = _resolve_executable(workspace, value)
+        if path is None:
+            raise VerifierRunError(
+                "passthrough-unresolved",
+                f"{name} is set but does not resolve to an executable file",
+            )
+        hashes[name] = _sha256_file(path)
+    return hashes
+
+
 def _cargo_config_note() -> str | None:
     source = os.environ.get("CARGO_HOME")
     if source is None:
@@ -1345,6 +1380,7 @@ def resolve_verifier_run(
         CARGO_NET_OFFLINE="true",
         **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
+    passthrough_hashes = _passthrough_binary_hashes(workspace, environment, passthrough)
     source_files, source_scan = _source_scan(
         workspace, metadata, package, target, root
     )
@@ -1400,6 +1436,7 @@ def resolve_verifier_run(
         command=tuple(command),
         environment=environment,
         passthrough_names=passthrough,
+        passthrough_hashes=passthrough_hashes,
         cargo_config_note=_cargo_config_note(),
         cache_key=cache_key,
         cache_path=_display_path(workspace, cache_root),
@@ -1461,6 +1498,7 @@ def _record(
         "ended_at": ended_at,
         "run_root": _display_path(run.workspace, run.run_root),
         "environment_passthrough": list(run.passthrough_names),
+        "environment_passthrough_hashes": dict(run.passthrough_hashes),
         "cache": {
             "key": run.cache_key,
             "path": run.cache_path,
@@ -1641,6 +1679,17 @@ def execute_verifier_run(
         raise VerifierRunError(
             "configuration-changed",
             "the resolved verifier configuration no longer matches its pinned digest",
+        )
+    try:
+        current_passthrough = _passthrough_binary_hashes(
+            run.workspace, run.environment, run.passthrough_names
+        )
+    except VerifierRunError as exc:
+        raise VerifierRunError("passthrough-changed", str(exc)) from exc
+    if current_passthrough != run.passthrough_hashes:
+        raise VerifierRunError(
+            "passthrough-changed",
+            "an executable verifier-tool passthrough changed between resolve and execute",
         )
     cache_root = run.workspace / run.cache_path
     if not cache_root.is_dir() or run.cache_listing_sha256 is None:
@@ -1877,6 +1926,23 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
                 errors.append(
                     "CARGO_TARGET_DIR does not match the recorded --target-dir"
                 )
+    passthrough_hashes = record.get("environment_passthrough_hashes") or {}
+    if isinstance(passthrough_hashes, dict):
+        for name, expected in passthrough_hashes.items():
+            if not isinstance(name, str) or not isinstance(expected, str):
+                errors.append("the record has an invalid executable passthrough hash")
+                continue
+            value = os.environ.get(name)
+            if value is None:
+                errors.append(
+                    f"{name} is not set; cannot verify its recorded executable hash"
+                )
+                continue
+            path = _resolve_executable(workspace, value)
+            if path is None:
+                errors.append(f"{name} no longer resolves to an executable file")
+            elif _sha256_file(path) != expected:
+                errors.append(f"{name} executable hash changed after the run")
     for relative, expected in (record.get("input_hashes") or {}).items():
         input_path = workspace / relative
         if not input_path.is_file() or input_path.is_symlink():

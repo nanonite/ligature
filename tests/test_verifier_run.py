@@ -1,4 +1,5 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
+import copy
 import dataclasses
 import io
 import json
@@ -229,7 +230,7 @@ class ResolutionTest(VerifierRunFixture):
         guarantee["required_assurance"]["accepted_evidence_kinds"] = ["external-proptest"]
         (self.root / "ci/manifest/WP-DEMO.json").write_text(json.dumps(manifest))
         with self.assertRaises(verifier_run.VerifierRunError) as raised:
-            self.resolve(run_id="run-1")
+            self.resolve(None, run_id="run-1")
         self.assertEqual(raised.exception.code, "verifier-unsupported")
         self.assertIn("external-proptest", raised.exception.message)
         self.assertFalse((self.root / "ci/results/verifier-runs").exists())
@@ -261,6 +262,49 @@ class ResolutionTest(VerifierRunFixture):
             self.resolve(run_id="run-1")
         self.assertEqual(raised.exception.code, "toolchain-selection-missing")
 
+    def test_unknown_harnesses_only_refuse_when_inferring(self):
+        manifest = _manifest()
+        guarantee = copy.deepcopy(
+            manifest["definition_of_done"]["provided_guarantees"][0]
+        )
+        guarantee["harness"] = "proptest_x"
+        manifest["definition_of_done"]["provided_guarantees"].append(guarantee)
+
+        self.assertEqual(verifier_run._selected_verifier(manifest, "creusot"), "creusot")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run._selected_verifier(manifest, None)
+        self.assertEqual(raised.exception.code, "verifier-unsupported")
+        with self.assertRaises(verifier_run.VerifierRunError) as mismatch:
+            verifier_run._selected_verifier(manifest, "verus")
+        self.assertEqual(mismatch.exception.code, "verifier-mismatch")
+
+    def test_dot_crate_fallback_only_applies_to_a_sole_root_crate(self):
+        manifest = _manifest()
+        manifest["functions"] = ["cor::f"]
+        descriptor = _descriptor()
+        descriptor["crates"] = [
+            {
+                "crate_dir": ".",
+                "contracts_crate": "contracts",
+                "specs_search_root": "specs",
+            },
+            {
+                "crate_dir": "crates/core",
+                "contracts_crate": "contracts",
+                "specs_search_root": "crates/core/specs",
+            },
+        ]
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run._manifest_crate_dir(self.root, manifest, descriptor)
+        self.assertEqual(raised.exception.code, "crate-unresolved")
+
+        descriptor["crates"] = descriptor["crates"][:1]
+        crate_dir, cargo_manifest = verifier_run._manifest_crate_dir(
+            self.root, manifest, descriptor
+        )
+        self.assertEqual(crate_dir, ".")
+        self.assertEqual(cargo_manifest, self.root / "Cargo.toml")
+
     def test_audited_build_file_drift_refuses_before_cargo_runs(self):
         with patch(
             "configure_crate_profile.profile_build_file_errors",
@@ -289,6 +333,34 @@ class ResolutionTest(VerifierRunFixture):
             self.assertEqual(
                 verifier_run._audit_drift(self.root, descriptor, "crates/demo"),
                 ["crates/demo (cargo-creusot): build file drift"],
+            )
+
+    def test_a_deleted_recorded_build_file_refuses_when_the_ledger_exists(self):
+        descriptor = _descriptor()
+        ledger = self.root / "ci/results/protected-writes.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text(
+            '{"event": "crate-profile-configuration", "build_files": ['
+            '{"path": "Cargo.lock", "before_hash": "sha256:' + "a" * 64
+            + '", "after_hash": null}]}\n'
+        )
+        with patch(
+            "configure_crate_profile.profile_build_file_errors",
+            side_effect=FileNotFoundError("Cargo.lock"),
+        ):
+            with self.assertRaises(verifier_run.VerifierRunError) as raised:
+                verifier_run._audit_drift(self.root, descriptor, "crates/demo")
+        self.assertEqual(raised.exception.code, "build-file-audit-unreadable")
+        self.assertIn("recorded build file is missing", raised.exception.message)
+
+    def test_an_absent_ledger_is_the_only_file_not_found_that_is_ignored(self):
+        descriptor = _descriptor()
+        with patch(
+            "configure_crate_profile.profile_build_file_errors",
+            side_effect=FileNotFoundError("protected-writes.jsonl"),
+        ):
+            self.assertEqual(
+                verifier_run._audit_drift(self.root, descriptor, "crates/demo"), []
             )
 
 
@@ -333,6 +405,25 @@ class CargoAndToolchainIdentityTest(VerifierRunFixture):
 
 
 class ExecutionTest(VerifierRunFixture):
+    def test_default_runner_publishes_a_failed_record_when_cargo_cannot_exec(self):
+        run = self.resolve(run_id="run-nonexec")
+        not_executable = self.root / "not-executable"
+        not_executable.write_text("#!/bin/sh\nexit 0\n")
+        not_executable.chmod(0o644)
+        run = dataclasses.replace(
+            run, command=(str(not_executable), *run.command[1:])
+        )
+
+        record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIsNone(record["process"]["exit_code"])
+        self.assertIn(
+            "verifier run could not be executed", record["process"]["stderr_tail"]
+        )
+        self.assertTrue(run.record_path.is_file())
+        self.assertFalse((run.run_root / ".incomplete").exists())
+
     def test_execute_publishes_an_atomic_schema_valid_record(self):
         run = self.fake_run(self.resolve(run_id="run-1"))
         record = verifier_run.execute_verifier_run(run)
@@ -347,6 +438,167 @@ class ExecutionTest(VerifierRunFixture):
         errors = list(make_validator(schema).iter_errors(record))
         self.assertEqual(errors, [], [error.message for error in errors])
         self.assertEqual(verifier_run.validate_verifier_run(self.root, run.record_path), [])
+
+    def test_nested_src_directories_are_pinned_not_excluded(self):
+        for relative in (
+            "crates/demo/src/target/spec.rs",
+            "crates/demo/src/verif/spec.rs",
+            "crates/demo/src/vendor/spec.rs",
+        ):
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// nested source\n")
+        for relative in (
+            "crates/demo/target/root.rs",
+            "crates/demo/verif/root.rs",
+            "crates/demo/vendor/root.rs",
+            "crates/demo/node_modules/root.rs",
+            "crates/demo/.git/root.rs",
+            "ci/results/verifier-runs/WP-DEMO/creusot/other/inside.rs",
+        ):
+            path = self.root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("// ignored tree\n")
+
+        run = self.resolve(run_id="run-nested")
+
+        for relative in (
+            "crates/demo/src/target/spec.rs",
+            "crates/demo/src/verif/spec.rs",
+            "crates/demo/src/vendor/spec.rs",
+        ):
+            self.assertIn(relative, run.input_hashes)
+        self.assertNotIn("crates/demo/target/root.rs", run.input_hashes)
+        self.assertFalse(
+            any(
+                "verifier-runs" in path and path.endswith(".rs")
+                for path in run.input_hashes
+            ),
+            sorted(run.input_hashes),
+        )
+
+        nested = self.root / "crates/demo/src/target/spec.rs"
+        nested.write_text("// changed after resolve\n")
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run,
+                runner=lambda *_args, **_kwargs: self.fail("must not execute"),
+            )
+        self.assertEqual(raised.exception.code, "input-changed")
+        self.assertIn("crates/demo/src/target/spec.rs", raised.exception.message)
+
+    def test_run_process_kills_the_group_and_bounds_cleanup_on_any_exception(self):
+        for exception in (
+            subprocess.TimeoutExpired("cargo", 1),
+            KeyboardInterrupt(),
+        ):
+            with self.subTest(exception=type(exception).__name__):
+                class FakeProcess:
+                    pid = 12345
+
+                    def __init__(self):
+                        self.calls = []
+
+                    def communicate(self, timeout=None):
+                        self.calls.append(timeout)
+                        if len(self.calls) == 1:
+                            raise exception
+                        return "partial out", "partial err"
+
+                    def poll(self):
+                        return 0
+
+                    def kill(self):
+                        pass
+
+                process = FakeProcess()
+                with patch(
+                    "verifier_run.subprocess.Popen", return_value=process
+                ), patch(
+                    "verifier_run.os.getpgid", return_value=12345
+                ), patch("verifier_run.os.killpg") as killpg:
+                    if isinstance(exception, subprocess.TimeoutExpired):
+                        result = verifier_run._run_process(
+                            ["cargo"],
+                            workspace=self.root,
+                            environment={},
+                            timeout=1,
+                        )
+                        self.assertTrue(result[3])
+                        self.assertIsNone(result[0])
+                    else:
+                        with self.assertRaises(KeyboardInterrupt):
+                            verifier_run._run_process(
+                                ["cargo"],
+                                workspace=self.root,
+                                environment={},
+                                timeout=1,
+                            )
+                self.assertTrue(killpg.called)
+                self.assertEqual(process.calls, [1, 5])
+
+    def test_verifier_tool_passthrough_records_names_not_values(self):
+        passthrough_env = {
+            "WHY3CONFIG": "/host/why3.conf",
+            "Z3_EXE": "/host/z3",
+            "LD_LIBRARY_PATH": "/host/lib",
+            "RUSTFLAGS": "--cfg hostile",
+        }
+        captured = {}
+
+        def runner(argv, **kwargs):
+            captured.update(kwargs)
+            return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+        with patch.dict(os.environ, passthrough_env, clear=False):
+            run = self.fake_run(self.resolve(run_id="run-pass"))
+            record = verifier_run.execute_verifier_run(run, runner=runner)
+
+        self.assertEqual(
+            run.passthrough_names, ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH")
+        )
+        self.assertEqual(
+            record["environment_passthrough"],
+            ["WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"],
+        )
+        recorded = record["configuration"]["environment"]
+        for name in ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"):
+            self.assertNotIn(name, recorded)
+        self.assertNotIn("RUSTFLAGS", run.environment)
+        blob = json.dumps(record)
+        for value in ("/host/why3.conf", "/host/z3", "/host/lib", "hostile"):
+            self.assertNotIn(value, blob)
+        self.assertTrue(
+            run.environment["XDG_CONFIG_HOME"].endswith("xdg/config")
+        )
+        self.assertTrue(run.environment["XDG_CACHE_HOME"].endswith("xdg/cache"))
+        self.assertTrue(run.environment["XDG_DATA_HOME"].endswith("xdg/data"))
+
+    def test_a_dropped_cargo_config_is_recorded_as_a_note_without_contents(self):
+        source_cargo_home = self.root / "source-cargo-home"
+        source_cargo_home.mkdir()
+        (source_cargo_home / "config.toml").write_text(
+            "[build]\n# host cargo configuration that must not be copied\n"
+        )
+
+        def runner(argv, **kwargs):
+            return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+        with patch.dict(
+            os.environ, {"CARGO_HOME": str(source_cargo_home)}, clear=False
+        ):
+            run = self.fake_run(self.resolve(run_id="run-cargo-config"))
+            record = verifier_run.execute_verifier_run(run, runner=runner)
+
+        self.assertIsNotNone(run.cargo_config_note)
+        self.assertIn(str(source_cargo_home / "config.toml"), run.cargo_config_note)
+        self.assertEqual(
+            record["configuration"]["cargo_config_note"], run.cargo_config_note
+        )
+        self.assertFalse((run.run_root / "cargo-home" / "config.toml").exists())
+        self.assertNotIn(
+            "host cargo configuration that must not be copied", json.dumps(record)
+        )
 
     def test_execute_scrubs_ambient_cargo_and_rust_environment(self):
         captured = {}
@@ -372,7 +624,14 @@ class ExecutionTest(VerifierRunFixture):
         self.assertTrue(environment["CARGO_HOME"].endswith("cargo-home"))
         self.assertEqual(environment["CARGO_TARGET_DIR"], str(run.build_dir))
         self.assertTrue("HOME" in environment or "RUSTUP_HOME" in environment)
-        self.assertEqual(record["configuration"]["environment"], environment)
+        self.assertEqual(
+            record["configuration"]["environment"],
+            {
+                name: value
+                for name, value in environment.items()
+                if name not in run.passthrough_names
+            },
+        )
 
     def test_a_lockfile_changed_between_resolve_and_execute_is_refused(self):
         run = self.fake_run(self.resolve(run_id="run-lock"))

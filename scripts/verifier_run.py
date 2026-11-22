@@ -53,7 +53,8 @@ RUN_SCHEMA_VERSION = "1.0"
 RUN_KIND = "verifier-run"
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 VERIFIERS = ("creusot", "verus", "kani")
-_EXCLUDED_SOURCE_DIRS = {".git", "vendor", "node_modules", "target", "verifier-runs", "verif"}
+_EXCLUDED_ROOT_DIRS = {".git", "vendor", "node_modules", "target", "verif"}
+_EXCLUDED_ANYWHERE_DIRS = {"verifier-runs"}
 _AMBIENT_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -81,6 +82,11 @@ _AMBIENT_ALLOWLIST = (
 _TARGET_TRIPLE_SUFFIX = re.compile(
     r"-(?:x86_64|aarch64|i686|armv7|riscv64|powerpc64|s390x|wasm32|loongarch64)-.+$"
 )
+_VERIFIER_PASSTHROUGH = {
+    "creusot": ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"),
+    "verus": ("VERUS_Z3_PATH", "Z3_EXE", "LD_LIBRARY_PATH"),
+    "kani": ("KANI_HOME", "LD_LIBRARY_PATH"),
+}
 _TARGET_SELECTORS = {
     "lib": "--lib",
     "bin": "--bin",
@@ -132,6 +138,8 @@ class VerifierRun:
     matrix_entry: str | None
     command: tuple[str, ...]
     environment: dict[str, str]
+    passthrough_names: tuple[str, ...]
+    cargo_config_note: str | None
     input_hashes: dict[str, str]
     config_digest: str
     config_file: str
@@ -262,12 +270,6 @@ def _manifest_verifiers(manifest: dict) -> tuple[set[str], list[str]]:
 
 def _selected_verifier(manifest: dict, verifier: str | None) -> str:
     declared, unknown = _manifest_verifiers(manifest)
-    if unknown:
-        raise VerifierRunError(
-            "verifier-unsupported",
-            "the manifest declares unrecognized guarantee harness(es) "
-            f"{', '.join(sorted(unknown))}; expected creusot, verus or a kani_* harness",
-        )
     if verifier is not None:
         if verifier not in VERIFIERS:
             raise VerifierRunError(
@@ -281,6 +283,12 @@ def _selected_verifier(manifest: dict, verifier: str | None) -> str:
                 f"harness verifier(s) {', '.join(sorted(declared))}",
             )
         return verifier
+    if unknown:
+        raise VerifierRunError(
+            "verifier-unsupported",
+            "the manifest declares unrecognized guarantee harness(es) "
+            f"{', '.join(sorted(unknown))}; expected creusot, verus or a kani_* harness",
+        )
     if len(declared) == 1:
         inferred = next(iter(declared))
         if inferred not in VERIFIERS:
@@ -333,7 +341,7 @@ def _manifest_crate_dir(
         identifier = function.split("::", 1)[0]
         matches = declared.get(identifier)
         if not matches:
-            if "." in all_directories:
+            if all_directories == {"."}:
                 # A single-crate workspace can declare its crate at the
                 # workspace root. The manifest function's crate identifier is
                 # then the package/target name, not a directory basename.
@@ -352,10 +360,7 @@ def _manifest_crate_dir(
             )
         directories.add(matches[0])
     if not directories:
-        all_directories = {
-            directory for matches in declared.values() for directory in matches
-        }
-        if "." in all_directories:
+        if all_directories == {"."}:
             # A single-crate workspace can declare its crate at the workspace
             # root. The manifest function's crate identifier is then the
             # package/target name, not a directory basename; accept "." when
@@ -552,12 +557,18 @@ def _audit_drift(workspace: Path, descriptor: dict, crate_dir: str) -> list[str]
         ) from exc
     try:
         errors = profile_build_file_errors(workspace, descriptor)
-    except FileNotFoundError:
-        # The only genuinely absent input is an absent ledger, which the
-        # reader already represents as an empty event list. A race here is
-        # still "no audit". Any other exception is a damaged audit and must
-        # not silently authorize a run.
-        return []
+    except FileNotFoundError as exc:
+        # An absent ledger is the ordinary no-grant state. A FileNotFoundError
+        # while the ledger exists means a recorded build file (or the reader's
+        # view of it) disappeared; that is real drift, not "no audit".
+        from write_authorization import grant_ledger_path
+
+        if not grant_ledger_path(workspace).exists():
+            return []
+        raise VerifierRunError(
+            "build-file-audit-unreadable",
+            f"a recorded build file is missing or unreadable while the audit ledger exists: {exc}",
+        ) from exc
     except Exception as exc:  # noqa: BLE001
         raise VerifierRunError(
             "build-file-audit-unreadable",
@@ -591,7 +602,10 @@ def _source_files(
         if not path.is_file() or path.is_symlink():
             continue
         relative = path.relative_to(root)
-        if any(part in _EXCLUDED_SOURCE_DIRS for part in relative.parts):
+        parts = relative.parts
+        if parts and parts[0] in _EXCLUDED_ROOT_DIRS:
+            continue
+        if any(part in _EXCLUDED_ANYWHERE_DIRS for part in parts):
             continue
         if excluded_root is not None and (
             path == excluded_root or excluded_root in path.parents
@@ -686,7 +700,29 @@ def _configuration_payload_for_run(run: "VerifierRun") -> dict:
     )
 
 
-def _isolated_environment(run_root: Path, **extra: str) -> dict[str, str]:
+def _cargo_config_note() -> str | None:
+    source = os.environ.get("CARGO_HOME")
+    if source is None:
+        home = os.environ.get("HOME")
+        if not home:
+            return None
+        source = str(Path(home) / ".cargo")
+    for name in ("config.toml", "config"):
+        candidate = Path(source) / name
+        if candidate.is_file():
+            return (
+                f"{candidate} exists and is not loaded because CARGO_HOME is per-run"
+            )
+    return None
+
+
+def _isolated_environment(
+    run_root: Path,
+    *,
+    verifier: str,
+    passthrough: tuple[str, ...],
+    **extra: str,
+) -> dict[str, str]:
     """Build the child environment from an explicit allowlist.
 
     Ambient ``CARGO_*``/rustc variables (``RUSTFLAGS``, ``CARGO_BUILD_TARGET``,
@@ -694,18 +730,27 @@ def _isolated_environment(run_root: Path, **extra: str) -> dict[str, str]:
     ``RUSTUP_HOME`` are the deliberate exceptions rustup needs; they are
     recorded in the run's environment. ``CARGO_HOME`` is a fresh per-run
     directory so the user's ``~/.cargo/config.toml`` cannot change the build.
+    The verifier's own tool variables are passed only when named in the
+    per-verifier list, and their names (not values) are recorded on the run.
+    ``XDG_*`` directories are per-run, not inherited.
     """
     environment = {
         name: os.environ[name]
         for name in _AMBIENT_ALLOWLIST
         if name in os.environ
     }
+    for name in passthrough:
+        if name in os.environ:
+            environment[name] = os.environ[name]
     source = os.environ.get("CARGO_HOME")
     if source is None and environment.get("HOME"):
         source = str(Path(environment["HOME"]) / ".cargo")
     if source:
         environment["LIGATURE_CARGO_HOME_SOURCE"] = source
     environment["CARGO_HOME"] = str(run_root / "cargo-home")
+    environment["XDG_CONFIG_HOME"] = str(run_root / "xdg" / "config")
+    environment["XDG_CACHE_HOME"] = str(run_root / "xdg" / "cache")
+    environment["XDG_DATA_HOME"] = str(run_root / "xdg" / "data")
     environment.update(extra)
     return environment
 
@@ -885,8 +930,15 @@ def resolve_verifier_run(
         cargo=cargo_argv,
         matrix_entry=matrix_entry,
     )
+    passthrough = tuple(
+        name
+        for name in _VERIFIER_PASSTHROUGH.get(selected, ())
+        if name in os.environ
+    )
     environment = _isolated_environment(
         run_root,
+        verifier=selected,
+        passthrough=passthrough,
         CARGO_TARGET_DIR=str(build_dir),
         TMPDIR=str(run_root / "tmp"),
         LIGATURE_RUN_ID=run_id,
@@ -937,6 +989,8 @@ def resolve_verifier_run(
         matrix_entry=matrix_entry,
         command=tuple(command),
         environment=environment,
+        passthrough_names=passthrough,
+        cargo_config_note=_cargo_config_note(),
         input_hashes=input_hashes,
         config_digest=_canonical_digest(config_payload),
         config_file=_display_path(workspace, config_file),
@@ -990,6 +1044,7 @@ def _record(
         "started_at": started_at,
         "ended_at": ended_at,
         "run_root": _display_path(run.workspace, run.run_root),
+        "environment_passthrough": list(run.passthrough_names),
         "configuration": {
             "package": run.package,
             "crate_dir": run.crate_dir,
@@ -1003,7 +1058,12 @@ def _record(
             "cargo": run.cargo,
             "matrix_entry": run.matrix_entry,
             "command": list(run.command),
-            "environment": dict(run.environment),
+            "environment": {
+                name: value
+                for name, value in run.environment.items()
+                if name not in run.passthrough_names
+            },
+            "cargo_config_note": run.cargo_config_note,
             "config_file": run.config_file,
             "config_digest": run.config_digest,
         },
@@ -1049,6 +1109,13 @@ def _as_text(value: object) -> str:
     return str(value)
 
 
+def _kill_process_group(process) -> None:
+    try:
+        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def _run_process(
     command: list[str],
     *,
@@ -1056,7 +1123,7 @@ def _run_process(
     environment: dict[str, str],
     timeout: int,
 ) -> tuple[int | None, str, str, bool]:
-    """Run in a new session and kill the whole process group on timeout."""
+    """Run in a new session and kill the whole process group on any failure."""
     process = subprocess.Popen(
         command,
         cwd=workspace,
@@ -1068,14 +1135,27 @@ def _run_process(
     )
     try:
         stdout, stderr = process.communicate(timeout=timeout)
-        return process.returncode, _as_text(stdout), _as_text(stderr), False
-    except subprocess.TimeoutExpired:
+    except BaseException as exc:
+        _kill_process_group(process)
+        # An escaped descendant can keep the pipes open; never let cleanup
+        # hang after the kill. Two bounded attempts, then force the direct
+        # child and accept the captured prefix.
         try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        stdout, stderr = process.communicate()
-        return None, _as_text(stdout), _as_text(stderr), True
+            stdout, stderr = process.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                stdout, stderr = process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                stdout, stderr = "", ""
+        if isinstance(exc, subprocess.TimeoutExpired):
+            return None, _as_text(stdout), _as_text(stderr), True
+        raise
+    else:
+        return process.returncode, _as_text(stdout), _as_text(stderr), False
+    finally:
+        if process.poll() is None:
+            _kill_process_group(process)
 
 
 def execute_verifier_run(
@@ -1120,7 +1200,15 @@ def execute_verifier_run(
         )
     run.run_root.mkdir(parents=True)
     (run.run_root / ".incomplete").write_text("verifier run in progress\n")
-    for directory in (run.build_dir, run.proof_dir, run.temp_dir, run.local_config_dir):
+    for directory in (
+        run.build_dir,
+        run.proof_dir,
+        run.temp_dir,
+        run.local_config_dir,
+        run.run_root / "xdg" / "config",
+        run.run_root / "xdg" / "cache",
+        run.run_root / "xdg" / "data",
+    ):
         directory.mkdir(parents=True, exist_ok=True)
     cargo_home = Path(run.environment.get("CARGO_HOME") or (run.run_root / "cargo-home"))
     cargo_home.mkdir(parents=True, exist_ok=True)
@@ -1149,12 +1237,22 @@ def execute_verifier_run(
     started_at = _now()
     environment = dict(run.environment)
     if runner is subprocess.run:
-        exit_code, stdout, stderr, timed_out = _run_process(
-            list(run.command),
-            workspace=run.workspace,
-            environment=environment,
-            timeout=timeout,
-        )
+        timed_out = False
+        try:
+            exit_code, stdout, stderr, timed_out = _run_process(
+                list(run.command),
+                workspace=run.workspace,
+                environment=environment,
+                timeout=timeout,
+            )
+        except OSError as exc:
+            exit_code = None
+            stdout = ""
+            stderr = f"verifier run could not be executed: {exc}"
+        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+            exit_code = None
+            stdout = ""
+            stderr = f"verifier run failed before completion: {exc}"
     else:
         timed_out = False
         try:

@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/verifier-run-schema.json",
   "title": "Isolated verifier run record - v1.0",
-  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation, explicit --config file, allowlisted child environment and every input hash, and identifies the run's own build/proof/config/cargo-home roots. Ambient CARGO_*/RUSTFLAGS/RUSTC_WRAPPER/CARGO_BUILD_* values are not inherited; HOME and RUSTUP_HOME are passed deliberately for rustup. The run.json file is published atomically only after the command completes; a shared input that changes before or during the run makes the run refuse/fail instead of producing a clean record.",
+  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation, explicit --config file, allowlisted child environment and every input hash, and identifies the run's own build/proof/config/cargo-home roots. Ambient CARGO_*/RUSTFLAGS/RUSTC_WRAPPER/CARGO_BUILD_* values are not inherited; HOME and RUSTUP_HOME are passed deliberately for rustup. Verifier-tool variables are passed only from the documented per-verifier list and their names (not values) are recorded in environment_passthrough; XDG directories are per-run and RUSTUP_TOOLCHAIN is deliberately dropped in favor of the explicit +toolchain. cargo_config_note records when a user CARGO_HOME config was dropped, never its contents. The run.json file is published atomically only after the command completes; a shared input that changes before or during the run makes the run refuse/fail instead of producing a clean record.",
   "type": "object",
   "required": [
     "schema_version",
@@ -34,6 +34,11 @@
     "started_at": { "type": "string", "minLength": 1 },
     "ended_at": { "type": "string", "minLength": 1 },
     "run_root": { "type": "string", "minLength": 1 },
+    "environment_passthrough": {
+      "type": "array",
+      "description": "Names (never values) of verifier-tool variables passed through from the parent environment for this run.",
+      "items": { "type": "string", "minLength": 1 }
+    },
     "configuration": {
       "type": "object",
       "required": [
@@ -86,6 +91,10 @@
         "environment": {
           "type": "object",
           "additionalProperties": { "type": "string" }
+        },
+        "cargo_config_note": {
+          "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }],
+          "description": "Set when the user's CARGO_HOME config was dropped by per-run isolation; its contents are never copied into the record."
         },
         "config_file": { "type": "string", "minLength": 1 },
         "config_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }

@@ -208,11 +208,12 @@
 
     "change_request_stub": {
       "type": "object",
-      "required": ["change_request_id", "target", "summary"],
+      "required": ["change_request_id", "status", "target", "summary"],
       "additionalProperties": false,
       "description": "A machine-readable pointer toward opening a real change request -- not the request itself. check proposes; it never creates or approves one.",
       "properties": {
         "change_request_id": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["proposed", "open"] },
         "target": { "type": "string", "minLength": 1 },
         "summary": { "type": "string", "minLength": 1 }
       }

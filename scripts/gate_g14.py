@@ -2395,6 +2395,15 @@ def load_cluster_scope_result(
     display = _scope_display_path(workspace, path)
     try:
         digest = scope_analysis.sha256_file(path)
+    except OSError as exc:
+        return None, [
+            Finding(
+                "G14",
+                cluster,
+                f"the stored call-site scope result {display} cannot be read for hashing: {exc}",
+            )
+        ], "invalid", None, None
+    try:
         result = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         return None, [
@@ -2403,7 +2412,7 @@ def load_cluster_scope_result(
                 cluster,
                 f"the stored call-site scope result {display} is not readable JSON: {exc}",
             )
-        ], "invalid", display, None
+        ], "invalid", display, digest
     if not isinstance(result, dict):
         return None, [
             Finding(

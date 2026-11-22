@@ -1188,6 +1188,62 @@ class ScopeCallsiteAttributionTest(GateTestCase):
             self.errors(outcome),
         )
 
+    def test_a_truncated_scope_result_keeps_gate_status_and_check_schema_valid(self):
+        self.set_unresolved(0)
+        path = self.ws.root / "ci/results/scope/scheduler-core.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"schema_version": "1.0", "cluster": "scheduler-core"')
+        outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(outcome.callsite_scope["state"], "invalid")
+        result = outcome.callsite_scope["result"]
+        self.assertIsNotNone(result)
+        self.assertTrue(result["sha256"].startswith("sha256:"))
+        self.assertTrue(
+            any("is not readable JSON" in error for error in self.errors(outcome)),
+            self.errors(outcome),
+        )
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            report_outcomes([outcome], [], as_json=True)
+        gate_document = json.loads(buffer.getvalue())
+        status_document = project_state.build_project_state(
+            self.ws.root, self.ws.root / "project-descriptor.json"
+        )
+        check_document = project_state.build_consolidated_check(
+            self.ws.root, self.ws.root / "project-descriptor.json"
+        )
+        for schema_path, document, label in (
+            (ROOT / "docs" / "g14-report-schema.json", gate_document, "g14"),
+            (
+                ROOT / "schemas" / "project-state.schema.json",
+                status_document,
+                "project-state",
+            ),
+            (
+                ROOT / "schemas" / "consolidated-check.schema.json",
+                check_document,
+                "consolidated-check",
+            ),
+        ):
+            schema = json.loads(schema_path.read_text())
+            errors = list(make_validator(schema).iter_errors(document))
+            self.assertEqual(errors, [], f"{label}: {[error.message for error in errors]}")
+        gate_scope = gate_document["clusters"][0]["callsite_scope"]
+        status_scope = next(
+            item for item in status_document["clusters"]
+            if item["cluster"] == "scheduler-core"
+        )["callsite_scope"]
+        check_scope = next(
+            item for item in check_document["callsite_scope"]
+            if item["cluster"] == "scheduler-core"
+        )
+        self.assertEqual(gate_scope["state"], "invalid")
+        self.assertEqual(status_scope["state"], "invalid")
+        self.assertEqual(check_scope["state"], "invalid")
+
     def test_scope_uncertainty_is_reported_even_when_the_site_is_excluded(self):
         self.set_unresolved(1)
         outcome, _ = self.gate_with_scope(

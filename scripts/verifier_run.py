@@ -1,0 +1,1182 @@
+#!/usr/bin/env python3
+"""Isolated verifier runs for shared Cargo crates and workspaces.
+
+Plan.md §8.6 step 3 / chainlink #219. A verifier run is resolved from a work
+package's manifest and an explicitly selected verifier, not from whatever
+Cargo happens to discover in the current directory:
+
+* the Cargo package and target come from ``cargo metadata`` for the crate the
+  manifest's own ``functions[]`` name;
+* the toolchain, target triple and feature set come from the manifest's
+  ``provenance`` block and are passed explicitly;
+* the lockfile, runner executable, Cargo manifests/configuration and source
+  files are pinned by SHA-256 in the run's evidence record;
+* every run gets its own build, proof/output, temporary and verifier-config
+  directories, so two runs can use different feature sets or toolchains in
+  the same workspace without rewriting the other's mutable state;
+* the invocation and the input hashes are checked again before the run is
+  published, and the final ``run.json`` is written atomically. A shared build
+  input that changes during the run fails the run instead of being recorded as
+  a clean result.
+
+The module never writes a shared Cargo file. ``configure-crate`` remains the
+sanctioned writer for those files; this command only reads and hashes them and
+reports an audited build-file drift before invoking Cargo when the workspace
+has configure-crate audit events.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path, PurePosixPath
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import resources  # noqa: E402
+from atomic_write import write_atomically  # noqa: E402
+from project_descriptor import load_project_descriptor  # noqa: E402
+from schema_utils import make_validator  # noqa: E402
+from validate_work_package import gate_g1a, load_validator  # noqa: E402
+
+RUN_SCHEMA_VERSION = "1.0"
+RUN_KIND = "verifier-run"
+DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
+VERIFIERS = ("creusot", "verus", "kani")
+_TARGET_SELECTORS = {
+    "lib": "--lib",
+    "bin": "--bin",
+    "test": "--test",
+    "example": "--example",
+    "bench": "--bench",
+}
+
+
+class VerifierRunError(Exception):
+    """A refusal before or during a verifier run."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        required_inputs: list[str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.required_inputs = list(required_inputs or [])
+
+
+@dataclass(frozen=True)
+class VerifierRun:
+    """A fully resolved run, before execution."""
+
+    workspace: Path
+    work_package: str
+    obligations: tuple[str, ...]
+    verifier: str
+    run_id: str
+    run_root: Path
+    package: str
+    crate_dir: str
+    target_kind: str
+    target_name: str
+    cargo_manifest: str
+    cargo: str
+    target: str
+    features: tuple[str, ...]
+    cfg: tuple[str, ...]
+    toolchain: str
+    lockfile: str
+    lockfile_sha256: str
+    toolchain_file: str | None
+    matrix_entry: str | None
+    command: tuple[str, ...]
+    environment: dict[str, str]
+    input_hashes: dict[str, str]
+    config_digest: str
+    config_file: str
+
+    @property
+    def build_dir(self) -> Path:
+        return self.run_root / "target"
+
+    @property
+    def proof_dir(self) -> Path:
+        return self.run_root / "proof"
+
+    @property
+    def temp_dir(self) -> Path:
+        return self.run_root / "tmp"
+
+    @property
+    def local_config_dir(self) -> Path:
+        return self.run_root / "config"
+
+    @property
+    def record_path(self) -> Path:
+        return self.run_root / "run.json"
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+def _canonical_digest(payload: object) -> str:
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _display_path(workspace: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(workspace.resolve()).as_posix()
+    except (OSError, ValueError):
+        return path.as_posix()
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _resolve_cargo(workspace: Path, cargo: str) -> tuple[str, Path]:
+    candidate = Path(cargo)
+    if candidate.is_absolute() or "/" in cargo:
+        path = candidate if candidate.is_absolute() else workspace / candidate
+        if not path.is_file():
+            raise VerifierRunError(
+                "cargo-unavailable",
+                f"the selected Cargo executable {path} does not exist",
+                [str(path)],
+            )
+        return str(path.resolve()), path.resolve()
+    found = shutil.which(cargo)
+    if found is None:
+        raise VerifierRunError(
+            "cargo-unavailable",
+            f"no {cargo!r} executable was found on PATH",
+        )
+    path = Path(found)
+    return found, path.resolve()
+
+
+def _load_manifest(workspace: Path, work_package: str) -> tuple[Path, dict]:
+    path = workspace / "ci" / "manifest" / f"{work_package}.json"
+    if not path.is_file():
+        raise VerifierRunError(
+            "manifest-missing",
+            f"no work-package manifest at {_display_path(workspace, path)}",
+        )
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise VerifierRunError(
+            "manifest-unreadable", f"{_display_path(workspace, path)} is not readable JSON: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise VerifierRunError(
+            "manifest-unreadable", f"{_display_path(workspace, path)} is not a JSON object"
+        )
+    findings = gate_g1a(path, data, load_validator())
+    if findings:
+        raise VerifierRunError(
+            "manifest-invalid",
+            f"{_display_path(workspace, path)} is not a valid work-package manifest: "
+            + "; ".join(str(finding) for finding in findings),
+        )
+    if data.get("work_package") != work_package:
+        raise VerifierRunError(
+            "manifest-mismatch",
+            f"{_display_path(workspace, path)} declares {data.get('work_package')!r}, not "
+            f"{work_package!r}",
+        )
+    return path, data
+
+
+def _manifest_verifiers(manifest: dict) -> set[str]:
+    from bridge_harness import verifier_for_manifest_harness
+
+    verifiers: set[str] = set()
+    guarantees = (
+        manifest.get("definition_of_done", {}).get("provided_guarantees") or []
+    )
+    for entry in guarantees:
+        if not isinstance(entry, dict):
+            continue
+        harness = entry.get("harness")
+        if isinstance(harness, str) and harness:
+            verifiers.add(verifier_for_manifest_harness(harness))
+    return verifiers
+
+
+def _selected_verifier(manifest: dict, verifier: str | None) -> str:
+    declared = _manifest_verifiers(manifest)
+    if verifier is not None:
+        if verifier not in VERIFIERS:
+            raise VerifierRunError(
+                "verifier-unsupported",
+                f"unsupported verifier {verifier!r}; expected one of {', '.join(VERIFIERS)}",
+            )
+        if declared and verifier not in declared:
+            raise VerifierRunError(
+                "verifier-mismatch",
+                f"the selected verifier {verifier!r} does not match the manifest's declared "
+                f"harness verifier(s) {', '.join(sorted(declared))}",
+            )
+        return verifier
+    if len(declared) == 1:
+        return next(iter(declared))
+    if not declared:
+        raise VerifierRunError(
+            "verifier-required",
+            "the manifest declares no provided guarantee harness, so --verifier is required",
+        )
+    raise VerifierRunError(
+        "verifier-ambiguous",
+        "the manifest declares guarantees from more than one verifier "
+        f"({', '.join(sorted(declared))}); --verifier is required",
+    )
+
+
+def _crate_directories(descriptor: dict) -> dict[str, tuple[str, ...]]:
+    by_identifier: dict[str, list[str]] = {}
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        crate_dir = crate.get("crate_dir")
+        if not isinstance(crate_dir, str) or not crate_dir.strip():
+            continue
+        canonical = PurePosixPath(crate_dir.strip()).as_posix()
+        identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
+        if identifier:
+            by_identifier.setdefault(identifier, []).append(canonical)
+    return {
+        identifier: tuple(sorted(directories))
+        for identifier, directories in by_identifier.items()
+    }
+
+
+def _manifest_crate_dir(
+    workspace: Path, manifest: dict, descriptor: dict
+) -> tuple[str, Path]:
+    declared = _crate_directories(descriptor)
+    directories: set[str] = set()
+    for function in manifest.get("functions") or []:
+        if not isinstance(function, str):
+            continue
+        identifier = function.split("::", 1)[0]
+        matches = declared.get(identifier)
+        if not matches:
+            raise VerifierRunError(
+                "crate-unresolved",
+                f"manifest function {function!r} names crate identifier {identifier!r}, "
+                "which no descriptor crate directory normalizes to",
+            )
+        if len(matches) > 1:
+            raise VerifierRunError(
+                "crate-ambiguous",
+                f"manifest function {function!r} names crate identifier {identifier!r}, "
+                f"but the descriptor crates {', '.join(matches)} all normalize to it",
+            )
+        directories.add(matches[0])
+    if len(directories) != 1:
+        raise VerifierRunError(
+            "crate-ambiguous",
+            "a verifier run must resolve exactly one Cargo crate; the manifest's functions "
+            f"name {', '.join(sorted(directories)) or 'none'}",
+        )
+    crate_dir = next(iter(directories))
+    return crate_dir, workspace / crate_dir / "Cargo.toml"
+
+
+def _metadata(cargo: str, workspace: Path, manifest_path: Path) -> dict:
+    command = [
+        cargo,
+        "metadata",
+        "--locked",
+        "--no-deps",
+        "--format-version",
+        "1",
+        "--manifest-path",
+        str(manifest_path),
+    ]
+    completed = subprocess.run(
+        command,
+        cwd=workspace,
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    if completed.returncode != 0:
+        raise VerifierRunError(
+            "cargo-metadata-failed",
+            "cargo metadata --locked --no-deps failed before the verifier run: "
+            + (completed.stderr.strip() or completed.stdout.strip() or f"exit {completed.returncode}"),
+            [str(manifest_path)],
+        )
+    try:
+        data = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise VerifierRunError(
+            "cargo-metadata-invalid", f"cargo metadata did not print JSON: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        raise VerifierRunError(
+            "cargo-metadata-invalid", "cargo metadata printed a non-object JSON value"
+        )
+    return data
+
+
+def _package_for_manifest(metadata: dict, manifest_path: Path) -> tuple[dict, dict]:
+    target = manifest_path.resolve()
+    matches = [
+        package
+        for package in metadata.get("packages") or []
+        if isinstance(package, dict)
+        and isinstance(package.get("manifest_path"), str)
+        and Path(package["manifest_path"]).resolve() == target
+    ]
+    if len(matches) != 1:
+        raise VerifierRunError(
+            "package-unresolved",
+            f"cargo metadata found {len(matches)} package(s) for {manifest_path}; expected exactly one",
+        )
+    package = matches[0]
+    name = package.get("name")
+    if not isinstance(name, str) or not name:
+        raise VerifierRunError("package-unresolved", "the resolved Cargo package has no name")
+    targets = [item for item in package.get("targets") or [] if isinstance(item, dict)]
+    lib = next((item for item in targets if "lib" in (item.get("kind") or [])), None)
+    binary = next((item for item in targets if "bin" in (item.get("kind") or [])), None)
+    selected = lib or binary
+    if selected is None:
+        raise VerifierRunError(
+            "target-unresolved",
+            f"Cargo package {name!r} has no lib or bin target to run a verifier against",
+        )
+    if not isinstance(selected.get("name"), str) or not isinstance(selected.get("kind"), list):
+        raise VerifierRunError(
+            "target-unresolved", f"Cargo package {name!r} has an unreadable target record"
+        )
+    kind = "lib" if "lib" in selected["kind"] else "bin"
+    return package, {"kind": kind, "name": selected["name"]}
+
+
+def _lockfile(workspace: Path, metadata: dict, crate_dir: str) -> Path:
+    candidates: list[Path] = []
+    workspace_root = metadata.get("workspace_root")
+    if isinstance(workspace_root, str) and workspace_root:
+        candidates.append(Path(workspace_root) / "Cargo.lock")
+    candidates.append(workspace / crate_dir / "Cargo.lock")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise VerifierRunError(
+        "lockfile-missing",
+        "no Cargo.lock exists for the selected crate; a verifier run is pinned to an exact "
+        "lockfile and will not create one",
+        [str(path) for path in candidates],
+    )
+
+
+def _toolchain_file(workspace: Path, crate_dir: str, metadata: dict) -> Path | None:
+    candidates = [workspace / crate_dir / "rust-toolchain.toml"]
+    workspace_root = metadata.get("workspace_root")
+    if isinstance(workspace_root, str) and workspace_root:
+        candidates.append(Path(workspace_root) / "rust-toolchain.toml")
+    candidates.append(workspace / "rust-toolchain.toml")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _check_toolchain_file(path: Path | None, toolchain: str) -> None:
+    if path is None:
+        return
+    try:
+        data = tomllib.loads(path.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise VerifierRunError(
+            "toolchain-unreadable", f"{path} is not a readable rust-toolchain.toml: {exc}"
+        ) from exc
+    channel = data.get("toolchain", {}).get("channel") if isinstance(data.get("toolchain"), dict) else None
+    if not isinstance(channel, str) or not channel:
+        return
+    if toolchain != channel and toolchain not in channel and channel not in toolchain:
+        raise VerifierRunError(
+            "toolchain-mismatch",
+            f"manifest provenance pins toolchain {toolchain!r}, but {path} names channel "
+            f"{channel!r}; configure-crate must reconcile them before a run",
+            [str(path)],
+        )
+
+
+def _matrix_entry(
+    descriptor: dict, crate_dir: str, verifier: str
+) -> str | None:
+    selections = descriptor.get("toolchains") or []
+    if not selections:
+        return None
+    for entry in selections:
+        if not isinstance(entry, dict) or entry.get("verifier") != verifier:
+            continue
+        root = entry.get("project_root")
+        if not isinstance(root, str):
+            continue
+        canonical = PurePosixPath(root).as_posix()
+        if canonical in (".", "") or crate_dir == canonical or crate_dir.startswith(canonical + "/"):
+            matrix_entry = entry.get("matrix_entry")
+            return str(matrix_entry) if isinstance(matrix_entry, str) else None
+    raise VerifierRunError(
+        "toolchain-selection-missing",
+        f"the descriptor declares toolchain selections but none covers crate {crate_dir!r} "
+        f"for verifier {verifier!r}",
+    )
+
+
+def _audit_drift(workspace: Path, descriptor: dict, crate_dir: str) -> list[str]:
+    try:
+        from configure_crate_profile import profile_build_file_errors
+    except Exception:  # noqa: BLE001 -- audit support is optional, never a run blocker
+        return []
+    try:
+        errors = profile_build_file_errors(workspace, descriptor)
+    except Exception:  # noqa: BLE001 -- same: a missing ledger is not a run input
+        return []
+    relevant = []
+    for error in errors:
+        if crate_dir in error or "Cargo.lock" in error or "rust-toolchain" in error:
+            relevant.append(error)
+    return relevant
+
+
+def _source_files(workspace: Path, crate_dir: str) -> list[Path]:
+    root = workspace / crate_dir
+    files: list[Path] = []
+    for path in sorted(root.rglob("*.rs")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        relative = path.relative_to(root).as_posix()
+        if relative.startswith(("target/", "verif/")):
+            continue
+        files.append(path)
+    return files
+
+
+def _input_hashes(
+    workspace: Path,
+    manifest_path: Path,
+    crate_dir: str,
+    lockfile: Path,
+    toolchain_file: Path | None,
+    cargo_path: Path,
+    config_files: list[Path],
+) -> dict[str, str]:
+    paths: list[Path] = [
+        manifest_path,
+        workspace / crate_dir / "Cargo.toml",
+        lockfile,
+        cargo_path,
+    ]
+    descriptor_path = workspace / "project-descriptor.json"
+    if descriptor_path.is_file():
+        paths.append(descriptor_path)
+    workspace_manifest = workspace / "Cargo.toml"
+    if workspace_manifest.is_file() and workspace_manifest.resolve() != (workspace / crate_dir / "Cargo.toml").resolve():
+        paths.append(workspace_manifest)
+    if toolchain_file is not None:
+        paths.append(toolchain_file)
+    paths.extend(config_files)
+    build_script = workspace / crate_dir / "build.rs"
+    if build_script.is_file():
+        paths.append(build_script)
+    paths.extend(_source_files(workspace, crate_dir))
+    hashes: dict[str, str] = {}
+    for path in paths:
+        if path.is_file() and not path.is_symlink():
+            hashes[_display_path(workspace, path)] = _sha256_file(path)
+    return hashes
+
+
+def _configuration_payload(
+    *,
+    package: str,
+    crate_dir: str,
+    target_kind: str,
+    target_name: str,
+    cargo_manifest: str,
+    target: str,
+    features: tuple[str, ...],
+    cfg: tuple[str, ...],
+    toolchain: str,
+    lockfile: str,
+    lockfile_sha256: str,
+    cargo: str,
+    matrix_entry: str | None,
+) -> dict:
+    return {
+        "package": package,
+        "crate_dir": crate_dir,
+        "target": {"kind": target_kind, "name": target_name},
+        "cargo_manifest": cargo_manifest,
+        "target_triple": target,
+        "features": list(features),
+        "cfg": list(cfg),
+        "toolchain": toolchain,
+        "lockfile": {"path": lockfile, "sha256": lockfile_sha256},
+        "cargo": cargo,
+        "matrix_entry": matrix_entry,
+    }
+
+
+def _verifier_command(
+    *,
+    cargo: str,
+    verifier: str,
+    toolchain: str,
+    cargo_manifest: str,
+    package: str,
+    target_kind: str,
+    target_name: str,
+    target: str,
+    build_dir: Path,
+    proof_dir: Path,
+    features: tuple[str, ...],
+    extra_args: tuple[str, ...],
+) -> list[str]:
+    argv = [cargo, f"+{toolchain}", verifier]
+    if verifier == "kani":
+        argv.extend(["-Z", "unstable-options"])
+    elif verifier == "verus":
+        argv.append("verify")
+    argv.extend(["--manifest-path", cargo_manifest, "--package", package])
+    selector = _TARGET_SELECTORS.get(target_kind)
+    if selector is None:
+        raise VerifierRunError(
+            "target-unsupported", f"unsupported target kind {target_kind!r} for a verifier run"
+        )
+    argv.append(selector)
+    if target_kind != "lib":
+        argv.append(target_name)
+    argv.extend([
+        "--target",
+        target,
+        "--target-dir",
+        str(build_dir),
+        "--locked",
+        "--no-default-features",
+    ])
+    if features:
+        argv.extend(["--features", ",".join(features)])
+    if verifier == "creusot":
+        argv.extend(["--output-dir", str(proof_dir)])
+    elif verifier == "verus":
+        argv.extend(["--output-json", str(proof_dir / "verus.json")])
+    elif verifier == "kani":
+        argv.extend(["--output-format", "regular", "--output-into-files"])
+    argv.extend(extra_args)
+    return argv
+
+
+def resolve_verifier_run(
+    workspace: Path,
+    work_package: str,
+    verifier: str | None = None,
+    *,
+    run_id: str | None = None,
+    output_root: Path | None = None,
+    descriptor: dict | None = None,
+    cargo: str = "cargo",
+    extra_args: tuple[str, ...] = (),
+) -> VerifierRun:
+    """Resolve one verifier run from the work package and selected verifier."""
+    workspace = workspace.resolve()
+    manifest_path, manifest = _load_manifest(workspace, work_package)
+    selected = _selected_verifier(manifest, verifier)
+    if descriptor is None:
+        descriptor = load_project_descriptor(workspace / "project-descriptor.json")
+    crate_dir, cargo_manifest = _manifest_crate_dir(workspace, manifest, descriptor)
+    if not cargo_manifest.is_file():
+        raise VerifierRunError(
+            "cargo-manifest-missing",
+            f"the descriptor's crate {crate_dir!r} has no Cargo.toml at "
+            f"{_display_path(workspace, cargo_manifest)}",
+        )
+    cargo_argv, cargo_path = _resolve_cargo(workspace, cargo)
+    metadata = _metadata(cargo_argv, workspace, cargo_manifest)
+    package, target = _package_for_manifest(metadata, cargo_manifest)
+    provenance = manifest.get("provenance") or {}
+    if not isinstance(provenance, dict):
+        raise VerifierRunError("provenance-missing", "the manifest has no provenance object")
+    toolchain = provenance.get("toolchain")
+    target_triple = provenance.get("target")
+    features_value = provenance.get("features")
+    if not isinstance(toolchain, str) or not toolchain:
+        raise VerifierRunError("provenance-missing", "manifest provenance.toolchain is missing")
+    if not isinstance(target_triple, str) or not target_triple:
+        raise VerifierRunError("provenance-missing", "manifest provenance.target is missing")
+    if not isinstance(features_value, list) or any(
+        not isinstance(feature, str) or not feature for feature in features_value
+    ):
+        raise VerifierRunError(
+            "provenance-missing", "manifest provenance.features must be an array of strings"
+        )
+    features = tuple(sorted(set(features_value)))
+    lockfile = _lockfile(workspace, metadata, crate_dir)
+    toolchain_file = _toolchain_file(workspace, crate_dir, metadata)
+    _check_toolchain_file(toolchain_file, toolchain)
+    matrix_entry = _matrix_entry(descriptor, crate_dir, selected)
+    audit_errors = _audit_drift(workspace, descriptor, crate_dir)
+    if audit_errors:
+        raise VerifierRunError(
+            "build-file-drift",
+            "the crate's audited build files do not match the current configuration: "
+            + "; ".join(audit_errors),
+        )
+
+    run_id = run_id or (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    )
+    if not all(character.isalnum() or character in "-_." for character in run_id):
+        raise VerifierRunError(
+            "run-id-invalid", f"run id {run_id!r} may contain only letters, digits, '-', '_' and '.'"
+        )
+    if run_id in (".", "..") or run_id.startswith("."):
+        raise VerifierRunError(
+            "run-id-invalid", f"run id {run_id!r} must not be a dot path component"
+        )
+    root = (output_root or DEFAULT_OUTPUT_ROOT)
+    if not root.is_absolute():
+        root = workspace / root
+    run_root = root / work_package / selected / run_id
+    if run_root.exists():
+        raise VerifierRunError(
+            "run-root-exists",
+            f"refusing to reuse the existing verifier run root {_display_path(workspace, run_root)}",
+        )
+
+    config_files: list[Path] = []
+    for candidate in (
+        workspace / ".cargo" / "config.toml",
+        workspace / ".cargo" / "config",
+        workspace / crate_dir / ".cargo" / "config.toml",
+        workspace / crate_dir / ".cargo" / "config",
+    ):
+        if candidate.is_file():
+            config_files.append(candidate)
+    build_dir = run_root / "target"
+    proof_dir = run_root / "proof"
+    command = _verifier_command(
+        cargo=cargo_argv,
+        verifier=selected,
+        toolchain=toolchain,
+        cargo_manifest=_display_path(workspace, cargo_manifest),
+        package=str(package["name"]),
+        target_kind=target["kind"],
+        target_name=target["name"],
+        target=target_triple,
+        build_dir=build_dir,
+        proof_dir=proof_dir,
+        features=features,
+        extra_args=extra_args,
+    )
+    config_payload = _configuration_payload(
+        package=str(package["name"]),
+        crate_dir=crate_dir,
+        target_kind=target["kind"],
+        target_name=target["name"],
+        cargo_manifest=_display_path(workspace, cargo_manifest),
+        target=target_triple,
+        features=features,
+        cfg=(),
+        toolchain=toolchain,
+        lockfile=_display_path(workspace, lockfile),
+        lockfile_sha256=_sha256_file(lockfile),
+        cargo=cargo_argv,
+        matrix_entry=matrix_entry,
+    )
+    environment = {
+        "CARGO_TARGET_DIR": str(build_dir),
+        "TMPDIR": str(run_root / "tmp"),
+        "LIGATURE_RUN_ID": run_id,
+        "LIGATURE_RUN_ROOT": str(run_root),
+        "LIGATURE_VERIFIER": selected,
+        "LIGATURE_WORK_PACKAGE": work_package,
+    }
+    if selected == "creusot":
+        environment["OUTPUT_DIR"] = str(proof_dir)
+    config_file = run_root / "config" / "cargo-config.toml"
+    input_hashes = _input_hashes(
+        workspace,
+        manifest_path,
+        crate_dir,
+        lockfile,
+        toolchain_file,
+        cargo_path,
+        config_files,
+    )
+    return VerifierRun(
+        workspace=workspace,
+        work_package=work_package,
+        obligations=tuple(
+            sorted(
+                str(obligation)
+                for obligation in manifest.get("obligations") or []
+                if isinstance(obligation, str)
+            )
+        ),
+        verifier=selected,
+        run_id=run_id,
+        run_root=run_root,
+        package=str(package["name"]),
+        crate_dir=crate_dir,
+        target_kind=target["kind"],
+        target_name=target["name"],
+        cargo_manifest=_display_path(workspace, cargo_manifest),
+        cargo=cargo_argv,
+        target=target_triple,
+        features=features,
+        cfg=(),
+        toolchain=toolchain,
+        lockfile=_display_path(workspace, lockfile),
+        lockfile_sha256=_sha256_file(lockfile),
+        toolchain_file=(
+            _display_path(workspace, toolchain_file) if toolchain_file is not None else None
+        ),
+        matrix_entry=matrix_entry,
+        command=tuple(command),
+        environment=environment,
+        input_hashes=input_hashes,
+        config_digest=_canonical_digest(config_payload),
+        config_file=_display_path(workspace, config_file),
+    )
+
+
+def _run_schema() -> dict:
+    return json.loads(resources.resource_path("docs", "verifier-run-schema.json").read_text())
+
+
+def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
+    files: list[dict] = []
+    if not proof_dir.is_dir():
+        return files
+    for path in sorted(proof_dir.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        files.append(
+            {
+                "path": path.relative_to(run_root).as_posix(),
+                "sha256": _sha256_file(path),
+            }
+        )
+    return files
+
+
+def _tail(text: str, limit: int = 4000) -> str:
+    return text[-limit:] if len(text) > limit else text
+
+
+def _record(
+    run: VerifierRun,
+    *,
+    status: str,
+    started_at: str,
+    ended_at: str,
+    process: dict,
+    outputs: list[dict],
+    reason: str | None,
+    input_hashes: dict[str, str],
+) -> dict:
+    return {
+        "schema_version": RUN_SCHEMA_VERSION,
+        "kind": RUN_KIND,
+        "run_id": run.run_id,
+        "work_package": run.work_package,
+        "obligations": list(run.obligations),
+        "verifier": run.verifier,
+        "status": status,
+        "reason": reason,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "run_root": _display_path(run.workspace, run.run_root),
+        "configuration": {
+            "package": run.package,
+            "crate_dir": run.crate_dir,
+            "target": {"kind": run.target_kind, "name": run.target_name},
+            "cargo_manifest": run.cargo_manifest,
+            "target_triple": run.target,
+            "features": list(run.features),
+            "cfg": list(run.cfg),
+            "toolchain": run.toolchain,
+            "lockfile": {"path": run.lockfile, "sha256": run.lockfile_sha256},
+            "cargo": run.cargo,
+            "matrix_entry": run.matrix_entry,
+            "command": list(run.command),
+            "environment": dict(run.environment),
+            "config_file": run.config_file,
+            "config_digest": run.config_digest,
+        },
+        "input_hashes": dict(input_hashes),
+        "outputs": outputs,
+        "process": process,
+    }
+
+
+def execute_verifier_run(
+    run: VerifierRun,
+    *,
+    runner=subprocess.run,
+    timeout: int = 3600,
+) -> dict:
+    """Execute a resolved run, publish its record atomically and return it."""
+    if run.run_root.exists():
+        raise VerifierRunError(
+            "run-root-exists",
+            f"refusing to reuse the existing verifier run root {run.run_root}",
+        )
+    run.run_root.mkdir(parents=True)
+    (run.run_root / ".incomplete").write_text("verifier run in progress\n")
+    for directory in (run.build_dir, run.proof_dir, run.temp_dir, run.local_config_dir):
+        directory.mkdir(parents=True, exist_ok=True)
+    config_path = run.run_root / "config" / "cargo-config.toml"
+    write_atomically(
+        config_path,
+        "[build]\n"
+        f"target-dir = {json.dumps(str(run.build_dir))}\n"
+        f"# ligature verifier run {run.run_id}\n",
+    )
+    before = _input_hashes(
+        run.workspace,
+        run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
+        run.crate_dir,
+        run.workspace / run.lockfile,
+        run.workspace / run.toolchain_file if run.toolchain_file else None,
+        Path(run.cargo).resolve(),
+        [
+            run.workspace / path
+            for path in (
+                ".cargo/config.toml",
+                ".cargo/config",
+                f"{run.crate_dir}/.cargo/config.toml",
+                f"{run.crate_dir}/.cargo/config",
+            )
+            if (run.workspace / path).is_file()
+        ],
+    )
+    before[run.config_file] = _sha256_file(config_path)
+    started_at = _now()
+    timed_out = False
+    if runner is subprocess.run:
+        environment = dict(os.environ)
+        environment.update(run.environment)
+    else:
+        environment = dict(run.environment)
+    try:
+        completed = runner(
+            list(run.command),
+            cwd=run.workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=environment,
+        )
+        exit_code = completed.returncode
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = None
+        stdout = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
+        stderr += f"\nverifier run timed out after {timeout}s"
+    except OSError as exc:
+        exit_code = None
+        stdout = ""
+        stderr = f"verifier run could not be executed: {exc}"
+    ended_at = _now()
+
+    after = _input_hashes(
+        run.workspace,
+        run.workspace / "ci" / "manifest" / f"{run.work_package}.json",
+        run.crate_dir,
+        run.workspace / run.lockfile,
+        run.workspace / run.toolchain_file if run.toolchain_file else None,
+        Path(run.cargo).resolve(),
+        [
+            run.workspace / path
+            for path in (
+                ".cargo/config.toml",
+                ".cargo/config",
+                f"{run.crate_dir}/.cargo/config.toml",
+                f"{run.crate_dir}/.cargo/config",
+            )
+            if (run.workspace / path).is_file()
+        ],
+    )
+    after[run.config_file] = _sha256_file(config_path)
+    changed = sorted(
+        path for path in set(before) & set(after) if before[path] != after[path]
+    )
+    added = sorted(set(after) - set(before))
+    removed = sorted(set(before) - set(after))
+    reason = None
+    if changed or added or removed:
+        reason = (
+            "a shared verifier input changed during the run"
+            + (f": changed {', '.join(changed)}" if changed else "")
+            + (f"; added {', '.join(added)}" if added else "")
+            + (f"; removed {', '.join(removed)}" if removed else "")
+        )
+        status = "failed"
+    elif timed_out:
+        status = "failed"
+        reason = f"verifier run timed out after {timeout}s"
+    elif exit_code != 0:
+        status = "failed"
+        reason = f"verifier command exited {exit_code}"
+    else:
+        status = "completed"
+    outputs = _output_files(run.run_root, run.proof_dir)
+    record = _record(
+        run,
+        status=status,
+        started_at=started_at,
+        ended_at=ended_at,
+        process={
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "stdout_tail": _tail(stdout),
+            "stderr_tail": _tail(stderr),
+        },
+        outputs=outputs,
+        reason=reason,
+        input_hashes=after,
+    )
+    errors = list(make_validator(_run_schema()).iter_errors(record))
+    if errors:
+        raise VerifierRunError(
+            "run-record-invalid",
+            "the verifier run record is not schema-valid: "
+            + "; ".join(error.message for error in errors[:5]),
+        )
+    write_atomically(run.record_path, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    incomplete = run.run_root / ".incomplete"
+    if incomplete.exists():
+        incomplete.unlink()
+    return record
+
+
+def _run_root_for_record(workspace: Path, record: dict) -> Path:
+    run_root = record.get("run_root")
+    if not isinstance(run_root, str) or not run_root:
+        raise VerifierRunError("run-record-invalid", "the run record has no run_root")
+    path = Path(run_root)
+    return path if path.is_absolute() else workspace / path
+
+
+def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
+    """Revalidate a published run against its current inputs and outputs."""
+    workspace = workspace.resolve()
+    path = record_path
+    if path.is_dir():
+        path = path / "run.json"
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        return [f"{path} is not readable JSON: {exc}"]
+    errors = list(make_validator(_run_schema()).iter_errors(record))
+    if errors:
+        return [f"{path} is not a valid verifier-run record: {error.message}" for error in errors[:5]]
+    configuration = record.get("configuration") or {}
+    expected_digest = _canonical_digest({
+        "package": configuration.get("package"),
+        "crate_dir": configuration.get("crate_dir"),
+        "target": configuration.get("target"),
+        "cargo_manifest": configuration.get("cargo_manifest"),
+        "target_triple": configuration.get("target_triple"),
+        "features": configuration.get("features"),
+        "cfg": configuration.get("cfg"),
+        "toolchain": configuration.get("toolchain"),
+        "lockfile": configuration.get("lockfile"),
+        "cargo": configuration.get("cargo"),
+        "matrix_entry": configuration.get("matrix_entry"),
+    })
+    if configuration.get("config_digest") != expected_digest:
+        errors.append("configuration digest does not match the record's own configuration")
+    command = configuration.get("command")
+    if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
+        errors.append("the record has no readable verifier command")
+    else:
+        required = [
+            f"+{configuration.get('toolchain')}",
+            "--package",
+            str(configuration.get("package")),
+            "--target",
+            str(configuration.get("target_triple")),
+            "--locked",
+            "--target-dir",
+        ]
+        missing = [token for token in required if token not in command]
+        if missing:
+            errors.append(
+                "the recorded invocation does not pin " + ", ".join(missing)
+            )
+        environment = configuration.get("environment")
+        if not isinstance(environment, dict):
+            errors.append("the record has no readable environment")
+        elif "--target-dir" in command:
+            index = command.index("--target-dir")
+            if index + 1 >= len(command):
+                errors.append("the recorded invocation has no --target-dir value")
+            elif environment.get("CARGO_TARGET_DIR") != command[index + 1]:
+                errors.append(
+                    "CARGO_TARGET_DIR does not match the recorded --target-dir"
+                )
+    for relative, expected in (record.get("input_hashes") or {}).items():
+        input_path = workspace / relative
+        if not input_path.is_file() or input_path.is_symlink():
+            errors.append(f"input {relative} is missing or a symlink")
+        elif _sha256_file(input_path) != expected:
+            errors.append(f"input {relative} changed after the run")
+    manifest_path = workspace / "ci" / "manifest" / f"{record.get('work_package')}.json"
+    if not manifest_path.is_file():
+        errors.append("the work-package manifest no longer exists")
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            errors.append(f"the work-package manifest is not readable: {exc}")
+        else:
+            current = sorted(
+                obligation
+                for obligation in manifest.get("obligations") or []
+                if isinstance(obligation, str)
+            )
+            if current != sorted(record.get("obligations") or []):
+                errors.append(
+                    "the work-package manifest's obligation set changed after the run"
+                )
+    run_root = _run_root_for_record(workspace, record)
+    for output in record.get("outputs") or []:
+        relative = output.get("path") if isinstance(output, dict) else None
+        expected = output.get("sha256") if isinstance(output, dict) else None
+        if not isinstance(relative, str) or not isinstance(expected, str):
+            errors.append("run record has an invalid output entry")
+            continue
+        output_path = run_root / relative
+        if not output_path.is_file() or output_path.is_symlink():
+            errors.append(f"output {relative} is missing or a symlink")
+        elif _sha256_file(output_path) != expected:
+            errors.append(f"output {relative} changed after the run")
+    if record.get("status") == "completed" and not (run_root / "run.json").is_file():
+        errors.append("the published run record is not present in its run root")
+    return errors
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--workspace", type=Path, default=Path("."))
+    parser.add_argument("--descriptor", type=Path, default=None)
+    parser.add_argument("--work-package", required=True)
+    parser.add_argument("--verifier", choices=VERIFIERS, default=None)
+    parser.add_argument("--run-id", default=None)
+    parser.add_argument("--output-root", type=Path, default=None)
+    parser.add_argument("--cargo", default="cargo")
+    parser.add_argument("--extra-arg", action="append", default=[])
+    parser.add_argument("--timeout", type=int, default=3600)
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--check", type=Path, default=None)
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    workspace = args.workspace.resolve()
+    if args.check is not None:
+        errors = validate_verifier_run(workspace, args.check)
+        if args.json:
+            print(json.dumps({"valid": not errors, "errors": errors}, indent=2, sort_keys=True))
+        elif errors:
+            print(f"FAIL: {len(errors)} finding(s)")
+            for error in errors:
+                print(f"  - {error}")
+        else:
+            print(f"OK: {args.check} is fresh and internally consistent")
+        return 1 if errors else 0
+    descriptor = None
+    if args.descriptor is not None:
+        descriptor = load_project_descriptor(args.descriptor)
+    try:
+        run = resolve_verifier_run(
+            workspace,
+            args.work_package,
+            args.verifier,
+            run_id=args.run_id,
+            output_root=args.output_root,
+            descriptor=descriptor,
+            cargo=args.cargo,
+            extra_args=tuple(args.extra_arg),
+        )
+    except VerifierRunError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.dry_run:
+        payload = {
+            "work_package": run.work_package,
+            "verifier": run.verifier,
+            "run_id": run.run_id,
+            "run_root": _display_path(workspace, run.run_root),
+            "command": list(run.command),
+            "environment": run.environment,
+            "configuration": {
+                "package": run.package,
+                "crate_dir": run.crate_dir,
+                "target": run.target,
+                "features": list(run.features),
+                "toolchain": run.toolchain,
+                "lockfile": run.lockfile,
+                "lockfile_sha256": run.lockfile_sha256,
+                "config_digest": run.config_digest,
+                "matrix_entry": run.matrix_entry,
+            },
+            "input_hashes": run.input_hashes,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        return 0
+    try:
+        record = execute_verifier_run(run, timeout=args.timeout)
+    except VerifierRunError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps({
+            "status": record["status"],
+            "run_id": record["run_id"],
+            "record": _display_path(workspace, run.record_path),
+            "reason": record.get("reason"),
+        }, indent=2, sort_keys=True))
+    else:
+        print(
+            f"{record['status'].upper()}: {record['run_id']} "
+            f"({record['work_package']}, {record['verifier']}) -> "
+            f"{_display_path(workspace, run.record_path)}"
+        )
+        if record.get("reason"):
+            print(f"  reason: {record['reason']}")
+    return 0 if record["status"] == "completed" else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

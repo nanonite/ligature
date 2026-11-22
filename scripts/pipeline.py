@@ -544,6 +544,7 @@ from validate_promotion_receipt import validate_file as validate_promotion_file 
 from validate_work_package import load_validator as load_work_package_validator  # noqa: E402
 from validate_work_package import validate_file as validate_work_package_file  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
+import verifier_run  # noqa: E402
 from select_pilot_cluster import exit_code_for as _pilot_exit_code_for  # noqa: E402
 from select_pilot_cluster import render_report as _render_pilot_report  # noqa: E402
 from select_pilot_cluster import select_pilot  # noqa: E402
@@ -2969,6 +2970,92 @@ def cmd_promote_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_run_verifier(args: argparse.Namespace) -> int:
+    """Resolve and execute one isolated verifier run (plan.md §8.6 step 3,
+    chainlink #219). Each run gets its own Cargo target, proof/output,
+    temporary and verifier-config roots; the lockfile, toolchain, package,
+    target, feature set, invocation and input hashes are pinned in an atomic
+    run record. `--check` revalidates a published record without running."""
+    workspace = _require_workspace_root_exists(args.workspace)
+    if args.check is not None:
+        findings = verifier_run.validate_verifier_run(workspace, args.check)
+        if getattr(args, "json", False):
+            print(json.dumps(
+                {"valid": not findings, "errors": findings},
+                indent=2,
+                sort_keys=True,
+            ))
+        elif findings:
+            print(f"FAIL: {len(findings)} finding(s)")
+            for finding in findings:
+                print(f"  - {finding}")
+        else:
+            print(f"OK: {args.check} is fresh and internally consistent")
+        return 1 if findings else 0
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    try:
+        run = verifier_run.resolve_verifier_run(
+            workspace,
+            args.work_package,
+            args.verifier,
+            run_id=args.run_id,
+            output_root=args.output_root,
+            descriptor=descriptor,
+            cargo=args.cargo,
+            extra_args=tuple(args.extra_arg),
+        )
+        if args.dry_run:
+            print(json.dumps(
+                {
+                    "work_package": run.work_package,
+                    "verifier": run.verifier,
+                    "run_id": run.run_id,
+                    "run_root": _rel(run.run_root, workspace),
+                    "command": list(run.command),
+                    "environment": run.environment,
+                    "configuration": {
+                        "package": run.package,
+                        "crate_dir": run.crate_dir,
+                        "target": run.target,
+                        "features": list(run.features),
+                        "toolchain": run.toolchain,
+                        "lockfile": run.lockfile,
+                        "lockfile_sha256": run.lockfile_sha256,
+                        "config_digest": run.config_digest,
+                        "matrix_entry": run.matrix_entry,
+                    },
+                    "input_hashes": run.input_hashes,
+                },
+                indent=2,
+                sort_keys=True,
+            ))
+            return 0
+        record = verifier_run.execute_verifier_run(run, timeout=args.timeout)
+    except verifier_run.VerifierRunError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(
+            {
+                "status": record["status"],
+                "run_id": record["run_id"],
+                "record": _rel(run.record_path, workspace),
+                "reason": record.get("reason"),
+            },
+            indent=2,
+            sort_keys=True,
+        ))
+    else:
+        print(
+            f"{record['status'].upper()}: {record['run_id']} "
+            f"({record['work_package']}, {record['verifier']}) -> "
+            f"{_rel(run.record_path, workspace)}"
+        )
+        if record.get("reason"):
+            print(f"  reason: {record['reason']}")
+    return 0 if record["status"] == "completed" else 1
+
+
 def cmd_record_assurance(args: argparse.Namespace) -> int:
     """`ligature record-assurance <work-package> --proof ...` or
     `--verus-json ... --verus-function ...` / `--kani-crate ... --kani-harness ...`
@@ -4125,6 +4212,61 @@ def build_parser() -> argparse.ArgumentParser:
         help="write/read the result here instead of ci/results/scope/<cluster>.json",
     )
     extract_scope_p.set_defaults(func=cmd_extract_scope)
+
+    run_verifier_p = sub.add_parser(
+        "run-verifier",
+        help=(
+            "Resolve one work package's selected verifier run and execute it in isolated "
+            "build/proof/config roots with pinned inputs and an atomic run record "
+            "(plan.md §8.6, chainlink #219)"
+        ),
+    )
+    run_verifier_p.add_argument(
+        "--work-package", required=True,
+        help="work-package manifest id (ci/manifest/<id>.json) whose verifier run to resolve",
+    )
+    run_verifier_p.add_argument(
+        "--verifier", choices=verifier_run.VERIFIERS, default=None,
+        help=(
+            "verifier to run; inferred only when the manifest's provided guarantee harnesses "
+            "name exactly one verifier"
+        ),
+    )
+    run_verifier_p.add_argument(
+        "--run-id", default=None,
+        help="stable run id; defaults to a UTC timestamp plus a short random suffix",
+    )
+    run_verifier_p.add_argument(
+        "--output-root", type=Path, default=None,
+        help="root for per-run evidence (default: ci/results/verifier-runs)",
+    )
+    run_verifier_p.add_argument(
+        "--cargo", default="cargo",
+        help="Cargo executable to invoke (default: cargo)",
+    )
+    run_verifier_p.add_argument(
+        "--extra-arg", action="append", default=[],
+        help="extra argument appended to the verifier invocation; repeatable",
+    )
+    run_verifier_p.add_argument(
+        "--timeout", type=int, default=3600,
+        help="verifier command timeout in seconds (default: 3600)",
+    )
+    run_verifier_p.add_argument(
+        "--dry-run", action="store_true",
+        help="resolve and print the run configuration without creating or executing anything",
+    )
+    run_verifier_p.add_argument(
+        "--check", type=Path, default=None,
+        help=(
+            "revalidate a published run.json (or its directory) against the current inputs, "
+            "configuration digest and output hashes; executes nothing"
+        ),
+    )
+    run_verifier_p.add_argument(
+        "--json", action="store_true", help="machine-readable output",
+    )
+    run_verifier_p.set_defaults(func=cmd_run_verifier)
 
     validate_callsites_p = sub.add_parser(
         "validate-callsites",

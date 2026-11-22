@@ -215,6 +215,11 @@
       "stable_mapping": "generator; computes one cluster's reviewed scope/reachability result bound to its promoted closure scope declaration and current source/build (plan.md \u00a78.6, chainlink #218). `--check` re-opens the existing result and fails closed on stale evidence without writing."
     },
     {
+      "name": "run-verifier",
+      "func": "cmd_run_verifier",
+      "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; `--check` revalidates a published record without executing (plan.md \u00a78.6, chainlink #219)."
+    },
+    {
       "name": "validate",
       "func": "cmd_validate",
       "stable_mapping": "validate boundary"
@@ -889,6 +894,12 @@
       "role": "generator",
       "disposition": "runtime-required",
       "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities (including explicit target source paths and the Cargo-selected effective feature closure) with `cargo metadata`, walks declared roots, derives reachable/outside/indeterminate from fresh source- and configuration-bound evidence, binds manifests, lockfile, toolchain and Cargo/build-script configuration, requires approval-audit provenance plus an exact-byte human ruling for the scope declaration, any boundary contract and any bridge declaration before executing their compiler-analysis/boundary-check producers instead of trusting self-declared JSON, seals a callee only when the boundary discharges the caller manifest's actual required guarantee with current provider-assurance or bridge-check evidence, and recomputes the walk when reopening a stored result (plan.md \u00a78.6, chainlink #218)."
+    },
+    {
+      "path": "scripts/verifier_run.py",
+      "role": "generator",
+      "disposition": "runtime-required",
+      "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219)."
     }
   ],
   "schemas": [
@@ -927,6 +938,10 @@
     },
     {
       "path": "docs/g14-report-schema.json",
+      "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/verifier-run-schema.json",
       "disposition": "runtime-required"
     },
     {
@@ -1503,7 +1518,17 @@
       "disposition": "test-only"
     },
     {
+      "path": "tests/test_verifier_run.py",
+      "kind": "unit",
+      "disposition": "test-only"
+    },
+    {
       "path": "tests/test_callsite_decisions.py",
+      "kind": "regression",
+      "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_tinyxml2_pilot_acceptance.py",
       "kind": "regression",
       "disposition": "test-only"
     },
@@ -1665,16 +1690,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 117,
+      "runtime-required": 119,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 84,
+      "test-only": 86,
       "vendored-runtime": 1
     },
-    "total_entries": 222,
-    "test_count": 70,
-    "registered_cli_command_count": 55
+    "total_entries": 226,
+    "test_count": 72,
+    "registered_cli_command_count": 56
   },
   "documentation_and_templates": [
     {

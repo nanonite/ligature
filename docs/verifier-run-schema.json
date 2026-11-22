@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/verifier-run-schema.json",
+  "title": "Isolated verifier run record - v1.0",
+  "description": "A single verifier run resolved from a work-package manifest and an explicitly selected verifier (plan.md §8.6 step 3, chainlink #219). The record pins the Cargo package/target, toolchain, target, feature set, lockfile, runner invocation and every input hash, and identifies the run's own build/proof/config roots. The run.json file is published atomically only after the command completes; a shared input that changes during the run makes the run fail instead of producing a clean record.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "run_id",
+    "work_package",
+    "obligations",
+    "verifier",
+    "status",
+    "reason",
+    "started_at",
+    "ended_at",
+    "run_root",
+    "configuration",
+    "input_hashes",
+    "outputs",
+    "process"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "kind": { "type": "string", "const": "verifier-run" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "work_package": { "type": "string", "minLength": 1 },
+    "obligations": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+    "verifier": { "type": "string", "enum": ["creusot", "verus", "kani"] },
+    "status": { "type": "string", "enum": ["completed", "failed"] },
+    "reason": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+    "started_at": { "type": "string", "minLength": 1 },
+    "ended_at": { "type": "string", "minLength": 1 },
+    "run_root": { "type": "string", "minLength": 1 },
+    "configuration": {
+      "type": "object",
+      "required": [
+        "package",
+        "crate_dir",
+        "target",
+        "cargo_manifest",
+        "target_triple",
+        "features",
+        "cfg",
+        "toolchain",
+        "lockfile",
+        "cargo",
+        "matrix_entry",
+        "command",
+        "environment",
+        "config_file",
+        "config_digest"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "package": { "type": "string", "minLength": 1 },
+        "crate_dir": { "type": "string", "minLength": 1 },
+        "target": {
+          "type": "object",
+          "required": ["kind", "name"],
+          "additionalProperties": false,
+          "properties": {
+            "kind": { "type": "string", "enum": ["lib", "bin", "test", "example", "bench"] },
+            "name": { "type": "string", "minLength": 1 }
+          }
+        },
+        "cargo_manifest": { "type": "string", "minLength": 1 },
+        "target_triple": { "type": "string", "minLength": 1 },
+        "features": { "type": "array", "items": { "type": "string" } },
+        "cfg": { "type": "array", "items": { "type": "string" } },
+        "toolchain": { "type": "string", "minLength": 1 },
+        "lockfile": {
+          "type": "object",
+          "required": ["path", "sha256"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          }
+        },
+        "cargo": { "type": "string", "minLength": 1 },
+        "matrix_entry": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+        "command": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "environment": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "config_file": { "type": "string", "minLength": 1 },
+        "config_digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      }
+    },
+    "input_hashes": {
+      "type": "object",
+      "additionalProperties": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+        }
+      }
+    },
+    "process": {
+      "type": "object",
+      "required": ["exit_code", "timed_out", "stdout_tail", "stderr_tail"],
+      "additionalProperties": false,
+      "properties": {
+        "exit_code": { "oneOf": [{ "type": "null" }, { "type": "integer" }] },
+        "timed_out": { "type": "boolean" },
+        "stdout_tail": { "type": "string" },
+        "stderr_tail": { "type": "string" }
+      }
+    }
+  }
+}

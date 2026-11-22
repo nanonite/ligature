@@ -3452,6 +3452,23 @@ def gate_cluster(
     # missing one blocks here, exactly like any closure work package's).
     dependency_reached, _ = depends_on_scope(closure, manifests)
     scope = Closure(work_packages=[*closure.work_packages, *dependency_reached])
+    if scope_result is not None:
+        scheduling_only = sorted(
+            set(dependency_reached) - set(closure.work_packages)
+        )
+        if scheduling_only:
+            findings.append(
+                Finding(
+                    "G14",
+                    cluster,
+                    "depends_on is scheduling metadata for the scoped model, but "
+                    + ", ".join(scheduling_only)
+                    + " are reached only through it and are still traversed conservatively "
+                    "by CG3; migrate any semantic dependency to an explicit required "
+                    "guarantee before changing that traversal",
+                    severity="info",
+                )
+            )
     reports, report_findings = load_assurance_reports(workspace, scope, manifests)
     findings.extend(report_findings)
 

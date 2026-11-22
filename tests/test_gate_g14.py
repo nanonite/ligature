@@ -3323,6 +3323,180 @@ class Cg3SoundnessTest(GateTestCase):
         )
         self.assertEqual(kani.status, "blocked")
 
+    def write_pilot_scope_result(
+        self,
+        classification="outside",
+        *,
+        reason=None,
+        uncertainty=(),
+        include_caller=True,
+    ):
+        """The tinyxml2 pilot's 37 unresolved callers are the crate's
+        Parser/Document/Error/Printer observations. This reduced fixture uses
+        one caller role (Ghost::run) for all of them; the point under test is
+        that the scope result is what establishes exclusion, not a human tier
+        and not a CG3 record."""
+        reason = reason or f"fixture: the pilot caller is classified {classification}"
+        callers = []
+        if include_caller:
+            callers.append({
+                "item": {
+                    "selector": "scheduler::Ghost::run",
+                    "identity": "fixture::scheduler::Ghost::run",
+                    "package": "scheduler",
+                    "target": {"kind": "lib", "name": "scheduler"},
+                    "kind": "inherent-method",
+                    "role": {"concept": "Ghost", "method": "run"},
+                },
+                "classification": classification,
+                "reason": reason,
+                "evidence": {
+                    "kind": "validated-boundary",
+                    "identity": "fixture:pilot-boundary-check",
+                    "description": "synthetic pilot scope evidence",
+                },
+            })
+        result = {
+            "schema_version": "1.0",
+            "cluster": "scheduler-core",
+            "binding": {},
+            "extractor": {},
+            "packages": [
+                {
+                    "crate_dir": "crates/scheduler",
+                    "package": "scheduler",
+                    "target": {"kind": "lib", "name": "scheduler"},
+                }
+            ],
+            "roots": [],
+            "supporting": [],
+            "boundaries": [],
+            "compiler_evidence": None,
+            "callers": callers,
+            "sites": [],
+            "uncertainty": list(uncertainty),
+            "summary": {
+                "callers": {"reachable": 0, "outside": 0, "indeterminate": 0},
+                "sites": {"reachable": 0, "outside": 0, "indeterminate": 0},
+            },
+        }
+        self.ws.write("ci/results/scope/scheduler-core.json", result)
+        return result
+
+    def gate_pilot_with_scope(self, classification="outside", **kwargs):
+        self.write_pilot_scope_result(classification, **kwargs)
+        with patch("scope_analysis.validate_scope_result", return_value=[]):
+            creusot, _ = self.ws.cluster("scheduler-core")
+            try:
+                kani, _ = self.ws.cluster("kani-core")
+            except StopIteration:
+                kani = None
+        return creusot, kani
+
+    def test_pilot_scope_exclusion_closes_creusot_without_a_cg3_record(self):
+        """#221's reachability path: the 37 crate-wide medium observations stay
+        in the C_static report, but a validated scope result places their
+        caller outside the Creusot closure. Creusot closes with its declared
+        `partial` kind and no CG3 degradation; Kani's CG3 decision stays local
+        to its own cluster."""
+        self.add_kani_cluster()
+        self.pilot_shape(count=37)
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda data: data.update({"closure_kind": "partial"}),
+        )
+
+        creusot, kani = self.gate_pilot_with_scope("outside")
+
+        self.assertEqual(creusot.status, "closes")
+        self.assertEqual(creusot.closure_kind, "partial")
+        self.assertEqual(creusot.callsite_scope["state"], "validated")
+        self.assertEqual(
+            creusot.callsite_scope["counts"],
+            {"in_scope": 0, "excluded": 37, "indeterminate": 0},
+        )
+        self.assertFalse(
+            any(
+                f.condition == self.CG3 and f.severity == "error"
+                for f in creusot.findings
+            ),
+            [str(f) for f in creusot.findings],
+        )
+        self.assertEqual(creusot.degradation_ceiling, None)
+        self.assertTrue(
+            any(self.CG3 in e and "cannot verify it" in e for e in self.errors(kani)),
+            self.errors(kani),
+        )
+        self.assertEqual(kani.status, "blocked")
+        # The crate-wide observation is preserved; only the gate's attribution
+        # changed.
+        report = self.ws.read("ci/results/c_static/crates_scheduler.json")
+        self.assertEqual(len(report["callsites"]), 37)
+
+    def test_pilot_reachable_medium_control_still_blocks(self):
+        self.add_kani_cluster()
+        self.pilot_shape(count=37)
+        creusot, _ = self.gate_pilot_with_scope("reachable")
+
+        self.assertEqual(creusot.status, "blocked")
+        self.assertEqual(creusot.callsite_scope["counts"]["in_scope"], 37)
+        self.assertTrue(
+            any(
+                f.condition == "unresolved_indirect_calls_at_or_above_medium"
+                and "37 unresolved call site(s)" in str(f)
+                for f in creusot.findings
+            ),
+            [str(f) for f in creusot.findings],
+        )
+
+    def test_pilot_indeterminate_scope_keeps_the_issue_open(self):
+        self.add_kani_cluster()
+        self.pilot_shape(count=37)
+        creusot, _ = self.gate_pilot_with_scope(
+            "indeterminate",
+            reason="the pilot's Parser/Document/Error/Printer callers have no "
+            "compiler coverage for indirect dispatch",
+        )
+
+        self.assertEqual(creusot.status, "blocked")
+        self.assertEqual(creusot.callsite_scope["counts"]["indeterminate"], 37)
+        self.assertTrue(
+            any("call-site scope is indeterminate" in e for e in self.errors(creusot)),
+            self.errors(creusot),
+        )
+
+    def test_pilot_cross_verifier_dependency_is_not_hidden_by_scope_exclusion(self):
+        """A scope exclusion removes C_static call-site noise, never a
+        required-guarantee/depends_on path into the Kani cluster: CG3 remains
+        a local capability gap and the declared single-verifier contract is
+        still refuted."""
+        self.add_kani_cluster()
+        self.pilot_shape(count=37)
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: data.update({"depends_on": ["WP-KANI"]}),
+        )
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda data: data.update({"closure_kind": "partial"}),
+        )
+
+        creusot, _ = self.gate_pilot_with_scope("outside")
+
+        self.assertEqual(creusot.status, "blocked")
+        self.assertTrue(
+            any(self.CG3 in e for e in self.errors(creusot)),
+            self.errors(creusot),
+        )
+        self.assertTrue(
+            any(
+                "depends_on is scheduling metadata" in str(finding)
+                and "WP-KANI" in str(finding)
+                for finding in creusot.findings
+            ),
+            [str(finding) for finding in creusot.findings],
+        )
+
 
 class DegradationTest(GateTestCase):
     def add_record(self, failed_conditions, ceiling="harness-tested"):

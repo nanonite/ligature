@@ -1199,7 +1199,6 @@ def _verifier_command(
     target_name: str,
     target: str,
     build_dir: Path,
-    proof_dir: Path,
     features: tuple[str, ...],
     extra_args: tuple[str, ...],
 ) -> list[str]:
@@ -1262,11 +1261,15 @@ def _verifier_command(
         ])
         argv.extend(extra_args)
         return argv
+    # cargo-verus refuses any Verus-irrelevant argument that precedes a
+    # Cargo-forwarded one. Its own recognised options (manifest/package/
+    # target-dir/locked/offline/features/config) therefore come first, and
+    # the `--lib`/`--bin` selector last. `--target` is not one of its
+    # recognised options, so the target triple is pinned through
+    # `--config build.target=...`; `--output-json` is not accepted at all.
     argv.extend([
         "--manifest-path", cargo_manifest,
         "--package", package,
-        *target_args,
-        "--target", target,
         "--target-dir", str(build_dir),
         "--locked",
         "--offline",
@@ -1274,8 +1277,8 @@ def _verifier_command(
     ])
     if features:
         argv.extend(["--features", ",".join(features)])
-    if verifier == "verus":
-        argv.extend(["--output-json", str(proof_dir / "verus.json")])
+    argv.extend(["--config", f'build.target="{target}"'])
+    argv.extend(target_args)
     argv.extend(extra_args)
     return argv
 
@@ -1383,7 +1386,6 @@ def resolve_verifier_run(
         target_name=target["name"],
         target=target_triple,
         build_dir=build_dir,
-        proof_dir=proof_dir,
         features=features,
         extra_args=extra_args,
     )
@@ -1782,9 +1784,13 @@ def execute_verifier_run(
     if runner is subprocess.run:
         timed_out = False
         try:
+            # Cargo discovers `.cargo/config.toml` from its working directory,
+            # not from `--manifest-path`. A Creusot run is resolved with the
+            # crate directory as its cwd so the crate's `[patch.crates-io]`
+            # applies; running from the workspace root would silently drop it.
             exit_code, stdout, stderr, timed_out = _run_process(
                 list(run.command),
-                workspace=run.workspace,
+                workspace=run.cwd,
                 environment=environment,
                 timeout=timeout,
             )
@@ -1942,15 +1948,34 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
         errors.append("the record has no readable verifier command")
     else:
+        # Each verifier has its own accepted Cargo shape. cargo-kani 0.67
+        # rejects --target and --locked and resolves the lock through the
+        # manifest instead, so demanding Creusot's flags would reject every
+        # Kani record this same module publishes.
         required = [
             f"+{configuration.get('toolchain')}",
             "--package",
             str(configuration.get("package")),
-            "--target",
-            str(configuration.get("target_triple")),
-            "--locked",
             "--target-dir",
         ]
+        if record.get("verifier") == "kani":
+            required.extend(
+                ["--manifest-path", "--output-format", "--output-into-files"]
+            )
+        elif record.get("verifier") == "verus":
+            # cargo-verus rejects a bare --target and pins it through the
+            # Cargo config it recognises instead.
+            required.extend(["--manifest-path", "--locked"])
+            target = str(configuration.get("target_triple"))
+            if not any(
+                token.startswith("build.target=") and target in token
+                for token in command
+            ):
+                required.append(f"build.target={target}")
+        else:
+            required.extend(
+                ["--target", str(configuration.get("target_triple")), "--locked"]
+            )
         missing = [token for token in required if token not in command]
         if missing:
             errors.append(
@@ -2088,13 +2113,19 @@ def fetch_cargo_cache(
     """
     cache_root = run.workspace / run.cache_path
     cache_root.mkdir(parents=True, exist_ok=True)
+    # `run.cargo_manifest` is workspace-relative for the record. The fetch
+    # runs in `run.cwd`, so pass an absolute path rather than one that only
+    # resolves from the workspace root.
+    manifest_path = Path(run.cargo_manifest)
+    if not manifest_path.is_absolute():
+        manifest_path = run.workspace / manifest_path
     command = [
         run.cargo,
         f"+{run.toolchain}",
         "fetch",
         "--locked",
         "--manifest-path",
-        run.cargo_manifest,
+        str(manifest_path),
         "--target",
         run.target,
     ]
@@ -2105,7 +2136,10 @@ def fetch_cargo_cache(
     try:
         completed = runner(
             command,
-            cwd=run.workspace,
+            # Same cwd as the run itself: Cargo reads `.cargo/config.toml`
+            # from the working directory's ancestors, and a Creusot crate's
+            # `[patch.crates-io]` lives in its own `.cargo/` directory.
+            cwd=run.cwd,
             capture_output=True,
             text=True,
             timeout=timeout,

@@ -68,7 +68,9 @@ RUN_KIND = "verifier-run"
 # Bumped whenever the recorded invocation shape changes. A record published
 # under another shape cannot be compared with the current command builder, so
 # --check asks for a re-run instead of reporting a misleading flag mismatch.
-RUN_COMMAND_SHAPE = 2
+# Shape 3 resolves manifest feature "default" as Cargo's default set for
+# Creusot and Verus instead of forwarding it literally (#228).
+RUN_COMMAND_SHAPE = 3
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 CACHE_ROOT = Path("ci/cache/cargo-home")
 VERIFIERS = ("creusot", "verus", "kani")
@@ -1389,6 +1391,26 @@ def _isolated_environment(
     return environment
 
 
+def _cargo_feature_flags(features: tuple[str, ...]) -> list[str]:
+    """Resolve manifest features into Cargo's feature-selection flags.
+
+    ``default`` names Cargo's default feature set, which is already enabled
+    when ``--no-default-features`` is absent; it is not a feature a package
+    must declare. Forwarding it literally makes Cargo refuse a package with no
+    ``[features]`` table ("does not contain this feature: default"). Creusot
+    and Verus therefore follow the documented policy: with ``default`` present,
+    omit ``--no-default-features`` and pass only the remaining explicit
+    features; without it, disable the default set and pass the explicit list.
+    """
+    if "default" in features:
+        explicit = [feature for feature in features if feature != "default"]
+        return ["--features", ",".join(explicit)] if explicit else []
+    flags = ["--no-default-features"]
+    if features:
+        flags.extend(["--features", ",".join(features)])
+    return flags
+
+
 def _verifier_command(
     *,
     cargo: str,
@@ -1435,10 +1457,8 @@ def _verifier_command(
             "--target-dir", str(build_dir),
             "--locked",
             "--offline",
-            "--no-default-features",
+            *_cargo_feature_flags(features),
         ]
-        if features:
-            cargo_flags.extend(["--features", ",".join(features)])
         argv.extend(["--", *cargo_flags, *extra_args])
         return argv
     if verifier == "kani":
@@ -1475,10 +1495,8 @@ def _verifier_command(
         "--target-dir", str(build_dir),
         "--locked",
         "--offline",
-        "--no-default-features",
+        *_cargo_feature_flags(features),
     ])
-    if features:
-        argv.extend(["--features", ",".join(features)])
     argv.extend(["--config", f'build.target="{target}"'])
     argv.extend(target_args)
     argv.extend(extra_args)
@@ -2146,7 +2164,7 @@ def _expected_command(
     ``_verifier_command`` is the single source of truth for each verifier's
     flag set and flag order. ``--check`` compares the recorded command with
     this rebuilt command using exact string values, so dropping a flag or
-    changing a value (Creusot's --offline/--no-default-features, Kani's
+    changing a value (Creusot's --offline and resolved feature flags, Kani's
     output mode, any pinned target) is a finding rather than a substring hit.
     The record's explicit --extra-arg values are replayed from the record.
 
@@ -2441,10 +2459,8 @@ def _cache_warm_command(run: VerifierRun, target_dir: Path) -> tuple[list[str], 
             "--target-dir",
             str(target_dir),
             "--locked",
-            "--no-default-features",
+            *_cargo_feature_flags(run.features),
         ]
-        if run.features:
-            command.extend(["--features", ",".join(run.features)])
         return command, run.cwd
     if run.verifier == "kani":
         unsupported = [feature for feature in run.features if feature != "default"]

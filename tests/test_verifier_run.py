@@ -337,9 +337,9 @@ class ResolutionTest(VerifierRunFixture):
         self.assertIn("--lib", command)
         self.assertIn("--target", command)
         self.assertIn("--locked", command)
-        self.assertIn("--no-default-features", command)
-        self.assertIn("--features", command)
-        self.assertIn("default", command)
+        # "default" names Cargo's default set, already active without a flag.
+        self.assertNotIn("--no-default-features", command)
+        self.assertNotIn("--features", command)
         self.assertIn("--target-dir", command)
         self.assertIn(str(run.build_dir), command)
         # cargo-creusot 0.12 cannot redirect proof output and still run
@@ -358,8 +358,11 @@ class ResolutionTest(VerifierRunFixture):
         self.assertIn("creusot", command)
         separator = command.index("--")
         self.assertLess(command.index("creusot"), separator)
-        for flag in ("--package", "--target-dir", "--locked", "--no-default-features"):
+        for flag in ("--package", "--target-dir", "--locked"):
             self.assertGreater(command.index(flag), separator)
+        # Manifest ["default"] is Cargo's default set, not a literal feature.
+        self.assertNotIn("--no-default-features", command)
+        self.assertNotIn("--features", command)
         self.assertNotIn("--output-dir", command)
         self.assertEqual(run.environment["OUTPUT_DIR"], str(run.proof_dir))
 
@@ -663,6 +666,141 @@ class ResolutionTest(VerifierRunFixture):
             self.assertEqual(
                 verifier_run._audit_drift(self.root, descriptor, "crates/demo"), []
             )
+
+
+class FeatureSelectionTest(VerifierRunFixture):
+    """Manifest feature ``default`` is Cargo's default set, not a literal name (#228)."""
+
+    CASES = (
+        # label, manifest features, explicit [features] default value (None = no table)
+        ("default-no-features-table", ("default",), None),
+        ("default-explicit-default", ("default",), ()),
+        ("default-and-extra", ("default", "extra"), None),
+        ("empty", (), None),
+        ("extra-only", ("extra",), None),
+    )
+
+    def _write_crate_manifest(self, explicit_default):
+        cargo_toml = (
+            '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\n'
+            '[lib]\nname = "demo"\n'
+        )
+        if explicit_default is not None:
+            cargo_toml += (
+                "\n[features]\ndefault = "
+                + json.dumps(list(explicit_default))
+                + "\n"
+            )
+        (self.root / "crates/demo/Cargo.toml").write_text(cargo_toml)
+
+    def _set_crate(self, features, explicit_default):
+        manifest = _manifest(harness="creusot", features=features)
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(json.dumps(manifest))
+        self._write_crate_manifest(explicit_default)
+
+    def _set_verus_crate(self, features, explicit_default=None):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=features))
+        )
+        self._write_crate_manifest(explicit_default)
+
+    @staticmethod
+    def _expected_flags(features):
+        if "default" in features:
+            explicit = [feature for feature in features if feature != "default"]
+            return ["--features", ",".join(explicit)] if explicit else []
+        return ["--no-default-features"] + (
+            ["--features", ",".join(features)] if features else []
+        )
+
+    @staticmethod
+    def _feature_flags(argv):
+        flags = []
+        index = 0
+        while index < len(argv):
+            if argv[index] == "--no-default-features":
+                flags.append(argv[index])
+                index += 1
+            elif argv[index] == "--features":
+                flags.extend(argv[index:index + 2])
+                index += 2
+            else:
+                index += 1
+        return flags
+
+    def test_cargo_feature_flags_matrix(self):
+        for label, features, _explicit in self.CASES:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    verifier_run._cargo_feature_flags(features),
+                    self._expected_flags(features),
+                )
+
+    def test_creusot_feature_selection_command_cache_warm_and_check(self):
+        for label, features, explicit_default in self.CASES:
+            with self.subTest(case=label):
+                self._set_crate(features, explicit_default)
+                run = self.resolve("creusot", run_id=f"run-creusot-features-{label}")
+                expected = self._expected_flags(features)
+                self.assertEqual(self._feature_flags(run.command), expected)
+
+                warm = verifier_run._cache_warm_command(run, run.run_root / "target")
+                self.assertIsNotNone(warm)
+                self.assertEqual(self._feature_flags(warm[0]), expected)
+
+                executed = verifier_run.execute_verifier_run(self.fake_run(run))
+                self.assertEqual(executed["status"], "completed")
+                self.assertEqual(
+                    verifier_run.validate_verifier_run(
+                        self.root, run.record_path
+                    ),
+                    [],
+                )
+                # run.json keeps the manifest features as declared.
+                self.assertEqual(
+                    executed["configuration"]["features"], list(features)
+                )
+
+    def test_verus_feature_selection_command_and_check(self):
+        for label, features, explicit_default in self.CASES:
+            with self.subTest(case=label):
+                self._set_verus_crate(features, explicit_default)
+                run = self.resolve("verus", run_id=f"run-verus-features-{label}")
+                expected = self._expected_flags(features)
+                self.assertEqual(self._feature_flags(run.command), expected)
+
+                executed = verifier_run.execute_verifier_run(self.fake_run(run))
+                self.assertEqual(executed["status"], "completed")
+                self.assertEqual(
+                    verifier_run.validate_verifier_run(
+                        self.root, run.record_path
+                    ),
+                    [],
+                )
+                self.assertEqual(
+                    executed["configuration"]["features"], list(features)
+                )
+
+
+    def test_dry_run_renders_resolved_feature_flags(self):
+        # The dry-run payload renders the resolved command, so it must not
+        # reintroduce the literal default feature the builder dropped.
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="creusot", features=("default",)))
+        )
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--work-package", "WP-DEMO",
+                "--verifier", "creusot",
+                "--run-id", "run-dry-features",
+                "--dry-run",
+            ])
+        self.assertEqual(code, 0)
+        payload = json.loads(buffer.getvalue())
+        self.assertEqual(self._feature_flags(payload["command"]), [])
+        self.assertEqual(payload["configuration"]["features"], ["default"])
 
 
 class PathDependencyAndModuleTreeTest(VerifierRunFixture):
@@ -1587,6 +1725,23 @@ class ExecutionTest(VerifierRunFixture):
         self.assertIn("predates the current verifier command shape", errors[0])
         self.assertIn("re-run", errors[0])
 
+    def test_check_reports_a_1_6_1_record_with_the_literal_default_feature(self):
+        run = self.fake_run(self.resolve(run_id="run-old-feature-shape"))
+        verifier_run.execute_verifier_run(run)
+        record = json.loads(run.record_path.read_text())
+        command = record["configuration"]["command"]
+        # Reproduce the 1.6.1 builder, which always emitted both flags.
+        index = command.index("--offline") + 1
+        command[index:index] = ["--no-default-features", "--features", "default"]
+        record["configuration"]["command_shape"] = 2
+        run.record_path.write_text(json.dumps(record))
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("predates the current verifier command shape", errors[0])
+        self.assertIn("re-run", errors[0])
+
     def test_check_still_refuses_a_creusot_record_without_its_pinned_flags(self):
         run = self.fake_run(self.resolve(run_id="run-creusot-check"))
         verifier_run.execute_verifier_run(run)
@@ -1685,14 +1840,19 @@ class ExecutionTest(VerifierRunFixture):
             verifier_run.validate_verifier_run(self.root, run.record_path), []
         )
 
-    def test_check_refuses_a_creusot_record_without_offline_or_no_default_features(self):
+    def test_check_refuses_a_creusot_record_without_offline_or_explicit_feature_flags(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="creusot", features=("extra",)))
+        )
         run = self.fake_run(self.resolve(run_id="run-creusot-check-flags"))
         verifier_run.execute_verifier_run(run)
 
-        for flag in ("--offline", "--no-default-features"):
+        for flag in ("--offline", "--no-default-features", "--features"):
             with self.subTest(flag=flag):
                 record = json.loads(run.record_path.read_text())
-                record["configuration"]["command"].remove(flag)
+                command = record["configuration"]["command"]
+                index = command.index(flag)
+                del command[index:index + (2 if flag == "--features" else 1)]
                 run.record_path.write_text(json.dumps(record))
                 errors = verifier_run.validate_verifier_run(self.root, run.record_path)
                 self.assertTrue(

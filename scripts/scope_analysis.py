@@ -704,8 +704,9 @@ def _load_cargo_metadata(
     features = sorted({feature for feature in selected_features if isinstance(feature, str)})
     if "default" not in features:
         argv.append("--no-default-features")
-    if features:
-        argv += ["--features", ",".join(features)]
+    explicit_features = [feature for feature in features if feature != "default"]
+    if explicit_features:
+        argv += ["--features", ",".join(explicit_features)]
     try:
         completed = subprocess.run(
             argv,

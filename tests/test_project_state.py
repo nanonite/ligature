@@ -1388,6 +1388,60 @@ class ConsolidatedCheckDocumentTest(WorkspaceFixture):
         self.assertNotIn("consolidated check", out)
 
 
+class CheckTextBlockingVisibilityTest(unittest.TestCase):
+    """chainlink #225: a failing check must name its blocking findings.
+
+    The text renderer used to print only ``findings[:20]``. In a real pilot
+    the write-set findings sort after a long run of info findings, so exit 1
+    was rendered beside an unchanged medium G14 finding and no line that
+    explained the failure. The preview stays bounded, but blocking findings
+    now come first and omissions are stated.
+    """
+
+    @staticmethod
+    def document(findings):
+        return {
+            "gates": [],
+            "findings": findings,
+            "next_action": None,
+            "change_request_stubs": [],
+            "result": {"exit_code": 1, "conditions": ["blocking_findings"]},
+        }
+
+    @staticmethod
+    def finding(gate_id, severity, subject):
+        return {
+            "severity": severity,
+            "authority": "mechanized-gate",
+            "gate_id": gate_id,
+            "subject": subject,
+            "reason": f"{subject} reason",
+            "dedup_key": f"{gate_id}:{subject}",
+        }
+
+    def test_a_blocking_finding_after_the_preview_is_still_rendered(self):
+        findings = [
+            self.finding("r1-g16", "info", f"site-{index:02d}")
+            for index in range(30)
+        ]
+        findings.append(self.finding("write-set", "high", "analysis/untracked-plan.json"))
+        text = project_state.render_check_text(self.document(findings))
+        self.assertIn("findings: 31 (1 blocking)", text)
+        self.assertIn("analysis/untracked-plan.json", text)
+        self.assertIn("... 11 more finding(s)", text)
+
+    def test_the_preview_stays_bounded_when_every_finding_blocks(self):
+        findings = [
+            self.finding("write-set", "high", f"out-of-set-{index:02d}")
+            for index in range(25)
+        ]
+        text = project_state.render_check_text(self.document(findings))
+        self.assertIn("findings: 25 (25 blocking)", text)
+        self.assertIn("out-of-set-19", text)
+        self.assertNotIn("out-of-set-20", text)
+        self.assertIn("... 5 more finding(s)", text)
+
+
 class WorkPackageStageReportingTest(WorkspaceFixture):
     """chainlink #208: crates, toolchain selections and real verifier output
     without a work-package manifest must not read as a finished project.

@@ -2656,12 +2656,31 @@ def render_check_text(document: dict) -> str:
         outcome = run["outcome"]
         suffix = f" -- {run['reason']}" if run.get("reason") else ""
         lines.append(f"  gate {run['gate_id']}: {outcome}{suffix}")
-    lines.append(f"findings: {len(document['findings'])}")
-    for finding in document["findings"][:20]:
+    # chainlink #225: the preview used to be the first 20 findings in the
+    # consolidated (gate_id, subject, dedup_key) order, so a blocking
+    # write-set finding sorted after a long run of info findings was absent
+    # from the only text a pilot reads. A failing `check` then named an
+    # unrelated medium G14 finding and nothing that explained exit 1. Keep
+    # the preview bounded, but list every blocking finding first and say how
+    # many findings were omitted.
+    findings = document["findings"]
+    blocking = [f for f in findings if f["severity"] in ("critical", "high")]
+    preview = 20
+    shown = blocking[:preview]
+    remaining = [f for f in findings if f["severity"] not in ("critical", "high")]
+    shown.extend(remaining[: max(preview - len(shown), 0)])
+    lines.append(
+        f"findings: {len(findings)}"
+        + (f" ({len(blocking)} blocking)" if blocking else "")
+    )
+    for finding in shown:
         lines.append(
             f"  - [{finding['severity']}/{finding['authority']}] {finding['gate_id']}: "
             f"{finding['subject']}: {finding['reason']}"
         )
+    omitted = len(findings) - len(shown)
+    if omitted:
+        lines.append(f"  ... {omitted} more finding(s); run with --json for the full list")
     action = document["next_action"]
     if action is None:
         lines.append("next action: (none)")

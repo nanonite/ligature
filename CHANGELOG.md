@@ -6,9 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.6.1] - 2026-11-23
+
 ### Fixed
-- check escalates 'human risk tier without rationale' from info to high in 1.6.0 (icl-creusot-verus: 0 -> 176 high); confirm by-design and surface in changelog (#226)
-- check exit code 0->1 in 1.6.0 for an unchanged medium g14 finding (crypto-mixed): undeclared policy drift; integration tests missed it (#225)
+- #226: documented the #211 human-tier provenance escalation and the `decide-callsites` migration (see the 1.6.0 "Changed (behavior)" note and `docs/cli-contract.md`); pinned the stale Verus run-record re-run message with a test. No behavior change.
 - #225: `check`'s human-readable output no longer hides a blocking finding behind the 20-finding preview. Findings are still capped at 20, but every critical/high finding is listed first and the header states how many are blocking, with a final line counting the omissions (`--json` remains the full list). The pilot report for crypto-mixed was a renderer defect, not an exit-code policy change: 1.5.2 and 1.6.0 both exit 0 on the pinned 1.5.2 tree with the same 37 info + 1 medium G14 finding, and both report the same two write-set violations after the upgrade created untracked `analysis/ligature-1.6.0/*.json` plans. The write-set findings sort after the 31 r1-g16 info findings, so the old text preview cut them off and the unchanged medium G14 finding was the only visible cause. A medium finding still never blocks: `blocking_findings` is only critical/high (`scripts/project_state.py`, unchanged since before 1.5.2).
 
 ## [1.6.0] - 2026-11-22

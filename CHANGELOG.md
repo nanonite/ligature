@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+- #229: `run-verifier --fetch-cache` now fetches the whole locked Cargo graph (`cargo fetch --locked` without `--target`) into the same `ci/cache/cargo-home/<lockfile-sha256>/` directory for Creusot, Kani and Verus. The old command passed the manifest target triple, so crates reachable only on other targets (for example `bumpalo` through wasm-bindgen's wasm target) were absent; cargo-verus then runs `cargo metadata` without `--filter-platform` and a subsequent offline Verus run failed with `failed to download bumpalo ... --offline was specified`. The cache now records its fetch shape in `.ligature-cache.json`, `run.json` carries `cache.fetch_shape`, and `--check` reports a cache or record produced by the older `--target` shape as stale instead of accepting it; execution refuses it with `cache-stale`, and re-running `--fetch-cache` refreshes it in place. Upgrade note: re-run `--fetch-cache` once after upgrading, then publish a new run record.
+
 ## [1.6.2] - 2026-11-23
 
 ### Fixed

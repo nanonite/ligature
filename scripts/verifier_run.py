@@ -72,6 +72,13 @@ RUN_KIND = "verifier-run"
 # and Verus (#228). That does not bump the shape: only a record whose recorded
 # command forwards a literal `default` feature is stale, and --check names it.
 RUN_COMMAND_SHAPE = 2
+# Bumped whenever the recorded Cargo fetch shape changes. A cache fetched by
+# an older shape cannot satisfy the current verifier's offline resolution, so
+# execution refuses it and --check asks for a refresh instead of accepting it.
+# Shape 1 fetches the whole locked graph (`cargo fetch --locked` without
+# `--target`); the pre-#229 shape passed the manifest's target triple.
+CACHE_FETCH_SHAPE = 1
+CACHE_METADATA_FILENAME = ".ligature-cache.json"
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 CACHE_ROOT = Path("ci/cache/cargo-home")
 VERIFIERS = ("creusot", "verus", "kani")
@@ -876,6 +883,40 @@ def _cache_entries(cache_root: Path) -> list[dict]:
 
 def _cache_listing_digest(entries: list[dict]) -> str:
     return _canonical_digest(entries)
+
+
+def _cache_fetch_shape(cache_root: Path) -> int | None:
+    """Return the recorded fetch shape of a pinned cache, or None when absent.
+
+    A cache without readable metadata predates the all-target fetch shape (or
+    was produced by something else), so it is reported stale rather than
+    silently accepted for an offline verifier run.
+    """
+    metadata_path = cache_root / CACHE_METADATA_FILENAME
+    try:
+        payload = json.loads(metadata_path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    shape = payload.get("fetch_shape")
+    if not isinstance(shape, int) or isinstance(shape, bool):
+        return None
+    return shape
+
+
+def _write_cache_metadata(cache_root: Path) -> None:
+    # Keep this file byte-identical across repeated fetches: the listing
+    # digest covers names and sizes, so verifier-specific content here would
+    # make one verifier's refresh invalidate another verifier's record.
+    payload = {
+        "schema": "ligature-cargo-cache/1",
+        "fetch_shape": CACHE_FETCH_SHAPE,
+    }
+    write_atomically(
+        cache_root / CACHE_METADATA_FILENAME,
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+    )
 
 
 def _cache_state(workspace: Path, lockfile_sha256: str) -> tuple[str, Path, list[dict], str | None]:
@@ -1802,6 +1843,7 @@ def _record(
             "path": run.cache_path,
             "listing_sha256": run.cache_listing_sha256,
             "file_count": run.cache_file_count,
+            "fetch_shape": CACHE_FETCH_SHAPE,
         },
         "source_scan": run.source_scan,
         "configuration": {
@@ -2001,6 +2043,15 @@ def execute_verifier_run(
             f"--work-package {run.work_package} --verifier {run.verifier}` first",
         )
     cache_entries = _cache_entries(cache_root)
+    if _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
+        raise VerifierRunError(
+            "cache-stale",
+            f"the pinned Cargo cache {run.cache_path} was not fetched with the "
+            f"current command shape (the whole locked graph, including "
+            f"dependencies reachable only on other targets); refresh it with "
+            f"`ligature run-verifier --fetch-cache "
+            f"--work-package {run.work_package} --verifier {run.verifier}` first",
+        )
     if _cache_listing_digest(cache_entries) != run.cache_listing_sha256:
         raise VerifierRunError(
             "cache-changed",
@@ -2292,6 +2343,17 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
         if not cache_root.is_dir():
             errors.append(f"pinned Cargo cache {cache_path} is missing")
         else:
+            recorded_fetch_shape = cache.get("fetch_shape")
+            if (
+                recorded_fetch_shape != CACHE_FETCH_SHAPE
+                or _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE
+            ):
+                errors.append(
+                    f"pinned Cargo cache {cache_path} predates the current "
+                    f"all-target fetch shape (record fetch_shape "
+                    f"{recorded_fetch_shape!r}, current {CACHE_FETCH_SHAPE}); "
+                    "refresh it with --fetch-cache and publish a new run record"
+                )
             entries = _cache_entries(cache_root)
             if _cache_listing_digest(entries) != cache.get("listing_sha256"):
                 errors.append(f"pinned Cargo cache {cache_path} changed after the run")
@@ -2511,7 +2573,10 @@ def fetch_cargo_cache(
 ) -> dict:
     """Explicitly fetch the selected package's dependencies into the shared cache.
 
-    This is the only network-capable step. It writes only under
+    This is the only network-capable step. It fetches the whole locked graph
+    (no ``--target`` filter), because a verifier's offline Cargo invocation --
+    cargo-verus runs ``cargo metadata`` without ``--filter-platform`` -- resolves
+    crates that are reachable only for other targets. It writes only under
     ``ci/cache/cargo-home/<lockfile-sha256>/`` and never into a run root.
     """
     cache_root = run.workspace / run.cache_path
@@ -2530,8 +2595,6 @@ def fetch_cargo_cache(
         "--locked",
         "--manifest-path",
         str(manifest_path),
-        "--target",
-        run.target,
     ]
     environment = dict(os.environ)
     environment["CARGO_HOME"] = str(cache_root)
@@ -2591,12 +2654,14 @@ def fetch_cargo_cache(
                     "cache warm step failed: "
                     + (warmed.stderr.strip() or warmed.stdout.strip() or f"exit {warmed.returncode}"),
                 )
+    _write_cache_metadata(cache_root)
     entries = _cache_entries(cache_root)
     return {
         "key": run.cache_key,
         "path": run.cache_path,
         "listing_sha256": _cache_listing_digest(entries),
         "file_count": len(entries),
+        "fetch_shape": CACHE_FETCH_SHAPE,
         "stdout_tail": _as_text(completed.stdout)[-4000:],
         "stderr_tail": _as_text(completed.stderr)[-4000:],
     }

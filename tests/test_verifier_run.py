@@ -202,6 +202,19 @@ class VerifierRunFixture(unittest.TestCase):
         cache = self.root / "ci/cache/cargo-home" / key
         (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
         (cache / "registry" / "index" / "seed.txt").write_text("pinned cache seed\n")
+        # A seeded cache is fetched by the current all-target shape; tests that
+        # need the pre-#229 shape delete or rewrite this marker.
+        (cache / verifier_run.CACHE_METADATA_FILENAME).write_text(
+            json.dumps(
+                {
+                    "schema": "ligature-cargo-cache/1",
+                    "fetch_shape": verifier_run.CACHE_FETCH_SHAPE,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n"
+        )
         return cache
 
     def tearDown(self):
@@ -1268,6 +1281,124 @@ class ExecutionTest(VerifierRunFixture):
         self.assertEqual(
             Path(manifest).resolve(),
             (run.workspace / run.cargo_manifest).resolve(),
+        )
+
+    def _add_wasm_only_dependency(self):
+        """Add a lockfile package reachable only for a non-host target (#229)."""
+        manifest = self.root / "crates/demo/Cargo.toml"
+        manifest.write_text(
+            manifest.read_text().rstrip()
+            + "\n\n[target.'cfg(target_arch = \"wasm32\")'.dependencies]\n"
+            + 'bumpalo = "3"\n'
+        )
+        (self.root / "crates/demo/Cargo.lock").write_text(
+            "version = 4\n\n"
+            "[[package]]\n"
+            'name = "demo"\n'
+            'version = "0.1.0"\n'
+            "dependencies = [\n"
+            ' "bumpalo",\n'
+            "]\n\n"
+            "[[package]]\n"
+            'name = "bumpalo"\n'
+            'version = "3.20.3"\n'
+            'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            'checksum = "' + "0" * 64 + '"\n'
+        )
+
+    def test_fetch_without_target_covers_non_host_target_dependencies(self):
+        # cargo-verus runs `cargo metadata` without --filter-platform, so an
+        # offline Verus run resolves crates reachable only for other targets
+        # (bumpalo through wasm-bindgen is the pilot case). The fetch must
+        # therefore cover the whole locked graph, not one target triple.
+        self._add_wasm_only_dependency()
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus"))
+        )
+        shutil.rmtree(self.root / "ci/cache")
+        run = self.resolve("verus", run_id="run-fetch-all-targets")
+        captured = []
+
+        def fetch_runner(command, **kwargs):
+            captured.append((command, kwargs))
+            if "fetch" in command:
+                cache = Path(kwargs["env"]["CARGO_HOME"])
+                (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+                (cache / "registry" / "index" / "fetched.txt").write_text("fetched\n")
+            return subprocess.CompletedProcess(command, 0, "fetched\n", "")
+
+        cache = verifier_run.fetch_cargo_cache(run, runner=fetch_runner)
+        fetch_command = next(
+            command for command, _kwargs in captured if "fetch" in command
+        )
+
+        self.assertEqual(run.target, "x86_64-unknown-linux-gnu")
+        self.assertIn('name = "bumpalo"', (self.root / "crates/demo/Cargo.lock").read_text())
+        self.assertIn("--locked", fetch_command)
+        self.assertNotIn("--target", fetch_command)
+        self.assertEqual(cache["fetch_shape"], verifier_run.CACHE_FETCH_SHAPE)
+        self.assertEqual(
+            verifier_run._cache_fetch_shape(self.root / cache["path"]),
+            verifier_run.CACHE_FETCH_SHAPE,
+        )
+
+    def test_a_cache_from_the_old_target_fetch_shape_is_reported_stale(self):
+        run = self.fake_run(self.resolve(run_id="run-stale-cache"))
+        cache_root = self.root / run.cache_path
+        (cache_root / verifier_run.CACHE_METADATA_FILENAME).unlink()
+
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "cache-stale")
+        self.assertIn("--fetch-cache", raised.exception.message)
+
+        def fetch_runner(command, **kwargs):
+            if "fetch" in command:
+                cache = Path(kwargs["env"]["CARGO_HOME"])
+                (cache / "registry" / "index").mkdir(parents=True, exist_ok=True)
+                (cache / "registry" / "index" / "fetched.txt").write_text("fetched\n")
+            return subprocess.CompletedProcess(command, 0, "fetched\n", "")
+
+        refreshed = verifier_run.fetch_cargo_cache(run, runner=fetch_runner)
+        self.assertEqual(refreshed["fetch_shape"], verifier_run.CACHE_FETCH_SHAPE)
+        self.assertEqual(
+            verifier_run._cache_fetch_shape(cache_root),
+            verifier_run.CACHE_FETCH_SHAPE,
+        )
+
+    def test_check_reports_a_record_from_the_old_cache_fetch_shape(self):
+        run = self.fake_run(self.resolve(run_id="run-old-shape-record"))
+        verifier_run.execute_verifier_run(
+            run, runner=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, "", "")
+        )
+        record = json.loads(run.record_path.read_text())
+        record["cache"].pop("fetch_shape")
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "all-target fetch shape" in error and "--fetch-cache" in error
+                for error in errors
+            ),
+            errors,
+        )
+
+        # A record that claims the current shape still cannot approve a cache
+        # directory fetched by the old command.
+        record["cache"]["fetch_shape"] = verifier_run.CACHE_FETCH_SHAPE
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        (self.root / run.cache_path / verifier_run.CACHE_METADATA_FILENAME).unlink()
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "all-target fetch shape" in error and "--fetch-cache" in error
+                for error in errors
+            ),
+            errors,
         )
 
     def test_fetch_cache_does_not_require_the_staged_why3find_copy(self):

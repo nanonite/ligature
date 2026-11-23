@@ -53,7 +53,12 @@
         "key": { "type": "string", "minLength": 1 },
         "path": { "type": "string", "minLength": 1 },
         "listing_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-        "file_count": { "type": "integer", "minimum": 0 }
+        "file_count": { "type": "integer", "minimum": 0 },
+        "fetch_shape": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Version of the Cargo fetch shape that produced this cache. Shape 1 fetches the whole locked graph without a --target filter, so a verifier's offline resolution (including cargo-verus metadata) has every target-specific crate. Records or caches from an older shape are reported stale by --check and refused at execution."
+        }
       }
     },
     "source_scan": {

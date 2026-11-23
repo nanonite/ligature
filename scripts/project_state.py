@@ -2680,7 +2680,12 @@ def render_check_text(document: dict) -> str:
         )
     omitted = len(findings) - len(shown)
     if omitted:
-        lines.append(f"  ... {omitted} more finding(s); run with --json for the full list")
+        omitted_blocking = len(blocking) - len([f for f in shown if f["severity"] in ("critical", "high")])
+        lines.append(
+            f"  ... {omitted} more finding(s)"
+            + (f" ({omitted_blocking} blocking)" if omitted_blocking else "")
+            + "; run with --json for the full list"
+        )
     action = document["next_action"]
     if action is None:
         lines.append("next action: (none)")

@@ -706,12 +706,13 @@ class FeatureSelectionTest(VerifierRunFixture):
 
     @staticmethod
     def _expected_flags(features):
-        if "default" in features:
-            explicit = [feature for feature in features if feature != "default"]
-            return ["--features", ",".join(explicit)] if explicit else []
-        return ["--no-default-features"] + (
-            ["--features", ",".join(features)] if features else []
-        )
+        table = {
+            (): ["--no-default-features"],
+            ("default",): [],
+            ("default", "extra"): ["--features", "extra"],
+            ("extra",): ["--no-default-features", "--features", "extra"],
+        }
+        return table[tuple(features)]
 
     @staticmethod
     def _feature_flags(argv):
@@ -1733,13 +1734,12 @@ class ExecutionTest(VerifierRunFixture):
         # Reproduce the 1.6.1 builder, which always emitted both flags.
         index = command.index("--offline") + 1
         command[index:index] = ["--no-default-features", "--features", "default"]
-        record["configuration"]["command_shape"] = 2
         run.record_path.write_text(json.dumps(record))
 
         errors = verifier_run.validate_verifier_run(self.root, run.record_path)
 
         self.assertEqual(len(errors), 1, errors)
-        self.assertIn("predates the current verifier command shape", errors[0])
+        self.assertIn("forwards the literal feature `default`", errors[0])
         self.assertIn("re-run", errors[0])
 
     def test_check_still_refuses_a_creusot_record_without_its_pinned_flags(self):

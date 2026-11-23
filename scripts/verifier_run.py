@@ -68,9 +68,10 @@ RUN_KIND = "verifier-run"
 # Bumped whenever the recorded invocation shape changes. A record published
 # under another shape cannot be compared with the current command builder, so
 # --check asks for a re-run instead of reporting a misleading flag mismatch.
-# Shape 3 resolves manifest feature "default" as Cargo's default set for
-# Creusot and Verus instead of forwarding it literally (#228).
-RUN_COMMAND_SHAPE = 3
+# Manifest feature "default" is resolved as Cargo's default set for Creusot
+# and Verus (#228). That does not bump the shape: only a record whose recorded
+# command forwards a literal `default` feature is stale, and --check names it.
+RUN_COMMAND_SHAPE = 2
 DEFAULT_OUTPUT_ROOT = Path("ci/results/verifier-runs")
 CACHE_ROOT = Path("ci/cache/cargo-home")
 VERIFIERS = ("creusot", "verus", "kani")
@@ -2242,6 +2243,17 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
                 f"{RUN_COMMAND_SHAPE!r}); re-run the verifier to publish a current record"
             )
         ]
+    recorded_command = configuration.get("command")
+    if isinstance(recorded_command, list):
+        for index, token in enumerate(recorded_command[:-1]):
+            if token == "--features" and "default" in str(recorded_command[index + 1]).split(","):
+                return [
+                    (
+                        f"{path} records a command that forwards the literal feature "
+                        "`default` (Ligature 1.6.1 command builder); re-run the verifier "
+                        "to publish a record built with the resolved default feature set"
+                    )
+                ]
     target = configuration.get("target") if isinstance(configuration.get("target"), dict) else {}
     lockfile = configuration.get("lockfile") if isinstance(configuration.get("lockfile"), dict) else {}
     expected_digest = _canonical_digest(

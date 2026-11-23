@@ -3038,5 +3038,46 @@ def result_json(path: Path) -> dict:
     return json.loads(Path(path).read_text())
 
 
+class CargoMetadataFeatureArgvTest(unittest.TestCase):
+    """#228: manifest feature `default` is Cargo's default set, never a literal --features value."""
+
+    def _argv(self, features):
+        captured = {}
+
+        def fake_run(argv, **_kwargs):
+            captured["argv"] = argv
+            return subprocess.CompletedProcess(argv, 0, stdout="not json", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            crate = Path(tmp) / "crate"
+            crate.mkdir()
+            (crate / "Cargo.toml").write_text('[package]\nname = "c"\nversion = "0.1.0"\n')
+            original = scope_analysis.subprocess.run
+            scope_analysis.subprocess.run = fake_run
+            try:
+                with self.assertRaises(ScopeError):
+                    scope_analysis._load_cargo_metadata(
+                        Path(tmp), "crate", features, "x86_64-unknown-linux-gnu"
+                    )
+            finally:
+                scope_analysis.subprocess.run = original
+        return captured["argv"]
+
+    def test_default_is_not_forwarded_literally(self):
+        argv = self._argv(["default"])
+        self.assertNotIn("--no-default-features", argv)
+        self.assertNotIn("--features", argv)
+
+    def test_default_with_extra_feature_passes_only_the_extra(self):
+        argv = self._argv(["default", "extra"])
+        self.assertNotIn("--no-default-features", argv)
+        self.assertEqual(argv[argv.index("--features") + 1], "extra")
+
+    def test_no_default_keeps_no_default_features(self):
+        argv = self._argv([])
+        self.assertIn("--no-default-features", argv)
+        self.assertNotIn("--features", argv)
+
+
 if __name__ == "__main__":
     unittest.main()

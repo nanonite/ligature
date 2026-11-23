@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-11-22
+
+### Known limitations
+- `run-verifier` for Verus has only been exercised on a one-file smoke crate. A completed Verus run has no machine-readable result (`--output-json` is rejected by cargo-verus in the position it was used), so it cannot yet feed `record-assurance`, and its `--check` is looser than Creusot's and Kani's. Creusot and Kani runs are verified on a real pilot (Creusot proved all 19 files; Kani reported one genuine failing harness). Verus on real workspaces is tracked in #222.
+- Reviewed scope exclusion needs a pinned, type-resolving Rust call-graph producer; none exists yet, so unresolved crate-wide observations stay `indeterminate` (see plan.md section 8.6).
+
 ### Added
 - Creusot/Kani run-verifier hardening before Verus (#223)
 - Gate G14 on verified cluster scope and report scope uncertainty (#220)

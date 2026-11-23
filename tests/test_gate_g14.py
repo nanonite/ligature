@@ -3023,12 +3023,13 @@ class Cg3SoundnessTest(GateTestCase):
         outcome, _ = self.ws.cluster()
         self.assert_cg3_blocked_naming(outcome, "WP-A:BR-SCHED-TQ-001")
 
-    def test_single_obligation_verus_p1_slice_recomputes_cg3(self):
-        """The P1 pilot's smallest Verus-only slice: one provided
-        obligation, no generic callees, no bridge, and fresh official
-        Verus output with its exact proof note. Intake writes the report;
-        G14 reopens it and computes CG3 from the recorded verifier
-        evidence rather than a closure declaration."""
+    def record_verus_slice(self) -> Path:
+        """Record the P1 pilot's smallest Verus-only slice.
+
+        One provided obligation, no generic callees, no bridge, and fresh
+        official Verus output with its exact proof note. Intake writes the
+        report; callers reopen it through G14. Returns the Verus JSON file
+        so a test can make the recorded evidence stale."""
         work_package = "WP-A"
         self.ws.patch(
             f"ci/manifest/{work_package}.json",
@@ -3076,9 +3077,8 @@ class Cg3SoundnessTest(GateTestCase):
             },
             "verus-build": {"version": "0.2026.10.01"},
         }
-        (self.ws.root / "ci/results/verus-output.json").write_text(
-            json.dumps(verus_json, indent=2) + "\n"
-        )
+        path = self.ws.root / "ci/results/verus-output.json"
+        path.write_text(json.dumps(verus_json, indent=2) + "\n")
         recorded = record_assurance_module.record_assurance(
             self.ws.root,
             work_package,
@@ -3087,12 +3087,37 @@ class Cg3SoundnessTest(GateTestCase):
             verus_function_specs=[f"Scheduler.C001={function}"],
         )
         self.assertEqual([entry.obligation_id for entry in recorded.recorded], ["Scheduler.C001"])
+        return path
+
+    def test_single_obligation_verus_p1_slice_recomputes_cg3(self):
+        """The P1 pilot's smallest Verus-only slice: intake writes the
+        report; G14 reopens it and computes CG3 from the recorded verifier
+        evidence rather than a closure declaration."""
+        self.record_verus_slice()
 
         outcome, workspace_findings = self.ws.cluster()
         self.assertEqual(outcome.status, "closes", [str(f) for f in outcome.findings])
         self.assertEqual(self.errors(outcome), [])
         self.assertEqual(workspace_findings, [])
         self.assertTrue(self.verified_infos(outcome), [str(f) for f in outcome.findings])
+
+    def test_a_stale_verus_record_names_the_command_that_records_it_again(self):
+        """chainlink #226: a recorded achievement whose Verus JSON no longer
+        re-establishes the obligation is a blocking G14 finding. The pilot
+        needs the finding's own remediation to name the exact command, not
+        only the fact that evidence went stale."""
+        path = self.record_verus_slice()
+        path.write_text(json.dumps({"func-details": {}}, indent=2) + "\n")
+
+        outcome, _ = self.ws.cluster()
+        recheck = [
+            str(f) for f in outcome.findings if "does not re-establish" in str(f)
+        ]
+        self.assertTrue(recheck, [str(f) for f in outcome.findings])
+        text = "\n".join(recheck)
+        self.assertIn("record-assurance", text)
+        self.assertIn("--verus-json", text)
+        self.assertIn("--verus-function", text)
 
     def test_an_unrelated_verus_package_does_not_join_this_cluster_scope(self):
         """chainlink #213: an unrelated Verus-owned work package in the

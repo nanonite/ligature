@@ -241,6 +241,19 @@ class DecisionWorkspaceTest(unittest.TestCase):
         record["risk_review"] = {"reviewer": "someone", "reviewed_at": "2026-11-01"}
         self.write_report(report)
         self.assertTrue(any("rationale is missing" in finding for finding in self.findings()))
+        # chainlink #226: the legacy tier is not merely untrusted metadata.
+        # G1b reports it as an error, which `check` normalizes to high and
+        # turns into `blocking_findings` (exit 1) -- not the info severities
+        # a pre-#211 pilot was used to. This is the documented escalation;
+        # the migration below is the only way back to a clean report.
+        self.assertTrue(
+            any(
+                finding.startswith("[G1b/error]")
+                and "rationale is missing" in finding
+                for finding in self.findings()
+            ),
+            self.findings(),
+        )
 
         self.write_decisions({
             "callsite_id": target,

@@ -125,7 +125,14 @@ bootstrap was a human hand-writing a protected-root file.
 before it, a human risk decision existed only as two fields hand-edited
 into a regenerated report, with no ledger entry, reviewer identity or
 rationale — so it was indistinguishable from any other edit to a
-generated file. `generate-work-package`
+generated file. Reports produced before #211 therefore cannot satisfy
+its provenance rule, even though their `risk_review` block names a
+reviewer and date; upgrading a pilot makes each such tier a G1b error
+(high in `check`), not an info finding. Migrate them with one bulk
+`decide-callsites --decisions <file> --reviewer <name>` run covering
+every affected `callsite_id`, supplying the rationale the old report
+never recorded; there is no automatic backfill or grandfather path
+because an unprovenanced tier would reopen the gap #211 closes (#226). `generate-work-package`
 (#122) consumes the same bounded capability to create the canonical Stage 7
 manifest from validated authority. None of them is a supervisory verb, and
 none changed the two-level grammar.

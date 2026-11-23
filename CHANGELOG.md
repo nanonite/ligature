@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.6.2] - 2026-11-23
+
 ### Fixed
 - #228: `run-verifier` no longer passes manifest feature `default` to Cargo as a literal `--features default` for Creusot or Verus. `default` names Cargo's default feature set: while it is declared, the run (and Creusot's cache-warm step) omits `--no-default-features` and passes only the remaining declared features; without it, `--no-default-features` and the explicit list are passed as before. This fixes `the package ... does not contain this feature: default` on the real `icl-creusot-verus` and `swisstable-verus` packages, whose manifests record `features: ["default"]` but have no `[features]` table. Kani still passes no feature flags and refuses non-default features. `--check` rebuilds the same resolved flags, and a record whose command forwards the literal `default` feature (a 1.6.1 record) fails `--check` with an explicit re-run message; other records, including every Kani record, stay valid because the command shape is unchanged. `extract-scope` now also drops `default` from its explicit `--features` list, matching the documented policy.
 

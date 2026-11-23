@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- Creusot/Kani run-verifier hardening before Verus (#223)
 - Gate G14 on verified cluster scope and report scope uncertainty (#220)
 - Define reviewed cluster scope and Rust caller attribution (#218)
 - Isolate verifier runs for shared Cargo crates and workspaces (#219)

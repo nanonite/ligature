@@ -1164,6 +1164,35 @@ class NextActionSelectionTest(unittest.TestCase):
         self.assertEqual(action["action_id"], "refresh-c-static")
         self.assertIsNotNone(action["command"])
 
+    def test_released_degraded_cluster_does_not_hide_the_mechanized_step(self):
+        """Review of #232: once a reduced cluster's degradation record is
+        accepted the human decision is made, so a blocked refresh gate must
+        surface again instead of the same decision repeating forever."""
+        import dataclasses
+
+        reduction = {
+            "reduction_id": "SR-0123456789abcdef",
+            "cluster": "snappy-core",
+            "work_package": "WP-SCHED-001",
+            "verifier": "kani",
+            "tool_version": "0.67.0",
+            "capability_gap": "kani-ssse3-intrinsic-lowering",
+        }
+        gate_runs = [{"gate_id": "r1-g16", "outcome": "blocked", "reason": "stale C_static"}]
+
+        def action_for(state):
+            analysis = dataclasses.replace(
+                self._analysis(gate_runs=gate_runs),
+                clusters=[{"cluster": "snappy-core", "state": state}],
+                scope_reductions=[reduction],
+            )
+            return _next_action(analysis)
+
+        self.assertEqual(action_for("blocked")["kind"], "human-decision")
+        released = action_for("degraded")
+        self.assertEqual(released["kind"], "automated-command")
+        self.assertEqual(released["action_id"], "refresh-c-static")
+
     def test_missing_bridge_checks_recommends_refresh_bridge_checks(self):
         action = _next_action(
             self._analysis(

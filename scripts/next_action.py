@@ -164,7 +164,7 @@ def stage_3_6_next_action() -> dict:
         "Agent work: `ligature draft 3 concept-to-code <target>`, "
         "`ligature draft 3 boundary-drafting <target>`, "
         "`ligature draft 3 interaction-drafting <target>`, and "
-        "`ligature draft 3 closure-profile-drafting <target>`. "
+        "`ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>`. "
         "Human checkpoints: `ligature approve <target> --reviewer <human>` "
         "(or `ligature approve-pair <interaction> <protocol-debt> "
         "--reviewer <human>`) approves each Stage 3 artifact, and "
@@ -234,7 +234,7 @@ def closure_profile_next_action() -> dict:
     real producer commands and mark approval as human work (chainlink #237,
     parent #234 defect 4).
     """
-    draft = "ligature draft 3 closure-profile-drafting <target>"
+    draft = "ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>"
     approve = "ligature approve <target> --reviewer <human>"
     description = (
         "No closure profile exists, so there is no cluster to close and "

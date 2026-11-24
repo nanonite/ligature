@@ -2767,18 +2767,31 @@ def _next_action(analysis: Analysis) -> dict | None:
     # chainlink #240: an active unverifiable region is a human release
     # decision, not a mechanical refresh. Recommend that decision through
     # the shared builder so check/status never invent a second action shape.
-    if analysis.scope_reductions:
+    # Only reductions on a cluster that is not yet released as degraded still
+    # need this decision; once its degradation record is accepted the human
+    # has decided, and the mechanized steps below must surface again.
+    released = {
+        cluster.get("cluster")
+        for cluster in analysis.clusters
+        if isinstance(cluster, dict) and cluster.get("state") == "degraded"
+    }
+    pending_reductions = [
+        reduction
+        for reduction in analysis.scope_reductions
+        if reduction.get("cluster") not in released
+    ]
+    if pending_reductions:
         details = "; ".join(
             f"{reduction['reduction_id']} on {reduction['cluster']} "
             f"({reduction['work_package']}, verifier={reduction['verifier']}, "
             f"tool_version={reduction['tool_version']}, "
             f"capability_gap={reduction['capability_gap']})"
-            for reduction in analysis.scope_reductions[:5]
+            for reduction in pending_reductions[:5]
         )
-        if len(analysis.scope_reductions) > 5:
-            details += f" and {len(analysis.scope_reductions) - 5} more"
+        if len(pending_reductions) > 5:
+            details += f" and {len(pending_reductions) - 5} more"
         affected_clusters = ", ".join(
-            sorted({reduction["cluster"] for reduction in analysis.scope_reductions})
+            sorted({reduction["cluster"] for reduction in pending_reductions})
         )
         return make_next_action(
             kind="human-decision",

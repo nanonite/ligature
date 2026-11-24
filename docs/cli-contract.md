@@ -895,7 +895,7 @@ plus the recorded reduced set. G14 never guesses expected scope from proof
 files found on disk. JSON exit codes match the ordinary gate result: 0 when no cluster is
 blocked, 1 when blocked or no closure profile is available. When
 `specs/_closure/` itself is missing, the refusal names the producer
-sequence — `ligature draft 3 closure-profile-drafting <target>`, then the
+sequence — `ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>`, then the
 human `ligature approve <target> --reviewer <human>` checkpoint — in its
 structured `next_action` rather than only naming the profile schema
 (chainlink #237).
@@ -1316,7 +1316,7 @@ same `next_action` object (never a second shape):
   same text refusal surface: the `error:` line names the real producer
   commands, and the following `next_action` (`human-decision`,
   `supplied_by: human`) names the agent draft
-  `ligature draft 3 closure-profile-drafting <target>` and the human
+  `ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>` and the human
   checkpoint `ligature approve <target> --reviewer <human>`. It no longer
   points at `docs/closure-profile-schema.json` as though authoring a
   profile were the step; approval is a human checkpoint and `gate-g14`
@@ -1356,7 +1356,7 @@ the Stage 7 write grant, so a workspace with verifier output but no Stage
   drafts (`ligature draft 3 concept-to-code <target>`,
   `ligature draft 3 boundary-drafting <target>`,
   `ligature draft 3 interaction-drafting <target>`,
-  `ligature draft 3 closure-profile-drafting <target>`) and the human
+  `ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>`) and the human
   checkpoints (`ligature approve <target> --reviewer <human>`, or
   `ligature approve-pair <interaction> <protocol-debt> --reviewer
   <human>`, then `ligature accept-promotion <cluster> --reviewer <human>

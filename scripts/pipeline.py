@@ -1940,7 +1940,7 @@ def cmd_gate_g14(args: argparse.Namespace) -> int:
         raise PipelineError(
             f"no closure directory at {_closure_dir_for(workspace)} -- a release gate "
             "with nothing to close is not a pass; draft a closure profile per "
-            "cluster with `ligature draft 3 closure-profile-drafting <target>`, "
+            "cluster with `ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>`, "
             "then have a human approve it with "
             "`ligature approve <target> --reviewer <human>`",
             next_action=next_action.closure_profile_next_action(),

@@ -1111,6 +1111,12 @@ def _write_scope_evidence(workspace) -> None:
 
 
 def _reduce_scope(workspace, *, functions=(), obligation_ids=()) -> dict:
+    profile = workspace.root / "specs" / "_closure" / "scheduling.json"
+    if not profile.exists():
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(
+            json.dumps({"cluster": "scheduling", "work_packages": ["WP-SCHED-001"]})
+        )
     return scope_reduction.reduce_scope(
         workspace_root=workspace.root,
         cluster="scheduling",

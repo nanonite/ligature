@@ -235,6 +235,9 @@ EXIT_BLOCKED = 1
 EXIT_INPUT_ERROR = 2
 
 
+UNSUPPORTED_DEPENDENCY_MARK = "an unsupported dependency (plan.md §8.5 step 6)"
+
+
 @dataclass
 class Finding:
     gate: str
@@ -680,7 +683,7 @@ def check_requirements(
             Finding(
                 "G14", obligation,
                 f"required by {work_package} but provided by no work package in this workspace -- "
-                "an unsupported dependency (plan.md §8.5 step 6)",
+                + UNSUPPORTED_DEPENDENCY_MARK,
             )
         )
 
@@ -3881,7 +3884,10 @@ def gate_cluster(
         findings = [
             finding
             for finding in findings
-            if finding.subject not in scope_reduced_obligation_ids
+            if not (
+                finding.subject in scope_reduced_obligation_ids
+                and finding.reason.endswith(UNSUPPORTED_DEPENDENCY_MARK)
+            )
         ]
 
     expected_obligations = profile.get("expected_obligations")
@@ -4424,7 +4430,7 @@ def main(argv: list[str]) -> int:
             f"error: no closure directory at {closure_dir_for(args.workspace)} -- "
             "a release gate with nothing to close is not a pass; draft a "
             "closure profile per cluster with "
-            "`ligature draft 3 closure-profile-drafting <target>`, then have a human "
+            "`ligature draft 3 closure-profile-drafting <target> --var work_packages=<JSON array of WP ids>`, then have a human "
             "approve it with `ligature approve <target> --reviewer <human>`",
             file=sys.stderr,
         )

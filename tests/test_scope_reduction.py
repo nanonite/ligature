@@ -61,6 +61,9 @@ class Workspace:
         evidence.parent.mkdir(parents=True, exist_ok=True)
         evidence.write_text("kani 0.67.0 failed: unsupported SSSE3 intrinsic\n")
         (root / UPGRADED_EVIDENCE_REL).write_text("kani 0.68.0 lowered the intrinsic\n")
+        profile = root / "specs" / "_closure" / "snappy-core.json"
+        profile.parent.mkdir(parents=True, exist_ok=True)
+        profile.write_text(json.dumps({"cluster": "snappy-core", "work_packages": ["WP-SCHED-001"]}))
 
     @property
     def ledger(self) -> Path:
@@ -186,7 +189,7 @@ class ReduceScopeTest(ScopeReductionTestCase):
         first = self.workspace.reduce()
         second = self.workspace.reduce(
             functions=["scheduler::TaskQueue::push"],
-            obligation_ids=["BR-SCHED-TQ-001"],
+            obligation_ids=[OBLIGATION],
         )
 
         self.assertEqual(second["prev_entry_hash"], first["entry_hash"])
@@ -208,12 +211,79 @@ class ReduceScopeTest(ScopeReductionTestCase):
     def test_refuses_an_obligation_the_manifest_does_not_declare(self):
         with self.assertRaises(scope_reduction.ScopeReductionError) as raised:
             self.workspace.reduce(obligation_ids=["Unknown.C999"])
-        self.assertIn("does not declare obligation", str(raised.exception))
+        self.assertIn("does not provide obligation", str(raised.exception))
         self.assertFalse(self.workspace.ledger.exists())
 
-    def test_accepts_an_obligation_declared_only_in_definition_of_done(self):
-        entry = self.workspace.reduce(obligation_ids=["Scheduler.C001"])
-        self.assertEqual(entry["obligation_ids"], ["Scheduler.C001"])
+    def test_accepts_a_provided_guarantee_obligation(self):
+        entry = self.workspace.reduce(functions=[], obligation_ids=[OBLIGATION])
+        self.assertEqual(entry["obligation_ids"], [OBLIGATION])
+
+    def test_refuses_required_guarantees_and_bridge_preconditions(self):
+        """Review of #232: regeneration subtracts only provided guarantees, so a
+        reduction of anything else would be recorded but change nothing."""
+        for obligation in ("Scheduler.C001", "BR-SCHED-TQ-001"):
+            with self.subTest(obligation=obligation):
+                with self.assertRaises(scope_reduction.ScopeReductionError) as raised:
+                    self.workspace.reduce(functions=[], obligation_ids=[obligation])
+                self.assertIn("does not provide", str(raised.exception))
+        self.assertFalse(self.workspace.ledger.exists())
+
+    def test_refuses_a_cluster_that_does_not_own_the_work_package(self):
+        other = self.workspace.root / "specs" / "_closure" / "other-core.json"
+        other.write_text(json.dumps({"cluster": "other-core", "work_packages": ["WP-OTHER-001"]}))
+        for cluster, needle in (("other-core", "does not own"), ("no-such-core", "no closure profile")):
+            with self.subTest(cluster=cluster):
+                with self.assertRaises(scope_reduction.ScopeReductionError) as raised:
+                    self.workspace.reduce(cluster=cluster)
+                self.assertIn(needle, str(raised.exception))
+        self.assertFalse(self.workspace.ledger.exists())
+
+    def test_concurrent_reductions_keep_one_chain(self):
+        """Review of #232: the read-verify-append runs under one lock, so two
+        concurrent verbs cannot chain to the same predecessor."""
+        import threading
+
+        errors = []
+
+        def reduce_one(function):
+            try:
+                self.workspace.reduce(functions=[function])
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=reduce_one, args=(name,))
+            for name in (FUNCTION, "scheduler::TaskQueue::push")
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(len(scope_reduction.read_ledger(self.workspace.root)), 2)
+
+    def test_re_reducing_an_active_region_names_the_existing_reduction(self):
+        first = self.workspace.reduce()
+        payload = _manifest()
+        payload["functions"] = ["scheduler::TaskQueue::push"]  # as regenerated
+        self.workspace.manifest.write_text(json.dumps(payload) + "\n")
+        with self.assertRaises(scope_reduction.ScopeReductionError) as raised:
+            self.workspace.reduce()
+        self.assertIn(first["reduction_id"], str(raised.exception))
+        self.assertIn("already reduced", str(raised.exception))
+
+    def test_evidence_path_must_match_the_schema_pattern(self):
+        spaced = self.workspace.root / "analysis" / "attempt log.txt"
+        spaced.write_text("x\n")
+        with self.assertRaises(scope_reduction.ScopeReductionError) as raised:
+            self.workspace.reduce(evidence_path="analysis/attempt log.txt")
+        self.assertIn("may contain only", str(raised.exception))
+
+    def test_version_comparison_sees_every_pinned_component(self):
+        key = scope_reduction.version_key
+        self.assertLess(key("kani 0.67.0 / CBMC 6.8.0"), key("kani 0.67.0 / CBMC 6.9.0"))
+        self.assertLess(key("0.68.0-rc2"), key("0.68.0-rc10"))
+        self.assertLess(key("0.68.0-rc10"), key("0.68.0"))
 
     def test_refuses_a_missing_manifest(self):
         self.workspace.manifest.unlink()
@@ -388,7 +458,13 @@ class VersionOrderingTest(unittest.TestCase):
         )
 
     def test_verifier_prefix_and_build_suffix_are_ignored(self):
+        # The tool prefix is ignored; every numbered component of a compound
+        # pin still counts, so the same pin compares equal to itself only.
         self.assertEqual(
+            scope_reduction.version_key("kani 0.67.0"),
+            scope_reduction.version_key("0.67.0"),
+        )
+        self.assertNotEqual(
             scope_reduction.version_key("kani 0.67.0 / CBMC 6.8.0"),
             scope_reduction.version_key("0.67.0"),
         )

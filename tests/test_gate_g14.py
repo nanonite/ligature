@@ -738,19 +738,31 @@ class Workspace:
             "analysis/kani-attempt.log",
             "16 harnesses verify; 1 fails on the pshufb intrinsic\n",
         )
-        return scope_reduction.reduce_scope(
-            workspace_root=self.root,
-            cluster=cluster,
-            work_package=work_package,
-            functions=list(functions),
-            obligation_ids=list(obligation_ids),
-            reason="the pinned verifier cannot lower this region",
-            capability_gap=capability_gap,
-            evidence_path="analysis/kani-attempt.log",
-            verifier=verifier,
-            tool_version=tool_version,
-            reviewer="alice",
-        )
+        # The verb requires the cluster's profile to own the work package. This
+        # fixture reduces a package reached only transitively from the profile,
+        # so list it for the duration of the call and restore the profile.
+        profile_path = self.root / "specs" / "_closure" / f"{cluster}.json"
+        original = profile_path.read_text()
+        profile = json.loads(original)
+        if work_package not in profile.get("work_packages", []):
+            profile["work_packages"] = [*profile.get("work_packages", []), work_package]
+            profile_path.write_text(json.dumps(profile))
+        try:
+            return scope_reduction.reduce_scope(
+                workspace_root=self.root,
+                cluster=cluster,
+                work_package=work_package,
+                functions=list(functions),
+                obligation_ids=list(obligation_ids),
+                reason="the pinned verifier cannot lower this region",
+                capability_gap=capability_gap,
+                evidence_path="analysis/kani-attempt.log",
+                verifier=verifier,
+                tool_version=tool_version,
+                reviewer="alice",
+            )
+        finally:
+            profile_path.write_text(original)
 
     def approve_record(self, relative=None, review=None) -> None:
         """Append the audit entry review_checkpoint.approve() would have

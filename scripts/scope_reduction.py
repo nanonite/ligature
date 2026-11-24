@@ -26,9 +26,12 @@ default, and is never an LLM-supplied value.
 
 The ledger is an audit trail, not a signature. It adds one guarantee the
 other ledgers do not: every entry is hash-chained to its predecessor
-(`prev_entry_hash` -> `entry_hash`), so an entry edited or removed after
-it was written is detectable when the ledger is read, and an append is
-only made to a chain that verifies first.
+(`prev_entry_hash` -> `entry_hash`), so an entry edited, or removed from
+the middle of the chain, after it was written is detectable when the ledger
+is read, and an append is only made to a chain that verifies first. The chain
+has no externally pinned head: deleting the final entry, or the whole file,
+still verifies, so protect the ledger with version control like the other
+`ci/results` ledgers.
 
 What the commands validate before writing anything:
 
@@ -48,6 +51,9 @@ What the commands validate before writing anything:
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -71,6 +77,7 @@ FUNCTION_RE = re.compile(r"^[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_][a-zA-Z0-9_]*)+$
 SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REDUCTION_ID_RE = re.compile(r"^SR-[0-9a-f]{16}$")
 
+_EVIDENCE_PATH_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 _VERSION_RE = re.compile(r"(?<!\d)(\d+(?:[.\-]\d+)*)(?:[-~]([0-9A-Za-z.]+))?")
 _VALIDATOR = None
 
@@ -178,20 +185,40 @@ def _manifest_region(workspace_root: Path, work_package: str) -> tuple[set[str],
     if not isinstance(obligation_ids, list) or not all(isinstance(item, str) for item in obligation_ids):
         raise ScopeReductionError(f"{manifest_path} has no valid obligations[] list")
 
-    declared_obligations = set(obligation_ids)
+    # Only ids that regeneration can subtract are reducible: the package's own
+    # provided guarantees. A required guarantee belongs to another package and
+    # a bridge precondition is not a provided obligation, so reducing either
+    # would be recorded but change nothing in the regenerated manifest.
+    declared_obligations: set[str] = set()
     dod = manifest.get("definition_of_done")
-    if isinstance(dod, dict):
-        for block, key in (
-            ("provided_guarantees", "obligation_id"),
-            ("required_guarantees", "obligation_id"),
-            ("required_preconditions_to_establish", "bridge_id"),
-        ):
-            rows = dod.get(block)
-            if isinstance(rows, list):
-                for row in rows:
-                    if isinstance(row, dict) and isinstance(row.get(key), str):
-                        declared_obligations.add(row[key])
+    rows = dod.get("provided_guarantees") if isinstance(dod, dict) else None
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict) and isinstance(row.get("obligation_id"), str):
+                declared_obligations.add(row["obligation_id"])
     return set(functions), declared_obligations
+
+
+def _check_cluster_owns_work_package(workspace_root: Path, cluster: str, work_package: str) -> None:
+    """Refuse a reduction filed against a cluster that does not own the
+    work package: regeneration matches on the cluster, so a typo here would
+    be recorded but never subtracted."""
+    profile_path = Path(workspace_root) / "specs" / "_closure" / f"{cluster}.json"
+    try:
+        profile = json.loads(profile_path.read_text())
+    except FileNotFoundError:
+        raise ScopeReductionError(
+            f"--cluster {cluster!r} has no closure profile at {profile_path}; a reduction must "
+            "name an existing cluster"
+        )
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ScopeReductionError(f"cannot read closure profile {profile_path}: {exc}")
+    packages = profile.get("work_packages") if isinstance(profile, dict) else None
+    if not isinstance(packages, list) or work_package not in packages:
+        raise ScopeReductionError(
+            f"cluster {cluster!r} does not own work package {work_package!r} "
+            f"(its closure profile lists {packages if isinstance(packages, list) else 'none'})"
+        )
 
 
 def _check_region_in_manifest(
@@ -212,8 +239,9 @@ def _check_region_in_manifest(
         )
     if unknown_obligations:
         raise ScopeReductionError(
-            f"{work_package} does not declare obligation id(s) {unknown_obligations!r} -- a "
-            "reduction may only narrow a region the work-package manifest actually owns"
+            f"{work_package} does not provide obligation id(s) {unknown_obligations!r} -- a "
+            "reduction may only narrow a provided guarantee the work-package manifest owns "
+            "(required guarantees and bridge preconditions are not reducible)"
         )
 
 
@@ -225,6 +253,11 @@ def _resolve_evidence(workspace_root: Path, evidence_path: str) -> tuple[str, Pa
     if path.is_absolute() or ".." in path.parts:
         raise ScopeReductionError(
             f"--evidence {evidence_path!r} must be a workspace-relative path without .. segments"
+        )
+    if not _EVIDENCE_PATH_RE.match(path.as_posix()):
+        raise ScopeReductionError(
+            f"--evidence {evidence_path!r} may contain only letters, digits, '.', '_', '-' and '/' "
+            "(docs/scope-reduction-schema.json)"
         )
     workspace_root = Path(workspace_root)
     resolved = (workspace_root / path).resolve()
@@ -278,11 +311,21 @@ def version_key(value: str) -> tuple:
             f"--tool-version {value!r} has no comparable numeric version; upgrade-only restores "
             "need a version such as 0.68.0 or 2026-05-01"
         )
-    numbers = [int(part) for part in re.split(r"[.\-]", match.group(1))]
-    while len(numbers) > 1 and numbers[-1] == 0:
-        numbers.pop()
-    prerelease = match.group(2)
-    return tuple(numbers), (0 if prerelease else 1), (prerelease or "")
+    # Every numeric component in order, so a bump in ANY pinned part of a
+    # compound pin ('kani 0.67.0 / CBMC 6.8.0') is an upgrade, and prerelease
+    # tags compare numerically where they are numeric (rc2 < rc10).
+    components = []
+    for found in _VERSION_RE.finditer(text):
+        numbers = [int(part) for part in re.split(r"[.\-]", found.group(1))]
+        while len(numbers) > 1 and numbers[-1] == 0:
+            numbers.pop()
+        prerelease = found.group(2)
+        tag = tuple(
+            (0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.findall(r"\d+|[A-Za-z]+", prerelease or "")
+        )
+        components.append((tuple(numbers), (0 if prerelease else 1), tag))
+    return tuple(components)
 
 
 def _require_strictly_newer(new_version: str, old_version: str) -> None:
@@ -417,6 +460,29 @@ def _active_region_owners(entries: list[dict]) -> dict[tuple[str, str, str, str]
     return owners
 
 
+@contextlib.contextmanager
+def _ledger_lock(workspace_root: Path):
+    """Exclusive lock across a whole read-verify-append, so two concurrent
+    verbs cannot both chain to the same predecessor and fork the ledger."""
+    path = ledger_path(workspace_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(str(path) + ".lock", "a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _locked(function):
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        with _ledger_lock(Path(kwargs["workspace_root"])):
+            return function(*args, **kwargs)
+
+    return wrapper
+
+
 def _append_entry(workspace_root: Path, entry: dict) -> None:
     _validate_entry(entry, "new scope-reduction entry")
     path = ledger_path(workspace_root)
@@ -427,6 +493,7 @@ def _append_entry(workspace_root: Path, entry: dict) -> None:
         os.fsync(stream.fileno())
 
 
+@_locked
 def reduce_scope(
     *,
     workspace_root: Path,
@@ -464,7 +531,7 @@ def reduce_scope(
     tool_version = _require_text(tool_version, "--tool-version")
     version_key(tool_version)  # reject an unorderable pin up front
     recorded_path, _resolved, digest = _resolve_evidence(workspace_root, evidence_path)
-    _check_region_in_manifest(workspace_root, work_package, functions, obligation_ids)
+    _check_cluster_owns_work_package(Path(workspace_root), cluster, work_package)
 
     previous = read_ledger(workspace_root)
     owners = _active_region_owners(previous)
@@ -482,6 +549,7 @@ def reduce_scope(
             "region is already reduced: " + "; ".join(overlap)
             + " -- restore it with `restore-scope --reduction-id <id>` before reducing it again"
         )
+    _check_region_in_manifest(workspace_root, work_package, functions, obligation_ids)
 
     timestamp = timestamp or _timestamp()
     evidence = {"path": recorded_path, "sha256": digest}
@@ -524,6 +592,7 @@ def reduce_scope(
     return entry
 
 
+@_locked
 def restore_scope(
     *,
     workspace_root: Path,

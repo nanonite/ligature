@@ -1500,3 +1500,35 @@ def test_candidate_validation_refusal_leaves_no_manifest_or_success_audit(
         for row in (json.loads(line) for line in workspace.ledger.read_text().splitlines())
         if row.get("event") == "work-package-generation"
     ]
+
+
+def _validate_with(monkeypatch, per_crate, features):
+    monkeypatch.setattr(
+        generate_work_package, "_package_crate_dirs", lambda *_a, **_k: sorted(per_crate)
+    )
+    monkeypatch.setattr(
+        generate_work_package,
+        "_cargo_declared_features",
+        lambda _workspace, crate_dir, _target: per_crate[crate_dir],
+    )
+    generate_work_package._validate_requested_features(
+        Path("."), {}, ("a::f", "b::g"), features, "x86_64-unknown-linux-gnu"
+    )
+
+
+def test_feature_must_be_declared_by_every_owning_crate(monkeypatch):
+    """Review of #231: the verifier runs one crate at a time, so a feature
+    only one of the plan's crates declares must not pass."""
+    per_crate = {"a": ("extra",), "b": ("other",)}
+    with pytest.raises(generate_work_package.GenerationError) as excinfo:
+        _validate_with(monkeypatch, per_crate, ["extra"])
+    assert excinfo.value.code == "unknown-feature"
+    assert "a declares extra" in str(excinfo.value)
+    assert "b declares other" in str(excinfo.value)
+    _validate_with(monkeypatch, {"a": ("extra",), "b": ("extra",)}, ["extra"])
+
+
+def test_dependency_feature_forwarding_is_not_refused(monkeypatch):
+    """`dep/feature` and `dep?/feature` are valid Cargo syntax the offline
+    no-deps metadata cannot check."""
+    _validate_with(monkeypatch, {"a": (), "b": ()}, ["serde/derive", "helper?/std"])

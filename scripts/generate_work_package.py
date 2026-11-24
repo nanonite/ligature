@@ -515,10 +515,14 @@ def _validate_requested_features(
     ``default`` is not a literal feature a crate has to declare: it names
     Cargo's default set (see ``verifier_run._cargo_feature_flags``), so it is
     always accepted and never sent to ``cargo metadata``. Any other name must
-    be declared by at least one crate the plan's functions belong to; the
+    be declared by every crate the plan's functions belong to; the
     metadata feature graph includes optional-dependency implicit features.
     """
-    explicit = sorted({feature for feature in features if feature != "default"})
+    # `dep/feature` and `dep?/feature` forward a feature to a dependency; the
+    # offline no-deps metadata cannot check them, so they are not validated here.
+    explicit = sorted(
+        {feature for feature in features if feature != "default" and "/" not in feature}
+    )
     if not explicit:
         return
     crate_dirs = _package_crate_dirs(descriptor, functions)
@@ -530,8 +534,13 @@ def _validate_requested_features(
         crate_dir: _cargo_declared_features(workspace, crate_dir, target)
         for crate_dir in crate_dirs
     }
-    available = {name for names in declared.values() for name in names}
-    unknown = [feature for feature in explicit if feature not in available]
+    # The verifier later runs one crate at a time, so a feature must be
+    # declared by EVERY crate the plan's functions belong to.
+    unknown = [
+        feature
+        for feature in explicit
+        if any(feature not in names for names in declared.values())
+    ]
     if not unknown:
         return
     described = "; ".join(
@@ -542,7 +551,8 @@ def _validate_requested_features(
     raise GenerationError(
         "unknown-feature",
         f"unknown --feature value(s) {', '.join(repr(name) for name in unknown)}: "
-        f"{described}; 'default' is always accepted",
+        f"{described}; each --feature must be declared by every crate the plan "
+        f"covers ('default' is always accepted)",
     )
 
 

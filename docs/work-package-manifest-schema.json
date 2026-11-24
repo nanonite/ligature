@@ -64,7 +64,13 @@
         "artifact_set_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
         "toolchain": { "type": "string", "minLength": 1 },
         "target": { "type": "string", "minLength": 1 },
-        "features": { "type": "array", "items": { "type": "string" } }
+        "features": { "type": "array", "items": { "type": "string" } },
+        "scope_reductions": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^SR-[0-9a-f]{16}$" },
+          "description": "Active unverifiable-region reduction ids subtracted from this manifest's declared scope (chainlink #232/#239). Present only when ci/results/scope_reductions.jsonl has an unrecovered reduction for this cluster/work package; the ids bind the narrower manifest back to the reviewed ledger entry that removed each function/obligation."
+        }
       }
     },
     "gate_integrity": {

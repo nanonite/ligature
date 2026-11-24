@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/work-package-generation-audit-schema.json",
   "title": "Stage 7 work-package generation audit event — v1.0",
-  "description": "One successful generate-work-package event appended to ci/results/protected-writes.jsonl (chainlink #122). Grant rows remain the only capability records: scripts/write_authorization.py ignores this event kind. The event records the concrete use of an exact issue-scoped grant so deleting a generated manifest cannot make the same grant usable for a second write. An identical no-op rerun is recorded as unchanged and does not mutate the manifest. `regenerated` records a grant-bound atomic replacement of an existing generated manifest whose derived bytes changed (chainlink #164): before_hash is the replaced manifest's hash, after_hash the new one, and the same grant cannot authorize a second change. Regeneration and no-op runs require the existing bytes to match the latest grant-backed write event for this path; an `unchanged` event cannot establish provenance for edited bytes. `adopted` records an exact validated legacy candidate under a fresh grant without rewriting its bytes (chainlink #164): before_hash equals after_hash, and the adoption grant cannot authorize a later change. The ledger is trusted workspace audit state, not a cryptographically signed history.",
+  "description": "One successful generate-work-package event appended to ci/results/protected-writes.jsonl (chainlink #122). Grant rows remain the only capability records: scripts/write_authorization.py ignores this event kind. The event records the concrete use of an exact issue-scoped grant so deleting a generated manifest cannot make the same grant usable for a second write. An identical no-op rerun is recorded as unchanged and does not mutate the manifest. `regenerated` records a grant-bound atomic replacement of an existing generated manifest whose derived bytes changed (chainlink #164): before_hash is the replaced manifest's hash, after_hash the new one, and the same grant cannot authorize a second change. Regeneration and no-op runs require the existing bytes to match the latest grant-backed write event for this path; an `unchanged` event cannot establish provenance for edited bytes. `adopted` records an exact validated legacy candidate under a fresh grant without rewriting its bytes (chainlink #164): before_hash equals after_hash, and the adoption grant cannot authorize a later change. The ledger is trusted workspace audit state, not a cryptographically signed history. When ci/results/scope_reductions.jsonl holds an active unrecovered reduction for this cluster/work package (chainlink #232/#239), `scope_reductions` names the ids whose functions/obligations were subtracted before the manifest was rendered; the field is absent when there is no active reduction, so workspaces that never reduced scope keep their existing event shape.",
   "type": "object",
   "required": [
     "event",
@@ -44,6 +44,12 @@
       "type": "string",
       "format": "date-time",
       "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "scope_reductions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^SR-[0-9a-f]{16}$" },
+      "description": "Active unverifiable-region reduction ids (chainlink #232/#239) subtracted from the manifest this event records. Absent when no active reduction applied."
     }
   }
 }

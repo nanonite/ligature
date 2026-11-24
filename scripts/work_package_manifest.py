@@ -2059,12 +2059,84 @@ def _derive_obligations_index(request: WorkPackageRequest) -> list[str]:
     return sorted(set(request.provided_obligations) | set(request.bridges))
 
 
+def _apply_scope_reductions(
+    manifest: dict[str, Any],
+    request: WorkPackageRequest,
+    scope_reductions: Sequence[Mapping[str, Any]],
+) -> None:
+    """Subtract the active unverifiable regions for this package (#239).
+
+    A reduction is a reviewed declaration that a pinned verifier cannot
+    handle part of the package's hypothesis; the generated manifest must
+    stop claiming those functions and obligations while naming the
+    reduction(s) that removed them. Only reductions for this exact
+    cluster/work-package apply, and an empty set changes nothing -- an
+    existing workspace with no ledger stays byte-identical. The reduction
+    ids live in ``provenance.scope_reductions`` so the manifest's own
+    provenance explains why its declared scope is narrower than the plan.
+    """
+    applicable = [
+        reduction
+        for reduction in scope_reductions
+        if reduction.get("cluster") == request.cluster
+        and reduction.get("work_package") == request.work_package
+    ]
+    if not applicable:
+        return
+    functions = {
+        function
+        for reduction in applicable
+        for function in (reduction.get("functions") or ())
+    }
+    obligations = {
+        obligation
+        for reduction in applicable
+        for obligation in (reduction.get("obligation_ids") or ())
+    }
+    reduction_ids = sorted(
+        {str(reduction["reduction_id"]) for reduction in applicable}
+    )
+    remaining_functions = [
+        function
+        for function in manifest["functions"]
+        if function not in functions
+    ]
+    if not remaining_functions:
+        raise ManifestDerivationError(
+            "scope-reduction-empties-manifest",
+            f"active scope reduction(s) {reduction_ids!r} remove every function from "
+            f"{request.work_package}; a work package must still own at least one function",
+        )
+    manifest["functions"] = remaining_functions
+    manifest["obligations"] = [
+        obligation
+        for obligation in manifest["obligations"]
+        if obligation not in obligations
+    ]
+    provided = manifest["definition_of_done"]["provided_guarantees"]
+    manifest["definition_of_done"]["provided_guarantees"] = [
+        guarantee
+        for guarantee in provided
+        if guarantee.get("obligation_id") not in obligations
+    ]
+    manifest["provenance"]["scope_reductions"] = reduction_ids
+
+
 def derive_manifest(
-    request: WorkPackageRequest, state: AuthoritativeState
+    request: WorkPackageRequest,
+    state: AuthoritativeState,
+    *,
+    scope_reductions: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
     """Assemble the canonical manifest document from the plan and the
     authoritative state. Pure: no filesystem writes, no clock, no ambient
-    state. Raises :class:`ManifestDerivationError` on any refusal."""
+    state. Raises :class:`ManifestDerivationError` on any refusal.
+
+    ``scope_reductions`` is the read side of #238's ledger: the active
+    reduce entries (a restore removes one from that set) are subtracted
+    from this package's ``functions``, flat ``obligations`` index and
+    ``definition_of_done.provided_guarantees``, and their ids are recorded
+    in ``provenance.scope_reductions``. Passing none is a no-op."""
     _validate_request_shape(request)
     _validate_authoritative_shape(state)
     _require_match(
@@ -2159,6 +2231,7 @@ def derive_manifest(
             "per_obligation_assurance_record": True,
         },
     }
+    _apply_scope_reductions(manifest, request, scope_reductions)
     if manifest["scheduling_rule"] not in SCHEDULING_RULES:
         raise ManifestDerivationError(
             "invalid-plan",

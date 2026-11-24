@@ -20,6 +20,7 @@ import gate_g14
 import generate_work_package
 import pipeline
 import project_state
+import scope_reduction
 import write_authorization
 from schema_utils import make_validator
 from test_work_package_manifest import make_request, make_state
@@ -1092,6 +1093,196 @@ def test_regeneration_reusing_the_creating_grant_is_refused(workspace):
     assert code == 2
     assert refusal["error"]["code"] == "grant-replayed"
     assert workspace.manifest.read_bytes() == original
+
+
+SCOPE_EVIDENCE_REL = "analysis/kani-attempt.log"
+SCOPE_UPGRADED_EVIDENCE_REL = "analysis/kani-0.68-attempt.log"
+SCOPE_OLD_VERSION = "kani 0.67.0 / CBMC 6.8.0"
+SCOPE_NEW_VERSION = "kani 0.68.0 / CBMC 6.9.0"
+
+
+def _write_scope_evidence(workspace) -> None:
+    attempt = workspace.root / SCOPE_EVIDENCE_REL
+    attempt.parent.mkdir(parents=True, exist_ok=True)
+    attempt.write_text("kani 0.67.0 failed: unsupported SSSE3 intrinsic\n")
+    (workspace.root / SCOPE_UPGRADED_EVIDENCE_REL).write_text(
+        "kani 0.68.0 lowered the intrinsic\n"
+    )
+
+
+def _reduce_scope(workspace, *, functions=(), obligation_ids=()) -> dict:
+    return scope_reduction.reduce_scope(
+        workspace_root=workspace.root,
+        cluster="scheduling",
+        work_package="WP-SCHED-001",
+        functions=list(functions),
+        obligation_ids=list(obligation_ids),
+        reason="Kani 0.67 cannot lower the SSSE3 pshufb intrinsic.",
+        capability_gap="kani-ssse3-intrinsic-lowering",
+        evidence_path=SCOPE_EVIDENCE_REL,
+        verifier="kani",
+        tool_version=SCOPE_OLD_VERSION,
+        reviewer="alice",
+    )
+
+
+def _restore_scope(workspace, reduction_id: str) -> dict:
+    return scope_reduction.restore_scope(
+        workspace_root=workspace.root,
+        reduction_id=reduction_id,
+        evidence_path=SCOPE_UPGRADED_EVIDENCE_REL,
+        tool_version=SCOPE_NEW_VERSION,
+        reviewer="alice",
+    )
+
+
+def _write_two_function_plan(workspace) -> None:
+    plan = json.loads(workspace.plan_path.read_text())
+    plan["functions"] = [
+        "scheduler::TaskQueue::pop_ready",
+        "scheduler::TaskQueue::push",
+    ]
+    workspace.plan_path.write_text(json.dumps(plan, indent=2) + "\n")
+
+
+def _generation_events(workspace) -> list[dict]:
+    return [
+        json.loads(line)
+        for line in workspace.ledger.read_text().splitlines()
+        if json.loads(line).get("event") == "work-package-generation"
+    ]
+
+
+def test_generation_without_scope_reductions_is_byte_identical(workspace):
+    """No ci/results/scope_reductions.jsonl means no narrowing: the derived
+    manifest, its provenance and the audit event are unchanged (#239)."""
+    workspace.authorize()
+    code, first, error = workspace.generate()
+    assert code == 0, error
+    assert first["result"] == "created"
+    assert "scope_reductions" not in first
+    manifest = json.loads(workspace.manifest.read_text())
+    assert "scope_reductions" not in manifest["provenance"]
+    baseline = workspace.manifest.read_bytes()
+
+    fresh = workspace.authorize(extra=("--ttl", "1800"))
+    code, again, error = workspace.generate("--regenerate", "--grant-id", fresh)
+    assert code == 0, error
+    assert again["result"] == "unchanged"
+    assert "scope_reductions" not in again
+    assert workspace.manifest.read_bytes() == baseline
+
+
+def test_regeneration_subtracts_active_reductions_and_records_the_ids(workspace):
+    """A reduce entry for this cluster/work package is subtracted from the
+    regenerated functions, flat obligations and provided guarantees, and its
+    id is carried in the manifest provenance and the audit event (#239)."""
+    _write_two_function_plan(workspace)
+    _write_scope_evidence(workspace)
+    workspace.authorize()
+    code, created, error = workspace.generate()
+    assert code == 0, error
+    assert created["result"] == "created"
+    manifest = json.loads(workspace.manifest.read_text())
+    assert manifest["functions"] == [
+        "scheduler::TaskQueue::pop_ready",
+        "scheduler::TaskQueue::push",
+    ]
+
+    function_reduction = _reduce_scope(
+        workspace, functions=["scheduler::TaskQueue::pop_ready"]
+    )
+    obligation_reduction = _reduce_scope(
+        workspace, obligation_ids=["TaskQueue.C003"]
+    )
+    expected_ids = sorted(
+        [function_reduction["reduction_id"], obligation_reduction["reduction_id"]]
+    )
+
+    fresh = workspace.authorize(extra=("--ttl", "1800"))
+    code, record, error = workspace.generate("--regenerate", "--grant-id", fresh)
+    assert code == 0, error
+    assert record["result"] == "regenerated"
+    assert record["scope_reductions"] == expected_ids
+
+    narrowed = json.loads(workspace.manifest.read_text())
+    assert narrowed["functions"] == ["scheduler::TaskQueue::push"]
+    assert "TaskQueue.C003" not in narrowed["obligations"]
+    assert "BR-SCHED-TQ-001" in narrowed["obligations"]
+    assert narrowed["definition_of_done"]["provided_guarantees"] == []
+    assert narrowed["provenance"]["scope_reductions"] == expected_ids
+
+    assert _generation_events(workspace)[-1]["scope_reductions"] == expected_ids
+    make_validator(AUDIT_SCHEMA).validate(_generation_events(workspace)[-1])
+    code, output, error = workspace.run(
+        "validate-work-package", str(workspace.manifest)
+    )
+    assert code == 0, output + error
+
+
+def test_restore_and_regenerate_readds_the_reduced_region(workspace):
+    """A restore that names the reduction removes it from the active set, so
+    the next regeneration re-adds the functions/obligations it had
+    subtracted and drops the provenance ids (#239)."""
+    _write_two_function_plan(workspace)
+    _write_scope_evidence(workspace)
+    workspace.authorize()
+    code, _created, error = workspace.generate()
+    assert code == 0, error
+
+    reduction = _reduce_scope(
+        workspace,
+        functions=["scheduler::TaskQueue::pop_ready"],
+        obligation_ids=["TaskQueue.C003"],
+    )
+    fresh = workspace.authorize(extra=("--ttl", "1800"))
+    code, record, error = workspace.generate("--regenerate", "--grant-id", fresh)
+    assert code == 0, error
+    assert record["scope_reductions"] == [reduction["reduction_id"]]
+    assert json.loads(workspace.manifest.read_text())["functions"] == [
+        "scheduler::TaskQueue::push"
+    ]
+
+    _restore_scope(workspace, reduction["reduction_id"])
+    fresh = workspace.authorize(extra=("--ttl", "3600"))
+    code, record, error = workspace.generate("--regenerate", "--grant-id", fresh)
+    assert code == 0, error
+    assert record["result"] == "regenerated"
+    assert "scope_reductions" not in record
+
+    restored = json.loads(workspace.manifest.read_text())
+    assert restored["functions"] == [
+        "scheduler::TaskQueue::pop_ready",
+        "scheduler::TaskQueue::push",
+    ]
+    assert "TaskQueue.C003" in restored["obligations"]
+    assert [entry["obligation_id"] for entry in restored["definition_of_done"]["provided_guarantees"]] == [
+        "TaskQueue.C003"
+    ]
+    assert "scope_reductions" not in restored["provenance"]
+    assert "scope_reductions" not in _generation_events(workspace)[-1]
+    code, output, error = workspace.run(
+        "validate-work-package", str(workspace.manifest)
+    )
+    assert code == 0, output + error
+
+
+def test_unverifiable_reduction_ledger_refusal_preserves_the_manifest(workspace):
+    """Generation may only narrow on a verifiable ledger: a corrupt entry is
+    a refusal that leaves the existing generated bytes untouched (#239)."""
+    workspace.authorize()
+    code, _record, error = workspace.generate()
+    assert code == 0, error
+    baseline = workspace.manifest.read_bytes()
+    ledger = workspace.root / "ci/results/scope_reductions.jsonl"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text("{not json}\n")
+
+    fresh = workspace.authorize(extra=("--ttl", "1800"))
+    code, refusal, _ = workspace.generate("--regenerate", "--grant-id", fresh)
+    assert code == 2
+    assert refusal["error"]["code"] == "scope-reduction-ledger-invalid"
+    assert workspace.manifest.read_bytes() == baseline
 
 
 def test_regeneration_refuses_hand_edited_or_foreign_content(workspace):

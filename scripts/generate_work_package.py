@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import next_action
 import resources
+import scope_reduction
 import validate_boundary_contracts
 import validate_bridge
 import validate_closure
@@ -584,6 +585,25 @@ def _ledger_path(workspace: Path) -> Path:
     return path
 
 
+def _active_scope_reductions(workspace: Path) -> list[dict[str, Any]]:
+    """Read #238's hash-chained unverifiable-region ledger.
+
+    Generation must never narrow a manifest on the strength of a ledger it
+    could not verify: a malformed line, an edited entry or a broken chain is
+    a refusal, not an empty set. A missing ledger is the common, unchanged
+    case and yields no reductions, so workspaces that never reduced scope
+    generate byte-identically to before #239.
+    """
+    try:
+        return scope_reduction.active_scope_reductions(workspace)
+    except scope_reduction.ScopeReductionError as exc:
+        raise GenerationError(
+            "scope-reduction-ledger-invalid",
+            f"cannot read the unverifiable-region ledger for {workspace}: {exc}",
+            ["a verifiable ci/results/scope_reductions.jsonl (docs/scope-reduction-schema.json)"],
+        ) from exc
+
+
 def _read_ledger(
     fd: int, path: Path
 ) -> tuple[list[dict[str, Any]], write_authorization.GrantLedger]:
@@ -967,6 +987,7 @@ def generate(
             f"plan issue {request.issue!r} does not match --issue {issue}",
             ["a plan whose issue equals --issue N"],
         )
+    scope_reductions = _active_scope_reductions(workspace)
     state = _load_authoritative_state(
         workspace,
         descriptor_path,
@@ -978,7 +999,9 @@ def generate(
         workspace, state.descriptor, request.functions, features, target
     )
     try:
-        manifest = work_package_manifest.derive_manifest(request, state)
+        manifest = work_package_manifest.derive_manifest(
+            request, state, scope_reductions=scope_reductions
+        )
         rendered = work_package_manifest.render_manifest(manifest)
     except work_package_manifest.ManifestDerivationError as exc:
         message = str(exc)
@@ -1173,6 +1196,9 @@ def generate(
             .isoformat()
             .replace("+00:00", "Z"),
         }
+        reduced_ids = manifest["provenance"].get("scope_reductions")
+        if reduced_ids:
+            record["scope_reductions"] = reduced_ids
         _validate_audit_row(record, 0)
         if existing is None or changes_existing:
             try:

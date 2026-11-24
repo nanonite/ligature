@@ -452,7 +452,7 @@
     {
       "name": "generate-work-package",
       "func": "cmd_generate_work_package",
-      "stable_mapping": "chainlink #122/#134: plan-driven Stage 7 manifest generation from an explicit JSON/YAML plan and validated descriptor-backed promotion, boundary, interaction and bridge sources; this does not infer plans or package scope from promoted I/O. Closure profile is optional for manifest-first scheduling and constrains membership when present. Derives and validates one canonical ci/manifest/<WP>.json under a same-issue exact-path write grant. Writes atomically, refuses conflicting content, records issue/grant/path/before-after hashes/result in the protected-writes ledger, permits identical no-op reruns, and prevents grant replay after deletion. G14 checks final profile membership against manifests tied to the accepted cluster promotion receipt. --json returns the audit event or a structured refusal."
+      "stable_mapping": "chainlink #122/#134: plan-driven Stage 7 manifest generation from an explicit JSON/YAML plan and validated descriptor-backed promotion, boundary, interaction and bridge sources; this does not infer plans or package scope from promoted I/O. Closure profile is optional for manifest-first scheduling and constrains membership when present. Derives and validates one canonical ci/manifest/<WP>.json under a same-issue exact-path write grant. Writes atomically, refuses conflicting content, records issue/grant/path/before-after hashes/result in the protected-writes ledger, permits identical no-op reruns, and prevents grant replay after deletion. chainlink #239: verifies ci/results/scope_reductions.jsonl, subtracts the active unverifiable regions for this cluster/work package from functions/obligations/provided guarantees, and records the reduction ids in provenance.scope_reductions and the audit event; no active reduction is a byte-identical no-op, and a malformed ledger refuses without writing. G14 checks final profile membership against manifests tied to the accepted cluster promotion receipt. --json returns the audit event or a structured refusal."
     },
     {
       "name": "doctor",
@@ -837,13 +837,13 @@
       "path": "scripts/work_package_manifest.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #121/#134: pure Stage 7 work-package derivation. Resolves selected obligations, bridges, assumptions, dependencies, verifier assurance, promotion provenance, and gate hashes only from validated project artifacts; accepts manifest-first bootstrap without a closure profile while deferring profile-dependent membership to G14, and retains strict membership checks when a profile exists. Emits schema-checked canonical JSON without writing files or authorization records."
+      "summary": "chainlink #121/#134: pure Stage 7 work-package derivation. Resolves selected obligations, bridges, assumptions, dependencies, verifier assurance, promotion provenance, and gate hashes only from validated project artifacts; accepts manifest-first bootstrap without a closure profile while deferring profile-dependent membership to G14, and retains strict membership checks when a profile exists. chainlink #239: an optional scope_reductions argument subtracts active unverifiable regions (functions, flat obligation/bridge ids, provided guarantees) for the request's cluster/work package and records their ids in provenance.scope_reductions; no argument is a byte-identical no-op. Emits schema-checked canonical JSON without writing files or authorization records."
     },
     {
       "path": "scripts/generate_work_package.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #122/#134: Stage 7 command boundary. Loads canonical inputs through existing validators, verifies an active exact issue/path/write capability, derives and validates before writing ci/manifest/<WP>.json atomically, and appends a strict use-audit event that prevents replay after deletion; supports manifest-first ordering when the closure profile is not yet present."
+      "summary": "chainlink #122/#134: Stage 7 command boundary. Loads canonical inputs through existing validators, verifies an active exact issue/path/write capability, derives and validates before writing ci/manifest/<WP>.json atomically, and appends a strict use-audit event that prevents replay after deletion; supports manifest-first ordering when the closure profile is not yet present. chainlink #239: reads and hash-verifies the scope-reduction ledger before deriving, passes the active regions to the derivation, and records the reduction ids in the generation audit event; a broken ledger refuses with scope-reduction-ledger-invalid."
     },
     {
       "path": "scripts/promote_evidence.py",
@@ -1063,7 +1063,7 @@
     {
       "path": "docs/work-package-generation-audit-schema.json",
       "disposition": "runtime-required",
-      "summary": "chainlink #122: strict schema for the protected-writes ledger work-package-generation event, recording the successful created/unchanged result, issue, grant, canonical path, before/after hashes and command result."
+      "summary": "chainlink #122: strict schema for the protected-writes ledger work-package-generation event, recording the successful created/unchanged result, issue, grant, canonical path, before/after hashes and command result; chainlink #239 adds the optional scope_reductions ids that narrowed the manifest."
     },
     {
       "path": "docs/work-package-manifest-schema.json",

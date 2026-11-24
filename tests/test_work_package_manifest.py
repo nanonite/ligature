@@ -173,6 +173,70 @@ def test_derivation_is_independent_of_input_order():
     )
 
 
+def _scope_reduction(**updates) -> dict:
+    reduction = {
+        "reduction_id": "SR-0123456789abcdef",
+        "cluster": "scheduling",
+        "work_package": "WP-SCHED-001",
+        "functions": [],
+        "obligation_ids": [],
+    }
+    reduction.update(updates)
+    return reduction
+
+
+def test_no_scope_reductions_is_a_byte_identical_no_op():
+    request = make_request()
+    assert derive_and_render(request, make_state()) == render_manifest(
+        derive_manifest(request, make_state(), scope_reductions=())
+    )
+
+
+def test_scope_reductions_subtract_regions_and_record_ids():
+    request = make_request(
+        functions=(
+            "scheduler::TaskQueue::pop_ready",
+            "scheduler::TaskQueue::push",
+        )
+    )
+    reduction = _scope_reduction(
+        functions=["scheduler::TaskQueue::pop_ready"],
+        obligation_ids=["TaskQueue.C003"],
+    )
+    manifest = derive_manifest(
+        request, make_state(), scope_reductions=[reduction]
+    )
+    assert manifest["functions"] == ["scheduler::TaskQueue::push"]
+    assert manifest["obligations"] == ["BR-SCHED-TQ-001"]
+    assert manifest["definition_of_done"]["provided_guarantees"] == []
+    assert manifest["provenance"]["scope_reductions"] == [
+        "SR-0123456789abcdef"
+    ]
+
+
+def test_scope_reductions_for_other_cluster_or_package_are_ignored():
+    request = make_request()
+    other_cluster = _scope_reduction(
+        cluster="snappy-core", functions=["scheduler::TaskQueue::pop_ready"]
+    )
+    other_package = _scope_reduction(
+        work_package="WP-OTHER-001",
+        obligation_ids=["TaskQueue.C003"],
+    )
+    manifest = derive_manifest(
+        request, make_state(), scope_reductions=[other_cluster, other_package]
+    )
+    assert manifest == derive_manifest(request, make_state())
+    assert "scope_reductions" not in manifest["provenance"]
+
+
+def test_scope_reduction_that_removes_every_function_is_refused():
+    reduction = _scope_reduction(functions=["scheduler::TaskQueue::pop_ready"])
+    with pytest.raises(ManifestDerivationError) as raised:
+        derive_manifest(make_request(), make_state(), scope_reductions=[reduction])
+    assert raised.value.code == "scope-reduction-empties-manifest"
+
+
 def test_derived_output_passes_the_repository_structural_validator(tmp_path):
     state = make_state(tmp_path)
     manifest = derive_manifest(make_request(), state)

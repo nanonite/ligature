@@ -809,6 +809,9 @@ def check_record_certificates(
             verus_hash = scope.get("verus_output_sha256") if isinstance(scope, dict) else None
             verus_version = scope.get("verus_version") if isinstance(scope, dict) else None
             verus_source_hash = scope.get("verus_source_sha256") if isinstance(scope, dict) else None
+            verus_binary_hash = (
+                scope.get("verus_binary_sha256") if isinstance(scope, dict) else None
+            )
             kani_source_hash = scope.get("kani_source_sha256") if isinstance(scope, dict) else None
             kani_harness_hash = scope.get("kani_harness_sha256") if isinstance(scope, dict) else None
             kani_version = scope.get("kani_version") if isinstance(scope, dict) else None
@@ -1049,6 +1052,9 @@ def check_record_certificates(
                         ),
                         expected_verus_source_hash=(
                             verus_source_hash if isinstance(verus_source_hash, str) else None
+                        ),
+                        expected_verus_binary_hash=(
+                            verus_binary_hash if isinstance(verus_binary_hash, str) else None
                         ),
                         expected_kani_source_hash=(
                             kani_source_hash if isinstance(kani_source_hash, str) else None

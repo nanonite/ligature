@@ -314,6 +314,161 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(len(recheck), 1)
         self.assertIn("changed after the Verus evidence was recorded", recheck[0].reason)
 
+    def write_verus_source(self, text: str, name: str = "scheduler.rs") -> Path:
+        path = self.root / "crates" / "scheduler" / "src" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def test_records_and_checks_the_verus_binary_hash_when_present(self):
+        digest = "sha256:" + "a" * 64
+        with patch("record_assurance.verus_binary_sha256", return_value=digest):
+            self.record()
+            record = self.report()["obligation_records"][0]["record"]
+            self.assertEqual(record["evidence"]["scope"]["verus_binary_sha256"], digest)
+            _manifests, closure, reports, _findings = self.gate_view()
+            self.assertEqual(
+                gate_g14.check_record_certificates(self.root, closure, reports), []
+            )
+
+            changed = "sha256:" + "b" * 64
+            with patch("record_assurance.verus_binary_sha256", return_value=changed):
+                recheck = gate_g14.check_record_certificates(self.root, closure, reports)
+            self.assertEqual(len(recheck), 1)
+            self.assertIn("resolved Verus executable changed", recheck[0].reason)
+
+    def test_same_version_different_binary_hash_is_recorded_not_refused(self):
+        digest = "sha256:" + "c" * 64
+        with patch("record_assurance.verus_binary_sha256", return_value=digest):
+            self.record()
+        self.assertEqual(
+            self.report()["obligation_records"][0]["record"]["evidence"]["scope"][
+                "verus_binary_sha256"
+            ],
+            digest,
+        )
+
+    def test_an_identical_annotated_duplicate_is_not_warned_about(self):
+        self.write_verus_source(
+            """
+fn check_dispatch() -> (res: bool)
+    ensures
+        res,
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        res,
+{
+    true
+}
+"""
+        )
+        self.write_verus_json()
+        outcome = self.record()
+        self.assertEqual(outcome.warnings, [])
+
+    def test_an_annotated_conjunction_of_originals_is_not_warned_about(self):
+        self.write_verus_source(
+            """
+fn check_dispatch(buf: &mut Vec<u8>) -> (res: bool)
+    ensures
+        res,
+        final(buf).len() == old(buf).len(),
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        res && final(buf).len() == old(buf).len(),
+{
+    true
+}
+"""
+        )
+        self.write_verus_json()
+        outcome = self.record()
+        self.assertEqual(outcome.warnings, [])
+
+    def test_a_drifted_annotated_postcondition_is_a_warning_not_a_refusal(self):
+        self.write_verus_source(
+            """
+fn check_dispatch() -> (res: bool)
+    ensures
+        res,
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        res == true,
+{
+    true
+}
+"""
+        )
+        self.write_verus_json()
+        outcome = self.record()
+        self.assertTrue(outcome.warnings)
+        warning = outcome.warnings[0]
+        self.assertIn("Scheduler.C001", warning)
+        self.assertIn("check_dispatch", warning)
+        self.assertIn("not textually identical", warning)
+        self.assertTrue(self.report_exists())
+
+    def test_an_exec_function_with_only_an_annotated_postcondition_is_warned_about(self):
+        self.write_verus_source(
+            """
+fn check_dispatch() -> (res: bool)
+    ensures
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        res,
+{
+    true
+}
+"""
+        )
+        self.write_verus_json()
+        outcome = self.record()
+        self.assertTrue(outcome.warnings)
+        self.assertIn("not textually identical", outcome.warnings[0])
+
+    def test_a_proof_function_is_exempt_from_the_duplication_check(self):
+        self.write_verus_source(
+            """
+proof fn check_dispatch()
+    ensures
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        true,
+{
+}
+"""
+        )
+        self.write_verus_json()
+        outcome = self.record()
+        self.assertEqual(outcome.warnings, [])
+
+    def test_cli_prints_the_duplicate_postcondition_warning(self):
+        self.write_verus_source(
+            """
+fn check_dispatch() -> (res: bool)
+    ensures
+        res,
+        #![verifier::proof_note("ligature:Scheduler.C001")]
+        res == true,
+{
+    true
+}
+"""
+        )
+        self.write_verus_json()
+        out, err = StringIO(), StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main(
+                [
+                    "--workspace",
+                    str(self.root),
+                    "record-assurance",
+                    WORK_PACKAGE,
+                    "--verus-json",
+                    "ci/results/verus-output.json",
+                    "--verus-function",
+                    f"{self.OBLIGATION}={self.FUNCTION}",
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("warning: Scheduler.C001", err.getvalue())
+        self.assertIn("not textually identical", err.getvalue())
+
 
 class KaniRecordAssuranceTest(RecordAssuranceTestCase):
     """#132/#133: resolve and rerun one fresh Kani 0.67 exact harness."""

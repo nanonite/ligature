@@ -33,6 +33,13 @@ What is derived, from where
     `ensures` clause. Verus must report
     whole-crate success, and the named function's JSON must contain that
     exact note in `obligation_proof_notes` but not `failed_proof_notes`.
+    The JSON exposes no `ensures` item list or index, so the note is the
+    only binding it can check; the pinned Verus does not assume an
+    annotated item at call sites, and this reader warns when the annotated
+    postcondition is not textually identical to an unannotated original
+    (chainlink #242). The record also carries an optional
+    `verus_binary_sha256` when the selected executable resolves, because
+    the JSON identifies the build by version/commit but not by binary hash.
     Aggregate verified/error counts alone never establish a guarantee.
     Kani 0.67 has no JSON verdict export; Ligature runs the manifest's exact
     Rust harness itself and requires a complete successful Kani 0.67
@@ -198,6 +205,7 @@ from validate_work_package import (
 from validate_work_package import (
     load_validator as load_work_package_validator,  # noqa: E402
 )
+from verus_binary import verus_binary_sha256  # noqa: E402
 
 PROOF_FILE_NAME = "proof.json"
 COMA_SUFFIX = ".coma"
@@ -264,6 +272,7 @@ class Certificate:
     source_hash: str | None = None
     harness_hash: str | None = None
     kani_result_summary: str | None = None
+    verus_binary_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -365,6 +374,7 @@ class RecordOutcome:
     bridge_records: int = 0
     replaced: str = "absent"  # "absent" | "assurance-report" | "feature-ledger"
     scope_warnings: dict[str, list[str]] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
 
 
 def _relative(path: Path, workspace: Path) -> str:
@@ -798,14 +808,8 @@ _VERUS_SOURCE_SKIP_DIRS = frozenset(
 )
 
 
-def rust_source_snapshot(workspace: Path, manifest: dict) -> tuple[str, int, str | None]:
-    """Hash Rust files covered by this work package's allowed write set.
-
-    Verus's JSON does not carry a source hash, and Kani 0.67 has no JSON
-    verdict export. Bound tracked source files by the work package's
-    declared write roots so both readers can identify exactly which Rust
-    inputs were current when the evidence was checked.
-    """
+def _verus_source_paths(workspace: Path, manifest: dict) -> list[tuple[str, Path]]:
+    """Rust files covered by this work package's allowed write set."""
     write_policy = manifest.get("write_policy")
     patterns = write_policy.get("allowed_write_set") if isinstance(write_policy, dict) else None
     if not isinstance(patterns, list) or not all(isinstance(pattern, str) for pattern in patterns):
@@ -846,11 +850,23 @@ def rust_source_snapshot(workspace: Path, manifest: dict) -> tuple[str, int, str
                     "cannot be established"
                 )
             sources.append((relative, resolved))
+    return sorted(sources)
+
+
+def rust_source_snapshot(workspace: Path, manifest: dict) -> tuple[str, int, str | None]:
+    """Hash Rust files covered by this work package's allowed write set.
+
+    Verus's JSON does not carry a source hash, and Kani 0.67 has no JSON
+    verdict export. Bound tracked source files by the work package's
+    declared write roots so both readers can identify exactly which Rust
+    inputs were current when the evidence was checked.
+    """
+    sources = _verus_source_paths(workspace, manifest)
 
     digest = hashlib.sha256()
     newest_mtime_ns = 0
     newest_path: str | None = None
-    for relative, path in sorted(sources):
+    for relative, path in sources:
         try:
             content = path.read_bytes()
             stat = path.stat()
@@ -865,6 +881,281 @@ def rust_source_snapshot(workspace: Path, manifest: dict) -> tuple[str, int, str
             newest_mtime_ns = stat.st_mtime_ns
             newest_path = relative
     return "sha256:" + digest.hexdigest(), newest_mtime_ns, newest_path
+
+
+_VERUS_PROOF_NOTE_RE = re.compile(
+    r'#!\s*\[\s*verifier::proof_note\s*\(\s*"(?P<note>[^"]*)"\s*\)\s*\]'
+)
+_VERUS_FN_RE = re.compile(
+    r'(?m)^[ \t]*(?P<modifiers>'
+    r'(?:(?:pub(?:\([^)]*\))?|proof|spec|open|closed|exec|unsafe|async|const|'
+    r'extern\s+"[^"]*")\s+)*'
+    r')fn\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*\('
+)
+_VERUS_CLAUSE_BOUNDARY_RE = re.compile(
+    r'(?m)^[ \t]*(?:requires|decreases|invariant|when|via|returns|recommends|'
+    r'opens_invariants)\b'
+)
+
+
+def _skip_rust_noncode(text: str, index: int) -> int:
+    """Return the index after a comment or string starting at ``index``.
+
+    ``index`` is returned unchanged when the character does not start one.
+    This is deliberately a scanner, not a Rust parser: it only has to keep
+    braces, brackets, parentheses, quotes and comments from confusing the
+    narrow ensures-clause reader below.
+    """
+    if text.startswith("//", index):
+        newline = text.find("\n", index)
+        return len(text) if newline < 0 else newline + 1
+    if text.startswith("/*", index):
+        end = text.find("*/", index + 2)
+        return len(text) if end < 0 else end + 2
+    if text.startswith('"', index):
+        index += 1
+        while index < len(text):
+            if text[index] == "\\":
+                index += 2
+                continue
+            if text[index] == '"':
+                return index + 1
+            index += 1
+        return len(text)
+    return index
+
+
+def _find_body_open(text: str, start: int) -> int:
+    """Find the ``{`` that opens a function body after ``start``.
+
+    A body opener is a top-level brace that begins a line (modulo whitespace),
+    which is how every Rust formatter writes a function with Verus clauses.
+    Braces inside ``match`` expressions, closures and attributes are inline
+    and therefore do not qualify.
+    """
+    depth = 0
+    index = start
+    line_start = text.rfind("\n", 0, start) + 1
+    while index < len(text):
+        skipped = _skip_rust_noncode(text, index)
+        if skipped != index:
+            index = skipped
+            continue
+        character = text[index]
+        if character == "\n":
+            line_start = index + 1
+        elif character in "([":
+            depth += 1
+        elif character in ")]":
+            depth = max(0, depth - 1)
+        elif character == "}":
+            depth = max(0, depth - 1)
+        elif character == "{" and depth == 0:
+            if not text[line_start:index].strip():
+                return index
+            depth += 1
+        elif character == "{":
+            depth += 1
+        index += 1
+    return -1
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(text):
+        skipped = _skip_rust_noncode(text, index)
+        if skipped != index:
+            index = skipped
+            continue
+        character = text[index]
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and text.startswith(separator, index):
+            parts.append(text[start:index])
+            index += len(separator)
+            start = index
+            continue
+        index += 1
+    parts.append(text[start:])
+    return parts
+
+
+def _split_top_level_commas(text: str) -> list[str]:
+    return _split_top_level(text, ",")
+
+
+def _top_level_conjuncts(expression: str) -> list[str]:
+    """Split an expression at top-level ``&&``/``&&&``, returning [] if none."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    index = 0
+    while index < len(expression):
+        skipped = _skip_rust_noncode(expression, index)
+        if skipped != index:
+            index = skipped
+            continue
+        character = expression[index]
+        if character in "([{":
+            depth += 1
+        elif character in ")]}":
+            depth = max(0, depth - 1)
+        elif depth == 0:
+            operator = "&&&" if expression.startswith("&&&", index) else None
+            if operator is None and expression.startswith("&&", index):
+                operator = "&&"
+            if operator is not None:
+                parts.append(expression[start:index])
+                index += len(operator)
+                start = index
+                continue
+        index += 1
+    if not parts:
+        return []
+    parts.append(expression[start:])
+    return parts
+
+
+def _normalize_expression(expression: str) -> str:
+    return " ".join(expression.split())
+
+
+def _read_verus_ensures_items(
+    workspace: Path, manifest: dict, function: str
+) -> tuple[list[tuple[str, tuple[str, ...]]], str, bool] | None:
+    """Locate one ``func-details`` key's source ensures items.
+
+    Returns ``(items, relative_path, proof_function)`` or ``None`` when the
+    source cannot be located unambiguously. Each item is
+    ``(expression, proof_notes)`` with the inner attributes removed from the
+    expression. The source set is exactly the manifest's writable Rust files,
+    the same files whose hashes bind the Verus result.
+    """
+    name = function.rsplit("::", 1)[-1]
+    if not name:
+        return None
+    module_suffix = "/".join(part for part in function.split("::")[:-1] if part)
+    expected_suffix = f"{module_suffix}.rs" if module_suffix else None
+    matches: list[tuple[str, Path, re.Match[str]]] = []
+    for relative, path in _verus_source_paths(workspace, manifest):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for match in _VERUS_FN_RE.finditer(text):
+            if match.group("name") == name:
+                matches.append((relative, path, match))
+    if not matches:
+        return None
+    if len(matches) > 1:
+        if expected_suffix is not None:
+            preferred = [
+                candidate
+                for candidate in matches
+                if candidate[0] == expected_suffix
+                or candidate[0].endswith("/" + expected_suffix)
+            ]
+            if len(preferred) == 1:
+                matches = preferred
+        if len(matches) != 1:
+            return None
+    relative, path, match = matches[0]
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    body = _find_body_open(text, match.end())
+    if body < 0:
+        return None
+    signature = text[match.start():body]
+    ensures = re.search(r'(?m)^[ \t]*ensures\b', signature)
+    if ensures is None:
+        return []
+    clause = signature[ensures.end():]
+    boundary = _VERUS_CLAUSE_BOUNDARY_RE.search(clause)
+    if boundary is not None:
+        clause = clause[:boundary.start()]
+    items: list[tuple[str, tuple[str, ...]]] = []
+    for raw in _split_top_level_commas(clause):
+        notes = tuple(
+            note_match.group("note")
+            for note_match in _VERUS_PROOF_NOTE_RE.finditer(raw)
+        )
+        expression = _VERUS_PROOF_NOTE_RE.sub("", raw).strip()
+        if expression:
+            items.append((expression, notes))
+    return items, relative, "proof" in match.group("modifiers").split()
+
+
+def verus_ensures_duplication_warnings(
+    workspace: Path, manifest: dict, obligation_id: str, function: str
+) -> list[str]:
+    """Warn when an annotated postcondition has no identical original copy.
+
+    In the pinned Verus build an ``ensures`` item carrying a
+    ``verifier::proof_note`` is enforced in the callee but is not assumed at
+    call sites (chainlink #242). The supported shape therefore keeps the real
+    postcondition as an unannotated item and adds an annotated duplicate.
+    This check compares the two textually: a warning means the Ligature marker
+    is not on an expression an unannotated postcondition also states, so the
+    pair can drift and callers may not see the marked contract. Proof functions
+    are exempt because their annotated postconditions remain visible.
+    """
+    found = _read_verus_ensures_items(workspace, manifest, function)
+    if found is None:
+        return [
+            f"{obligation_id}: could not locate {function!r} and its ensures clause in the "
+            "manifest's writable Rust sources; duplicate-postcondition drift was not checked"
+        ]
+    items, relative, proof_function = found
+    required_note = f"{VERUS_NOTE_PREFIX}{obligation_id}"
+    annotated = [expression for expression, notes in items if required_note in notes]
+    if not annotated:
+        return [
+            f"{obligation_id}: {relative} has no ensures item carrying {required_note!r}; "
+            "the Verus JSON proves the note, but source drift could not be checked"
+        ]
+    if proof_function:
+        return []
+    originals = {
+        _normalize_expression(expression)
+        for expression, notes in items
+        if not notes
+    }
+    warnings: list[str] = []
+    for expression in annotated:
+        normalized = _normalize_expression(expression)
+        if normalized in originals:
+            continue
+        conjuncts = _top_level_conjuncts(expression)
+        if len(conjuncts) > 1 and all(
+            _normalize_expression(conjunct) in originals for conjunct in conjuncts
+        ):
+            continue
+        warnings.append(
+            f"{obligation_id}: the ensures item carrying {required_note!r} in "
+            f"{function} ({relative}) is not textually identical to any unannotated ensures "
+            "item; Verus does not assume proof_note-bearing items at call sites, so keep the "
+            "original postcondition next to the annotated duplicate or callers will not see it"
+        )
+    return warnings
+
+
+def _local_verus_binary_hash(workspace: Path) -> str | None:
+    """Hash the Verus executable this workspace currently selects."""
+    descriptor = None
+    descriptor_path = workspace / "project-descriptor.json"
+    if descriptor_path.is_file():
+        try:
+            descriptor = load_project_descriptor(descriptor_path)
+        except ProjectDescriptorError:
+            descriptor = None
+    return verus_binary_sha256(workspace, descriptor)
 
 
 def _normalized_write_patterns(manifest: dict, workspace: Path) -> list[str]:
@@ -1779,6 +2070,7 @@ def read_verus_function_result(
     obligation_id: str,
     function: str,
     source_hash: str | None = None,
+    binary_sha256: str | None = None,
 ) -> Certificate:
     """Read Verus's official JSON and bind one obligation to one function.
 
@@ -1884,6 +2176,7 @@ def read_verus_function_result(
         content_hash="sha256:" + hashlib.sha256(raw).hexdigest(),
         verifier_version=version,
         source_hash=source_hash,
+        verus_binary_sha256=binary_sha256,
     )
 
 
@@ -1895,6 +2188,7 @@ def read_proof_target(
     expected_harness: str | None = None,
     expected_verus_version: str | None = None,
     expected_verus_source_hash: str | None = None,
+    expected_verus_binary_hash: str | None = None,
     expected_kani_source_hash: str | None = None,
     expected_kani_harness_hash: str | None = None,
     expected_kani_version: str | None = None,
@@ -1938,6 +2232,20 @@ def read_proof_target(
                 f"{certificate.verifier_version!r}, not the recorded "
                 f"{expected_verus_version!r}"
             )
+        if expected_verus_binary_hash is not None:
+            current_binary_hash = _local_verus_binary_hash(workspace)
+            if current_binary_hash is None:
+                raise EvidenceNotEstablished(
+                    f"{obligation_id} recorded Verus binary hash "
+                    f"{expected_verus_binary_hash!r}, but no Verus executable is resolvable in "
+                    "this workspace; re-run Verus and record assurance again"
+                )
+            if current_binary_hash != expected_verus_binary_hash:
+                raise EvidenceNotEstablished(
+                    f"the resolved Verus executable changed after the Verus evidence was "
+                    f"recorded for {obligation_id} -- expected {expected_verus_binary_hash}, "
+                    f"found {current_binary_hash}; re-run Verus and record assurance again"
+                )
         if expected_verus_source_hash is None:
             raise InvalidRecordInput(
                 f"{target!r} has no recorded Verus source hash; G14 cannot confirm the result "
@@ -2003,6 +2311,8 @@ def read_proof_target(
         )
     if expected_verus_source_hash is not None:
         raise InvalidRecordInput("a Verus source hash was recorded for a non-Verus proof target")
+    if expected_verus_binary_hash is not None:
+        raise InvalidRecordInput("a Verus binary hash was recorded for a non-Verus proof target")
     if any(value is not None for value in (
         expected_kani_source_hash,
         expected_kani_harness_hash,
@@ -2105,6 +2415,13 @@ def _record_for(
         scope["verus_source_sha256"] = next(iter(source_hashes))
         if len(versions) == 1:
             scope["verus_version"] = next(iter(versions))
+        binary_hashes = {
+            certificate.verus_binary_sha256
+            for certificate in certificates
+            if certificate.verus_binary_sha256
+        }
+        if len(binary_hashes) == 1:
+            scope["verus_binary_sha256"] = next(iter(binary_hashes))
     elif verifier == "kani":
         if len(certificates) != 1:
             raise InvalidRecordInput(
@@ -2368,9 +2685,18 @@ def record_assurance(
         )
     verus_path = verus_json_path_for(workspace, verus_json) if verus_json else None
     verus_sources = None
+    verus_binary_hash: str | None = None
     if verus_path is not None:
         verus_sources = rust_source_snapshot(workspace, manifest)
         require_fresh_verus_json(verus_path, workspace, verus_sources)
+        verus_descriptor = None
+        descriptor_file = descriptor_path or (workspace / "project-descriptor.json")
+        if descriptor_file.is_file():
+            try:
+                verus_descriptor = load_project_descriptor(descriptor_file)
+            except ProjectDescriptorError:
+                verus_descriptor = None
+        verus_binary_hash = verus_binary_sha256(workspace, verus_descriptor)
 
     guarantees = manifest["definition_of_done"]["provided_guarantees"]
     provided = {entry["obligation_id"]: entry for entry in guarantees}
@@ -2452,6 +2778,7 @@ def record_assurance(
     records: dict[str, dict] = {}
     kinds: dict[str, str] = {}
     scope_warnings: dict[str, list[str]] = {}
+    warnings: list[str] = []
     external_bindings: dict[str, tuple[ExternalResult, dict, tuple[str, int, str | None]]] = {}
     requested = (
         set(declared) | set(verus_functions) | set(kani_harnesses) | set(external_results)
@@ -2510,9 +2837,16 @@ def record_assurance(
                     obligation_id,
                     function,
                     source_hash=verus_sources[0] if verus_sources is not None else None,
+                    binary_sha256=verus_binary_hash,
                 )
                 for function in verus_functions[obligation_id]
             ]
+            for function in verus_functions[obligation_id]:
+                warnings.extend(
+                    verus_ensures_duplication_warnings(
+                        workspace, manifest, obligation_id, function
+                    )
+                )
         elif verifier == "kani" and harness.startswith("kani_"):
             if obligation_id in declared:
                 raise InvalidRecordInput(
@@ -2711,4 +3045,5 @@ def record_assurance(
         bridge_records=len(bridge_records),
         replaced=replaced,
         scope_warnings=scope_warnings,
+        warnings=warnings,
     )

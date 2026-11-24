@@ -3287,6 +3287,8 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
                 f"  {entry.obligation_id}: {entry.evidence_kind} supported -- {entry.goals} proved "
                 f"goal(s) <- {', '.join(entry.targets)}"
             )
+    for warning in outcome.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     for obligation_id, reasons in outcome.scope_warnings.items():
         print(
             f"warning: {obligation_id}: Kani result was recorded at its bounded harness scope, "

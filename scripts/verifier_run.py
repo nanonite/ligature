@@ -59,10 +59,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import next_action  # noqa: E402
 import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
-from project_descriptor import load_project_descriptor  # noqa: E402
+from project_descriptor import (  # noqa: E402
+    ProjectDescriptorError,
+    load_project_descriptor,
+)
 from extract_c_static import strip_noncode  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from validate_work_package import gate_g1a, load_validator  # noqa: E402
+from verus_binary import verus_binary_sha256  # noqa: E402
 
 RUN_SCHEMA_VERSION = "1.0"
 RUN_KIND = "verifier-run"
@@ -195,6 +199,7 @@ class VerifierRun:
     config_digest: str
     config_file: str
     why3find: dict | None = None
+    verus_binary_sha256: str | None = None
 
     @property
     def build_dir(self) -> Path:
@@ -1581,6 +1586,9 @@ def resolve_verifier_run(
             f"{_display_path(workspace, cargo_manifest)}",
         )
     cargo_argv, cargo_path = _resolve_cargo(workspace, cargo)
+    verus_binary_hash = (
+        verus_binary_sha256(workspace, descriptor) if selected == "verus" else None
+    )
     metadata = _metadata(cargo_argv, workspace, cargo_manifest)
     package, target = _package_for_manifest(metadata, cargo_manifest)
     provenance = manifest.get("provenance") or {}
@@ -1794,6 +1802,7 @@ def resolve_verifier_run(
         config_digest=_canonical_digest(config_payload),
         config_file=_display_path(workspace, config_file),
         why3find=why3find,
+        verus_binary_sha256=verus_binary_hash,
     )
 
 
@@ -1846,6 +1855,11 @@ def _record(
         "run_root": _display_path(run.workspace, run.run_root),
         "environment_passthrough": list(run.passthrough_names),
         "environment_passthrough_hashes": dict(run.passthrough_hashes),
+        **(
+            {"verus_binary_sha256": run.verus_binary_sha256}
+            if run.verus_binary_sha256 is not None
+            else {}
+        ),
         "cache": {
             "key": run.cache_key,
             "path": run.cache_path,
@@ -2508,6 +2522,31 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
                 errors.append(f"{name} no longer resolves to an executable file")
             elif _sha256_file(path) != expected:
                 errors.append(f"{name} executable hash changed after the run")
+    recorded_verus_hash = record.get("verus_binary_sha256")
+    if recorded_verus_hash is not None:
+        if record.get("verifier") != "verus":
+            errors.append("a Verus binary hash was recorded for a non-Verus run")
+        elif not isinstance(recorded_verus_hash, str):
+            errors.append("the record has an invalid Verus binary hash")
+        else:
+            descriptor = None
+            descriptor_file = workspace / "project-descriptor.json"
+            if descriptor_file.is_file():
+                try:
+                    descriptor = load_project_descriptor(descriptor_file)
+                except ProjectDescriptorError:
+                    descriptor = None
+            current_verus_hash = verus_binary_sha256(workspace, descriptor)
+            if current_verus_hash is None:
+                errors.append(
+                    "the record pins a Verus binary hash, but no Verus executable is "
+                    "resolvable in this workspace"
+                )
+            elif current_verus_hash != recorded_verus_hash:
+                errors.append(
+                    "the Verus binary changed after the run "
+                    f"(recorded {recorded_verus_hash}, found {current_verus_hash})"
+                )
     for relative, expected in (record.get("input_hashes") or {}).items():
         input_path = workspace / relative
         if not input_path.is_file() or input_path.is_symlink():
@@ -2811,6 +2850,11 @@ def main(argv: list[str]) -> int:
             "command": list(run.command),
             "cwd": _display_path(run.workspace, run.cwd),
             "environment": run.environment,
+            **(
+                {"verus_binary_sha256": run.verus_binary_sha256}
+                if run.verus_binary_sha256 is not None
+                else {}
+            ),
             "configuration": {
                 "package": run.package,
                 "crate_dir": run.crate_dir,

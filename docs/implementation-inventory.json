@@ -922,6 +922,12 @@
       "role": "generator",
       "disposition": "runtime-required",
       "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219)."
+    },
+    {
+      "path": "scripts/verus_binary.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "Resolve the Verus executable selected by a descriptor command or PATH and hash it. The official Verus JSON carries version/profile/platform/toolchain/commit but no binary hash, and two builds can share a version string, so run records and assurance evidence record this optional hash and re-check it when present (chainlink #242)."
     }
   ],
   "schemas": [
@@ -1732,14 +1738,14 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 122,
+      "runtime-required": 123,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
       "test-only": 89,
       "vendored-runtime": 1
     },
-    "total_entries": 232,
+    "total_entries": 233,
     "test_count": 75,
     "registered_cli_command_count": 58
   },

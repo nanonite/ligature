@@ -1,5 +1,6 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
 import copy
+import hashlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import verifier_run  # noqa: E402
+import verus_binary  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
 
@@ -102,6 +104,50 @@ def _descriptor(toolchains=None):
     if toolchains is not None:
         data["toolchains"] = toolchains
     return data
+
+
+class VerusBinaryResolutionTest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.executable = self.root / "bin" / "verus"
+        self.executable.parent.mkdir(parents=True)
+        self.executable.write_text("#!/bin/sh\nexit 0\n")
+        self.executable.chmod(0o755)
+
+    def test_a_declared_verus_word_wins_and_is_hashed(self):
+        descriptor = {
+            "verifier_backends": {
+                "verus": {"command": f"{self.executable} --version"}
+            }
+        }
+        self.assertEqual(
+            verus_binary.resolve_verus_binary(self.root, descriptor),
+            self.executable.resolve(),
+        )
+        expected = "sha256:" + hashlib.sha256(
+            self.executable.read_bytes()
+        ).hexdigest()
+        self.assertEqual(
+            verus_binary.verus_binary_sha256(self.root, descriptor), expected
+        )
+
+    def test_a_declared_but_missing_verus_does_not_fall_back_to_path(self):
+        descriptor = {
+            "verifier_backends": {
+                "verus": {"command": f"{self.root / 'missing' / 'verus'} --version"}
+            }
+        }
+        with patch("verus_binary.shutil.which", return_value=str(self.executable)):
+            self.assertIsNone(verus_binary.resolve_verus_binary(self.root, descriptor))
+
+    def test_path_is_used_without_a_declaration(self):
+        with patch("verus_binary.shutil.which", return_value=str(self.executable)):
+            self.assertEqual(
+                verus_binary.resolve_verus_binary(self.root, None),
+                self.executable.resolve(),
+            )
 
 
 class VerifierRunFixture(unittest.TestCase):
@@ -435,6 +481,50 @@ class ResolutionTest(VerifierRunFixture):
         self.assertEqual(command[-1], "--lib")
         for flag in ("--manifest-path", "--package", "--target-dir", "--locked"):
             self.assertGreater(command.index("--lib"), command.index(flag))
+
+    def test_verus_binary_hash_is_recorded_and_checked_when_present(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+        digest = "sha256:" + "d" * 64
+        with patch("verifier_run.verus_binary_sha256", return_value=digest):
+            run = self.resolve("verus", run_id="run-verus-binary")
+        self.assertEqual(run.verus_binary_sha256, digest)
+
+        executed = verifier_run.execute_verifier_run(self.fake_run(run))
+        self.assertEqual(executed["verus_binary_sha256"], digest)
+        with patch("verifier_run.verus_binary_sha256", return_value=digest):
+            self.assertEqual(
+                verifier_run.validate_verifier_run(self.root, run.record_path), []
+            )
+
+        changed = "sha256:" + "e" * 64
+        with patch("verifier_run.verus_binary_sha256", return_value=changed):
+            errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any("Verus binary changed after the run" in error for error in errors),
+            errors,
+        )
+
+    def test_a_verus_record_without_a_binary_hash_stays_valid(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+        with patch("verifier_run.verus_binary_sha256", return_value=None):
+            run = self.resolve("verus", run_id="run-verus-no-binary")
+        self.assertIsNone(run.verus_binary_sha256)
+
+        executed = verifier_run.execute_verifier_run(self.fake_run(run))
+        self.assertNotIn("verus_binary_sha256", executed)
+        # The absence of the optional field is not an error even if a Verus
+        # executable happens to resolve now.
+        with patch(
+            "verifier_run.verus_binary_sha256",
+            return_value="sha256:" + "f" * 64,
+        ):
+            self.assertEqual(
+                verifier_run.validate_verifier_run(self.root, run.record_path), []
+            )
 
     def test_kani_refuses_a_non_default_feature_set_it_cannot_pass(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(

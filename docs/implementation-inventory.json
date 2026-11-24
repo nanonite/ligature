@@ -295,6 +295,16 @@
       "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry."
     },
     {
+      "name": "reduce-scope",
+      "func": "cmd_reduce_scope",
+      "stable_mapping": "chainlink #232/#238: human checkpoint recording an unverifiable region (functions/obligations a pinned Creusot/Kani/Verus cannot handle) as a hash-chained reduce entry in ci/results/scope_reductions.jsonl. Validates the work-package manifest declares every named member and pins the workspace-relative evidence by SHA-256; writes only the ledger."
+    },
+    {
+      "name": "restore-scope",
+      "func": "cmd_restore_scope",
+      "stable_mapping": "chainlink #232/#238: human checkpoint widening a reduced region back. Refuses unknown/restore-entry/already-restored ids, a reduction whose evidence no longer hashes to its recorded value, and any tool version not strictly newer than the reduction's (upgrade-only, no downgrade path). Writes only the ledger."
+    },
+    {
       "name": "record-assurance",
       "func": "cmd_record_assurance",
       "stable_mapping": "stable assurance-recording command -- assembles a work package's report.emit assurance report from why3find certificates, official Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves a bare manifest function through fresh feature-selected Kani 0.67 compiler metadata, reruns exactly one qualified identity, and G14 repeats the identity resolution and run with source/harness hashes checked, while broader minimum_scope stays unmet. `--bridges-only` generates a no-guarantee package report from its required passing G9 bridge records after clean G9 validation (#141; chainlink #87/#129/#132/#133, docs/cli-contract.md \u00a71/\u00a710)"
@@ -902,6 +912,12 @@
       "summary": "Reviewed cluster scope and Rust caller attribution: resolves Cargo package/target and Rust item identities (including explicit target source paths and the Cargo-selected effective feature closure) with `cargo metadata`, walks declared roots, derives reachable/outside/indeterminate from fresh source- and configuration-bound evidence, binds manifests, lockfile, toolchain and Cargo/build-script configuration, requires approval-audit provenance plus an exact-byte human ruling for the scope declaration, any boundary contract and any bridge declaration before executing their compiler-analysis/boundary-check producers instead of trusting self-declared JSON, seals a callee only when the boundary discharges the caller manifest's actual required guarantee with current provider-assurance or bridge-check evidence, and recomputes the walk when reopening a stored result (plan.md \u00a78.6, chainlink #218)."
     },
     {
+      "path": "scripts/scope_reduction.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "chainlink #232/#238: the unverifiable-region ledger writer/reader. reduce-scope records a reviewed scope reduction (functions/obligations plus evidence, verifier, tool_version and capability_gap); restore-scope widens it back only under a strictly newer pin. Validates the work-package manifest declares the region, pins evidence by SHA-256, verifies the append-only hash chain and the docs/scope-reduction-schema.json entry shape, and exposes active_scope_reductions() for downstream reporting and regeneration."
+    },
+    {
       "path": "scripts/verifier_run.py",
       "role": "generator",
       "disposition": "runtime-required",
@@ -1086,6 +1102,11 @@
     {
       "path": "docs/scope-result-schema.json",
       "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/scope-reduction-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #232/#238: strict schema for one ci/results/scope_reductions.jsonl entry -- reduce/restore action, region, reason, capability_gap, evidence path+sha256, verifier, tool_version, reviewer, timestamp, restore target, and the prev_entry_hash/entry_hash chain."
     }
   ],
   "schema_examples": [
@@ -1552,6 +1573,11 @@
       "path": "tests/test_next_action.py",
       "kind": "unit",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_scope_reduction.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1706,16 +1732,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 120,
+      "runtime-required": 122,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 88,
+      "test-only": 89,
       "vendored-runtime": 1
     },
-    "total_entries": 229,
-    "test_count": 74,
-    "registered_cli_command_count": 56
+    "total_entries": 232,
+    "test_count": 75,
+    "registered_cli_command_count": 58
   },
   "documentation_and_templates": [
     {

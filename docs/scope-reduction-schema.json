@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/scope-reduction-schema.json",
+  "title": "Scope reduction ledger entry — v1.0",
+  "description": "chainlink #232/#238. One entry in the append-only ledger ci/results/scope_reductions.jsonl. A reduce entry declares a function or obligation (an 'unverifiable region') that the pinned verifier cannot handle, moving it out of the work package's verified scope into an explicit unverified set while keeping it named. A restore entry widens that scope back only once the verifier has gained the capability under a strictly newer tool pin; the ledger is upgrade-only, so there is no downgrade path. Neither verb edits a manifest: generate-work-package --regenerate subtracts active reductions and records the reduction id (chainlink #239). Every entry is hash-chained to the one before it, so an edited or removed entry is detectable on read.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "kind",
+    "action",
+    "reduction_id",
+    "cluster",
+    "work_package",
+    "functions",
+    "obligation_ids",
+    "reason",
+    "capability_gap",
+    "evidence",
+    "verifier",
+    "tool_version",
+    "reviewer",
+    "timestamp",
+    "prev_entry_hash",
+    "entry_hash"
+  ],
+  "properties": {
+    "kind": { "type": "string", "const": "scope-reduction" },
+    "action": { "type": "string", "enum": ["reduce", "restore"] },
+    "reduction_id": {
+      "type": "string",
+      "pattern": "^SR-[0-9a-f]{16}$",
+      "description": "Stable id derived from the entry's exact binding fields, including action and the preceding entry's hash. A restore entry carries its OWN id and names the reduction it widens in `restores`."
+    },
+    "cluster": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+      "description": "The closure cluster whose scope is narrowed or widened."
+    },
+    "work_package": {
+      "type": "string",
+      "pattern": "^WP-[A-Z][A-Z0-9-]*$",
+      "description": "The canonical ci/manifest/<work_package>.json whose declared functions/obligations the named region belongs to."
+    },
+    "functions": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*(::[a-zA-Z_][a-zA-Z0-9_]*)+$"
+      },
+      "description": "Qualified Rust paths (e.g. scheduler::TaskQueue::pop_ready) moved out of verified scope by a reduce entry. Empty only when obligation_ids is non-empty. A restore copies the region from the reduction it names."
+    },
+    "obligation_ids": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "minLength": 1 },
+      "description": "Obligation or bridge ids moved out of verified scope by a reduce entry. Empty only when functions is non-empty. A restore copies the region from the reduction it names."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The human's reviewed reason for narrowing (or for widening back) the scope. Required on both actions; never inferred."
+    },
+    "capability_gap": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The specific tool capability gap (for example CG3 or kani-ssse3-intrinsic-lowering) that makes the region unverifiable under the pinned tool. A restore copies it from the reduction it widens."
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$",
+          "description": "Workspace-relative path of the evidence for the named gap (a verifier attempt log, report, or other artifact). Absolute paths, .. segments and symlinks escaping the workspace are refused by the command."
+        },
+        "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      },
+      "description": "The evidence the human ruled on, pinned to its exact bytes. restore refuses when the reduction's recorded evidence no longer hashes to its recorded sha256."
+    },
+    "verifier": {
+      "type": "string",
+      "enum": ["creusot", "kani", "verus"],
+      "description": "The pinned verifier whose scope is reduced. v1 does not re-home a region to another verifier."
+    },
+    "tool_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The exact pinned verifier/tool version under which the gap or the widened capability was observed. upgrade-only: a restore requires this to be strictly newer than the named reduction's tool_version."
+    },
+    "reviewer": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The named human who made the checkpoint decision. There is no default and no LLM-supplied value."
+    },
+    "timestamp": { "type": "string", "format": "date-time" },
+    "prev_entry_hash": {
+      "description": "The preceding ledger entry's entry_hash, or null for the genesis entry.",
+      "oneOf": [
+        { "type": "null" },
+        { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+      ]
+    },
+    "entry_hash": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "restores": {
+      "type": "string",
+      "pattern": "^SR-[0-9a-f]{16}$",
+      "description": "Present only on a restore entry: the reduction_id this entry widens back. The reduction must exist, must itself be a reduce entry, and must not already have been restored."
+    }
+  },
+  "allOf": [
+    {
+      "anyOf": [
+        {
+          "required": ["functions"],
+          "properties": { "functions": { "minItems": 1 } }
+        },
+        {
+          "required": ["obligation_ids"],
+          "properties": { "obligation_ids": { "minItems": 1 } }
+        }
+      ],
+      "description": "A region must name at least one function or one obligation id."
+    },
+    {
+      "if": { "properties": { "action": { "const": "restore" } }, "required": ["action"] },
+      "then": { "required": ["restores"] }
+    },
+    {
+      "if": { "properties": { "action": { "const": "reduce" } }, "required": ["action"] },
+      "then": { "not": { "required": ["restores"] } }
+    }
+  ],
+  "examples": [
+    {
+      "kind": "scope-reduction",
+      "action": "reduce",
+      "reduction_id": "SR-0123456789abcdef",
+      "cluster": "snappy-core",
+      "work_package": "WP-SNAPPY-KANI-001",
+      "functions": ["snappy::incremental::copy_optimized"],
+      "obligation_ids": [],
+      "reason": "Kani 0.67 cannot lower the SSSE3 pshufb intrinsic used here.",
+      "capability_gap": "kani-ssse3-intrinsic-lowering",
+      "evidence": {
+        "path": "analysis/intake/kani-attempt.log",
+        "sha256": "sha256:1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "verifier": "kani",
+      "tool_version": "kani 0.67.0 / CBMC 6.8.0",
+      "reviewer": "alice",
+      "timestamp": "2026-11-24T05:00:00+00:00",
+      "prev_entry_hash": null,
+      "entry_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ]
+}

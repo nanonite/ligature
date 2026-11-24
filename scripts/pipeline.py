@@ -406,6 +406,8 @@ from schema_cli import SchemaError, export_schema, render_schema, render_schema_
 import callsite_decisions  # noqa: E402
 import configure_cargo_profile  # noqa: E402
 import configure_crate_profile  # noqa: E402
+import scope_reduction  # noqa: E402
+from scope_reduction import ScopeReductionError  # noqa: E402
 from callsite_decisions import CallsiteDecisionError  # noqa: E402
 from extract_c_static import ExtractionError  # noqa: E402
 from extract_c_static import extract_crate as extract_c_static_crate  # noqa: E402
@@ -963,6 +965,88 @@ def cmd_accept_policy(args: argparse.Namespace) -> int:
     print(f"policy version: {result['policy_version']}")
     print(f"previous hash: {result['previous_hash']}")
     print(f"accepted hash: {result['accepted_hash']}")
+    return 0
+
+
+def cmd_reduce_scope(args: argparse.Namespace) -> int:
+    """`ligature reduce-scope --cluster <name> --work-package <WP>
+    --function <path>|--obligation <id> [--function ...|--obligation ...]
+    --reason <text> --capability-gap <text> --evidence <path>
+    --verifier creusot|kani|verus --tool-version <version> --reviewer
+    <name>` (chainlink #232/#238): record an explicit unverifiable region
+    in the append-only `ci/results/scope_reductions.jsonl` ledger.
+
+    The named functions/obligations must be declared by the canonical
+    `ci/manifest/<work_package>.json`, and the evidence path must be
+    workspace-relative, exist, and be pinned by SHA-256. Writes only the
+    ledger -- never a manifest. A human checkpoint like `record-ruling`
+    and `accept-policy`: never run it on a human's behalf.
+
+    Exit codes per docs/exit-code-contract.md: 0 recorded; 2 refused
+    (invalid names, unknown region, missing/escaping evidence, an
+    unreadable chain, or empty reviewer)."""
+    try:
+        entry = scope_reduction.reduce_scope(
+            workspace_root=args.workspace,
+            cluster=args.cluster,
+            work_package=args.work_package,
+            functions=args.function,
+            obligation_ids=args.obligation,
+            reason=args.reason,
+            capability_gap=args.capability_gap,
+            evidence_path=args.evidence,
+            verifier=args.verifier,
+            tool_version=args.tool_version,
+            reviewer=args.reviewer,
+        )
+    except (ScopeReductionError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(f"recorded scope reduction: {entry['reduction_id']}")
+    print(f"cluster: {entry['cluster']} / work package: {entry['work_package']}")
+    print(
+        f"region: {len(entry['functions'])} function(s), "
+        f"{len(entry['obligation_ids'])} obligation id(s)"
+    )
+    print(f"verifier: {entry['verifier']} {entry['tool_version']} (gap: {entry['capability_gap']})")
+    print(f"reviewer: {entry['reviewer']} at {entry['timestamp']}")
+    print(f"ledger: {scope_reduction.ledger_path(args.workspace)}")
+    return 0
+
+
+def cmd_restore_scope(args: argparse.Namespace) -> int:
+    """`ligature restore-scope --reduction-id <id> --evidence <path>
+    --tool-version <version> --reviewer <name>` (chainlink #232/#238):
+    record a reviewed widening of a previously reduced region.
+
+    Upgrade-only: `--tool-version` must be strictly newer than the
+    reduction's pinned version. Refuses an unknown id, an id naming a
+    restore entry, an already-restored reduction, a reduction whose
+    recorded evidence no longer hashes to its pinned value, or an equal
+    or older version. The region is copied from the reduction, so a
+    restore cannot widen a different set. Writes only the ledger.
+
+    Exit codes per docs/exit-code-contract.md: 0 recorded; 2 refused."""
+    try:
+        entry = scope_reduction.restore_scope(
+            workspace_root=args.workspace,
+            reduction_id=args.reduction_id,
+            evidence_path=args.evidence,
+            tool_version=args.tool_version,
+            reviewer=args.reviewer,
+        )
+    except (ScopeReductionError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    print(f"recorded scope restoration: {entry['reduction_id']} (restores {entry['restores']})")
+    print(f"cluster: {entry['cluster']} / work package: {entry['work_package']}")
+    print(
+        f"region: {len(entry['functions'])} function(s), "
+        f"{len(entry['obligation_ids'])} obligation id(s)"
+    )
+    print(f"verifier: {entry['verifier']} {entry['tool_version']}")
+    print(f"reviewer: {entry['reviewer']} at {entry['timestamp']}")
+    print(f"ledger: {scope_reduction.ledger_path(args.workspace)}")
     return 0
 
 
@@ -4056,6 +4140,74 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     accept_policy_p.set_defaults(func=cmd_accept_policy)
+
+    reduce_scope_p = sub.add_parser(
+        "reduce-scope",
+        help=(
+            "Human checkpoint: record an unverifiable region (functions/obligations a pinned "
+            "verifier cannot handle) in ci/results/scope_reductions.jsonl (chainlink #232/#238)"
+        ),
+    )
+    reduce_scope_p.add_argument("--cluster", required=True, help="cluster whose verified scope is narrowed")
+    reduce_scope_p.add_argument(
+        "--work-package", required=True, metavar="WP-ID",
+        help="canonical ci/manifest/<work_package>.json that must declare every named region member",
+    )
+    reduce_scope_p.add_argument(
+        "--function", action="append", default=[], metavar="RUST_PATH",
+        help=(
+            "qualified Rust path (e.g. scheduler::TaskQueue::pop_ready) to move out of verified "
+            "scope; repeatable. At least one --function or --obligation is required"
+        ),
+    )
+    reduce_scope_p.add_argument(
+        "--obligation", action="append", default=[], metavar="ID",
+        help="obligation or bridge id to move out of verified scope; repeatable",
+    )
+    reduce_scope_p.add_argument("--reason", required=True, help="the reviewed reason for the reduction")
+    reduce_scope_p.add_argument(
+        "--capability-gap", required=True,
+        help="the specific verifier capability gap, e.g. CG3 or kani-ssse3-intrinsic-lowering",
+    )
+    reduce_scope_p.add_argument(
+        "--evidence", required=True,
+        help="workspace-relative evidence path for the gap (attempt log, report); hashed and pinned",
+    )
+    reduce_scope_p.add_argument(
+        "--verifier", required=True, choices=list(scope_reduction.VERIFIERS),
+        help="the pinned verifier whose scope is reduced",
+    )
+    reduce_scope_p.add_argument("--tool-version", required=True, help="the exact pinned verifier/tool version")
+    reduce_scope_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human making the decision -- no default, no LLM-supplied value",
+    )
+    reduce_scope_p.set_defaults(func=cmd_reduce_scope)
+
+    restore_scope_p = sub.add_parser(
+        "restore-scope",
+        help=(
+            "Human checkpoint: widen a reduced region back, only under a strictly newer tool pin "
+            "(chainlink #232/#238)"
+        ),
+    )
+    restore_scope_p.add_argument(
+        "--reduction-id", required=True, metavar="SR-ID",
+        help="the active reduce entry to restore; unknown, restore-entry and already-restored ids are refused",
+    )
+    restore_scope_p.add_argument(
+        "--evidence", required=True,
+        help="workspace-relative evidence of the widened capability; hashed and pinned",
+    )
+    restore_scope_p.add_argument(
+        "--tool-version", required=True,
+        help="the exact pinned verifier/tool version; must be strictly newer than the reduction's",
+    )
+    restore_scope_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human making the decision -- no default, no LLM-supplied value",
+    )
+    restore_scope_p.set_defaults(func=cmd_restore_scope)
 
     accept_fixture_p = sub.add_parser(
         "accept-fixture-value",

@@ -47,6 +47,8 @@ ligature accept-fixture-value --path <descriptor-field> --reviewer <name>  # #14
 ligature promote-evidence <target>           # #79 -- mechanically promote a staged evidence draft
 ligature record-ruling --reviewer <name> --verdict ratified|rejected --artifact <path>  # #82 -- the human-ruling gate accept-promotion enforces
 ligature decide-callsites --decisions <file> --reviewer <name> [--issuer-kind human] [--decided-at YYYY-MM-DD]  # #211 -- record Stage 8A human risk tiers and their provenance
+ligature reduce-scope --cluster <name> --work-package <WP> --function <path>|--obligation <id> [--function ...|--obligation ...] --reason <text> --capability-gap <text> --evidence <path> --verifier creusot|kani|verus --tool-version <version> --reviewer <name>  # #232/#238 -- record an unverifiable region (human checkpoint)
+ligature restore-scope --reduction-id <SR-ID> --evidence <path> --tool-version <version> --reviewer <name>  # #232/#238 -- widen a reduced region back under a strictly newer pin (human checkpoint)
 ligature extract-scope --cluster <name> [--compiler-evidence <path>] [--out <path>] [--check]  # #218 -- compute one cluster's reviewed scope/reachability result; --check recomputes and fails closed on stale or altered evidence
 ligature run-verifier [--work-package <WP>] [--verifier creusot|verus|kani] [--run-id <id>] [--fetch-cache] [--dry-run] [--check <run.json|dir>]  # #219 -- resolve one verifier run from the manifest and execute it in isolated build/proof/config roots with pinned inputs and an atomic run record
 ligature record-assurance <work-package> --proof <obligation>=<path> [...]  # #87 -- assemble a work package's assurance report from verifier evidence
@@ -129,6 +131,27 @@ generated file. `generate-work-package`
 (#122) consumes the same bounded capability to create the canonical Stage 7
 manifest from validated authority. None of them is a supervisory verb, and
 none changed the two-level grammar.
+
+**Unverifiable regions (#232/#238).** `reduce-scope` and `restore-scope`
+own the two audited halves of one operation: narrowing a cluster's verified
+scope when a pinned verifier turns out unable to handle part of it, and
+widening it back when a newer pin gains that capability. Both append one
+entry to `ci/results/scope_reductions.jsonl`, validated against
+`docs/scope-reduction-schema.json` and hash-chained to the prior entry.
+They write only that ledger — never a manifest; `generate-work-package
+--regenerate` subtracts the active regions and records the reduction id
+(#239), and `check`/`status`/`gate g14` report them as scope-reduced,
+never as covered (#240). `reduce-scope` requires a canonical
+`ci/manifest/<work_package>.json` that actually declares every named
+function/obligation, plus a workspace-relative evidence file whose SHA-256
+is pinned. `restore-scope` takes no region arguments: it copies the region
+from the reduction it names, refuses an unknown, restore-entry or
+already-restored id, re-verifies that the reduction's evidence still
+hashes to its recorded value, and refuses unless `--tool-version` is
+strictly newer than the reduction's — Ligature is upgrade-only, so there
+is no downgrade path. Both are human checkpoints like `record-ruling` and
+`accept-policy`: `--reviewer` is required, has no default, and an agent
+must never run them on a human's behalf.
 
 **Migrating pre-#211 reports (#226).** Reports produced before #211 therefore cannot satisfy
 its provenance rule, even though their `risk_review` block names a
@@ -2154,7 +2177,7 @@ gate, §5 approve, §6 report). An alias:
 resolution, which reserves the bare name for project state from the
 first release rather than treating it as an alias with a removal floor.
 
-## 10. Legacy command → disposition (complete, 56/56)
+## 10. Legacy command → disposition (complete, 58/58)
 
 Every command `scripts/pipeline.py:build_parser()` registers today,
 mapped to exactly one disposition. `tests/test_cli_contract.py` asserts
@@ -2198,6 +2221,8 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `promote-evidence` | stable; mechanically promotes a staged evidence draft (`evidence/<id>.json.draft`) to its target and records the move in `ci/results/evidence_promotions.jsonl` -- the Stage 0 promotion path `approve` cannot provide (evidence carries no `review` block, so `review_checkpoint.approve()` cannot promote it). No `--reviewer`: evidence is non-normative, so promotion is mechanical, not a human checkpoint (#79, §1). The `compile-time` evidence kind is descriptive only and is not verifier assurance (#156) |
 | `record-ruling` | stable; records an explicit human verdict (`ratified`\|`rejected`) over an exact artifact set in `ci/results/human_rulings.jsonl` -- the human-ruling gate `accept-promotion` enforces: no receipt is minted until every artifact in the accepted set carries a `ratified` ruling over its current content (#82, §5) |
 | `decide-callsites` | stable human checkpoint for Stage 8A; records bulk human risk-tier decisions for C_static call sites. `--decisions <file>` is a JSON document with a non-empty `decisions` array of `{callsite_id, risk_tier, rationale, report_id?}`; every id is resolved against a **currently valid** report before anything is written, so an unknown, ambiguous (same id in two reports without `report_id`) or stale id refuses the whole set. Writes `risk_tier`, `risk_tier_source: human`, and a `risk_review` carrying the reviewer, date and rationale, then appends one entry to `ci/results/callsite_decisions.jsonl` whose SHA-256 binds the exact reviewed set. `--issuer-kind` accepts only `human` (G16's medium tier is explicitly a human decision, not a supervisor one); `--decided-at` defaults to today. `validate-callsites` G1b rejects a `human` tier with no rationale or no matching latest ledger entry, so a hand-edited tier is not a decision (#211, §9.1) |
+| `reduce-scope` | stable human checkpoint (#232/#238); records one unverifiable region — functions and/or obligation ids a pinned Creusot/Kani/Verus cannot handle — as a `reduce` entry in `ci/results/scope_reductions.jsonl`, validated against `docs/scope-reduction-schema.json` and hash-chained to the prior entry. The canonical `ci/manifest/<work_package>.json` must declare every named member, the evidence path must be workspace-relative/existing and is pinned by SHA-256, and a region already active in another reduction is refused. Writes only the ledger — never a manifest; `generate-work-package --regenerate` subtracts the region and records the reduction id (#239), and `check`/`status`/`gate g14` report it as scope-reduced, never as covered (#240). `--reviewer` is required and has no default; never run it on a human's behalf. Exit 0 recorded / 2 refused |
+| `restore-scope` | stable human checkpoint (#232/#238); records a `restore` entry that widens the region named by `--reduction-id` back. Refuses an unknown id, an id naming a restore entry, an already-restored reduction, a reduction whose recorded evidence no longer hashes to its pinned value, and any `--tool-version` that is not **strictly newer** than the reduction's — Ligature is upgrade-only, so there is no downgrade path. The region, cluster, work package, verifier and capability gap are copied from the reduction; the new evidence is hashed and pinned. Writes only the ledger. Exit 0 recorded / 2 refused |
 | `record-assurance` | stable; Kani evidence invokes an exact harness rerun with per-harness progress; this can take minutes and several GB per harness (#166). It assembles a work package's assurance report at its manifest's own `report.emit` path from verifier evidence and writes it atomically -- the achieved side `gate g14` reads (#87, §1). Creusot uses `--proof <obligation>=<path>` and records a complete certificate's verifier-derived universal input domain, which `satisfies()` treats as strictly stronger than a narrower `minimum_scope.input_domain` (#163) -- never as a copy of the requirement; Verus uses official `--output-json` with `--verus-json <path>` and repeatable `--verus-function` mappings (#129); Kani uses `--kani-crate`/`--kani-harness`, resolves the manifest's bare function through feature-selected Kani 0.67 compile metadata, and reruns one exact qualified identity (#132/#133). Successful harness assertions are required; ancillary unreachable safety checks are retained in the report summary, and G14 compares that summary against its fresh rerun (#140). Kani scope names the bounded model and never copies a broader `minimum_scope`; G14 consumes the record but leaves that guarantee unmet. A package with no provided guarantees and required bridges uses `--bridges-only`, which requires a clean G9 validation and copies only the package's passing bridge records (#141). Verus requires whole-crate success and the exact proof note in its `ensures` clause. `--external-result <obligation>=<path>` (#171) ingests a project-declared `external-<name>` observation described by `docs/external-evidence-result-schema.json`: the result must match the descriptor's pinned tool version/hash, the manifest's external kind, a non-functional claim the declaration permits, its closure ceiling, and the current Rust source snapshot; G14 re-reads the same binding. External evidence can never satisfy a deductive claim, and a closure containing it must declare `closure_kind: partial` rather than deductive/bounded. Every record is derived from verifier evidence and manifest provenance. Feature-ledger collision warns; unknown content is refused. Exits 0/1/2 per docs/exit-code-contract.md |
 | `select-pilot-cluster` | alias → `report pilot-cluster` |
 | `measure-gold-set` | alias → `report gold-set-measurement` |

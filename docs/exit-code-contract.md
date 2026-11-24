@@ -139,6 +139,7 @@ generic envelope.
 | `accept-promotion`, `record-ruling`, `draft`, `approve`, `approve-pair`, `approve-exemption-pair`, `promote-evidence` | 0 operation completed; 1 refusal, failed review/checkpoint, unavailable draft backend, or dispatcher-caught error. | no |
 | `decide-callsites` | 0 decisions recorded; 2 invalid/refused decisions file, an unknown/ambiguous/stale callsite id, or a C_static report set that is not currently valid. Nothing is written on nonzero exit. | no |
 | `accept-policy`, `accept-fixture-value` | 0 decision recorded; 2 command-handled invalid input/refusal. | no |
+| `reduce-scope`, `restore-scope` | 0 scope-reduction record appended; 2 command-handled refusal (invalid cluster/work-package/region, missing or escaping evidence, unreadable/tampered ledger chain, unknown/already-restored reduction, or a tool version that is not strictly newer for a restore). Nothing is written on nonzero exit. | no |
 | `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation; 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
 | `authorize-write` | 0 grant recorded; 2 invalid or refused grant request. | yes |
 | `scaffold-crate` | 0 created/already scaffolded; 1 post-generation validation failed; 2 invalid or refused request. | yes |

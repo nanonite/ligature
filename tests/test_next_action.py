@@ -142,5 +142,88 @@ class StructuredNextActionTest(unittest.TestCase):
         self.assertEqual(errors, [], [error.message for error in errors])
 
 
+class MissingInputNextActionTest(unittest.TestCase):
+    """chainlink #236: a missing Stage 7 manifest or promotion receipt
+    names what is absent, who supplies it, and the exact command."""
+
+    def _validator(self):
+        schema = CONSOLIDATED_CHECK_SCHEMA["$defs"]
+        return make_validator(
+            {
+                "$schema": CONSOLIDATED_CHECK_SCHEMA["$schema"],
+                "$defs": schema,
+                "$ref": "#/$defs/next_action",
+            }
+        )
+
+    def test_missing_manifest_routes_to_the_producer_and_exact_path_grant(self):
+        action = next_action.work_package_manifest_next_action(
+            work_package="WP-DEMO-001"
+        )
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIsNone(action["command"])
+        self.assertIn("ci/manifest/WP-DEMO-001.json", action["missing"])
+        self.assertIn("generate-work-package --plan", action["description"])
+        self.assertIn("--issue", action["description"])
+        self.assertIn("--toolchain", action["description"])
+        self.assertIn("--target", action["description"])
+        self.assertIn("authorize-write", action["description"])
+
+        commands = {step["command"] for step in action["prerequisite"]}
+        grant = next(
+            command for command in commands if command and "authorize-write" in command
+        )
+        self.assertIn(
+            "--path ci/manifest/WP-DEMO-001.json --op write", grant
+        )
+        generate = next(
+            command for command in commands if command and "generate-work-package" in command
+        )
+        self.assertIn("--plan", generate)
+        self.assertIn("--issue", generate)
+        self.assertIn("--toolchain", generate)
+        self.assertIn("--target", generate)
+        errors = list(self._validator().iter_errors(action))
+        self.assertEqual(errors, [], [error.message for error in errors])
+
+    def test_missing_promotion_receipt_names_the_human_checkpoint(self):
+        action = next_action.promotion_receipt_next_action("scheduler")
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIsNone(action["command"])
+        self.assertIn("scheduler", action["missing"])
+        self.assertIn("accept-promotion", action["description"])
+        self.assertIn("human checkpoint", action["description"])
+        self.assertIn("approved Stage 3", action["description"])
+        self.assertIn("boundary", action["description"])
+        self.assertIn("interaction", action["description"])
+        self.assertIn("closure", action["description"])
+        self.assertEqual(
+            [step["supplied_by"] for step in action["prerequisite"]],
+            ["agent", "human", "human"],
+        )
+        self.assertIn(
+            "accept-promotion scheduler", action["prerequisite"][-1]["command"]
+        )
+        errors = list(self._validator().iter_errors(action))
+        self.assertEqual(errors, [], [error.message for error in errors])
+
+    def test_promotion_receipt_required_inputs_are_specific(self):
+        inputs = next_action.promotion_receipt_required_inputs("scheduler")
+        joined = " ".join(inputs)
+        self.assertNotIn(
+            "valid canonical closure, promotion, interaction, boundary, and bridge inputs",
+            joined,
+        )
+        self.assertIn("accept-promotion scheduler", joined)
+        self.assertIn("human checkpoint", joined)
+        self.assertIn("approved Stage 3", joined)
+        self.assertIn("boundary", joined)
+        self.assertIn("interaction", joined)
+        self.assertIn("closure", joined)
+        self.assertIn("bridge", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

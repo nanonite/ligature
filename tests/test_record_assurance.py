@@ -1320,6 +1320,25 @@ class InvalidInputExitTwoTest(RecordAssuranceTestCase):
     def test_missing_manifest(self):
         self.assert_invalid(self.specs, "work-package manifest not found", target="WP-NOPE")
 
+    def test_missing_manifest_carries_the_structured_producer_route(self):
+        """chainlink #236 (parent #234 defect 3): record-assurance only reads
+        a generated manifest, so its refusal names the plan -> exact-path
+        authorize-write -> generate-work-package route."""
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(self.root, "WP-NOPE", self.specs)
+        action = caught.exception.next_action
+        self.assertIsNotNone(action)
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("ci/manifest/WP-NOPE.json", action["missing"])
+        self.assertIn("generate-work-package --plan", action["description"])
+        grant = next(
+            step for step in action["prerequisite"] if step.get("command")
+            and "authorize-write" in step["command"]
+        )
+        self.assertIn("--path ci/manifest/WP-NOPE.json", grant["command"])
+        self.assertFalse(self.report_exists(), "a refusal must leave nothing behind")
+
     def test_manifest_must_be_where_the_gate_reads_it(self):
         elsewhere = self.root / "somewhere" / "manifest.json"
         elsewhere.parent.mkdir(parents=True, exist_ok=True)
@@ -1665,6 +1684,16 @@ class CliIntegrationTest(RecordAssuranceTestCase):
         self.assertEqual(code, 2)
         self.assertIn("<obligation>=<path>", err)
         self.assertNotIn("Traceback", out + err)
+
+    def test_a_missing_manifest_prints_the_structured_route(self):
+        code, out, err = self._run(
+            "record-assurance", "WP-NOPE", "--proof", self.specs[0]
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("work-package manifest not found", err)
+        self.assertIn("next action (human-decision)", err)
+        self.assertIn("generate-work-package --plan", err)
+        self.assertIn("--path ci/manifest/WP-NOPE.json", err)
 
     def test_replacing_a_feature_ledger_is_warned_about(self):
         directory = self.root / "ci" / "results"

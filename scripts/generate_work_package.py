@@ -25,6 +25,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import next_action
 import resources
 import validate_boundary_contracts
 import validate_bridge
@@ -59,11 +60,16 @@ class GenerationError(Exception):
     """User-facing refusal with a stable JSON error code."""
 
     def __init__(
-        self, code: str, message: str, required_inputs: list[str] | None = None
+        self,
+        code: str,
+        message: str,
+        required_inputs: list[str] | None = None,
+        next_action: dict | None = None,
     ):
         super().__init__(message)
         self.code = code
         self.required_inputs = required_inputs or []
+        self.next_action = next_action
 
 
 @dataclass(frozen=True)
@@ -975,12 +981,25 @@ def generate(
         manifest = work_package_manifest.derive_manifest(request, state)
         rendered = work_package_manifest.render_manifest(manifest)
     except work_package_manifest.ManifestDerivationError as exc:
+        message = str(exc)
+        if exc.code == "missing-source" and "no promotion receipt found for" in message:
+            # chainlink #236: name the human accept-promotion checkpoint and
+            # the approved Stage 3 artifacts it consumes, instead of a
+            # generic five-input list a worker cannot act on.
+            action = next_action.promotion_receipt_next_action(request.cluster)
+            required_inputs = next_action.promotion_receipt_required_inputs(
+                request.cluster
+            )
+        else:
+            action = None
+            required_inputs = [
+                "valid canonical closure, promotion, interaction, boundary, and bridge inputs"
+            ]
         raise GenerationError(
             exc.code,
-            str(exc),
-            [
-                "valid canonical closure, promotion, interaction, boundary, and bridge inputs"
-            ],
+            message,
+            required_inputs,
+            next_action=action,
         ) from exc
     findings = work_package_manifest.validate_derived_manifest(
         manifest,
@@ -1198,7 +1217,7 @@ def generate(
 
 
 def error_document(error: GenerationError) -> dict[str, Any]:
-    return {
+    document: dict[str, Any] = {
         "event": AUDIT_EVENT,
         "schema_version": AUDIT_SCHEMA_VERSION,
         "state": "refused",
@@ -1209,3 +1228,6 @@ def error_document(error: GenerationError) -> dict[str, Any]:
             "required_inputs": error.required_inputs,
         },
     }
+    if error.next_action is not None:
+        document["next_action"] = error.next_action
+    return document

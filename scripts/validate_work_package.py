@@ -122,6 +122,7 @@ import yaml
 from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import next_action  # noqa: E402
 import resources  # noqa: E402
 from external_evidence import external_kinds, is_external_evidence_kind  # noqa: E402
 from manifest_input import (
@@ -940,6 +941,15 @@ def main(argv: list[str]) -> int:
         ensure_manifest_path(args.manifest, "manifest")
     except ManifestInputError as e:
         print(f"error: {e}", file=sys.stderr)
+        if not args.manifest.exists() and not args.manifest.is_dir():
+            sys.stderr.write(
+                next_action.render_next_action_text(
+                    next_action.work_package_manifest_next_action(
+                        work_package=args.manifest.stem or None,
+                        manifest_path=str(args.manifest),
+                    )
+                )
+            )
         return 1
 
     if args.descriptor is not None and args.allowed_boundary_dir:

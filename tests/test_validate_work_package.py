@@ -821,7 +821,14 @@ class StandaloneBadPathTest(unittest.TestCase):
     def test_missing_manifest_is_one_clean_line_and_exit_1(self):
         rc, out, err = self._main("/tmp/nonexistent-wp.json")
         self.assertEqual(rc, 1)
-        self.assertEqual(err.strip(), "error: manifest not found: /tmp/nonexistent-wp.json")
+        self.assertEqual(
+            err.splitlines()[0],
+            "error: manifest not found: /tmp/nonexistent-wp.json",
+        )
+        self.assertIn("next action (human-decision)", err)
+        self.assertIn("generate-work-package --plan", err)
+        self.assertIn("authorize-write", err)
+        self.assertIn("--path /tmp/nonexistent-wp.json", err)
         self.assertNotIn("Traceback", out + err)
 
     def test_directory_argument_is_one_clean_line_and_exit_1(self):
@@ -829,6 +836,23 @@ class StandaloneBadPathTest(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertEqual(err.strip(), "error: manifest path is a directory, expected a file: /tmp")
         self.assertNotIn("Traceback", out + err)
+
+    def test_pipeline_missing_manifest_routes_to_the_generator(self):
+        import pipeline
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = pipeline.main(
+                ["--workspace", ".", "validate-work-package", "/tmp/nonexistent-wp.json"]
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(
+            err.getvalue().splitlines()[0],
+            "error: manifest not found: /tmp/nonexistent-wp.json",
+        )
+        self.assertIn("next action (human-decision)", err.getvalue())
+        self.assertIn("generate-work-package --plan", err.getvalue())
+        self.assertIn("--path /tmp/nonexistent-wp.json", err.getvalue())
 
     def test_missing_descriptor_is_one_clean_line_and_exit_2(self):
         """Same defect class on the same command (chainlink #83): an

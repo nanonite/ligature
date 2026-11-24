@@ -113,6 +113,40 @@ def stage_3_6_artifacts(artifacts: Iterable[dict]) -> list[dict]:
     ]
 
 
+def _draft_stage_3_prerequisite() -> dict:
+    """Agent work: the Stage 3 drafts a human then approves."""
+    return make_prerequisite(
+        missing=(
+            "agent-drafted Stage 3 concept, boundary, interaction, and "
+            "closure-profile artifacts"
+        ),
+        supplied_by="agent",
+        command="ligature draft 3 boundary-drafting <target>",
+    )
+
+
+def _approve_stage_3_prerequisite() -> dict:
+    """The human checkpoint that turns drafts into approved Stage 3 artifacts."""
+    return make_prerequisite(
+        missing="human approval of each Stage 3 artifact",
+        supplied_by="human",
+        command="ligature approve <target> --reviewer <human>",
+    )
+
+
+def _accept_promotion_prerequisite(cluster: str | None = None) -> dict:
+    """The human checkpoint that mints the Stage 4.5 promotion receipt."""
+    label = cluster or "<cluster>"
+    return make_prerequisite(
+        missing=f"Stage 4.5 promotion receipt for cluster {label!r}",
+        supplied_by="human",
+        command=(
+            f"ligature accept-promotion {label} --reviewer <human> "
+            "--policy-path <policy> --artifact <path>"
+        ),
+    )
+
+
 def stage_3_6_next_action() -> dict:
     """Guidance for a workspace with no Stage 3-6 artifacts at all.
 
@@ -147,26 +181,152 @@ def stage_3_6_next_action() -> dict:
         supplied_by="human",
         command=None,
         prerequisite=[
+            _draft_stage_3_prerequisite(),
+            _approve_stage_3_prerequisite(),
+            _accept_promotion_prerequisite(),
+        ],
+    )
+
+
+def promotion_receipt_next_action(cluster: str) -> dict:
+    """Guidance when `generate-work-package` finds no promotion receipt.
+
+    The receipt is not an agent draft: only `accept-promotion` mints it, and
+    only a human may run that checkpoint.  It also cannot exist until the
+    Stage 3 boundary, interaction and closure artifacts have been approved,
+    so this action names that prerequisite instead of leaving the worker to
+    infer it from the generic "valid canonical inputs" list (chainlink #236,
+    parent #234 defects 2).
+    """
+    label = cluster or "<cluster>"
+    description = (
+        f"No Stage 4.5 promotion receipt exists for cluster {label!r}. The receipt is "
+        "minted by `ligature accept-promotion "
+        f"{label} --reviewer <human> --policy-path <policy> --artifact <path>`, "
+        "which is a human checkpoint, not an agent command. It requires approved "
+        "Stage 3 artifacts first: a boundary contract, an interaction spec, and a "
+        "closure profile. Agent work: draft them with `ligature draft 3 ...`; a human "
+        "then approves each with `ligature approve <target> --reviewer <human>` before "
+        "accept-promotion. `generate-work-package` cannot invent or accept an "
+        "agent-authored receipt."
+    )
+    return make_next_action(
+        kind="human-decision",
+        description=description,
+        missing=f"a Stage 4.5 promotion receipt for cluster {label!r}",
+        supplied_by="human",
+        command=None,
+        prerequisite=[
+            _draft_stage_3_prerequisite(),
+            _approve_stage_3_prerequisite(),
+            _accept_promotion_prerequisite(cluster),
+        ],
+    )
+
+
+def promotion_receipt_required_inputs(cluster: str) -> list[str]:
+    """Concrete inputs for the missing-promotion-receipt refusal.
+
+    Replaces the pre-#236 generic list ("valid canonical closure, promotion,
+    interaction, boundary, and bridge inputs") with the specific human
+    checkpoint and the approved artifacts it consumes.
+    """
+    label = cluster or "<cluster>"
+    return [
+        (
+            f"a Stage 4.5 promotion receipt for cluster {label!r}: run "
+            f"`ligature accept-promotion {label} --reviewer <human> "
+            "--policy-path <policy> --artifact <path>` (a human checkpoint)"
+        ),
+        (
+            f"approved Stage 3 artifacts for cluster {label!r}: a boundary contract, "
+            "an interaction spec, and a closure profile"
+        ),
+        (
+            "bridge specifications for the plan's required obligations, when the "
+            "closure declares required bridges"
+        ),
+    ]
+
+
+def work_package_manifest_next_action(
+    *,
+    work_package: str | None = None,
+    manifest_path: str | None = None,
+) -> dict:
+    """Guidance when a Stage 7 work-package manifest is missing.
+
+    `validate-work-package`, `run-verifier` and `record-assurance` only consume
+    a generated manifest, so a refusal there has to route back to the producer:
+    author a plan, take the human exact-path `authorize-write` grant, then run
+    `generate-work-package` (chainlink #236, parent #234 defect 3).
+    """
+    name = work_package or "<WP>"
+    path = manifest_path or f"ci/manifest/{name}.json"
+    plan = "<plan>"
+    generate = (
+        f"ligature generate-work-package --plan {plan} --issue <N> "
+        "--toolchain <value> --target <triple>"
+    )
+    grant = (
+        f"ligature authorize-write --issue <N> --path {path} --op write "
+        "--issuer <human>"
+    )
+    description = (
+        f"No work-package manifest at {path}. A work-package manifest is generated, "
+        "never hand-authored. Author a Stage 7 plan, then a human grants the exact "
+        f"canonical path with `{grant}`, then run `{generate}`. "
+        "`validate-work-package`, `run-verifier`, and `record-assurance` only read a "
+        "generated manifest; none of them can create one."
+    )
+    return make_next_action(
+        kind="human-decision",
+        description=description,
+        missing=f"the Stage 7 work-package manifest {path}",
+        supplied_by="human",
+        command=None,
+        prerequisite=[
             make_prerequisite(
-                missing=(
-                    "agent-drafted Stage 3 concept, boundary, interaction, and "
-                    "closure-profile artifacts"
-                ),
+                missing=f"a Stage 7 plan for {name}",
+                supplied_by="human",
+                command=None,
+            ),
+            make_prerequisite(
+                missing=f"an issue-scoped exact-path write grant for {path}",
+                supplied_by="human",
+                command=grant,
+            ),
+            make_prerequisite(
+                missing=f"the generated canonical manifest {path}",
                 supplied_by="agent",
-                command="ligature draft 3 boundary-drafting <target>",
-            ),
-            make_prerequisite(
-                missing="human approval of each Stage 3 artifact",
-                supplied_by="human",
-                command="ligature approve <target> --reviewer <human>",
-            ),
-            make_prerequisite(
-                missing="Stage 4.5 promotion receipt",
-                supplied_by="human",
-                command=(
-                    "ligature accept-promotion <cluster> --reviewer <human> "
-                    "--policy-path <policy> --artifact <path>"
-                ),
+                command=generate,
             ),
         ],
     )
+
+
+def render_next_action_text(action: dict | None) -> str:
+    """Render one structured action for a human-facing CLI refusal.
+
+    The same text `status`/`check` print, shared here so every command that
+    emits the structured shape renders it identically (chainlink #236).
+    """
+    if action is None:
+        return "next action: (none)\n"
+    if action["kind"] == "automated-command":
+        lines = [
+            f"next action: [{action['action_id']}] {action['command']}",
+            f"  missing: {action['missing']} (supplied by {action['supplied_by']})",
+        ]
+    else:
+        lines = [
+            f"next action ({action['kind']}): {action['description']}",
+            f"  missing: {action['missing']} (supplied by {action['supplied_by']})",
+        ]
+    for prerequisite in action.get("prerequisite", []):
+        command = f" -- {prerequisite['command']}" if prerequisite.get("command") else ""
+        lines.append(
+            f"  prerequisite ({prerequisite['supplied_by']}): "
+            f"{prerequisite['missing']}{command}"
+        )
+    return "\n".join(lines) + "\n"

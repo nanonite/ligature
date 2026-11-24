@@ -3397,7 +3397,13 @@ class CmdValidateWorkPackageIntegrationTest(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             rc = self._run(str(missing))
         self.assertEqual(rc, 1)
-        self.assertEqual(err.getvalue().strip(), f"error: manifest not found: {missing}")
+        self.assertEqual(
+            err.getvalue().splitlines()[0],
+            f"error: manifest not found: {missing}",
+        )
+        self.assertIn("next action (human-decision)", err.getvalue())
+        self.assertIn("generate-work-package --plan", err.getvalue())
+        self.assertIn(f"--path {missing}", err.getvalue())
         self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
 
     def test_directory_in_place_of_a_manifest_is_a_clean_one_line_error(self):
@@ -3423,7 +3429,12 @@ class CmdValidateWorkPackageIntegrationTest(unittest.TestCase):
             with redirect_stdout(out), redirect_stderr(err):
                 rc = pipeline.main(["--workspace", workspace, "validate-work-package", str(missing)])
             self.assertEqual(rc, 1)
-            self.assertEqual(err.getvalue().strip(), f"error: manifest not found: {missing}")
+            self.assertEqual(
+                err.getvalue().splitlines()[0],
+                f"error: manifest not found: {missing}",
+            )
+            self.assertIn("next action (human-decision)", err.getvalue())
+            self.assertIn("generate-work-package --plan", err.getvalue())
             self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
 
     def test_missing_default_descriptor_is_a_clean_error_not_a_traceback(self):

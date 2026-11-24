@@ -434,6 +434,7 @@ from generate_promotion_receipt import accept_promotion  # noqa: E402
 from generate_promotion_receipt import record_ruling  # noqa: E402
 from manifest_input import ManifestInputError  # noqa: E402
 from manifest_input import ensure_manifest_path  # noqa: E402
+import next_action  # noqa: E402
 from project_descriptor import ProjectDescriptorError  # noqa: E402
 from project_descriptor import boundary_dir_for as _boundary_dir_for  # noqa: E402
 from project_descriptor import boundary_dirs_for_descriptor  # noqa: E402
@@ -772,8 +773,23 @@ def cmd_validate_work_package(args: argparse.Namespace) -> int:
     # #83): a missing path or a directory must name the argument the user
     # got wrong -- `error: manifest not found: <path>`, exit 1 -- not
     # traceback out of pathlib, and not report whatever else the
-    # workspace happens to lack (a descriptor, a schema) first.
-    ensure_manifest_path(args.manifest, "manifest")
+    # workspace happens to lack (a descriptor, a schema) first. A missing
+    # manifest is also a Stage 7 producer gap, so the refusal names the
+    # plan -> authorize-write -> generate-work-package route (chainlink
+    # #236).
+    try:
+        ensure_manifest_path(args.manifest, "manifest")
+    except ManifestInputError as e:
+        if not args.manifest.exists() and not args.manifest.is_dir():
+            print(f"error: {e}", file=sys.stderr)
+            _print_next_action(
+                next_action.work_package_manifest_next_action(
+                    work_package=args.manifest.stem or None,
+                    manifest_path=str(args.manifest),
+                )
+            )
+            return 1
+        raise
 
     # Default to the workspace root, never None -- omitting --specs-search-root
     # must not silently disable assumption-ref resolution (external review,
@@ -1191,6 +1207,12 @@ def cmd_configure_crate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_next_action(action: dict | None) -> None:
+    """Print the shared structured guidance after a text refusal."""
+    if action is not None:
+        sys.stderr.write(next_action.render_next_action_text(action))
+
+
 def cmd_generate_work_package(args: argparse.Namespace) -> int:
     """Stage 7: derive and authorize one canonical work-package manifest."""
     missing = [
@@ -1226,6 +1248,7 @@ def cmd_generate_work_package(args: argparse.Namespace) -> int:
             print(canonical_json(generate_work_package.error_document(error)))
         else:
             print(f"error: {error}", file=sys.stderr)
+            _print_next_action(error.next_action)
         return 2
     except (OSError, RuntimeError) as exc:
         error = generate_work_package.GenerationError(
@@ -2970,6 +2993,27 @@ def cmd_promote_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _report_verifier_refusal(
+    exc: verifier_run.VerifierRunError, *, as_json: bool
+) -> int:
+    """Render one `run-verifier` refusal, with its structured next action."""
+    if as_json:
+        document = {
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "required_inputs": list(exc.required_inputs),
+            }
+        }
+        if exc.next_action is not None:
+            document["next_action"] = exc.next_action
+        print(json.dumps(document, indent=2, sort_keys=True))
+    else:
+        print(f"error: {exc}", file=sys.stderr)
+        _print_next_action(exc.next_action)
+    return 2
+
+
 def cmd_run_verifier(args: argparse.Namespace) -> int:
     """Resolve and execute one isolated verifier run (plan.md §8.6 step 3,
     chainlink #219). Each run gets its own Cargo target, proof/output,
@@ -2980,16 +3024,17 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
     if args.check is not None:
         check_path = args.check if args.check.is_absolute() else workspace / args.check
         findings = verifier_run.validate_verifier_run(workspace, check_path)
+        action = verifier_run.check_next_action(workspace, check_path)
         if getattr(args, "json", False):
-            print(json.dumps(
-                {"valid": not findings, "errors": findings},
-                indent=2,
-                sort_keys=True,
-            ))
+            payload = {"valid": not findings, "errors": findings}
+            if action is not None:
+                payload["next_action"] = action
+            print(json.dumps(payload, indent=2, sort_keys=True))
         elif findings:
             print(f"FAIL: {len(findings)} finding(s)")
             for finding in findings:
                 print(f"  - {finding}")
+            _print_next_action(action)
         else:
             print(f"OK: {args.check} is fresh and internally consistent")
         return 1 if findings else 0
@@ -3049,8 +3094,9 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
             return 0
         record = verifier_run.execute_verifier_run(run, timeout=args.timeout)
     except verifier_run.VerifierRunError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _report_verifier_refusal(
+            exc, as_json=bool(getattr(args, "json", False) or args.dry_run)
+        )
     if getattr(args, "json", False):
         print(json.dumps(
             {
@@ -3119,6 +3165,7 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
         )
     except RecordAssuranceError as e:
         print(f"error: {e}", file=sys.stderr)
+        _print_next_action(getattr(e, "next_action", None))
         return e.exit_code
     if outcome.replaced == "feature-ledger":
         print(

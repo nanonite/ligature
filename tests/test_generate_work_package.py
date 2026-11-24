@@ -674,6 +674,60 @@ def test_packaged_regeneration_is_grant_bound_and_preserves_on_refusal(packaged_
     assert project.manifest.read_bytes() == edited
 
 
+def test_missing_promotion_receipt_refusal_carries_structured_next_action(workspace):
+    """chainlink #236 (parent #234 defect 2): the missing receipt names the
+    human accept-promotion checkpoint and the approved Stage 3 artifacts it
+    needs, not a generic five-input list."""
+    workspace.state = dataclasses.replace(workspace.state, promotion_receipts=())
+
+    code, refusal, _ = workspace.generate()
+    assert code == 2
+    assert refusal["error"]["code"] == "missing-source"
+    assert "no promotion receipt found for" in refusal["error"]["message"]
+
+    action = refusal["next_action"]
+    assert action["kind"] == "human-decision"
+    assert action["supplied_by"] == "human"
+    assert "promotion receipt" in action["missing"]
+    assert "accept-promotion" in action["description"]
+    assert "human checkpoint" in action["description"]
+    assert "approved Stage 3" in action["description"]
+    assert [step["supplied_by"] for step in action["prerequisite"]] == [
+        "agent",
+        "human",
+        "human",
+    ]
+    assert "accept-promotion" in action["prerequisite"][-1]["command"]
+
+    required = " ".join(refusal["error"]["required_inputs"])
+    assert "accept-promotion" in required
+    assert "approved Stage 3" in required
+    assert (
+        "valid canonical closure, promotion, interaction, boundary, and bridge inputs"
+        not in required
+    )
+
+    code, output, error = workspace.run(
+        "generate-work-package",
+        "--plan",
+        str(workspace.plan_path),
+        "--issue",
+        "122",
+        "--toolchain",
+        "nightly-2026-05-01",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "--feature",
+        "default",
+    )
+    assert code == 2
+    assert output == ""
+    assert "error:" in error
+    assert "next action (human-decision)" in error
+    assert "accept-promotion" in error
+    assert "approved Stage 3" in error
+
+
 def test_cli_help_and_missing_inputs_name_the_required_values():
     help_text = pipeline.registered_commands()["generate-work-package"].format_help()
     for required in (

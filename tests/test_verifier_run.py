@@ -2184,6 +2184,93 @@ class PipelineCommandTest(VerifierRunFixture):
         self.assertEqual(code, 2)
         self.assertIn("--work-package is required unless --check is used", buffer.getvalue())
 
+    def test_missing_manifest_refusal_carries_the_structured_route(self):
+        """chainlink #236 (parent #234 defect 3): run-verifier cannot create
+        the manifest, so its refusal routes to generate-work-package and the
+        exact-path authorize-write grant."""
+        import pipeline
+
+        (self.root / "ci/manifest/WP-DEMO.json").unlink()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main([
+                "--workspace", str(self.root),
+                "run-verifier", "--work-package", "WP-DEMO", "--dry-run",
+            ])
+        self.assertEqual(code, 2)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["error"]["code"], "manifest-missing")
+        action = payload["next_action"]
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("ci/manifest/WP-DEMO.json", action["missing"])
+        self.assertIn("generate-work-package --plan", action["description"])
+        prerequisites = {step["command"] for step in action["prerequisite"]}
+        self.assertTrue(
+            any(
+                command and "authorize-write" in command
+                and "--path ci/manifest/WP-DEMO.json" in command
+                for command in prerequisites
+            )
+        )
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main([
+                "--workspace", str(self.root),
+                "run-verifier", "--work-package", "WP-DEMO",
+            ])
+        self.assertEqual(code, 2)
+        self.assertIn("next action (human-decision)", err.getvalue())
+        self.assertIn("generate-work-package --plan", err.getvalue())
+        self.assertIn("--path ci/manifest/WP-DEMO.json", err.getvalue())
+
+    def test_standalone_dry_run_missing_manifest_is_json_with_next_action(self):
+        (self.root / "ci/manifest/WP-DEMO.json").unlink()
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--work-package", "WP-DEMO",
+                "--dry-run",
+            ])
+        self.assertEqual(code, 2)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["error"]["code"], "manifest-missing")
+        self.assertIn("generate-work-package --plan", payload["next_action"]["description"])
+
+    def test_check_reports_the_missing_manifest_route(self):
+        run = self.fake_run(self.resolve(run_id="run-check-missing-manifest"))
+        verifier_run.execute_verifier_run(run)
+        (self.root / "ci/manifest/WP-DEMO.json").unlink()
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--check", str(run.record_path),
+                "--json",
+            ])
+        self.assertEqual(code, 1)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(payload["valid"])
+        self.assertTrue(
+            any("work-package manifest no longer exists" in error for error in payload["errors"])
+        )
+        action = payload["next_action"]
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("--path ci/manifest/WP-DEMO.json", json.dumps(action))
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--check", str(run.record_path),
+            ])
+        self.assertEqual(code, 1)
+        self.assertIn("next action (human-decision)", err.getvalue())
+        self.assertIn("generate-work-package --plan", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

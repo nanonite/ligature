@@ -56,6 +56,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import next_action  # noqa: E402
 import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
 from project_descriptor import load_project_descriptor  # noqa: E402
@@ -143,11 +144,13 @@ class VerifierRunError(Exception):
         code: str,
         message: str,
         required_inputs: list[str] | None = None,
+        next_action: dict | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.required_inputs = list(required_inputs or [])
+        self.next_action = next_action
 
 
 @dataclass(frozen=True)
@@ -346,9 +349,14 @@ def _host_target_triple(
 def _load_manifest(workspace: Path, work_package: str) -> tuple[Path, dict]:
     path = workspace / "ci" / "manifest" / f"{work_package}.json"
     if not path.is_file():
+        display = _display_path(workspace, path)
         raise VerifierRunError(
             "manifest-missing",
-            f"no work-package manifest at {_display_path(workspace, path)}",
+            f"no work-package manifest at {display}",
+            next_action=next_action.work_package_manifest_next_action(
+                work_package=work_package,
+                manifest_path=display,
+            ),
         )
     try:
         data = json.loads(path.read_text())
@@ -2268,6 +2276,35 @@ def _expected_command(
     )
 
 
+def check_next_action(workspace: Path, record_path: Path) -> dict | None:
+    """Structured guidance when `--check` finds the work-package manifest gone.
+
+    `--check` reports every inconsistency as a string, but a missing producer
+    artifact has one concrete route: the plan -> exact-path grant ->
+    `generate-work-package` sequence.  Return that shared action only for
+    that condition; any unreadable record yields no action because there is
+    no work-package id to route from (chainlink #236).
+    """
+    workspace = workspace.resolve()
+    path = record_path / "run.json" if record_path.is_dir() else record_path
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(record, dict):
+        return None
+    work_package = record.get("work_package")
+    if not isinstance(work_package, str) or not work_package:
+        return None
+    manifest_path = workspace / "ci" / "manifest" / f"{work_package}.json"
+    if manifest_path.is_file():
+        return None
+    return next_action.work_package_manifest_next_action(
+        work_package=work_package,
+        manifest_path=_display_path(workspace, manifest_path),
+    )
+
+
 def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     """Revalidate a published run against its current inputs and outputs."""
     workspace = workspace.resolve()
@@ -2667,6 +2704,26 @@ def fetch_cargo_cache(
     }
 
 
+def _report_refusal(exc: VerifierRunError, *, as_json: bool) -> int:
+    """Print one refusal with the shared structured next action."""
+    if as_json:
+        document = {
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "required_inputs": list(exc.required_inputs),
+            }
+        }
+        if exc.next_action is not None:
+            document["next_action"] = exc.next_action
+        print(json.dumps(document, indent=2, sort_keys=True))
+    else:
+        print(f"error: {exc}", file=sys.stderr)
+        if exc.next_action is not None:
+            sys.stderr.write(next_action.render_next_action_text(exc.next_action))
+    return 2
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--workspace", type=Path, default=Path("."))
@@ -2691,12 +2748,18 @@ def main(argv: list[str]) -> int:
     if args.check is not None:
         check_path = args.check if args.check.is_absolute() else workspace / args.check
         errors = validate_verifier_run(workspace, check_path)
+        action = check_next_action(workspace, check_path)
         if args.json:
-            print(json.dumps({"valid": not errors, "errors": errors}, indent=2, sort_keys=True))
+            payload = {"valid": not errors, "errors": errors}
+            if action is not None:
+                payload["next_action"] = action
+            print(json.dumps(payload, indent=2, sort_keys=True))
         elif errors:
             print(f"FAIL: {len(errors)} finding(s)")
             for error in errors:
                 print(f"  - {error}")
+            if action is not None:
+                sys.stderr.write(next_action.render_next_action_text(action))
         else:
             print(f"OK: {args.check} is fresh and internally consistent")
         return 1 if errors else 0
@@ -2709,6 +2772,7 @@ def main(argv: list[str]) -> int:
             args.descriptor if args.descriptor.is_absolute() else workspace / args.descriptor
         )
         descriptor = load_project_descriptor(descriptor_path)
+    as_json = bool(args.json or args.dry_run)
     try:
         run = resolve_verifier_run(
             workspace,
@@ -2721,14 +2785,12 @@ def main(argv: list[str]) -> int:
             extra_args=tuple(args.extra_arg),
         )
     except VerifierRunError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _report_refusal(exc, as_json=as_json)
     if args.fetch_cache:
         try:
             cache = fetch_cargo_cache(run, timeout=args.timeout)
         except VerifierRunError as exc:
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
+            return _report_refusal(exc, as_json=args.json)
         print(json.dumps(cache, indent=2, sort_keys=True))
         return 0
     if args.dry_run:
@@ -2769,8 +2831,7 @@ def main(argv: list[str]) -> int:
     try:
         record = execute_verifier_run(run, timeout=args.timeout)
     except VerifierRunError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
+        return _report_refusal(exc, as_json=args.json)
     if args.json:
         print(json.dumps({
             "status": record["status"],

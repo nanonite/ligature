@@ -163,6 +163,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import next_action  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
 from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
@@ -231,6 +232,10 @@ class RecordAssuranceError(Exception):
     """Base for every refusal; `exit_code` is what the CLI returns."""
 
     exit_code = EXIT_INVALID_INPUT
+
+    def __init__(self, message: str, *, next_action: dict | None = None):
+        super().__init__(message)
+        self.next_action = next_action
 
 
 class InvalidRecordInput(RecordAssuranceError):
@@ -434,8 +439,13 @@ def resolve_manifest(workspace: Path, target: str) -> tuple[str, dict, Path]:
         )
     if not candidate.is_file():
         hint = f" (no work package named {target!r} under ci/manifest/)" if "/" not in target else ""
+        relative = _relative(candidate, workspace)
         raise InvalidRecordInput(
-            f"work-package manifest not found: {_relative(candidate, workspace)}{hint}"
+            f"work-package manifest not found: {relative}{hint}",
+            next_action=next_action.work_package_manifest_next_action(
+                work_package=candidate.stem or None,
+                manifest_path=relative,
+            ),
         )
     try:
         data = json.loads(candidate.read_text())

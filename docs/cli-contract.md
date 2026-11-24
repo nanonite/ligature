@@ -1138,6 +1138,37 @@ and who", and `action_id` (never `command`) for an automated action's
 stable identity. `schemas/consolidated-check.schema.json` defines this
 shape (`$defs/next_action`, `$defs/next_action_prerequisite`).
 
+**Missing-input refusals carry the same shape (chainlink #236).** The
+commands below do not decide a project's next stage; they refuse because
+an input they only consume does not exist. Each refusal now includes the
+same `next_action` object (never a second shape):
+
+* `generate-work-package` with `error.code: missing-source` because no
+  promotion receipt exists for the selected cluster emits a top-level
+  `next_action` (`human-decision`, `supplied_by: human`) naming
+  `accept-promotion` as the human checkpoint that mints the receipt and
+  the approved Stage 3 boundary/interaction/closure artifacts it requires.
+  `error.required_inputs` names those specific inputs and exact command
+  instead of the generic list of five artifact families. The text refusal
+  prints the same action after the `error:` line. Exit code stays 2.
+* `validate-work-package` (both `validate work-package` and the
+  standalone CLI), `run-verifier` (`--dry-run`, `--fetch-cache`, and a
+  real run), `run-verifier --check`, and `record-assurance`, when the
+  work-package manifest they must read is missing, emit a
+  `human-decision` `next_action` whose `missing` is that manifest path and
+  whose `prerequisite` list is: author a Stage 7 plan, take the human
+  exact-path `authorize-write --path <that manifest> --op write` grant,
+  then run `generate-work-package --plan ... --issue ... --toolchain ...
+  --target ...`. The description states that none of these readers can
+  create the manifest. Exit codes stay 1/2 as before.
+* JSON surfaces carry the field in the same place a refusal document
+  already lives: `generate-work-package --json` puts `next_action` beside
+  `error`; `run-verifier --json` (and its always-JSON `--dry-run`) emits a
+  refusal document `{error, next_action}`; `run-verifier --check --json`
+  adds `next_action` beside `valid`/`errors`. `validate-work-package` and
+  `record-assurance` have no JSON mode, so the field appears in their text
+  refusal.
+
 **Exit 0 is not progress (chainlink #234 defect 5, documented by #235).**
 `check next` can exit **0** while `next_action.kind` is `human-decision`
 (for example, a Stage 7 plan or a Stage 3-6 prerequisite). The exit code
@@ -1849,7 +1880,9 @@ offending value and the declared features; no manifest or audit event is
 written. A missing crate `Cargo.toml` or a failed metadata read refuses with
 `feature-metadata-unavailable` rather than guessing. The base commit is read from the workspace Git
 HEAD. `--json` prints the audit event on success; a refusal returns exit 2
-with `error.code`, `error.message` and `error.required_inputs`. The human
+with `error.code`, `error.message` and `error.required_inputs`, plus a
+top-level `next_action` when the refusal is a missing input another
+command can produce (chainlink #236). The human
 surface names the refused input and points to the required grant command.
 The resulting canonical file is discovered by project-state, `check`,
 `write-set-check`, and Stage 8's G14 manifest loader. The generation command

@@ -16,7 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3727,8 +3727,21 @@ class ReportingTest(GateTestCase):
         self.assertIn("released under an accepted degradation record", printed)
 
     def test_cli_refuses_a_workspace_with_no_closure_directory(self):
+        """chainlink #237: the refusal names the draft/approve producer
+        commands and marks approval as a human checkpoint."""
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(main([tmp]), EXIT_INPUT_ERROR)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code = main([tmp])
+            self.assertEqual(code, EXIT_INPUT_ERROR)
+            refusal = err.getvalue()
+            self.assertIn("no closure directory", refusal)
+            self.assertNotIn("docs/closure-profile-schema.json", refusal)
+            self.assertIn("ligature draft 3 closure-profile-drafting", refusal)
+            self.assertIn("ligature approve", refusal)
+            self.assertIn("--reviewer <human>", refusal)
+            self.assertIn("human checkpoint", refusal)
+            self.assertIn("next action (human-decision)", refusal)
 
     def test_cli_refuses_a_missing_workspace(self):
         self.assertEqual(main([str(self.ws.root / "nope")]), EXIT_INPUT_ERROR)

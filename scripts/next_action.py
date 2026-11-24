@@ -224,6 +224,47 @@ def promotion_receipt_next_action(cluster: str) -> dict:
     )
 
 
+def closure_profile_next_action() -> dict:
+    """Guidance when `gate-g14` finds no closure directory to close.
+
+    A closure profile is agent-drafted and then promoted by the human
+    `approve` checkpoint -- not hand-authored against
+    `docs/closure-profile-schema.json`.  `gate-g14` refuses an empty
+    closure rather than passing over nothing, so the refusal must name the
+    real producer commands and mark approval as human work (chainlink #237,
+    parent #234 defect 4).
+    """
+    draft = "ligature draft 3 closure-profile-drafting <target>"
+    approve = "ligature approve <target> --reviewer <human>"
+    description = (
+        "No closure profile exists, so there is no cluster to close and "
+        "`gate-g14` refuses rather than pass over an empty closure. Agent work: "
+        f"draft one profile per cluster with `{draft}` (the target is "
+        "specs/_closure/<cluster>.json). Approval is a human checkpoint: "
+        f"`{approve}` approves each drafted profile; `gate-g14` cannot accept "
+        "an unapproved profile."
+    )
+    return make_next_action(
+        kind="human-decision",
+        description=description,
+        missing="an approved closure profile for each cluster under specs/_closure/",
+        supplied_by="human",
+        command=None,
+        prerequisite=[
+            make_prerequisite(
+                missing="agent-drafted closure profiles under specs/_closure/",
+                supplied_by="agent",
+                command=draft,
+            ),
+            make_prerequisite(
+                missing="human approval of each closure profile",
+                supplied_by="human",
+                command=approve,
+            ),
+        ],
+    )
+
+
 def promotion_receipt_required_inputs(cluster: str) -> list[str]:
     """Concrete inputs for the missing-promotion-receipt refusal.
 

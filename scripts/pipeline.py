@@ -605,7 +605,13 @@ _TEMPLATE_VAR = re.compile(r"\{\{(\w+)\}\}")
 
 
 class PipelineError(Exception):
-    pass
+    """A fail-closed CLI refusal, optionally carrying the shared
+    structured `next_action` that names the absent input, who supplies it,
+    and the exact command (scripts/next_action.py, chainlink #235/#237)."""
+
+    def __init__(self, message: str, next_action: dict | None = None):
+        super().__init__(message)
+        self.next_action = next_action
 
 
 def load_project_descriptor(path: Path, workspace: Path | None = None) -> dict:
@@ -1848,9 +1854,12 @@ def cmd_gate_g14(args: argparse.Namespace) -> int:
     workspace = _require_workspace_root_exists(args.workspace)
     if not _closure_dir_for(workspace).is_dir():
         raise PipelineError(
-            f"no closure directory at {_closure_dir_for(workspace)} -- a release gate with "
-            "nothing to close is not a pass; author a closure profile per cluster "
-            "(docs/closure-profile-schema.json)"
+            f"no closure directory at {_closure_dir_for(workspace)} -- a release gate "
+            "with nothing to close is not a pass; draft a closure profile per "
+            "cluster with `ligature draft 3 closure-profile-drafting <target>`, "
+            "then have a human approve it with "
+            "`ligature approve <target> --reviewer <human>`",
+            next_action=next_action.closure_profile_next_action(),
         )
     outcomes, workspace_findings = gate_g14_workspace(workspace, descriptor)
     return report_g14_outcomes(outcomes, workspace_findings, as_json=getattr(args, "json", False))
@@ -5096,8 +5105,10 @@ def main(argv: list[str]) -> int:
         # One error surface for both: a bad argument (a missing/directory
         # manifest or receipt path, chainlink #83) and every other
         # fail-closed pipeline refusal print the same one line and exit 1,
-        # never a Python traceback.
+        # never a Python traceback. A refusal that carries the shared
+        # structured next_action also prints it (chainlink #237).
         print(f"error: {e}", file=sys.stderr)
+        _print_next_action(getattr(e, "next_action", None))
         return 1
 
 

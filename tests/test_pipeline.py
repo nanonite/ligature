@@ -6111,8 +6111,22 @@ class Stage8cClosureIntegrationTest(unittest.TestCase):
     def test_gate_g14_fails_closed_with_nothing_to_close(self):
         (self.workspace / "specs" / "_closure" / "scheduler-core.json").unlink()
         (self.workspace / "specs" / "_closure").rmdir()
-        code, printed = self._run("gate-g14")
-        self.assertEqual(code, 1, printed)
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main(["--workspace", str(self.workspace), "gate-g14"])
+        self.assertEqual(code, 1, out.getvalue() + err.getvalue())
+        refusal = err.getvalue()
+        self.assertIn("no closure directory", refusal)
+        self.assertIn("nothing to close is not a pass", refusal)
+        # chainlink #237 (parent #234 defect 4): name the producer commands
+        # and the human approval checkpoint, not only the profile schema.
+        self.assertNotIn("docs/closure-profile-schema.json", refusal)
+        self.assertIn("ligature draft 3 closure-profile-drafting", refusal)
+        self.assertIn("ligature approve", refusal)
+        self.assertIn("--reviewer <human>", refusal)
+        self.assertIn("human checkpoint", refusal)
+        self.assertIn("next action (human-decision)", refusal)
+        self.assertIn("supplied by human", refusal)
 
     def test_gate_g14_names_an_invalid_profile_through_the_cli(self):
         """chainlink #49: an invalid closure artifact must be named, not

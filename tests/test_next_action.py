@@ -224,6 +224,34 @@ class MissingInputNextActionTest(unittest.TestCase):
         self.assertIn("closure", joined)
         self.assertIn("bridge", joined)
 
+    def test_missing_closure_profile_names_draft_then_human_approve(self):
+        """chainlink #237 (parent #234 defect 4): the no-closure-directory
+        refusal must name the real commands, not only the profile schema,
+        and must say approval is a human checkpoint."""
+        action = next_action.closure_profile_next_action()
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIsNone(action["command"])
+        self.assertIn("closure profile", action["missing"])
+        self.assertIn("specs/_closure/", action["missing"])
+        self.assertNotIn("docs/closure-profile-schema.json", action["description"])
+        self.assertIn(
+            "ligature draft 3 closure-profile-drafting", action["description"]
+        )
+        self.assertIn("ligature approve", action["description"])
+        self.assertIn("human checkpoint", action["description"])
+
+        self.assertEqual(
+            [step["supplied_by"] for step in action["prerequisite"]],
+            ["agent", "human"],
+        )
+        draft, approve = action["prerequisite"]
+        self.assertIn("closure-profile-drafting", draft["command"])
+        self.assertIn("ligature approve", approve["command"])
+        self.assertIn("--reviewer", approve["command"])
+        errors = list(self._validator().iter_errors(action))
+        self.assertEqual(errors, [], [error.message for error in errors])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -154,6 +154,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
 import assumption_registry  # noqa: E402
+import next_action  # noqa: E402
 import scope_analysis  # noqa: E402
 from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
@@ -4216,9 +4217,15 @@ def main(argv: list[str]) -> int:
         return EXIT_INPUT_ERROR
     if not closure_dir_for(args.workspace).is_dir():
         print(
-            f"error: no closure directory at {closure_dir_for(args.workspace)} -- a release gate "
-            "with nothing to close is not a pass",
+            f"error: no closure directory at {closure_dir_for(args.workspace)} -- "
+            "a release gate with nothing to close is not a pass; draft a "
+            "closure profile per cluster with "
+            "`ligature draft 3 closure-profile-drafting <target>`, then have a human "
+            "approve it with `ligature approve <target> --reviewer <human>`",
             file=sys.stderr,
+        )
+        sys.stderr.write(
+            next_action.render_next_action_text(next_action.closure_profile_next_action())
         )
         return EXIT_INPUT_ERROR
     descriptor_path = args.descriptor or (args.workspace / "project-descriptor.json")

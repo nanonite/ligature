@@ -754,7 +754,12 @@ was consumed. An optional human-reviewed `expected_obligations` list in the
 closure profile pins the exact obligation set; without that list the report
 states `unpinned`. G14 never guesses expected scope from proof files found on
 disk. JSON exit codes match the ordinary gate result: 0 when no cluster is
-blocked, 1 when blocked or no closure profile is available.
+blocked, 1 when blocked or no closure profile is available. When
+`specs/_closure/` itself is missing, the refusal names the producer
+sequence — `ligature draft 3 closure-profile-drafting <target>`, then the
+human `ligature approve <target> --reviewer <human>` checkpoint — in its
+structured `next_action` rather than only naming the profile schema
+(chainlink #237).
 
 `gate-r1-g16 --json` and `gate r1-g16 --json` emit the versioned
 `ligature.r1-g16-report.v1` document described by
@@ -1168,6 +1173,17 @@ same `next_action` object (never a second shape):
   adds `next_action` beside `valid`/`errors`. `validate-work-package` and
   `record-assurance` have no JSON mode, so the field appears in their text
   refusal.
+* `gate-g14` refusing because `specs/_closure/` does not exist uses the
+  same text refusal surface: the `error:` line names the real producer
+  commands, and the following `next_action` (`human-decision`,
+  `supplied_by: human`) names the agent draft
+  `ligature draft 3 closure-profile-drafting <target>` and the human
+  checkpoint `ligature approve <target> --reviewer <human>`. It no longer
+  points at `docs/closure-profile-schema.json` as though authoring a
+  profile were the step; approval is a human checkpoint and `gate-g14`
+  cannot accept an unapproved profile. Exit code stays 1 through
+  `pipeline.py` and 2 through the standalone `scripts/gate_g14.py`, as
+  before (chainlink #237, parent #234 defect 4).
 
 **Exit 0 is not progress (chainlink #234 defect 5, documented by #235).**
 `check next` can exit **0** while `next_action.kind` is `human-decision`

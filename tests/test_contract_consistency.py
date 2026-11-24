@@ -498,10 +498,14 @@ class ScopeReductionDocumentationConsistencyTest(unittest.TestCase):
                 self.assertIn("decided change", text)
                 self.assertIn("### Changed", text)
 
-    def test_unreleased_changelog_records_the_documentation_change(self):
+    def test_changelog_records_the_documentation_change(self):
+        """#241's entry lives in `[Unreleased]` until the release that ships
+        it; find whichever changelog section carries it."""
         changelog = (ROOT / "CHANGELOG.md").read_text()
-        unreleased = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
-        normalized = " ".join(unreleased.split())
+        section = next(
+            chunk for chunk in changelog.split("\n## ") if "#241:" in chunk
+        )
+        normalized = " ".join(section.split())
         self.assertIn("#241", normalized)
         self.assertIn("degradation record", normalized)
         self.assertIn("unverifiable region", normalized)

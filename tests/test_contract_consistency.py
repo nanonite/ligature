@@ -427,5 +427,87 @@ class CalleePreconditionPlacementConsistencyTest(unittest.TestCase):
         self.assertEqual(callee_obligation_role({"kind": "precondition"}), OBLIGATION_ROLE)
 
 
+class ScopeReductionDocumentationConsistencyTest(unittest.TestCase):
+    """chainlink #232/#241: the two scope mechanisms must stay distinct in
+    both documents that describe them, and the upgrade-only/changelog rules
+    must be stated once in those documents rather than only in code.
+
+    A degradation record excuses a failing closure CONDITION for a cluster
+    that stays whole; an unverifiable region removes named functions or
+    obligations from the cluster's declared scope. Reading either as the
+    other is the failure #241 exists to prevent: a record would silently
+    drop coverage, or a reduction would be used to excuse a condition.
+    """
+
+    def _normalized_documents(self):
+        #: Every document that must carry the distinction, the upgrade-only
+        #: rule, the worked example and the changelog convention.
+        documents = {
+            "docs/cli-contract.md": CLI_CONTRACT,
+            "plan.md": (ROOT / "plan.md").read_text(),
+        }
+        return {name: " ".join(text.split()) for name, text in documents.items()}
+
+    def test_every_document_distinguishes_record_from_region(self):
+        for name, text in self._normalized_documents().items():
+            with self.subTest(source=name):
+                self.assertIn("degradation record", text)
+                self.assertIn("unverifiable region", text)
+                # the record excuses a CONDITION and cannot drop a member
+                self.assertTrue(
+                    "closure **condition**" in text or "**closure condition**" in text,
+                    f"{name} does not say a record excuses a closure condition",
+                )
+                self.assertIn("cannot drop an obligation", text)
+                # the region removes named members from scope
+                normalized = text.replace("**", "")
+                self.assertIn("removes specific functions", normalized)
+
+    def test_every_document_defines_scope_reduced_as_a_state_not_a_kind(self):
+        for name, text in self._normalized_documents().items():
+            with self.subTest(source=name):
+                self.assertIn("scope-reduced", text)
+                # explicitly not a closure kind, and not a synonym for degraded
+                self.assertIn("not a new `closure_kind`", text)
+                self.assertIn("not a synonym for `degraded`", text)
+                # and never reported as covered/achieved
+                self.assertIn("never as covered or achieved", text)
+
+    def test_every_document_states_upgrade_only(self):
+        for name, text in self._normalized_documents().items():
+            with self.subTest(source=name):
+                self.assertIn("no downgrade path", text)
+                self.assertIn("never switching", text)
+                self.assertIn("older tool or contract version", text)
+                self.assertIn("strictly newer", text)
+
+    def test_every_document_carries_the_kani_worked_example(self):
+        for name, text in self._normalized_documents().items():
+            with self.subTest(source=name):
+                self.assertIn("Kani 0.67.0", text)
+                self.assertIn("CBMC 6.8.0", text)
+                self.assertIn("ssse3_pshufb_matches_model", text)
+                self.assertIn("pshufb", text)
+                self.assertIn("reduce-scope", text)
+                self.assertIn("restore-scope", text)
+
+    def test_every_document_states_the_changelog_convention(self):
+        for name, text in self._normalized_documents().items():
+            with self.subTest(source=name):
+                self.assertIn("CHANGELOG.md", text)
+                self.assertIn("decided change", text)
+                self.assertIn("### Changed", text)
+
+    def test_unreleased_changelog_records_the_documentation_change(self):
+        changelog = (ROOT / "CHANGELOG.md").read_text()
+        unreleased = changelog.split("## [Unreleased]", 1)[1].split("\n## ", 1)[0]
+        normalized = " ".join(unreleased.split())
+        self.assertIn("#241", normalized)
+        self.assertIn("degradation record", normalized)
+        self.assertIn("unverifiable region", normalized)
+        self.assertIn("scope-reduced", normalized)
+        self.assertIn("upgrade-only", normalized)
+
+
 if __name__ == "__main__":
     unittest.main()

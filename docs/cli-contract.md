@@ -157,6 +157,78 @@ is no downgrade path. Both are human checkpoints like `record-ruling` and
 `accept-policy`: `--reviewer` is required, has no default, and an agent
 must never run them on a human's behalf.
 
+**Degradation record vs unverifiable region (#241).** These are two
+different mechanisms, and neither substitutes for the other. A
+*degradation record* (`specs/_closure/<cluster>.degradation.json`) excuses
+a failing closure **condition** (`failed_conditions` is a closed enum of
+condition keys such as `single_verifier_system`) for a cluster that stays
+whole: the cluster keeps the same functions and obligations, G14 still
+evaluates that scope, and an accepted record releases it as `degraded`,
+never as `closes`. It cannot drop an obligation or function; there is no
+vocabulary in it for "the proof is missing". An *unverifiable region*
+removes specific functions and/or obligations from the cluster's declared
+scope because the *pinned* verifier cannot handle them, and names every
+removed member in `ci/results/scope_reductions.jsonl`. It is not a closure
+condition and is never treated as one: a recorded reduction explains a
+member the regenerated manifest no longer declares, and the members are
+reported as **scope-reduced** — named with the recorded verifier, pin and
+capability gap — never as covered or achieved. A cluster with an active
+region is `blocked`; with its own accepted degradation record it is
+released as `degraded` and the region stays visible in the summary and
+JSON. A downstream cluster that needs a guarantee in another cluster's
+region is a separate decision (see below). "Scope-reduced" is a state of
+the *obligations and report*, not a new `closure_kind` and not a synonym
+for `degraded`: a cluster can be scope-reduced while still `blocked`, and
+a `degraded` cluster with no active region is not scope-reduced.
+
+**Upgrade-only (#241).** Ligature supports verifier-version upgrades only;
+there is no downgrade path. "Degradation" always means narrowing the
+verifier scope of the codebase, never switching to an older tool or
+contract version. A region's `tool_version` may be superseded only by a
+strictly newer pin, and a restore requires evidence captured under that
+newer pin; `restore-scope` refuses anything else. Reverting a verifier or
+a contract to make an unverifiable region provable is not a supported
+route.
+
+**Worked example: Kani 0.67.0 and `pshufb` (#241).** In `snappy-verus-kani`
+(#187, Ligature 1.6.1), Kani 0.67.0 / CBMC 6.8.0 verifies 16 harnesses over
+a ported model but cannot lower the real SSSE3 `pshufb` intrinsic, so
+`ssse3_pshufb_matches_model` fails on the intrinsic and the optimized
+`IncrementalCopy` path can be covered only as a bounded model. A human
+records the region (an agent may prepare the command; a human runs it):
+
+```sh
+ligature reduce-scope --cluster snappy-core \
+  --work-package WP-SNAPPY-KANI-001 \
+  --function snappy::incremental::copy_optimized \
+  --obligation OBL-SNAPPY-SSSE3-PSHUFB \
+  --reason "Kani 0.67.0/CBMC 6.8.0 cannot lower the SSSE3 pshufb intrinsic; only a bounded model of the optimized IncrementalCopy path is covered." \
+  --capability-gap kani-ssse3-intrinsic-lowering \
+  --evidence analysis/intake/kani-attempt.log \
+  --verifier kani --tool-version "kani 0.67.0 / CBMC 6.8.0" \
+  --reviewer alice
+ligature generate-work-package --plan ... --issue 187 --toolchain ... \
+  --target ... --regenerate
+```
+
+`gate g14` then names the active region and keeps the cluster blocked, or
+releases it `degraded` with "closed with N scope-reduced obligations" under
+its own accepted degradation record; `status` marks the affected obligation
+dimensions `scope-reduced`, never `achieved`. When a strictly newer pin can
+lower the intrinsic, the human runs `ligature restore-scope
+--reduction-id <SR-id> --evidence analysis/intake/kani-0.68-attempt.log
+--tool-version "kani 0.68.0 / CBMC 6.9.0" --reviewer alice`; the next
+regeneration re-adds the region and a fresh run must prove it.
+
+**Changelog convention (#241).** A scope reduction or restore is a
+*decided change*, never an accident of tooling: every such operation that
+changes what a release claims is recorded in `CHANGELOG.md` under the
+release's `### Changed` section (or `### Added` while unreleased), naming
+the cluster/work package, the region and the capability gap, alongside any
+degradation-record change. The ledger is the audit record; the changelog
+is the reader-facing statement that the verified surface moved, and the
+verbs are never run silently by an agent.
+
 **Reporting unverifiable regions (#240).** An active region — a `reduce`
 entry with no later `restore` — is never reported as covered. `gate g14`
 adds it to the cluster's `scope_reductions` in `ligature.g14-report.v1`

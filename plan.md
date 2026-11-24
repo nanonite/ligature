@@ -207,6 +207,42 @@ Three additions to the shape above, each because the gate could not otherwise do
 
 What a degradation record can excuse is bounded by its own vocabulary, and that bound is the point: `failed_conditions` is an enum of **condition keys only**, so a missing achieved record, an unsatisfied requirement, an unsupported dependency, a failed bridge, or a mis-declared condition bit keeps blocking with a record present. Those are absences of evidence; a ceiling is a limit on a claim, and there is no vocabulary here in which a human accepts "the proof is missing". G17 checks profile and record against each other in both directions — a record naming a condition the profile declares as holding is a stale excuse (the cluster reads as degraded after the gap closed, and nobody shuts the tracking issue), and a profile declaring a condition false with nothing covering it is an undeclared degradation. The single documented exception (chainlink #86) is `generic_callees_type_universal_or_creusot_owned`: beside a `true` declaration a record naming it is not a stale excuse but the tracking record §3 requires of the CG3 gap, because profile and record alone can never show that declaration closed — `gate-g14` polices staleness for that key instead, from the closure's own records.
 
+**Degradation record vs unverifiable region (chainlink #232/#241).** The two mechanisms are different and neither substitutes for the other:
+
+- A **degradation record** (`specs/_closure/<cluster>.degradation.json`) excuses a failing **closure condition** for a cluster that stays whole. It names condition keys from the schema's closed `failed_conditions` enum (`single_verifier_system`, CG3's `generic_callees_type_universal_or_creusot_owned`, ...), declares the achieved `ceiling` and a `tracking_issue`, and releases the cluster only after `approve` provenance and a ratified `record-ruling`. It never removes a function or an obligation from the closure: G14 still evaluates the same scope, and an accepted record reports the cluster `degraded`, never `closes`.
+- An **unverifiable region** (`ci/results/scope_reductions.jsonl`, written by `reduce-scope`/`restore-scope`, #238) removes specific **functions and/or obligations** from the cluster's declared scope because the pinned verifier cannot handle them under its pinned `tool_version`. The entry records the reviewed reason, capability gap, workspace-relative evidence path and SHA-256, verifier, exact pin and reviewer, and hash-chains to the prior entry. `generate-work-package --regenerate` subtracts the region from the manifest and records the reduction id (#239); `check`/`status`/`gate g14` report the removed members as **scope-reduced**, named with the recorded gap, never as covered or achieved (#240). A cluster with an active region cannot report `closes`: it is `blocked`, or — with its own accepted degradation record — released `degraded` while the region stays visible. A downstream cluster whose `required_guarantees` include a member of another cluster's active region is blocked until it has its own accepted record; the owner's record does not transfer.
+
+A reduction cannot excuse a closure condition for a cluster that stays whole, and a degradation record cannot drop an obligation ("the proof is missing" has no vocabulary there). Treating a tool gap as a condition would leave an unprovable obligation in scope and keep the cluster blocked; treating a condition failure as a scope reduction would silently shrink the verified surface.
+
+**The `scope-reduced` state.** `scope-reduced` is a state of the affected obligations and of the report, not a new `closure_kind` and not a synonym for `degraded`: a cluster can be scope-reduced while still `blocked`, and a `degraded` cluster with no active region is not scope-reduced. It marks a member that is still named in the ledger but no longer in the verified manifest scope, and every required dimension reports `scope-reduced` rather than `achieved`; it is never a coverage claim.
+
+**Upgrade-only (chainlink #232/#241).** Ligature supports verifier/tool **upgrades only; there is no downgrade path**. "Degradation" in this plan always means narrowing the verifier scope of the codebase, never switching the project to an older tool or contract version. A region's pinned `tool_version` may therefore be superseded only by a strictly newer pin: `restore-scope` refuses a `--tool-version` that is not strictly newer than the reduction it widens, re-verifies that the reduction's evidence still hashes to its recorded value, and requires fresh evidence captured under the newer pin as a separate reviewed human operation. Reverting to an older Kani/Creusot/Verus or an earlier contract to make a region "provable" is not a supported route.
+
+**Reduce/restore workflow — worked example (chainlink #232/#241).** In `snappy-verus-kani` (#187, Ligature 1.6.1) the M6 hypothesis assigns the optimized `IncrementalCopy` path to Kani. Kani 0.67.0 / CBMC 6.8.0 cannot lower the real SSSE3 `pshufb` intrinsic: 16 harnesses over a ported model verify and `ssse3_pshufb_matches_model` fails on the intrinsic, so the Kani cluster can honestly cover only a bounded model of the path. The supported response is neither a hand edit of the manifest nor a tool/contract downgrade:
+
+1. A human records the region with the tool-gap evidence (an agent may prepare the command; a human runs it):
+   ```sh
+   ligature reduce-scope \
+     --cluster snappy-core --work-package WP-SNAPPY-KANI-001 \
+     --function snappy::incremental::copy_optimized \
+     --obligation OBL-SNAPPY-SSSE3-PSHUFB \
+     --reason "Kani 0.67.0/CBMC 6.8.0 cannot lower the SSSE3 pshufb intrinsic on the optimized IncrementalCopy path; only a bounded model is covered." \
+     --capability-gap kani-ssse3-intrinsic-lowering \
+     --evidence analysis/intake/kani-attempt.log \
+     --verifier kani --tool-version "kani 0.67.0 / CBMC 6.8.0" --reviewer alice
+   ```
+2. `ligature generate-work-package ... --regenerate` subtracts the region, records the reduction id in `provenance.scope_reductions`, and leaves the rest of the manifest reproducible.
+3. `gate g14` reports the cluster `blocked` with the active region named, or `degraded` ("closed with N scope-reduced obligations") under its own accepted degradation record; `status` marks the affected obligation dimensions `scope-reduced`, never `achieved`.
+4. When a strictly newer Kani/CBMC can lower the intrinsic, a human captures new evidence and runs:
+   ```sh
+   ligature restore-scope --reduction-id SR-0123456789abcdef \
+     --evidence analysis/intake/kani-0.68-attempt.log \
+     --tool-version "kani 0.68.0 / CBMC 6.9.0" --reviewer alice
+   ```
+   The restore removes the region from the active set; the next `--regenerate` re-adds the function/obligation and a fresh verification run must prove it.
+
+**Changelog convention (chainlink #241).** A scope reduction or restore is a **decided change**, never an accident of tooling. Every operation that changes what a release claims is recorded in `CHANGELOG.md` under the release's `### Changed` section (or `### Added` while unreleased), naming the cluster/work package, the region and the capability gap — the same expectation as a degradation record or a closure-kind change. The ledger is the audit record; the changelog is the reader-facing statement that the verified surface moved. A release whose scope narrowed without a changelog entry is incomplete, and `reduce-scope`/`restore-scope` are never run silently by an agent.
+
 ---
 
 ## 5. Four graphs

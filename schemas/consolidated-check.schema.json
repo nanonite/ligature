@@ -170,7 +170,7 @@
 
     "next_action": {
       "type": "object",
-      "required": ["kind", "description"],
+      "required": ["kind", "description", "missing", "supplied_by"],
       "additionalProperties": false,
       "properties": {
         "kind": {
@@ -179,6 +179,21 @@
           "description": "automated-command: check can name the exact next CLI invocation (e.g. `ligature gate g14 --cluster mcmc-chain`) that would make progress. human-decision: no command exists -- a person must decide something first (plan.md §7.2's authority split). external-authority-missing: the next step needs an approval/policy/authority this workspace does not have recorded at all. backend-unavailable: the next step needs an LLM backend or verifier dispatch target that isn't configured or didn't respond."
         },
         "description": { "type": "string", "minLength": 1 },
+        "missing": {
+          "type": "string",
+          "minLength": 1,
+          "description": "chainlink #235: the absent input this action supplies, in words a worker can act on -- e.g. 'approved Stage 3-6 artifacts: ...', 'C_static reports under ci/results/c_static/', or 'a valid project-descriptor.json'. Always present, so a consumer never has to infer it from prose."
+        },
+        "supplied_by": {
+          "type": "string",
+          "enum": ["human", "agent"],
+          "description": "chainlink #235: who can supply `missing`. 'human' means a human-authority checkpoint (approve, accept-promotion, authorize-write, a risk disposition); 'agent' means work an unattended agent may perform (a draft, a refresh command, promote-evidence). This is independent of `kind`: a human-decision next_action can carry agent-work prerequisites. Automated loops must branch on this field, not on frame exit 0."
+        },
+        "prerequisite": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/next_action_prerequisite" },
+          "description": "chainlink #235: optional ordered list of the steps that must precede this action. Each record uses the same {missing, supplied_by, command} shape, so a multi-stage gap (draft -> human approve -> accept-promotion) names both the agent work and the human checkpoints without hiding them in prose."
+        },
         "action_id": {
           "type": "string",
           "enum": ["refresh-c-static", "refresh-bridge-checks", "refresh-witness", "author-interaction", "promote-evidence"],
@@ -204,6 +219,18 @@
           "then": { "properties": { "command": { "const": null } }, "required": ["command"], "not": { "required": ["action_id"] } }
         }
       ]
+    },
+
+    "next_action_prerequisite": {
+      "type": "object",
+      "required": ["missing", "supplied_by", "command"],
+      "additionalProperties": false,
+      "description": "chainlink #235: one ordered step of a `next_action.prerequisite` sequence.",
+      "properties": {
+        "missing": { "type": "string", "minLength": 1 },
+        "supplied_by": { "type": "string", "enum": ["human", "agent"] },
+        "command": { "type": ["string", "null"] }
+      }
     },
 
     "change_request_stub": {

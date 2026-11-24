@@ -39,6 +39,22 @@ current behavior, which is called out below as a known, open drift.
 
 Values 6+ are reserved; this contract does not assign them.
 
+**Exit 0 is not a progress signal for `check next` (chainlink #234 defect
+5, documented by #235).** `check next` (`ligature check next`, or
+`check --json`) can exit **0** while `next_action.kind` is
+`human-decision`. The exit code reports the consolidated gate result; it
+does not say an agent has runnable work. A `human-decision` next action
+can arise without a `human_decision_required` exit-3 condition because
+the finding that raises it may be `authority: mechanized-gate` (for
+example the `stage-7` finding or the Stage 3-6 prerequisite finding),
+not `human-decision-pending`. An automation loop MUST branch on
+`next_action.kind` and `next_action.supplied_by`, never on exit 0 alone:
+treating exit 0 as "keep going" repeats the same human checkpoint
+forever. This documentation changes no exit code — in particular,
+`human-decision` as a `next_action.kind` does not force exit 3; only the
+`human_decision_required` condition does, and the documented precedence
+below still decides the code.
+
 ## Precedence
 
 When a single command run could report more than one of these

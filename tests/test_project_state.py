@@ -1487,7 +1487,34 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
         )
         return descriptor
 
-    def test_status_names_stage_7_and_the_sanctioned_sequence(self):
+    def stage_3_6_present(self) -> None:
+        """One Stage 3-6 artifact: a Stage 4.5 receipt.
+
+        A validated boundary/interaction/closure would also work, but its
+        review block then raises a separate human-ruling checkpoint that
+        correctly outranks Stage 7 in `next_action`; the receipt is not
+        review-required, so these tests measure the Stage 7 distinction
+        itself rather than the approval checkpoint.
+        """
+        descriptor_hash = _sha256(self.workspace / "project-descriptor.json")
+        self.write(
+            "specs/_promotions/scheduling.json",
+            {
+                "schema": "promotion-receipt/1.0",
+                "promotion_id": "PROM-SCHEDULING-001",
+                "cluster": "scheduling",
+                "reviewer": "example-reviewer",
+                "policy_version": "reliance-policy@0.1",
+                "schema_versions": {"boundary": "1.0"},
+                "accepted_at": "2026-08-31",
+                "artifact_manifest": [
+                    {"path": "project-descriptor.json", "hash": descriptor_hash}
+                ],
+            },
+        )
+
+    def test_status_names_the_stage_3_prerequisite_not_stage_7(self):
+        """chainlink #235: verifier output with an empty Stage 3 says so."""
         self.pilot_workspace()
         code, doc = self.status()
         self.assertEqual(code, 0)
@@ -1495,20 +1522,21 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
         stage = next(f for f in doc["open_findings"] if f["gate_id"] == "stage-7")
         self.assertEqual(stage["severity"], "medium")
         for token in (
-            "Stage 7 not started",
-            "no ci/manifest/WP-*.json",
-            "draft plan",
-            "authorize-write",
-            "generate-work-package",
+            "No Stage 3 artifacts",
+            "ligature draft 3",
+            "ligature approve",
+            "ligature accept-promotion",
         ):
             self.assertIn(token, stage["summary"])
+        self.assertNotIn("Stage 7 not started", stage["summary"])
         self.assertIn("verifier output files exist under rust/icl-creusot/verif", stage["summary"])
 
         code, text = self.run_cli("status")
         self.assertEqual(code, 0)
-        self.assertIn("pipeline stage: Stage 7 not started", text)
+        self.assertIn("pipeline stage: No Stage 3 artifacts", text)
+        self.assertNotIn("Stage 7 not started", text)
 
-    def test_check_reports_stage_7_and_not_yet_reached_gates(self):
+    def test_check_reports_stage_3_prerequisite_and_not_yet_reached_gates(self):
         self.pilot_workspace()
         code, doc = self.check()
         # A warning, not a blocked stage: the finding is visible but the
@@ -1518,7 +1546,7 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
         stage = next(f for f in doc["findings"] if f["gate_id"] == "stage-7")
         self.assertEqual(stage["severity"], "medium")
         self.assertEqual(stage["authority"], "mechanized-gate")
-        self.assertIn("Stage 7 not started", stage["reason"])
+        self.assertIn("No Stage 3 artifacts", stage["reason"])
 
         outcomes = {run["gate_id"]: run for run in doc["gates"]}
         for gate_id in ("g9", "g14", "g18", "g19", "g20"):
@@ -1530,9 +1558,71 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
         self.assertEqual(action["kind"], "human-decision")
         self.assertIsNone(action["command"])
         self.assertNotIn("action_id", action)
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("Stage 3-6 artifacts", action["missing"])
+        self.assertIn("No Stage 3 artifacts", action["description"])
+        self.assertIn("ligature draft 3", action["description"])
+        self.assertIn("ligature approve", action["description"])
+        self.assertIn("ligature accept-promotion", action["description"])
+        self.assertNotIn("Stage 7 not started", action["description"])
+
+        prerequisites = action["prerequisite"]
+        self.assertTrue(prerequisites)
+        self.assertEqual(
+            [step["supplied_by"] for step in prerequisites],
+            ["agent", "human", "human"],
+        )
+        self.assertIn("ligature draft 3", prerequisites[0]["command"])
+        self.assertIn("ligature approve", prerequisites[1]["command"])
+        self.assertIn("ligature accept-promotion", prerequisites[2]["command"])
+
+    def test_check_next_exits_zero_with_a_human_decision_action(self):
+        """chainlink #234 defect 5: exit 0 is not "an agent has work".
+
+        The structured action is what an automation loop must branch on;
+        the stage finding is authority mechanized-gate, so no
+        human_decision_required condition (exit 3) is raised.
+        """
+        self.pilot_workspace()
+        code, text = self.run_cli("check", "next")
+        self.assertEqual(code, 0, text)
+        self.assertIn("next action (human-decision)", text)
+        self.assertIn("missing:", text)
+        self.assertIn("supplied by human", text)
+
+        _code, doc = self.check()
+        self.assertEqual(doc["result"]["exit_code"], 0)
+        self.assertNotIn("human_decision_required", doc["result"]["conditions"])
+        self.assertEqual(doc["next_action"]["kind"], "human-decision")
+
+    def test_a_started_stage_3_keeps_advertising_stage_7(self):
+        """chainlink #235: one Stage 3-6 artifact is the boundary. The Stage 7
+        guidance -- and its Stage 7 wording -- return."""
+        self.pilot_workspace()
+        self.stage_3_6_present()
+        code, doc = self.status()
+        self.assertEqual(code, 0)
+        stage = next(f for f in doc["open_findings"] if f["gate_id"] == "stage-7")
+        self.assertIn("Stage 7 not started", stage["summary"])
+        self.assertNotIn("No Stage 3 artifacts", stage["summary"])
+
+        code, text = self.run_cli("status")
+        self.assertEqual(code, 0)
+        self.assertIn("pipeline stage: Stage 7 not started", text)
+
+        _code, check = self.check()
+        self.assertValid(CONSOLIDATED_CHECK_SCHEMA, check, "consolidated-check")
+        action = check["next_action"]
+        self.assertEqual(action["kind"], "human-decision")
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertEqual(action["missing"], "ci/manifest/WP-*.json")
         self.assertIn("Stage 7 not started", action["description"])
         self.assertIn("authorize-write", action["description"])
         self.assertIn("generate-work-package", action["description"])
+        self.assertEqual(
+            [step["missing"] for step in action["prerequisite"]],
+            ["a Stage 7 plan", "an issue-scoped exact-path write grant"],
+        )
 
     def test_work_package_manifest_ends_the_stage_7_warning(self):
         self.pilot_workspace()

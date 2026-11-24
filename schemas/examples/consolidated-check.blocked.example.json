@@ -21,6 +21,8 @@
     "kind": "automated-command",
     "action_id": "author-interaction",
     "description": "Author or update the interaction spec covering crate_a::scheduler::dispatch, then re-run gate r1-g16.",
+    "missing": "interaction spec covering crate_a::scheduler::dispatch",
+    "supplied_by": "agent",
     "command": "ligature draft interaction crate_a/specs/_interactions/scheduler-dispatch.json"
   },
   "change_request_stubs": [],

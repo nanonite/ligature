@@ -1116,27 +1116,83 @@ expected to add more as `check`'s own recommendation logic grows (e.g.
 for further `validate`/`gate`/`approve` follow-ups), each one landing
 here and in the schema together, never one without the other.
 
+**Structured next action (chainlink #235).** Every `next_action` object
+carries the same small shape, built by one shared helper
+(`scripts/next_action.py`) so `status`'s stage guidance and `check next`
+cannot drift apart:
+
+| field | type | meaning |
+|---|---|---|
+| `kind` | enum | `automated-command`, `human-decision`, `external-authority-missing`, `backend-unavailable` |
+| `description` | string | the human-readable next step |
+| `missing` | string | **required** — the absent input this action would supply, named concretely |
+| `supplied_by` | `"human"` or `"agent"` | **required** — who can supply `missing`: a human-authority checkpoint, or work an unattended agent may perform |
+| `command` | string or null | the literal invocation, when there is one; null for a pure decision |
+| `prerequisite` | optional array | ordered `{missing, supplied_by, command}` records for a multi-step remedy |
+| `action_id` | enum | stable identifier, required for `automated-command` and forbidden otherwise |
+
+`supplied_by` is independent of `kind`: a `human-decision` action may list
+agent-work prerequisites (draft an artifact) before the human checkpoint
+that approves it. Consumers should read `missing`/`supplied_by` for "what
+and who", and `action_id` (never `command`) for an automated action's
+stable identity. `schemas/consolidated-check.schema.json` defines this
+shape (`$defs/next_action`, `$defs/next_action_prerequisite`).
+
+**Exit 0 is not progress (chainlink #234 defect 5, documented by #235).**
+`check next` can exit **0** while `next_action.kind` is `human-decision`
+(for example, a Stage 7 plan or a Stage 3-6 prerequisite). The exit code
+describes the consolidated gate result; it is not a statement that an
+agent has work it may run. An automation loop MUST branch on
+`next_action.kind` and `next_action.supplied_by`, never on exit 0 alone —
+repeating a "successful" `check next` that names a human checkpoint is an
+infinite loop, not progress. This changes no exit code: `check` still
+returns `result.exit_code`, and `human_decision_required` (exit 3) is only
+one condition among several (see `docs/exit-code-contract.md`).
+
 **Not-applicable is not not-yet-reached (chainlink #208).** When a valid
 descriptor declares toolchain selections, verifier output files exist under a
 crate root (for example Creusot's `<crate>/verif/**/proof.json`),
 C_static/bridge-check data exists, or a promotion receipt exists — but no
 work-package manifest is present under `ci/manifest/` — `check` must not
 report the downstream gates as `not-applicable`. It reports them as
-`skipped` with a reason beginning `not yet reached:` and emits a
-medium-severity `stage-7` finding whose reason begins exactly
+`skipped` with a reason beginning `not yet reached:`.
+
+**A started Stage 3 is not a started Stage 7 (chainlink #235, defect 1).**
+`generate-work-package` validates its Stage 3-6 inputs (a promotion
+receipt, interaction specs, boundary contracts, closure profiles) before
+the Stage 7 write grant, so a workspace with verifier output but no Stage
+3-6 artifact file cannot reach Stage 7 at all. In that state:
+
+* `status` and `check` say **`No Stage 3 artifacts`** and name the
+  prerequisite first — never `Stage 7 not started`;
+* the `next_action` is a `human-decision` whose `missing` is the approved
+  Stage 3-6 artifact set, whose `prerequisite` list names both the agent
+  drafts (`ligature draft 3 concept-to-code <target>`,
+  `ligature draft 3 boundary-drafting <target>`,
+  `ligature draft 3 interaction-drafting <target>`,
+  `ligature draft 3 closure-profile-drafting <target>`) and the human
+  checkpoints (`ligature approve <target> --reviewer <human>`, or
+  `ligature approve-pair <interaction> <protocol-debt> --reviewer
+  <human>`, then `ligature accept-promotion <cluster> --reviewer <human>
+  --policy-path <policy> --artifact <path>`);
+* only once at least one Stage 3-6 artifact file exists (draft, invalid
+  and drifted ones still count as started; their own findings say what is
+  wrong) does the `stage-7` finding fire, with the reason beginning exactly
 
 ```text
 Stage 7 not started: no ci/manifest/WP-*.json
 ```
 
-and carries the sanctioned next sequence (`draft plan` → `authorize-write` →
+and the sanctioned next sequence (`draft plan` → `authorize-write` →
 `generate-work-package`). The finding is a warning: it makes the stage
-visible without changing the documented exit code. `next_action` is a
-`human-decision` naming that sequence and offers no `action_id`/`command`,
-because the plan is authored rather than generated and `authorize-write` is
-a human checkpoint. A plain initialized workspace with no verification
-evidence keeps the existing `not-applicable` outcomes; the distinction is
-what prevents an unstarted Stage 7 from reading as a finished project.
+visible without changing the documented exit code. Its `next_action` is a
+`human-decision` naming that sequence, with `prerequisite` entries for the
+plan (human-authored) and the exact-path `ligature authorize-write` grant;
+it offers no `action_id`/`command` because the plan is authored rather than
+generated and `authorize-write` is a human checkpoint. A plain initialized
+workspace with no verification evidence keeps the existing
+`not-applicable` outcomes; the distinction is what prevents an unstarted
+Stage 7 from reading as a finished project.
 
 For a review-required artifact, `check next` also checks approval provenance
 before relying on its `review` field. A matching `ci/results/review_log.jsonl`

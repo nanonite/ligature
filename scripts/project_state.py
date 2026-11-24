@@ -50,6 +50,10 @@ import exit_codes  # noqa: E402
 from project_descriptor import ProjectDescriptorError  # noqa: E402
 from project_descriptor import load_project_descriptor  # noqa: E402
 from project_descriptor import crate_root_scope_diagnostics  # noqa: E402
+from next_action import make_next_action
+from next_action import make_prerequisite
+from next_action import stage_3_6_artifacts
+from next_action import stage_3_6_next_action
 from schema_utils import make_validator  # noqa: E402
 from schema_utils import make_validator_without_required  # noqa: E402
 import write_set  # noqa: E402
@@ -1621,7 +1625,9 @@ def _stage_7_evidence(workspace: Path, descriptor: dict) -> list[str]:
     return evidence
 
 
-def _work_package_stage(workspace: Path, descriptor: dict | None) -> dict | None:
+def _work_package_stage(
+    workspace: Path, descriptor: dict | None, artifacts: list[dict] | None = None
+) -> dict | None:
     """The not-yet-started Stage 7 position, or None when it does not apply.
 
     The finding this drives exists because a workspace with real verification
@@ -1629,12 +1635,33 @@ def _work_package_stage(workspace: Path, descriptor: dict | None) -> dict | None
     output indistinguishable from a finished project. The returned detail
     names the stage, the missing artifact, the evidence, and the sanctioned
     sequence -- not a bare "not applicable".
+
+    chainlink #235: "past a blank workspace" is not the same as "ready for
+    Stage 7".  A pilot with verifier output but no boundary, interaction,
+    closure profile, or promotion receipt file at all cannot reach
+    `generate-work-package` -- it validates those Stage 3-6 inputs before
+    the Stage 7 grant.  In that state the detail and next action name the
+    Stage 3-6 prerequisite first, and `status` says "No Stage 3
+    artifacts", never "Stage 7 not started".
     """
     if descriptor is None or _has_work_package_manifest(workspace):
         return None
     evidence = _stage_7_evidence(workspace, descriptor)
     if not evidence:
         return None
+    if not stage_3_6_artifacts(artifacts or []):
+        action = stage_3_6_next_action()
+        detail = action["description"]
+        if evidence:
+            detail += " Workspace evidence: " + "; ".join(evidence) + "."
+        return {
+            "stage": "3-6",
+            "state": "prerequisite-missing",
+            "missing": action["missing"],
+            "evidence": evidence,
+            "detail": detail,
+            "next_action": action,
+        }
     detail = (
         "Stage 7 not started: no ci/manifest/WP-*.json; "
         + "; ".join(evidence)
@@ -1643,12 +1670,39 @@ def _work_package_stage(workspace: Path, descriptor: dict | None) -> dict | None
         "--issuer <human>` then `ligature generate-work-package --plan <plan> --issue <N> "
         "--toolchain <value> --target <triple>`)."
     )
+    action = make_next_action(
+        kind="human-decision",
+        description=(
+            f"{detail} The Stage 7 plan is drafted by the operator or LLM side; no CLI "
+            "command can invent it, and `authorize-write` is a human checkpoint, so check "
+            "cannot automate this step."
+        ),
+        missing="ci/manifest/WP-*.json",
+        supplied_by="human",
+        command=None,
+        prerequisite=[
+            make_prerequisite(
+                missing="a Stage 7 plan",
+                supplied_by="human",
+                command=None,
+            ),
+            make_prerequisite(
+                missing="an issue-scoped exact-path write grant",
+                supplied_by="human",
+                command=(
+                    "ligature authorize-write --issue <N> --path "
+                    "ci/manifest/<WP>.json --op write --issuer <human>"
+                ),
+            ),
+        ],
+    )
     return {
         "stage": "7",
         "state": "not-started",
         "missing": "ci/manifest/WP-*.json",
         "evidence": evidence,
         "detail": detail,
+        "next_action": action,
     }
 
 
@@ -2080,8 +2134,12 @@ def analyze(
     # chainlink #208: Stage 7's own position, computed before the gates so a
     # gate whose input cannot exist yet is reported `skipped`/`not yet
     # reached` rather than silently `not-applicable` -- the exact reading that
-    # made an unstarted Stage 7 look like a finished project.
-    work_package_stage = _work_package_stage(workspace, descriptor)
+    # made an unstarted Stage 7 look like a finished project.  chainlink #235:
+    # artifact discovery happens first too, because the Stage 7 position now
+    # depends on whether any approved Stage 3-6 artifact exists.
+    promotions = _promotion_manifest(workspace)
+    artifacts = _artifacts(workspace, descriptor, promotions)
+    work_package_stage = _work_package_stage(workspace, descriptor, artifacts)
     g14_outcomes: list[object] = []
     gate_runs, gate_findings, witness_backend = _run_gates(
         workspace,
@@ -2091,7 +2149,6 @@ def analyze(
         g14_outcomes=g14_outcomes,
         work_package_stage=work_package_stage,
     )
-    promotions = _promotion_manifest(workspace)
     installation = _installation_manifest(workspace)
     # chainlink #78: the normative user-owned documents' drift records (the
     # reliance policy's on-disk content vs. the manifest's reviewed hash),
@@ -2107,7 +2164,6 @@ def analyze(
     # blocking signal is the finding below, which both `check` and `status`
     # carry.
     policy_marker_records = _policy_marker_records(workspace)
-    artifacts = _artifacts(workspace, descriptor, promotions)
     obligations = _obligations(workspace, descriptor)
     clusters = _clusters(
         workspace,
@@ -2389,6 +2445,12 @@ _REFRESH_BY_GATE = {
     "g19": ("refresh-witness", "ligature render-witness <witness_id> --renderer <declared-renderer>"),
 }
 
+_REFRESH_MISSING = {
+    "refresh-c-static": "C_static reports under ci/results/c_static/",
+    "refresh-bridge-checks": "bridge-check results under ci/results/bridge_checks/",
+    "refresh-witness": "the witness render named by its declared output.path",
+}
+
 
 def _next_action(analysis: Analysis) -> dict | None:
     if analysis.descriptor is None:
@@ -2403,14 +2465,16 @@ def _next_action(analysis: Analysis) -> dict | None:
                 or analysis.descriptor_error
                 or "schema-invalid"
             )
-            return {
-                "kind": "human-decision",
-                "description": (
+            return make_next_action(
+                kind="human-decision",
+                description=(
                     f"project descriptor is invalid: {detail}. "
                     "Fix project-descriptor.json, then re-run check."
                 ),
-                "command": None,
-            }
+                missing="a valid project-descriptor.json",
+                supplied_by="human",
+                command=None,
+            )
         # No project descriptor at all: nothing mechanized can be
         # recommended, and the action_id enum has no "init". Honest null.
         return None
@@ -2422,11 +2486,13 @@ def _next_action(analysis: Analysis) -> dict | None:
     #    project (chainlink #67).
     for f in analysis.findings:
         if f.gate_id == "P0":
-            return {
-                "kind": "human-decision",
-                "description": f"{f.reason} (subject: {f.subject})",
-                "command": None,
-            }
+            return make_next_action(
+                kind="human-decision",
+                description=f"{f.reason} (subject: {f.subject})",
+                missing=f"review of the project descriptor field(s): {f.subject}",
+                supplied_by="human",
+                command=None,
+            )
 
     # An artifact's reviewer text is not human authority. Before recommending
     # extraction or authoring, surface a pending approval/ruling only when the
@@ -2443,14 +2509,20 @@ def _next_action(analysis: Analysis) -> dict | None:
         )
         if len(approval_findings) > 5:
             detail += f" and {len(approval_findings) - 5} more artifact(s)"
-        return {
-            "kind": "human-decision",
-            "description": (
+        missing = (
+            f"human approval/ruling for {len(approval_findings)} artifact(s): "
+            + ", ".join(sorted({finding.subject for finding in approval_findings}))
+        )
+        return make_next_action(
+            kind="human-decision",
+            description=(
                 f"Human approval is the next required action. {detail} The reviewer named in an "
                 "artifact is not proof of human review; the authorized human must make this decision."
             ),
-            "command": None,
-        }
+            missing=missing,
+            supplied_by="human",
+            command=None,
+        )
 
     # 0.5. A staged evidence draft is inert (validate-evidence skips *.draft,
     #    chainlink #79) so it raises no finding -- but it is a ready,
@@ -2465,15 +2537,17 @@ def _next_action(analysis: Analysis) -> dict | None:
     if analysis.pending_evidence_drafts:
         draft = analysis.pending_evidence_drafts[0]
         target = draft.with_suffix("")  # strip the .draft staging suffix
-        return {
-            "kind": "automated-command",
-            "action_id": "promote-evidence",
-            "description": (
+        return make_next_action(
+            kind="automated-command",
+            action_id="promote-evidence",
+            description=(
                 f"staged evidence draft {draft.name} is pending promotion; "
                 f"run `ligature promote-evidence {target}` to make it a real evidence record"
             ),
-            "command": f"ligature promote-evidence {target}",
-        }
+            missing=f"promoted evidence record at {target}",
+            supplied_by="agent",
+            command=f"ligature promote-evidence {target}",
+        )
 
     if analysis.missing_crate_roots:
         roots = ", ".join(analysis.missing_crate_roots)
@@ -2489,73 +2563,90 @@ def _next_action(analysis: Analysis) -> dict | None:
             )
         else:
             scaffold_guidance = " Use the workspace's approved crate-creation process."
-        return {
-            "kind": "human-decision",
-            "description": (
+        return make_next_action(
+            kind="human-decision",
+            description=(
                 f"declared crate root(s) {roots} are missing. Create or scaffold them before "
                 "running C_static extraction, then re-run check." + scaffold_guidance
             ),
-            "command": None,
-        }
+            missing=f"declared crate root(s): {roots}",
+            supplied_by="human",
+            command=None,
+        )
 
     # 0.6. Stage 7 outranks every Stage 8A refresh below: a workspace with
     #    verifier output but no work package has not frozen its write set,
     #    so recommending extract-c-static or check-bridges would point at a
-    #    later stage than the one actually missing (chainlink #208). This is
-    #    a human decision, not an automated command: the plan is authored,
-    #    and `authorize-write` is a human checkpoint.
+    #    later stage than the one actually missing (chainlink #208).
+    #    chainlink #235: `_work_package_stage` now distinguishes "Stage 7 is
+    #    next" from "the Stage 3-6 artifacts that Stage 7 validates do not
+    #    exist yet"; both carry their own structured next_action.
     if analysis.work_package_stage is not None:
-        return {
-            "kind": "human-decision",
-            "description": (
-                f"{analysis.work_package_stage['detail']} The Stage 7 plan is drafted by the "
-                "operator or LLM side; no CLI command can invent it, and `authorize-write` is a "
-                "human checkpoint, so check cannot automate this step."
+        stage_action = analysis.work_package_stage.get("next_action")
+        if stage_action is not None:
+            return stage_action
+        detail = analysis.work_package_stage["detail"]
+        return make_next_action(
+            kind="human-decision",
+            description=(
+                f"{detail} The Stage 7 plan is drafted by the operator or LLM side; no CLI "
+                "command can invent it, and `authorize-write` is a human checkpoint, so check "
+                "cannot automate this step."
             ),
-            "command": None,
-        }
+            missing=analysis.work_package_stage.get("missing", "ci/manifest/WP-*.json"),
+            supplied_by="human",
+            command=None,
+        )
 
     # 1. A blocked gate whose missing prerequisite is one of the three
     #    internal refresh operations check may recommend but never runs.
     for run in analysis.gate_runs:
         if run.get("outcome") == "blocked" and run["gate_id"] in _REFRESH_BY_GATE:
             action_id, command = _REFRESH_BY_GATE[run["gate_id"]]
-            return {
-                "kind": "automated-command",
-                "action_id": action_id,
-                "description": run["reason"],
-                "command": command,
-            }
+            return make_next_action(
+                kind="automated-command",
+                action_id=action_id,
+                description=run["reason"],
+                missing=_REFRESH_MISSING[action_id],
+                supplied_by="agent",
+                command=command,
+            )
 
     # 2. An undeclared cross-concept call is an authoring gap, not a refresh.
     for f in analysis.findings:
         if f.gate_id == "r1-g16" and "interaction" in f.reason.lower():
-            return {
-                "kind": "automated-command",
-                "action_id": "author-interaction",
-                "description": (
+            return make_next_action(
+                kind="automated-command",
+                action_id="author-interaction",
+                description=(
                     f"{f.reason}. Author or update the interaction spec covering {f.subject}, "
                     "then re-run gate r1-g16."
                 ),
-                "command": f"ligature draft interaction {f.subject}",
-            }
+                missing=f"interaction spec covering {f.subject}",
+                supplied_by="agent",
+                command=f"ligature draft interaction {f.subject}",
+            )
 
     # 3. Nothing mechanized is outstanding -- a human decision is next.
     for f in analysis.findings:
         if f.authority == "human-decision-pending":
-            return {
-                "kind": "human-decision",
-                "description": f"{f.reason} (subject: {f.subject}); a human risk disposition is required",
-                "command": None,
-            }
+            return make_next_action(
+                kind="human-decision",
+                description=f"{f.reason} (subject: {f.subject}); a human risk disposition is required",
+                missing=f"human risk disposition for {f.subject}",
+                supplied_by="human",
+                command=None,
+            )
 
     for f in analysis.findings:
         if f.authority == "external-authority-missing":
-            return {
-                "kind": "external-authority-missing",
-                "description": f"{f.reason} (subject: {f.subject})",
-                "command": None,
-            }
+            return make_next_action(
+                kind="external-authority-missing",
+                description=f"{f.reason} (subject: {f.subject})",
+                missing=f"external authority for {f.subject}",
+                supplied_by="human",
+                command=None,
+            )
 
     return None
 
@@ -2692,8 +2783,16 @@ def render_check_text(document: dict) -> str:
     elif action["kind"] == "automated-command":
         lines.append(f"next action: [{action['action_id']}] {action['description']}")
         lines.append(f"  run: {action['command']}")
+        lines.append(f"  missing: {action['missing']} (supplied by {action['supplied_by']})")
     else:
         lines.append(f"next action ({action['kind']}): {action['description']}")
+        lines.append(f"  missing: {action['missing']} (supplied by {action['supplied_by']})")
+    for prerequisite in action.get("prerequisite", []) if action else []:
+        command = f" -- {prerequisite['command']}" if prerequisite.get("command") else ""
+        lines.append(
+            f"  prerequisite ({prerequisite['supplied_by']}): "
+            f"{prerequisite['missing']}{command}"
+        )
     lines.append(f"change-request stubs: {len(document['change_request_stubs'])}")
     lines.append(f"result: exit_code={document['result']['exit_code']} conditions={document['result']['conditions']}")
     return "\n".join(lines) + "\n"
@@ -2704,5 +2803,19 @@ def render_next_action_text(document: dict) -> str:
     if action is None:
         return "next action: (none)\n"
     if action["kind"] == "automated-command":
-        return f"next action: [{action['action_id']}] {action['command']}\n"
-    return f"next action ({action['kind']}): {action['description']}\n"
+        lines = [
+            f"next action: [{action['action_id']}] {action['command']}",
+            f"  missing: {action['missing']} (supplied by {action['supplied_by']})",
+        ]
+    else:
+        lines = [
+            f"next action ({action['kind']}): {action['description']}",
+            f"  missing: {action['missing']} (supplied by {action['supplied_by']})",
+        ]
+    for prerequisite in action.get("prerequisite", []):
+        command = f" -- {prerequisite['command']}" if prerequisite.get("command") else ""
+        lines.append(
+            f"  prerequisite ({prerequisite['supplied_by']}): "
+            f"{prerequisite['missing']}{command}"
+        )
+    return "\n".join(lines) + "\n"

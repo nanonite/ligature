@@ -884,6 +884,12 @@
       "summary": "The path guard shared by the two path-taking validators (#83): `ensure_manifest_path()` pre-flights a CLI's positional argument and `read_manifest_text()` does the same immediately before the read, so a missing path or a directory raises the user-facing `ManifestInputError` (`error: <kind> not found: <path>`, exit 1) instead of escaping as a raw FileNotFoundError/IsADirectoryError traceback."
     },
     {
+      "path": "scripts/next_action.py",
+      "role": "helper",
+      "disposition": "runtime-required",
+      "summary": "chainlink #235: the single structured `next_action` builder shared by `status` stage guidance and `check next`. Every action carries required `missing` and `supplied_by` (`human`|`agent`) fields, an optional ordered `prerequisite` list of the same records, and the existing kind/description/command/action_id shape. Distinguishes an empty Stage 3-6 (agent drafts, then human approve/accept-promotion) from a genuinely started Stage 7 so guidance names the prerequisite that `generate-work-package` actually validates first."
+    },
+    {
       "path": "scripts/record_assurance.py",
       "role": "generator",
       "disposition": "runtime-required",
@@ -1541,6 +1547,11 @@
       "path": "tests/test_repository_hygiene.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_next_action.py",
+      "kind": "unit",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1695,15 +1706,15 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 119,
+      "runtime-required": 120,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 87,
+      "test-only": 88,
       "vendored-runtime": 1
     },
-    "total_entries": 227,
-    "test_count": 73,
+    "total_entries": 229,
+    "test_count": 74,
     "registered_cli_command_count": 56
   },
   "documentation_and_templates": [

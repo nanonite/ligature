@@ -45,6 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adjudicator  # noqa: E402
 import resources  # noqa: E402
+import scope_reduction  # noqa: E402
 
 import exit_codes  # noqa: E402
 from project_descriptor import ProjectDescriptorError  # noqa: E402
@@ -860,12 +861,48 @@ def _artifacts(workspace: Path, descriptor: dict | None, promotions: dict) -> li
     return records
 
 
+def _scope_reduction_obligation_map(scope_reductions: list[dict] | None) -> dict[str, dict]:
+    """obligation id -> the active reduction whose region names it.
+
+    First ledger entry wins, deterministically. A reduction that names only
+    functions has no obligation id and therefore annotates no obligation
+    row; it still appears in the cluster and top-level scope-reduction
+    surfaces."""
+    mapping: dict[str, dict] = {}
+    for reduction in scope_reductions or []:
+        for obligation in reduction.get("obligation_ids") or []:
+            mapping.setdefault(str(obligation), reduction)
+    return mapping
+
+
+def _obligation_scope_reduction(reduction: dict) -> dict:
+    """The compact scope-reduced marker carried on one obligation row.
+
+    It names the reduction id, verifier, pinned tool version and capability
+    gap exactly as the ledger recorded them; it is deliberately not an
+    assurance dimension and never makes an obligation count as achieved."""
+    return {
+        "reduction_id": reduction["reduction_id"],
+        "cluster": reduction["cluster"],
+        "work_package": reduction["work_package"],
+        "verifier": reduction["verifier"],
+        "tool_version": reduction["tool_version"],
+        "capability_gap": reduction["capability_gap"],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Obligations (required from interaction reliances, achieved from reports)
 # ---------------------------------------------------------------------------
-def _obligations(workspace: Path, descriptor: dict | None) -> list[dict]:
+def _obligations(
+    workspace: Path,
+    descriptor: dict | None,
+    *,
+    scope_reductions: list[dict] | None = None,
+) -> list[dict]:
     required: dict[str, set[str]] = {}
     achieved: dict[str, dict[str, str]] = {}
+    reduced_by = _scope_reduction_obligation_map(scope_reductions)
 
     if descriptor is not None:
         for crate in descriptor.get("crates", []):
@@ -927,27 +964,38 @@ def _obligations(workspace: Path, descriptor: dict | None) -> list[dict]:
             achieved.setdefault(obligation_id, {})[dim] = status
 
     obligations: list[dict] = []
-    for obligation_id in sorted(set(required) | set(achieved)):
+    for obligation_id in sorted(set(required) | set(achieved) | set(reduced_by)):
         req_dims = sorted(required.get(obligation_id, set()))
         ach = achieved.get(obligation_id, {})
+        reduction = reduced_by.get(obligation_id)
         required_assurance = []
         achieved_assurance = []
         for dim in req_dims:
+            if reduction is not None:
+                # chainlink #240: a region is never covered. The dimension is
+                # reported as scope-reduced, not achieved, even when a stale
+                # report on disk still carries a supported record.
+                required_assurance.append(
+                    {"dimension": dim, "status": "scope-reduced"}
+                )
+                continue
             status = ach.get(dim, "missing")
             required_assurance.append({"dimension": dim, "status": status})
             if status == "achieved":
                 achieved_assurance.append({"dimension": dim, "status": "achieved"})
-        # achieved dimensions with no declared requirement are still real
-        for dim, status in sorted(ach.items()):
-            if dim not in req_dims:
-                achieved_assurance.append({"dimension": dim, "status": status})
-        obligations.append(
-            {
-                "obligation_id": obligation_id,
-                "required_assurance": required_assurance,
-                "achieved_assurance": achieved_assurance,
-            }
-        )
+        if reduction is None:
+            # achieved dimensions with no declared requirement are still real
+            for dim, status in sorted(ach.items()):
+                if dim not in req_dims:
+                    achieved_assurance.append({"dimension": dim, "status": status})
+        entry = {
+            "obligation_id": obligation_id,
+            "required_assurance": required_assurance,
+            "achieved_assurance": achieved_assurance,
+        }
+        if reduction is not None:
+            entry["scope_reduced"] = _obligation_scope_reduction(reduction)
+        obligations.append(entry)
     return obligations
 
 
@@ -972,6 +1020,7 @@ def _clusters(
     descriptor: dict | None,
     *,
     gate_outcomes: list[object] | None = None,
+    scope_reductions: list[dict] | None = None,
 ) -> list[dict]:
     profiles = _closure_profiles(workspace)
     if not profiles:
@@ -1022,12 +1071,39 @@ def _clusters(
         # own gate outcome can still move it off `unknown`.
         degradation = records.record_for(cluster)
         outcome = outcomes.get(cluster)
+        reduction_views: list[dict] = []
+        outcome_reductions = (
+            getattr(outcome, "scope_reductions", None) if outcome is not None else None
+        )
+        if outcome_reductions:
+            reduction_views = [
+                {**dict(item), "applies_to_cluster": cluster}
+                for item in outcome_reductions
+            ]
+        else:
+            reduction_views = [
+                {
+                    **scope_reduction.describe_reduction(reduction),
+                    "applies_to_cluster": cluster,
+                }
+                for reduction in (scope_reductions or [])
+                if reduction.get("cluster") == cluster
+            ]
         if outcome is not None:
             state = getattr(outcome, "status", "unknown")
         elif degradation is not None:
             state = "degraded"
         else:
             state = "unknown"
+        if reduction_views:
+            # chainlink #240: a cluster with an active unverifiable region is
+            # never fully closed. The gate already made this decision when
+            # it ran; this fallback only matters when an outcome was not
+            # available, and it fails closed the same way.
+            if state == "closes":
+                state = "degraded" if degradation is not None else "blocked"
+            elif state == "unknown":
+                state = "degraded" if degradation is not None else "blocked"
         limitations: list[str] = []
         if degradation is not None:
             # #99 guarantees `failed_conditions` on a valid record is an
@@ -1056,6 +1132,23 @@ def _clusters(
             "state": state,
             "limitations": limitations,
         }
+        if reduction_views:
+            reduced_obligations = sorted({
+                str(obligation)
+                for reduction in reduction_views
+                for obligation in reduction.get("obligation_ids") or []
+            })
+            reduced_functions = sorted({
+                str(function)
+                for reduction in reduction_views
+                for function in reduction.get("functions") or []
+            })
+            entry["scope_reductions"] = reduction_views
+            entry["scope_reduced"] = {
+                "obligations": reduced_obligations,
+                "functions": reduced_functions,
+                "count": len(reduced_obligations) + len(reduced_functions),
+            }
         if isinstance(scope, dict):
             observations = [
                 observation
@@ -1200,6 +1293,7 @@ class Analysis:
     descriptor_diagnostics: list[str] = field(default_factory=list)
     pending_evidence_drafts: list[Path] = field(default_factory=list)
     missing_crate_roots: list[str] = field(default_factory=list)
+    scope_reductions: list[dict] = field(default_factory=list)
     issue: int | None = None
     work_package_stage: dict | None = None
 
@@ -2164,11 +2258,23 @@ def analyze(
     # blocking signal is the finding below, which both `check` and `status`
     # carry.
     policy_marker_records = _policy_marker_records(workspace)
-    obligations = _obligations(workspace, descriptor)
+    # chainlink #240: active unverifiable regions are read once and shared by
+    # the obligations and cluster surfaces. An unreadable ledger is a
+    # blocking finding (the chain proves nothing), never an empty scope.
+    scope_reduction_error: str | None = None
+    try:
+        scope_reductions = scope_reduction.active_scope_reductions(workspace)
+    except scope_reduction.ScopeReductionError as exc:
+        scope_reductions = []
+        scope_reduction_error = f"scope-reduction ledger is not usable: {exc}"
+    obligations = _obligations(
+        workspace, descriptor, scope_reductions=scope_reductions
+    )
     clusters = _clusters(
         workspace,
         descriptor,
         gate_outcomes=g14_outcomes if descriptor is not None else None,
+        scope_reductions=scope_reductions,
     )
     observations = _observations(workspace, descriptor)
     gate_state, gate_details, gate_problems = _gate_integrity_evaluate(
@@ -2204,6 +2310,17 @@ def analyze(
             installation["state"] = "unknown"
 
     findings = _run_standalone_validators(workspace, descriptor)
+    if scope_reduction_error is not None:
+        findings.append(
+            NormalizedFinding(
+                gate_id="g14",
+                severity="high",
+                subject=str(scope_reduction.ledger_path(workspace)),
+                reason=scope_reduction_error,
+                authority="mechanized-gate",
+                provenance="scripts/scope_reduction.py:active_scope_reductions",
+            )
+        )
     if work_package_stage is not None:
         findings.append(_work_package_stage_finding(work_package_stage))
     for crate_dir in missing_crate_roots:
@@ -2299,6 +2416,7 @@ def analyze(
         conditions=conditions,
         pending_evidence_drafts=pending_evidence_drafts,
         missing_crate_roots=missing_crate_roots,
+        scope_reductions=scope_reductions,
         issue=issue,
         work_package_stage=work_package_stage,
     )
@@ -2307,6 +2425,53 @@ def analyze(
 # ---------------------------------------------------------------------------
 # Document builders
 # ---------------------------------------------------------------------------
+def _document_scope_reductions(
+    clusters: list[dict], active_reductions: list[dict] | None = None
+) -> list[dict]:
+    """The top-level view of every active region as each cluster sees it.
+
+    The same reduction appears once for its owner and once for each
+    downstream cluster whose required guarantees it intersects, because
+    "who must accept this" differs by cluster. Each entry keeps the
+    reduction's own cluster in `cluster` and names the affected cluster in
+    `applies_to_cluster`; `relation` is `own` or `downstream`. Raw ledger
+    entries are included even when no closure profile was discovered, so a
+    region cannot disappear from status/check merely because the gate did
+    not run."""
+    entries: list[dict] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    def add(view: dict) -> None:
+        key = (
+            view["applies_to_cluster"],
+            view["reduction_id"],
+            view.get("relation", "own"),
+        )
+        if key in seen:
+            return
+        seen.add(key)
+        entries.append(view)
+
+    for cluster in clusters:
+        cluster_name = cluster["cluster"]
+        for reduction in cluster.get("scope_reductions") or []:
+            entry = dict(reduction)
+            entry["applies_to_cluster"] = cluster_name
+            add(entry)
+    for reduction in active_reductions or []:
+        view = scope_reduction.describe_reduction(reduction)
+        view["applies_to_cluster"] = reduction["cluster"]
+        add(view)
+    entries.sort(
+        key=lambda entry: (
+            entry["applies_to_cluster"],
+            entry["cluster"],
+            entry["reduction_id"],
+        )
+    )
+    return entries
+
+
 def build_project_state(
     workspace: Path,
     descriptor_path: Path,
@@ -2400,6 +2565,7 @@ def build_project_state(
         "artifacts": analysis.artifacts,
         "obligations": analysis.obligations,
         "clusters": analysis.clusters,
+        "scope_reductions": _document_scope_reductions(analysis.clusters, analysis.scope_reductions),
         "open_findings": [open_findings[key] for key in sorted(open_findings)],
         "human_decisions": [human_decisions[key] for key in sorted(human_decisions)],
         "change_requests": change_requests,
@@ -2598,6 +2764,56 @@ def _next_action(analysis: Analysis) -> dict | None:
             command=None,
         )
 
+    # chainlink #240: an active unverifiable region is a human release
+    # decision, not a mechanical refresh. Recommend that decision through
+    # the shared builder so check/status never invent a second action shape.
+    if analysis.scope_reductions:
+        details = "; ".join(
+            f"{reduction['reduction_id']} on {reduction['cluster']} "
+            f"({reduction['work_package']}, verifier={reduction['verifier']}, "
+            f"tool_version={reduction['tool_version']}, "
+            f"capability_gap={reduction['capability_gap']})"
+            for reduction in analysis.scope_reductions[:5]
+        )
+        if len(analysis.scope_reductions) > 5:
+            details += f" and {len(analysis.scope_reductions) - 5} more"
+        affected_clusters = ", ".join(
+            sorted({reduction["cluster"] for reduction in analysis.scope_reductions})
+        )
+        return make_next_action(
+            kind="human-decision",
+            description=(
+                "Active unverifiable region(s) are scope-reduced and never count as covered: "
+                f"{details}. A human must either accept a degradation record for each affected "
+                "cluster or widen the scope with `restore-scope` under a strictly newer tool "
+                "pin. Neither is an agent decision and no CLI command can make it."
+            ),
+            missing=(
+                f"an accepted degradation record for cluster(s) {affected_clusters}, "
+                "or a reviewed restore-scope decision"
+            ),
+            supplied_by="human",
+            command=None,
+            prerequisite=[
+                make_prerequisite(
+                    missing=(
+                        "a reviewed degradation record for each affected cluster "
+                        "(specs/_closure/<cluster>.degradation.json)"
+                    ),
+                    supplied_by="human",
+                    command="ligature approve specs/_closure/<cluster>.degradation.json --reviewer <human>",
+                ),
+                make_prerequisite(
+                    missing="a human ratified ruling over the record's exact bytes",
+                    supplied_by="human",
+                    command=(
+                        "ligature record-ruling --reviewer <human> --verdict ratified "
+                        "--artifact specs/_closure/<cluster>.degradation.json"
+                    ),
+                ),
+            ],
+        )
+
     # 1. A blocked gate whose missing prerequisite is one of the three
     #    internal refresh operations check may recommend but never runs.
     for run in analysis.gate_runs:
@@ -2676,6 +2892,7 @@ def build_consolidated_check(workspace: Path, descriptor_path: Path, *, issue: i
             for cluster in analysis.clusters
             if isinstance(cluster.get("callsite_scope"), dict)
         ],
+        "scope_reductions": _document_scope_reductions(analysis.clusters, analysis.scope_reductions),
         "next_action": next_action,
         "change_request_stubs": _change_request_stubs(analysis),
         "result": {
@@ -2726,10 +2943,33 @@ def render_status_text(document: dict) -> str:
         if any(d["status"] != "achieved" for d in o["required_assurance"])
     ]
     lines.append(f"obligations: {len(document['obligations'])} declared, {len(unmet)} with an unmet required dimension")
+    # chainlink #240: an active unverifiable region is named on its own
+    # surface, never folded into the obligations/achieved counts. The
+    # obligation rows already carry `scope_reduced`, but a region may also
+    # name only functions, so status lists the regions explicitly.
+    scope_reductions = document.get("scope_reductions") or []
+    if scope_reductions:
+        lines.append(f"unverifiable regions: {len(scope_reductions)} active (scope-reduced)")
+        for reduction in scope_reductions:
+            members = ", ".join(
+                list(reduction.get("obligation_ids") or [])
+                + list(reduction.get("functions") or [])
+            )
+            lines.append(
+                f"  - {reduction['reduction_id']} [{reduction['relation']} on "
+                f"{reduction['applies_to_cluster']}]: {members} "
+                f"(verifier={reduction['verifier']} tool_version={reduction['tool_version']} "
+                f"capability_gap={reduction['capability_gap']})"
+            )
     for cluster in document["clusters"]:
         lines.append(
             f"cluster {cluster['cluster']}: {cluster['state']} (closure_kind={cluster['closure_kind']})"
             + (f" limitations={cluster['limitations']}" if cluster["limitations"] else "")
+            + (
+                f" scope_reduced={cluster['scope_reduced']['count']}"
+                if cluster.get("scope_reduced")
+                else ""
+            )
         )
     lines.append(f"open findings: {len(document['open_findings'])}")
     for finding in document["open_findings"][:10]:
@@ -2747,6 +2987,24 @@ def render_check_text(document: dict) -> str:
         outcome = run["outcome"]
         suffix = f" -- {run['reason']}" if run.get("reason") else ""
         lines.append(f"  gate {run['gate_id']}: {outcome}{suffix}")
+    # chainlink #240: active unverifiable regions are reported as
+    # scope-reduced, never as covered. They also appear as G14 findings;
+    # this summary makes the region set visible before the bounded finding
+    # preview.
+    scope_reductions = document.get("scope_reductions") or []
+    if scope_reductions:
+        lines.append(f"scope-reduced obligations: {len(scope_reductions)} active region(s)")
+        for reduction in scope_reductions:
+            members = ", ".join(
+                list(reduction.get("obligation_ids") or [])
+                + list(reduction.get("functions") or [])
+            )
+            lines.append(
+                f"  - {reduction['reduction_id']} [{reduction['relation']} on "
+                f"{reduction['applies_to_cluster']}]: {members} "
+                f"(verifier={reduction['verifier']} tool_version={reduction['tool_version']} "
+                f"capability_gap={reduction['capability_gap']})"
+            )
     # chainlink #225: the preview used to be the first 20 findings in the
     # consolidated (gate_id, subject, dedup_key) order, so a blocking
     # write-set finding sorted after a long run of info findings was absent

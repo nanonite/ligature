@@ -52,6 +52,7 @@ import project_state  # noqa: E402
 import record_assurance as record_assurance_module  # noqa: E402
 import review_checkpoint  # noqa: E402
 import scope_analysis  # noqa: E402
+import scope_reduction  # noqa: E402
 import validate_closure  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from generate_promotion_receipt import compute_artifact_manifest  # noqa: E402
@@ -717,6 +718,39 @@ class Workspace:
         self.write(record_path, report)
 
     DEGRADATION_RECORD = "specs/_closure/scheduler-core.degradation.json"
+
+    def add_scope_reduction(
+        self,
+        *,
+        cluster="scheduler-core",
+        work_package="WP-B",
+        obligation_ids=("TaskQueue.C003",),
+        functions=(),
+        verifier="kani",
+        tool_version="0.67.0",
+        capability_gap="kani-ssse3-intrinsic-lowering",
+    ):
+        """Record a real reviewed reduction through the #238 ledger API.
+
+        The evidence file and the manifest region are real, so the gate
+        reads exactly the ledger a pilot would have written."""
+        self.write(
+            "analysis/kani-attempt.log",
+            "16 harnesses verify; 1 fails on the pshufb intrinsic\n",
+        )
+        return scope_reduction.reduce_scope(
+            workspace_root=self.root,
+            cluster=cluster,
+            work_package=work_package,
+            functions=list(functions),
+            obligation_ids=list(obligation_ids),
+            reason="the pinned verifier cannot lower this region",
+            capability_gap=capability_gap,
+            evidence_path="analysis/kani-attempt.log",
+            verifier=verifier,
+            tool_version=tool_version,
+            reviewer="alice",
+        )
 
     def approve_record(self, relative=None, review=None) -> None:
         """Append the audit entry review_checkpoint.approve() would have
@@ -3688,6 +3722,257 @@ class DegradationTest(GateTestCase):
         outcome, _ = self.ws.cluster()
         self.assertEqual(self.errors(outcome), [])
         self.assertEqual(outcome.status, "degraded")
+
+
+class ScopeReductionReportingTest(GateTestCase):
+    """chainlink #232/#240: an active unverifiable region is named
+    everywhere and is NEVER counted as covered."""
+
+    def test_an_active_region_blocks_and_is_named_in_text_and_json(self):
+        reduction = self.ws.add_scope_reduction()
+        outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        self.assertIn("scope-reduced", outcome.summary())
+        self.assertIn(reduction["reduction_id"], outcome.summary())
+        self.assertIn("tool_version=0.67.0", outcome.summary())
+        self.assertIn("kani-ssse3-intrinsic-lowering", outcome.summary())
+        self.assertTrue(
+            any("active unverifiable region" in error for error in self.errors(outcome))
+        )
+
+        report = outcome.as_dict()
+        self.assertEqual(
+            report["scope"]["scope_reduced_obligations"], ["TaskQueue.C003"]
+        )
+        schema = json.loads((ROOT / "docs" / "g14-report-schema.json").read_text())
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            report_outcomes([outcome], [], as_json=True)
+        payload = json.loads(buffer.getvalue())
+        errors = list(make_validator(schema).iter_errors(payload))
+        self.assertEqual(errors, [], [error.message for error in errors])
+        self.assertEqual(len(report["scope_reductions"]), 1)
+        view = report["scope_reductions"][0]
+        self.assertEqual(view["reduction_id"], reduction["reduction_id"])
+        self.assertEqual(view["relation"], "own")
+        self.assertEqual(view["verifier"], "kani")
+        self.assertEqual(view["tool_version"], "0.67.0")
+        self.assertEqual(view["capability_gap"], "kani-ssse3-intrinsic-lowering")
+        self.assertNotIn(
+            "TaskQueue.C003",
+            [item["obligation_id"] for item in report["evaluated_obligation_records"]],
+        )
+        self.assertNotIn(
+            "TaskQueue.C003",
+            [
+                item["obligation_id"]
+                for item in report["rechecked_proof_artifacts"]
+            ],
+        )
+
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertIn(reduction["reduction_id"], printed)
+        self.assertIn("kani-ssse3-intrinsic-lowering", printed)
+
+    def test_function_only_region_is_visible_and_counted(self):
+        reduction = self.ws.add_scope_reduction(
+            obligation_ids=(), functions=("scheduler::x",)
+        )
+        outcome, _ = self.ws.cluster()
+
+        self.assertEqual(outcome.status, "blocked")
+        report = outcome.as_dict()
+        self.assertEqual(report["scope"]["scope_reduced_functions"], ["scheduler::x"])
+        self.assertEqual(report["scope"]["scope_reduced_obligations"], [])
+        self.assertNotIn("closed with", outcome.summary())
+        self.assertNotIn("closes:", outcome.summary())
+        self.assertIn("1 scope-reduced obligation", outcome.summary())
+        self.assertIn(reduction["reduction_id"], outcome.summary())
+
+    def test_accepted_degradation_releases_as_degraded_and_keeps_region_named(self):
+        reduction = self.ws.add_scope_reduction()
+        self.ws.write(
+            "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json",
+            bridge_spec(protocol_class="non-pairwise"),
+        )
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda profile: profile["conditions"].update(
+                {"protocol_class_all_pairwise": False}
+            ),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = ["protocol_class_all_pairwise"]
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+        self.assertIn("does NOT close", outcome.summary())
+        self.assertIn("closed with 1 scope-reduced obligation", outcome.summary())
+        self.assertIn(reduction["reduction_id"], outcome.summary())
+        self.assertTrue(
+            any(
+                "released as degraded with 1 scope-reduced obligation" in finding
+                for finding in self.degraded(outcome)
+            )
+        )
+
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_OK)
+        self.assertIn("scope-reduced obligation", printed)
+
+    def test_downstream_cluster_requiring_a_reduced_guarantee_is_blocked(self):
+        reduction = self.ws.add_scope_reduction()
+        # The #239 regeneration removes the provider's own declaration. The
+        # downstream manifest still REQUIRES it, which is the blocking case.
+        self.ws.patch(
+            "ci/manifest/WP-B.json",
+            lambda data: (
+                data.__setitem__(
+                    "obligations",
+                    [item for item in data["obligations"] if item != "TaskQueue.C003"],
+                ),
+                data["definition_of_done"].__setitem__(
+                    "provided_guarantees",
+                    [
+                        entry
+                        for entry in data["definition_of_done"]["provided_guarantees"]
+                        if entry["obligation_id"] != "TaskQueue.C003"
+                    ],
+                ),
+            ),
+        )
+        self.ws.write(
+            "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json",
+            bridge_spec(protocol_class="non-pairwise"),
+        )
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda profile: profile["conditions"].update(
+                {"protocol_class_all_pairwise": False}
+            ),
+        )
+        profile = valid_profile()
+        profile["cluster"] = "scheduler-consumer"
+        profile["work_packages"] = ["WP-A"]
+        profile["conditions"]["protocol_class_all_pairwise"] = False
+        self.ws.write("specs/_closure/scheduler-consumer.json", profile)
+
+        downstream, _ = self.ws.cluster("scheduler-consumer")
+        self.assertEqual(downstream.status, "blocked")
+        self.assertTrue(
+            any(
+                reduction["reduction_id"] in error and "downstream" in error.lower()
+                for error in self.errors(downstream)
+            )
+        )
+        views = downstream.as_dict()["scope_reductions"]
+        downstream_view = next(view for view in views if view["relation"] == "downstream")
+        self.assertEqual(downstream_view["affected_obligations"], ["TaskQueue.C003"])
+        self.assertEqual(downstream_view["cluster"], "scheduler-core")
+
+        # The owner's accepted record does not release the downstream
+        # cluster; it must have its own.
+        owner_record = valid_degradation()
+        owner_record["failed_conditions"] = ["protocol_class_all_pairwise"]
+        self.ws.write_accepted_record(owner_record)
+        downstream, _ = self.ws.cluster("scheduler-consumer")
+        self.assertEqual(downstream.status, "blocked")
+
+        record = valid_degradation()
+        record["cluster"] = "scheduler-consumer"
+        record["failed_conditions"] = [
+            "protocol_class_all_pairwise",
+            "generic_callees_type_universal_or_creusot_owned",
+        ]
+        self.ws.write_accepted_record(
+            record, relative="specs/_closure/scheduler-consumer.degradation.json"
+        )
+        downstream, _ = self.ws.cluster("scheduler-consumer")
+        self.assertEqual(downstream.status, "degraded")
+        self.assertIn("closed with 1 scope-reduced obligation", downstream.summary())
+
+    def test_expected_obligations_pin_still_fails_for_a_silent_drop(self):
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: (
+                data.__setitem__(
+                    "obligations",
+                    [item for item in data["obligations"] if item != "Scheduler.C001"],
+                ),
+                data["definition_of_done"].__setitem__(
+                    "provided_guarantees",
+                    [
+                        entry
+                        for entry in data["definition_of_done"]["provided_guarantees"]
+                        if entry["obligation_id"] != "Scheduler.C001"
+                    ],
+                ),
+            ),
+        )
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda data: data.update({
+                "expected_obligations": [
+                    "Scheduler.C001", "TaskQueue.C003", "Clock.C007"
+                ]
+            }),
+        )
+
+        outcome, _ = self.ws.cluster()
+        scope = outcome.as_dict()["scope"]["expected_obligations"]
+        self.assertEqual(scope["state"], "mismatch")
+        self.assertEqual(scope["missing"], ["Scheduler.C001"])
+        self.assertTrue(
+            any("expected_obligations pin" in error for error in self.errors(outcome))
+        )
+
+    def test_expected_obligations_pin_accepts_the_recorded_reduced_set(self):
+        self.ws.add_scope_reduction(
+            work_package="WP-A", obligation_ids=("Scheduler.C001",)
+        )
+        # The regeneration #239 performs: the reduced obligation is gone
+        # from the manifest, but the ledger records exactly what removed it.
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: (
+                data.__setitem__(
+                    "obligations",
+                    [item for item in data["obligations"] if item != "Scheduler.C001"],
+                ),
+                data["definition_of_done"].__setitem__(
+                    "provided_guarantees",
+                    [
+                        entry
+                        for entry in data["definition_of_done"]["provided_guarantees"]
+                        if entry["obligation_id"] != "Scheduler.C001"
+                    ],
+                ),
+            ),
+        )
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda data: data.update({
+                "expected_obligations": [
+                    "Scheduler.C001", "TaskQueue.C003", "Clock.C007"
+                ]
+            }),
+        )
+
+        outcome, _ = self.ws.cluster()
+        scope = outcome.as_dict()["scope"]["expected_obligations"]
+        self.assertEqual(scope["state"], "matched")
+        self.assertEqual(scope["missing"], [])
+        self.assertEqual(scope["unexpected"], [])
+        # It is still not counted as evaluated/covered.
+        self.assertEqual(outcome.status, "blocked")
+        self.assertNotIn(
+            "Scheduler.C001",
+            [item["obligation_id"] for item in outcome.evaluated_obligation_records],
+        )
 
 
 class ReportingTest(GateTestCase):

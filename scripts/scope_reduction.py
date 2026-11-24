@@ -631,6 +631,39 @@ def active_scope_reductions(workspace_root: Path) -> list[dict]:
     return list(_active_reductions(read_ledger(workspace_root)).values())
 
 
+def describe_reduction(
+    reduction: dict,
+    *,
+    relation: str = "own",
+    affected_obligations: list[str] | None = None,
+) -> dict:
+    """The public, read-only view of an active unverifiable region.
+
+    `check`, `status` and `gate-g14` share this shape so the same region is
+    named with the same reduction id, verifier, pinned tool version and
+    capability gap everywhere. `relation` is ``own`` for the cluster whose
+    work package owns the region and ``downstream`` for a cluster that
+    requires a guarantee in it; a downstream view names the specific
+    required obligations it intersects. Nothing here is an assurance
+    record: this view exists so the region can NEVER be read as covered.
+    """
+    view = {
+        "reduction_id": reduction["reduction_id"],
+        "cluster": reduction["cluster"],
+        "work_package": reduction["work_package"],
+        "verifier": reduction["verifier"],
+        "tool_version": reduction["tool_version"],
+        "capability_gap": reduction["capability_gap"],
+        "reason": reduction["reason"],
+        "functions": list(reduction["functions"]),
+        "obligation_ids": list(reduction["obligation_ids"]),
+        "relation": relation,
+    }
+    if relation == "downstream":
+        view["affected_obligations"] = sorted(set(affected_obligations or []))
+    return view
+
+
 def entry_schema() -> dict:
     """The bundled schema as a dict (tests and downstream consumers)."""
     return json.loads(resources.resource_path(*SCHEMA_RELATIVE).read_text())

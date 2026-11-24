@@ -84,6 +84,12 @@
       }
     },
 
+    "scope_reductions": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/scope_reduction" },
+      "description": "chainlink #240: active unverifiable regions as each affected cluster sees them. check reports them in the findings (a G14 finding names the reduction, verifier, pinned tool version and capability gap) and here as structured data; a region is never counted as covered or achieved."
+    },
+
     "next_action": {
       "oneOf": [
         { "type": "null" },
@@ -230,6 +236,30 @@
         "missing": { "type": "string", "minLength": 1 },
         "supplied_by": { "type": "string", "enum": ["human", "agent"] },
         "command": { "type": ["string", "null"] }
+      }
+    },
+
+    "scope_reduction": {
+      "type": "object",
+      "required": [
+        "reduction_id", "cluster", "work_package", "verifier", "tool_version",
+        "capability_gap", "reason", "functions", "obligation_ids", "relation",
+        "applies_to_cluster"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reduction_id": { "type": "string", "pattern": "^SR-[0-9a-f]{16}$" },
+        "cluster": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "work_package": { "type": "string", "pattern": "^WP-[A-Z][A-Z0-9-]*$" },
+        "verifier": { "type": "string", "enum": ["creusot", "kani", "verus"] },
+        "tool_version": { "type": "string", "minLength": 1 },
+        "capability_gap": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "functions": { "type": "array", "items": { "type": "string" } },
+        "obligation_ids": { "type": "array", "items": { "type": "string" } },
+        "relation": { "type": "string", "enum": ["own", "downstream"] },
+        "applies_to_cluster": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "affected_obligations": { "type": "array", "items": { "type": "string" } }
       }
     },
 

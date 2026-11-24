@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 import ligature_install  # noqa: E402
 import pipeline  # noqa: E402
 import project_state  # noqa: E402
+import scope_reduction  # noqa: E402
 from project_state import Analysis, NormalizedFinding, _next_action  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from generate_promotion_receipt import compute_artifact_manifest  # noqa: E402
@@ -298,6 +299,86 @@ class WorkspaceFixture(unittest.TestCase):
         code, out = self.run_cli("check", "--json", *args)
         return code, json.loads(out)
 
+    def write_scope_reduced_workspace(self):
+        """A workspace with one real, active unverifiable region.
+
+        The interaction declares the obligation as required and the report
+        carries a supported record for it, so the only thing that stops it
+        reading as achieved is the ledger -- exactly the #240 case."""
+        self.write_descriptor()
+        (self.workspace / "crates/a").mkdir(parents=True, exist_ok=True)
+        self.write(
+            "specs/_closure/mcmc-chain.json",
+            minimal_closure_profile(),
+        )
+        self.approve_record("specs/_closure/mcmc-chain.json")
+        self.rule_on_record("specs/_closure/mcmc-chain.json")
+        self.write(
+            "crates/a/specs/_interactions/i.json",
+            {
+                "interaction_id": "I-1",
+                "reliances": [
+                    {
+                        "obligation_id": "Mcmc.C001",
+                        "required_assurance": {
+                            "accepted_evidence_kinds": ["creusot-deductive-check"]
+                        },
+                    }
+                ],
+            },
+        )
+        self.write(
+            "ci/manifest/WP-MCMC-001.json",
+            {
+                "schema": "work-package-manifest/1.0",
+                "work_package": "WP-MCMC-001",
+                "functions": ["mcmc::chain::step"],
+                "obligations": ["Mcmc.C001"],
+                "definition_of_done": {
+                    "provided_guarantees": [
+                        {
+                            "obligation_id": "Mcmc.C001",
+                            "required_assurance": {
+                                "accepted_evidence_kinds": ["creusot-deductive-check"]
+                            },
+                        }
+                    ]
+                },
+                "report": {"emit": "ci/results/WP-MCMC-001.json"},
+            },
+        )
+        self.write(
+            "ci/results/WP-MCMC-001.json",
+            {
+                "obligation_records": [
+                    {
+                        "obligation_id": "Mcmc.C001",
+                        "record": {
+                            "evidence": {"kind": "creusot-deductive-check"},
+                            "support": {"status": "supported"},
+                        },
+                    }
+                ]
+            },
+        )
+        self.write(
+            "analysis/intake/kani-attempt.log",
+            "the pinned verifier cannot lower the region\n",
+        )
+        return scope_reduction.reduce_scope(
+            workspace_root=self.workspace,
+            cluster=DEGRADED_CLUSTER,
+            work_package="WP-MCMC-001",
+            functions=["mcmc::chain::step"],
+            obligation_ids=["Mcmc.C001"],
+            reason="the pinned verifier cannot lower this region",
+            capability_gap="kani-ssse3-intrinsic-lowering",
+            evidence_path="analysis/intake/kani-attempt.log",
+            verifier="kani",
+            tool_version="0.67.0",
+            reviewer="alice",
+        )
+
     def assertValid(self, schema, document, validator_name="document"):
         validator = make_validator(schema)
         errors = list(validator.iter_errors(document))
@@ -497,6 +578,93 @@ class ProjectStateDocumentTest(WorkspaceFixture):
         self.assertEqual(cluster["limitations"], ["single_verifier_system"])
         self.assertEqual([c["target"] for c in doc["change_requests"]], ["specs/_closure/mcmc-chain.json"])
         self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
+
+    def test_active_scope_reduction_is_reported_and_never_achieved(self):
+        """chainlink #240: status names the region on the obligation, the
+        cluster and a top-level surface, and a supported report record is
+        NOT allowed to make the obligation read as achieved."""
+        reduction = self.write_scope_reduced_workspace()
+
+        code, doc = self.status()
+        self.assertEqual(code, 0)
+        self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
+
+        obligation = next(
+            item for item in doc["obligations"] if item["obligation_id"] == "Mcmc.C001"
+        )
+        self.assertEqual(
+            obligation["scope_reduced"],
+            {
+                "reduction_id": reduction["reduction_id"],
+                "cluster": DEGRADED_CLUSTER,
+                "work_package": "WP-MCMC-001",
+                "verifier": "kani",
+                "tool_version": "0.67.0",
+                "capability_gap": "kani-ssse3-intrinsic-lowering",
+            },
+        )
+        self.assertEqual(obligation["achieved_assurance"], [])
+        self.assertEqual(
+            [dimension["status"] for dimension in obligation["required_assurance"]],
+            ["scope-reduced"],
+        )
+
+        cluster = next(
+            item for item in doc["clusters"] if item["cluster"] == DEGRADED_CLUSTER
+        )
+        self.assertNotEqual(cluster["state"], "closes")
+        self.assertEqual(cluster["scope_reduced"]["obligations"], ["Mcmc.C001"])
+        self.assertEqual(cluster["scope_reduced"]["functions"], ["mcmc::chain::step"])
+        self.assertEqual(cluster["scope_reduced"]["count"], 2)
+
+        recorded = next(
+            item
+            for item in doc["scope_reductions"]
+            if item["reduction_id"] == reduction["reduction_id"]
+        )
+        self.assertEqual(recorded["applies_to_cluster"], DEGRADED_CLUSTER)
+        self.assertEqual(recorded["relation"], "own")
+        self.assertEqual(recorded["verifier"], "kani")
+        self.assertEqual(recorded["tool_version"], "0.67.0")
+        self.assertEqual(recorded["capability_gap"], "kani-ssse3-intrinsic-lowering")
+
+        _, text = self.run_cli("status")
+        self.assertIn("unverifiable regions: 1 active (scope-reduced)", text)
+        self.assertIn(reduction["reduction_id"], text)
+        self.assertIn("tool_version=0.67.0", text)
+        self.assertIn("capability_gap=kani-ssse3-intrinsic-lowering", text)
+
+    def test_check_json_and_text_name_the_active_scope_reduction(self):
+        reduction = self.write_scope_reduced_workspace()
+
+        code, doc = self.check()
+        self.assertValid(CONSOLIDATED_CHECK_SCHEMA, doc, "consolidated-check")
+        recorded = next(
+            item
+            for item in doc["scope_reductions"]
+            if item["reduction_id"] == reduction["reduction_id"]
+        )
+        self.assertEqual(recorded["verifier"], "kani")
+        self.assertEqual(recorded["tool_version"], "0.67.0")
+        self.assertEqual(recorded["capability_gap"], "kani-ssse3-intrinsic-lowering")
+        self.assertTrue(
+            any(
+                "scope-reduced" in finding["reason"]
+                and reduction["reduction_id"] in finding["reason"]
+                and "kani" in finding["reason"]
+                and "0.67.0" in finding["reason"]
+                for finding in doc["findings"]
+            )
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(doc["next_action"]["kind"], "human-decision")
+        self.assertIn("accepted degradation record", doc["next_action"]["missing"])
+        self.assertTrue(doc["next_action"]["prerequisite"])
+
+        _, text = self.run_cli("check")
+        self.assertIn("scope-reduced obligations: 1 active region(s)", text)
+        self.assertIn(reduction["reduction_id"], text)
+        self.assertIn("capability_gap=kani-ssse3-intrinsic-lowering", text)
 
     def test_an_info_note_is_not_a_limitation_of_a_closing_cluster(self):
         """chainlink #93: `_clusters` collected the condition tag off

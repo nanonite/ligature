@@ -156,6 +156,7 @@ import resources  # noqa: E402
 import assumption_registry  # noqa: E402
 import next_action  # noqa: E402
 import scope_analysis  # noqa: E402
+import scope_reduction  # noqa: E402
 from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
     verifier_for_manifest_harness,  # noqa: E402
@@ -2986,6 +2987,9 @@ class ClusterOutcome:
     expected_obligations: list[str] | None = None
     missing_expected_obligations: list[str] = field(default_factory=list)
     unexpected_obligations: list[str] = field(default_factory=list)
+    scope_reductions: list[dict] = field(default_factory=list)
+    scope_reduced_obligations: list[str] = field(default_factory=list)
+    scope_reduced_functions: list[str] = field(default_factory=list)
     degradation_ceiling: str | None = None
     degraded_conditions: tuple[str, ...] = ()
     callsite_scope: dict = field(
@@ -3010,6 +3014,37 @@ class ClusterOutcome:
         if state == "invalid":
             return "; call-site scope evidence is present but not usable"
         return ""
+
+    def scope_reduction_members(self) -> list[str]:
+        """The named members of every active region this cluster sees.
+
+        A region may name a function or an obligation; both are kept (and
+        counted) so a function-only reduction cannot silently read as
+        zero. They are never assurance records."""
+        return sorted(
+            set(self.scope_reduced_obligations) | set(self.scope_reduced_functions)
+        )
+
+    def _scope_reduction_note(self, *, released: bool) -> str:
+        members = self.scope_reduction_members()
+        if not members:
+            return ""
+        details = "; ".join(
+            f"{item['reduction_id']}: verifier={item['verifier']} "
+            f"tool_version={item['tool_version']} "
+            f"capability_gap={item['capability_gap']}"
+            for item in self.scope_reductions
+        )
+        count = len(members)
+        label = "obligation" if count == 1 else "obligations"
+        prefix = (
+            f"closed with {count} scope-reduced {label}"
+            if released
+            else f"{count} scope-reduced {label} {'remains' if count == 1 else 'remain'}"
+        )
+        return (
+            f"; {prefix} ({', '.join(members)}) under {details}"
+        )
 
     def summary(self) -> str:
         scope_note = (
@@ -3050,11 +3085,15 @@ class ClusterOutcome:
             return (
                 f"cluster {self.cluster!r} does NOT close: degraded{ceiling}{conditions} "
                 f"(declared closure_kind={self.closure_kind!r}); {counts}; "
-                f"{scope_pin_note}{scope_note}{self._callsite_scope_note()}"
+                f"{scope_pin_note}{scope_note}"
+                f"{self._scope_reduction_note(released=True)}"
+                f"{self._callsite_scope_note()}"
             )
         return (
             f"cluster {self.cluster!r} is BLOCKED: closure not established; "
-            f"{counts}; {scope_pin_note}{scope_note}{self._callsite_scope_note()}"
+            f"{counts}; {scope_pin_note}{scope_note}"
+            f"{self._scope_reduction_note(released=False)}"
+            f"{self._callsite_scope_note()}"
         )
 
     def as_dict(self) -> dict:
@@ -3096,7 +3135,10 @@ class ClusterOutcome:
                 "provided_obligations": list(self.provided_obligation_scope),
                 "required_obligations": list(self.required_obligation_scope),
                 "expected_obligations": expected_scope,
+                "scope_reduced_obligations": list(self.scope_reduced_obligations),
+                "scope_reduced_functions": list(self.scope_reduced_functions),
             },
+            "scope_reductions": [dict(item) for item in self.scope_reductions],
             "callsite_scope": {
                 "state": self.callsite_scope.get("state", "absent"),
                 "result": self.callsite_scope.get("result"),
@@ -3412,6 +3454,7 @@ def gate_cluster(
     scope_result_path: str | None = None,
     scope_result_sha256: str | None = None,
     scope_findings: list[Finding] | None = None,
+    active_scope_reductions: list[dict] | None = None,
 ) -> ClusterOutcome:
     """Gate one cluster. `degradation` is the (path, record) pair
     validate_closure's own load_cluster_artifacts_with_invalid() returns
@@ -3749,13 +3792,112 @@ def gate_cluster(
     required_ids = {entry["obligation_id"] for entry in required_scope}
     scoped_obligations = provided_ids | required_ids
 
+    # chainlink #232/#240: an active unverifiable region is reported here,
+    # never counted as covered. A cluster whose own work package owns a
+    # region sees it as scope-reduced; a DOWNSTREAM cluster that requires a
+    # guarantee in a region owned by another cluster is blocked as well --
+    # its own accepted degradation record is the only release route for
+    # either case. `scope_reduction_views` is kept for the JSON report and
+    # the status/check surfaces.
+    active_scope_reductions = list(active_scope_reductions or [])
+    own_scope_reductions = [
+        reduction
+        for reduction in active_scope_reductions
+        if reduction.get("cluster") == cluster
+    ]
+    downstream_scope_reductions: list[tuple[dict, list[str]]] = []
+    for reduction in active_scope_reductions:
+        if reduction.get("cluster") == cluster:
+            continue
+        affected = sorted(set(reduction["obligation_ids"]) & required_ids)
+        if affected:
+            downstream_scope_reductions.append((reduction, affected))
+    scope_reduction_views = [
+        scope_reduction.describe_reduction(reduction)
+        for reduction in own_scope_reductions
+    ]
+    scope_reduction_views.extend(
+        scope_reduction.describe_reduction(
+            reduction, relation="downstream", affected_obligations=affected
+        )
+        for reduction, affected in downstream_scope_reductions
+    )
+    scope_reduced_obligation_ids = {
+        obligation
+        for reduction in own_scope_reductions
+        for obligation in reduction["obligation_ids"]
+    }
+    scope_reduced_obligation_ids.update(
+        obligation
+        for _reduction, affected in downstream_scope_reductions
+        for obligation in affected
+    )
+    scope_reduced_functions = {
+        function
+        for reduction in own_scope_reductions
+        for function in reduction["functions"]
+    }
+    scope_region_findings: list[Finding] = []
+    for reduction in own_scope_reductions:
+        members = sorted(
+            set(reduction["obligation_ids"]) | set(reduction["functions"])
+        )
+        scope_region_findings.append(
+            Finding(
+                "G14",
+                cluster,
+                f"active unverifiable region {reduction['reduction_id']} is "
+                f"scope-reduced: {reduction['verifier']} {reduction['tool_version']} "
+                f"cannot handle {', '.join(members)} (capability gap: "
+                f"{reduction['capability_gap']}; work package {reduction['work_package']}; "
+                f"reviewed by {reduction['reviewer']}: {reduction['reason']}). "
+                "This cluster cannot be reported as fully closed; releasing it needs "
+                "an accepted degradation record.",
+            )
+        )
+    for reduction, affected in downstream_scope_reductions:
+        scope_region_findings.append(
+            Finding(
+                "G14",
+                f"{cluster} ({', '.join(affected)})",
+                f"required guarantee(s) {', '.join(affected)} are in the active "
+                f"unverifiable region {reduction['reduction_id']} of cluster "
+                f"{reduction['cluster']!r} (work package {reduction['work_package']}, "
+                f"verifier {reduction['verifier']} {reduction['tool_version']}, "
+                f"capability gap: {reduction['capability_gap']}). A downstream cluster "
+                "that needs a scope-reduced guarantee is BLOCKED until it has its own "
+                "accepted degradation record.",
+            )
+        )
+    findings.extend(scope_region_findings)
+    if scope_reduced_obligation_ids:
+        # A required guarantee that now resolves nowhere because #239
+        # subtracted the provider's provided entry is exactly the region
+        # named above, not a separate "unsupported dependency" failure. The
+        # scope finding is the one that names the reduction, and the
+        # cluster's own accepted degradation record is the release route for
+        # it. Keeping the generic finding here would leave a downstream
+        # cluster blocked even after that record was accepted.
+        findings = [
+            finding
+            for finding in findings
+            if finding.subject not in scope_reduced_obligation_ids
+        ]
+
     expected_obligations = profile.get("expected_obligations")
     missing_expected_obligations: list[str] = []
     unexpected_obligations: list[str] = []
     if expected_obligations is not None:
         expected_ids = set(expected_obligations)
-        missing_expected_obligations = sorted(expected_ids - scoped_obligations)
-        unexpected_obligations = sorted(scoped_obligations - expected_ids)
+        # chainlink #240: compare the pin with the post-reduction scope PLUS
+        # the recorded reduced set. A reduction explains a member missing
+        # from the regenerated manifest; a member missing from both is still
+        # a silent drop and still fails. Conversely, a reduction of an
+        # obligation the reviewed pin never named remains an unexpected
+        # scope change.
+        comparison_obligations = set(scoped_obligations) | scope_reduced_obligation_ids
+        missing_expected_obligations = sorted(expected_ids - comparison_obligations)
+        unexpected_obligations = sorted(comparison_obligations - expected_ids)
         if missing_expected_obligations or unexpected_obligations:
             detail = []
             if missing_expected_obligations:
@@ -3804,6 +3946,9 @@ def gate_cluster(
             obligation_record_uses[(work_package, obligation)],
         )
         for work_package, obligation in sorted(obligation_record_entries)
+        # A reduced obligation is never evaluated as covered evidence, even
+        # if a stale report still carries a record for it.
+        if obligation not in scope_reduced_obligation_ids
     ]
     evaluated_ids = {item["obligation_id"] for item in evaluated_obligation_records}
 
@@ -3834,6 +3979,8 @@ def gate_cluster(
         if report is None:
             continue
         for entry in report["obligation_records"]:
+            if entry["obligation_id"] in scope_reduced_obligation_ids:
+                continue
             rechecked_proof_artifacts.append(
                 _record_consumption(
                     work_package,
@@ -3856,6 +4003,37 @@ def gate_cluster(
     # was supposed to release stays BLOCKED with both reasons visible
     # (the provenance gap above, and the unexcused condition finding).
     findings = apply_degradation(findings, accepted_degradation)
+
+    # chainlink #240: a region is not a closure CONDITION and is never
+    # excused by `failed_conditions`, but the same accepted degradation path
+    # -- a provenanced, human-ratified record with a ceiling and tracking
+    # issue -- is what may release a cluster carrying one. Without that
+    # record the scope finding keeps its error severity and the cluster
+    # stays blocked; with it the cluster is degraded, and the region stays
+    # named in the summary and JSON. This deliberately does not borrow the
+    # owner's record for a downstream cluster: only this cluster's own
+    # caller-supplied record reaches here.
+    scope_member_count = len(scope_reduced_obligation_ids) + len(scope_reduced_functions)
+    if scope_region_findings and accepted_degradation is not None:
+        scope_finding_ids = {id(finding) for finding in scope_region_findings}
+        released: list[Finding] = []
+        for finding in findings:
+            if id(finding) in scope_finding_ids and finding.severity == "error":
+                released.append(
+                    Finding(
+                        finding.gate,
+                        finding.subject,
+                        finding.reason
+                        + f" -- released as degraded with {scope_member_count} "
+                        f"scope-reduced obligation(s) under accepted ceiling "
+                        f"{accepted_degradation['ceiling']!r} "
+                        f"({accepted_degradation['tracking_issue']})",
+                        "degraded",
+                    )
+                )
+            else:
+                released.append(finding)
+        findings = released
 
     errors = [f for f in findings if f.severity == "error"]
     degraded = [f for f in findings if f.severity == "degraded"]
@@ -3896,6 +4074,9 @@ def gate_cluster(
         ),
         missing_expected_obligations=missing_expected_obligations,
         unexpected_obligations=unexpected_obligations,
+        scope_reductions=scope_reduction_views,
+        scope_reduced_obligations=sorted(scope_reduced_obligation_ids),
+        scope_reduced_functions=sorted(scope_reduced_functions),
         degradation_ceiling=(
             accepted_degradation["ceiling"]
             if accepted_degradation is not None and degraded
@@ -4030,6 +4211,22 @@ def gate_workspace(
     bridges, bridge_findings = load_bridges(workspace, descriptor)
     workspace_findings.extend(bridge_findings)
 
+    # chainlink #240: the unverifiable-region ledger is read once here and
+    # passed to every cluster. A ledger that cannot be verified proves
+    # nothing, so it fails closed as a workspace finding rather than being
+    # treated as an empty (fully-covered) scope.
+    try:
+        active_scope_reductions = scope_reduction.active_scope_reductions(workspace)
+    except scope_reduction.ScopeReductionError as exc:
+        active_scope_reductions = []
+        workspace_findings.append(
+            Finding(
+                "G14",
+                str(scope_reduction.ledger_path(workspace)),
+                f"scope-reduction ledger is not usable: {exc}",
+            )
+        )
+
     callsite_findings = validate_callsite_reports(
         workspace, callsite_report_dir_for(workspace)
     )
@@ -4135,6 +4332,7 @@ def gate_workspace(
                 scope_result_path=scope_path,
                 scope_result_sha256=scope_sha256,
                 scope_findings=scope_findings,
+                active_scope_reductions=active_scope_reductions,
             )
         )
     workspace_findings.extend(
@@ -4199,9 +4397,15 @@ def report_outcomes(
 
     degraded = [o for o in outcomes if o.status == "degraded"]
     closed = [o for o in outcomes if o.status == "closes"]
+    reduced_members = sum(len(o.scope_reduction_members()) for o in degraded)
+    scope_note = (
+        f"; {reduced_members} scope-reduced obligation(s) remain visible"
+        if reduced_members
+        else ""
+    )
     print(
         f"OK: {len(closed)} cluster(s) close under their declared profile, "
-        f"{len(degraded)} released under an accepted degradation record"
+        f"{len(degraded)} released under an accepted degradation record{scope_note}"
     )
     return EXIT_OK
 

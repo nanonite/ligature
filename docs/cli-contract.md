@@ -157,6 +157,40 @@ is no downgrade path. Both are human checkpoints like `record-ruling` and
 `accept-policy`: `--reviewer` is required, has no default, and an agent
 must never run them on a human's behalf.
 
+**Reporting unverifiable regions (#240).** An active region — a `reduce`
+entry with no later `restore` — is never reported as covered. `gate g14`
+adds it to the cluster's `scope_reductions` in `ligature.g14-report.v1`
+and names the reduction id, verifier, pinned `tool_version`, capability
+gap, work package and region members in its findings. A cluster with an
+active region cannot report `closes`: it is `blocked` unless it has its
+own accepted degradation record, in which case G14 releases it as
+`degraded` and reports that the cluster is "closed with N scope-reduced
+obligations" under the accepted ceiling. A downstream cluster whose
+`required_guarantees` include an obligation in another cluster's active
+region is likewise `blocked`, with a blocking finding naming that
+reduction; the owner's degradation record does not release it — it needs
+its own. Neither case ever counts the region as evaluated or achieved: a
+stale report record for a reduced obligation is excluded from G14's
+`evaluated_obligation_records` and `rechecked_proof_artifacts`. The
+reviewed `expected_obligations` pin is compared against the
+post-reduction manifest scope **plus** the recorded reduced set, so a
+reduction explains a missing member while an unrecorded (silent) drop
+still fails. `status --json` carries the same regions on
+`clusters[].scope_reductions`, on `clusters[].scope_reduced` and on the
+top-level `scope_reductions`, and marks affected `obligations[]` with
+`scope_reduced` while their required dimensions report `scope-reduced`
+(never `achieved`) and achieved_assurance stays empty. `check --json`
+carries the regions on its top-level `scope_reductions` and as G14
+findings; both commands print the region id, verifier, tool version and
+capability gap in their text output. An unreadable or edited ledger fails
+closed as a blocking finding rather than being treated as an empty,
+fully-covered scope. `check`/`check next` recommends the human release
+decision through the shared structured `next_action` (#235):
+`kind: human-decision`, `supplied_by: human`, with the degradation-record
+approval and `record-ruling` steps as ordered prerequisites; replacing it
+with a `restore-scope` under a strictly newer pin is the other human
+route.
+
 **Migrating pre-#211 reports (#226).** Reports produced before #211 therefore cannot satisfy
 its provenance rule, even though their `risk_review` block names a
 reviewer and date; upgrading a pilot makes each such tier a G1b error
@@ -779,8 +813,14 @@ an empty, bridge-only, obligations-only, or combined scope; `closure_kind`
 describes the profile's declared closure mode and does not itself mean a proof
 was consumed. An optional human-reviewed `expected_obligations` list in the
 closure profile pins the exact obligation set; without that list the report
-states `unpinned`. G14 never guesses expected scope from proof files found on
-disk. JSON exit codes match the ordinary gate result: 0 when no cluster is
+states `unpinned`. When the workspace has active unverifiable regions
+(#240), `clusters[].scope_reductions` names each one (reduction id,
+verifier, `tool_version`, `capability_gap`, relation `own`/`downstream`)
+and `scope.scope_reduced_obligations`/`scope_reduced_functions` carry the
+members; the cluster is never `closes`, and a pinned
+`expected_obligations` list is compared against the post-reduction scope
+plus the recorded reduced set. G14 never guesses expected scope from proof
+files found on disk. JSON exit codes match the ordinary gate result: 0 when no cluster is
 blocked, 1 when blocked or no closure profile is available. When
 `specs/_closure/` itself is missing, the refusal names the producer
 sequence — `ligature draft 3 closure-profile-drafting <target>`, then the
@@ -2211,7 +2251,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `validate-closure` | alias → `validate closure` |
 | `gate-r1-g16` | alias → `gate r1-g16`; `--json` emits `ligature.r1-g16-report.v1` (§3) |
 | `gate-g9` | alias → `gate g9` |
-| `gate-g14` | alias → `gate g14`; `--json` emits `ligature.g14-report.v1` (§3); reruns Kani evidence and can take minutes and several GB per harness (#166) |
+| `gate-g14` | alias → `gate g14`; `--json` emits `ligature.g14-report.v1` (§3); reruns Kani evidence and can take minutes and several GB per harness (#166); active unverifiable regions are named and never counted as covered, a cluster carrying one is never `closes` (#240) |
 | `gate-g18` | alias → `gate g18` |
 | `gate-g19` | alias → `gate g19` |
 | `gate-g20` | alias → `gate g20` |
@@ -2237,8 +2277,8 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `run-verifier` | stable; resolves one verifier run from a work-package manifest and an explicitly selected `creusot`, `verus` or `kani` verifier (inferred only when the manifest's provided harnesses name exactly one supported verifier; an unrecognized harness refuses), using `cargo metadata --locked --no-deps` for the Cargo package/target and the manifest `provenance` for the toolchain, target triple and feature set. Every run gets its own `target/`, `proof/`, `tmp/`, verifier `config/` and `cargo-home/` roots under `ci/results/verifier-runs/<WP>/<verifier>/<run-id>/`; shared Cargo files are never written. Every verifier starts in the crate directory, so a crate-local `.cargo/config.toml` is applied by Cargo and pinned alongside the workspace/ancestor layers; cargo-kani 0.67 has no `--target` and ignores `CARGO_BUILD_TARGET` (verified experimentally), so a run whose manifest provenance target is not the Cargo host triple refuses with `target-unsupported` instead of recording a pin that does nothing. A Creusot run requires both the stable `verif/why3find.json` source (pinned by SHA-256) and the crate-root `why3find.json` copy cargo-creusot reads; execution refuses with `why3find-config-missing` when either is absent and `why3find-config-mismatch` when they differ, while `--dry-run`/`--fetch-cache` report the pending requirement instead of refusing. The staged copy may be removed after the proof without invalidating `--check`; run-verifier never writes it into the shared crate directory. For Creusot and Verus, manifest feature `default` names Cargo's default feature set and is never passed literally: while `default` is declared, `--no-default-features` is omitted and `--features` lists only the remaining declared features (the flag is omitted when none remain); when `default` is absent, `--no-default-features` is passed and `--features` lists the declared features. Kani passes no feature flags at all (cargo-kani 0.67 rejects them) and refuses a manifest with a non-default feature. The command passes the toolchain, package, target, lockfile (`--locked`), explicit `--config` file, resolved feature flags and verifier-specific output arguments; the child environment is built from an explicit allowlist, so ambient `CARGO_*`, `RUSTFLAGS`, `RUSTC_WRAPPER`, `RUSTDOCFLAGS`, `CARGO_ENCODED_RUSTFLAGS` and `CARGO_BUILD_*` are not inherited. `HOME`/`RUSTUP_HOME` are passed deliberately for rustup, and `CARGO_HOME` is per-run, seeded by copying the pinned lockfile cache, so `~/.cargo/config.toml` cannot change the build. The record pins the lockfile, runner, manifests, Cargo configuration, build script, descriptor, source files and resulting environment by SHA-256, and the pins are rechecked immediately before execution (a lockfile changed between resolve and execute is refused without creating a run root). The record is published atomically only after the command completes; a shared input that changes during the run fails the run, and the run root is never reused. `--dry-run` prints the resolved command and hashes without creating anything; `--check <run.json|dir>` alone does not require `--work-package`, recomputes the configuration digest, rebuilds the per-verifier command from the same builder and compares exact flag values (including recorded `--extra-arg` values) while deriving the build directory, `--config` file and crate manifest from the run root and recorded crate directory, and verifies every input/output hash. A record published under an older command shape (including 1.6.1 records that forwarded `default` literally) fails with an explicit "predates the current verifier command shape; re-run" message. Default runs use the shared pinned Cargo cache at `ci/cache/cargo-home/<lockfile-sha256>/` and run offline. The cache is populated only by the explicit `--fetch-cache` step, which runs `cargo fetch --locked` with the pinned toolchain and no `--target` filter so the whole locked graph is present, including crates reachable only for non-host targets (cargo-verus's offline `cargo metadata` resolves all target dependencies, e.g. `bumpalo` through wasm-bindgen). The cache records its fetch shape in `ci/cache/cargo-home/<lockfile-sha256>/.ligature-cache.json`; a cache or run record from the older `--target` fetch shape is reported stale by `--check` and refused with `cache-stale` at execution, and re-running `--fetch-cache` refreshes it in place. A missing cache refuses with `cache-missing` instead of falling back to the network. Runs copy the cache into their per-run `CARGO_HOME` and never write the shared cache. `run.json` records the cache key, path, file count, fetch shape and a names-and-sizes listing digest, so `--check` detects a changed cache. Source pinning follows every reachable workspace/path-dependency package (including `[patch]` path entries): each target's Rust module tree is walked through `mod`/`#[path]`/statically resolvable `include!` targets, with `build.rs` included; an unresolvable tree falls back to the whole source directory and `run.json` records the reason. Registry dependencies are not hashed from source; they are covered by the lockfile checksum and cache digest. Ancestor `.cargo/config.toml`/`config` files that Cargo would read are hashed as inputs (chosen over a note-only record), so ancestor configuration changes fail the pinned-input check. An interrupted run (for example KeyboardInterrupt) deliberately leaves `.incomplete` and no `run.json`: the run never completed and must be retried with a fresh run id. Verifier-tool passthrough is explicit: Creusot gets `WHY3CONFIG`, `Z3_EXE` and `LD_LIBRARY_PATH`; Verus gets `VERUS_Z3_PATH`, `Z3_EXE` and `LD_LIBRARY_PATH`; Kani gets `KANI_HOME` and `LD_LIBRARY_PATH`. `run.json` records those names only, never their values. For `Z3_EXE` and `VERUS_Z3_PATH`, the resolved executable must exist and be executable, and its SHA-256 is recorded; `--check` fails if the binary changes or disappears (the variable must still be set for that check). `XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME` are per-run directories, while `RUSTUP_TOOLCHAIN` is deliberately dropped so the explicit `+toolchain` controls the build. If the user's `~/.cargo/config.toml` exists, the run records that it was dropped rather than copying its contents. Configure-crate remains the sanctioned writer for shared build files; a corrupt audit ledger is a refusal, and a relevant audited build-file drift refuses the run before Cargo is invoked (#219, plan.md §8.6 step 3) |
 | `check-bridges` | internal operation `check` may recommend, never runs (§7); the command itself dispatches each generated harness to its configured verifier and prints per-harness progress |
 | `render-witness` | internal operation `check` may recommend, never runs (§7) |
-| `status` | stable project-state query (#56, §8); does not rerun Kani by default, while `--revalidate` opts into G14 Kani reruns (#166) |
-| `check` | stable read-only consolidated gate run + one recommended next action (#56, §7); G14 reruns Kani evidence and can take minutes and several GB per harness (#166) |
+| `status` | stable project-state query (#56, §8); does not rerun Kani by default, while `--revalidate` opts into G14 Kani reruns (#166); active unverifiable regions appear on `clusters[].scope_reductions`, top-level `scope_reductions` and as `scope_reduced` obligations, never as achieved (#240) |
+| `check` | stable read-only consolidated gate run + one recommended next action (#56, §7); G14 reruns Kani evidence and can take minutes and several GB per harness (#166); active unverifiable regions appear as G14 findings and structured `scope_reductions` (#240) |
 | `doctor` | stable capability/install-diagnostics report; owns the capability text `status` used to print, verifies the skill authority hash (§8, #58), reports/verifies the executable's own build attestation (#57), and fails closed on the descriptor `--descriptor` names (§8, #74/#109) |
 | `version` | stable; reports product version and the executable's build identity, `--verify` recomputes and checks the embedded attestation, and both report the build's source provenance (`source_commit`, and `source_dirty`/`working_tree_diff_hash` for a dirty tree) (§1, §8, #57, #64) |
 | `toolchain` | stable; read-only tested verifier/toolchain matrix (`list`, `show`) and per-project-root selection (`plan`, `lock`, `check`). `list`/`show`/`check`/`plan` accept `--json`; `plan` resolves to exact pins and source identity, `lock` prints the lockable Nix document, and `check` rechecks Creusot/creusot-std compatibility, matrix evidence hashes and any declared `flake.lock` (#174) |

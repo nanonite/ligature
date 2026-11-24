@@ -33,6 +33,11 @@
         "closure_kind": { "type": "string", "enum": ["deductive", "bounded", "partial"] },
         "work_packages": { "type": "array", "items": { "type": "string" } },
         "scope": { "$ref": "#/$defs/scope" },
+        "scope_reductions": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/scope_reduction" },
+          "description": "chainlink #240: active unverifiable regions this cluster sees (own and downstream). A cluster with any entry is never 'closes'."
+        },
         "callsite_scope": { "$ref": "#/$defs/callsite_scope" },
         "evaluated_obligation_records": {
           "type": "array",
@@ -66,7 +71,9 @@
         "counts": { "$ref": "#/$defs/counts" },
         "provided_obligations": { "type": "array", "items": { "$ref": "#/$defs/obligation_scope" } },
         "required_obligations": { "type": "array", "items": { "$ref": "#/$defs/obligation_scope" } },
-        "expected_obligations": { "$ref": "#/$defs/expected_scope" }
+        "expected_obligations": { "$ref": "#/$defs/expected_scope" },
+        "scope_reduced_obligations": { "type": "array", "items": { "type": "string" }, "description": "chainlink #240: obligation ids in an active unverifiable region. Reported, never evaluated as covered; a stale report record for one is excluded from evaluated_obligation_records." },
+        "scope_reduced_functions": { "type": "array", "items": { "type": "string" }, "description": "chainlink #240: functions in an active unverifiable region. A function-only reduction remains visible rather than being folded into the obligation counts." }
       }
     },
     "callsite_scope": {
@@ -241,6 +248,24 @@
       "properties": {
         "kind": { "type": "string", "enum": ["provided-guarantee", "required-guarantee", "required-bridge", "G14-proof-recheck"] },
         "work_package": { "type": "string", "minLength": 1 }
+      }
+    },
+    "scope_reduction": {
+      "type": "object",
+      "required": ["reduction_id", "cluster", "work_package", "verifier", "tool_version", "capability_gap", "reason", "functions", "obligation_ids", "relation"],
+      "additionalProperties": false,
+      "properties": {
+        "reduction_id": { "type": "string", "pattern": "^SR-[0-9a-f]{16}$" },
+        "cluster": { "type": "string", "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$" },
+        "work_package": { "type": "string", "pattern": "^WP-[A-Z][A-Z0-9-]*$" },
+        "verifier": { "type": "string", "enum": ["creusot", "kani", "verus"] },
+        "tool_version": { "type": "string", "minLength": 1 },
+        "capability_gap": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "functions": { "type": "array", "items": { "type": "string" } },
+        "obligation_ids": { "type": "array", "items": { "type": "string" } },
+        "relation": { "type": "string", "enum": ["own", "downstream"] },
+        "affected_obligations": { "type": "array", "items": { "type": "string" } }
       }
     },
     "degradation": {

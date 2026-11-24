@@ -146,9 +146,14 @@ interaction and bridge inputs with their existing validators, and derives
 the manifest using the field-to-source map in `work_package_manifest.py`.
 `--issue` must match both the plan and an active grant; `--toolchain`,
 `--target` and repeatable `--feature` provide configuration provenance, with
-target/features checked against selected interaction scopes. The output path
-is always `ci/manifest/<work_package>.json`; callers cannot supply a path or
-manifest bytes. A new file is atomically written only after the derived data
+target/features checked against selected interaction scopes. Every
+`--feature` is also checked against the feature graph Cargo reports for the
+crate(s) owning the plan's functions: `default` is always accepted, and any
+other name must be a declared feature or an optional-dependency implicit
+feature, otherwise generation refuses with `unknown-feature` before writing
+anything (#231). The output path is always
+`ci/manifest/<work_package>.json`; callers cannot supply a path or manifest
+bytes. A new file is atomically written only after the derived data
 passes `validate-work-package` and an exact-path `write` grant is proven.
 
 Successful runs append a strict `work-package-generation` event to
@@ -1775,7 +1780,18 @@ rerun remains a no-op and is itself auditable.
 
 `--toolchain`, `--target` and repeatable `--feature` are provenance inputs;
 the target and features must agree with the selected interactions'
-`realization.config_scope`. The base commit is read from the workspace Git
+`realization.config_scope`. Each `--feature` is additionally validated
+against Cargo before anything is written (chainlink #231). The generator
+reads `cargo metadata --offline --no-deps` for the crate(s) whose identifiers
+the plan's functions start with, so a manifest can never record a feature the
+package does not have and defer that failure to `run-verifier`. `default`
+names Cargo's default feature set and is always accepted, including for a
+crate with no `[features]` table. Every other name must appear in the
+metadata feature graph, which includes implicit features for optional
+dependencies. An unknown name refuses with `unknown-feature`, naming the
+offending value and the declared features; no manifest or audit event is
+written. A missing crate `Cargo.toml` or a failed metadata read refuses with
+`feature-metadata-unavailable` rather than guessing. The base commit is read from the workspace Git
 HEAD. `--json` prints the audit event on success; a refusal returns exit 2
 with `error.code`, `error.message` and `error.required_inputs`. The human
 surface names the refused input and points to the required grant command.
@@ -1894,6 +1910,8 @@ file hashes before Stage 7 accepts it.
 | refusal code | common cause |
 |---|---|
 | `issue-mismatch` | the plan's `issue` differs from `--issue` |
+| `unknown-feature` | a `--feature` other than `default` is not declared by the package crate(s), including optional-dependency implicit features |
+| `feature-metadata-unavailable` | the crate `Cargo.toml` is missing or `cargo metadata --offline --no-deps` cannot report its feature graph |
 | `missing-or-invalid-grant` | no active exact-path `write` grant matches the issue and canonical output |
 | `invalid-closure-input`, `invalid-promotion-input` | an authoritative artifact is invalid, missing, or stale against its recorded hash |
 | `missing-source`, `contradictory-source` | the selected cluster, obligation, bridge, crate, or configuration cannot be resolved consistently |

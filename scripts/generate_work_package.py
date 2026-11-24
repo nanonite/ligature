@@ -380,6 +380,172 @@ def _load_authoritative_state(
     )
 
 
+def _package_crate_dirs(
+    descriptor: dict[str, Any], functions: tuple[str, ...] | list[str]
+) -> list[str]:
+    """Crates whose Rust identifiers the plan's function paths begin with."""
+    by_name: dict[str, str] = {}
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        crate_dir = crate.get("crate_dir")
+        if not isinstance(crate_dir, str) or not crate_dir:
+            continue
+        by_name.setdefault(Path(crate_dir).name.replace("-", "_"), crate_dir)
+    return sorted(
+        {
+            by_name[function.split("::", 1)[0]]
+            for function in functions
+            if isinstance(function, str)
+            and "::" in function
+            and function.split("::", 1)[0] in by_name
+        }
+    )
+
+
+def _metadata_package_features(
+    data: Any, manifest: Path, crate_dir: str
+) -> tuple[str, ...]:
+    """Declared feature names for the package whose manifest is ``manifest``.
+
+    Cargo's metadata ``features`` map is the authority. It also lists the
+    implicit features generated for optional dependencies, so those names are
+    accepted without a literal ``[features]`` entry.
+    """
+    packages = data.get("packages") if isinstance(data, dict) else None
+    if not isinstance(packages, list):
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cargo metadata for crate {crate_dir!r} returned no package list",
+        )
+    package = next(
+        (
+            entry
+            for entry in packages
+            if isinstance(entry, dict)
+            and Path(str(entry.get("manifest_path", ""))).resolve() == manifest
+        ),
+        None,
+    )
+    if package is None:
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cargo metadata for crate {crate_dir!r} did not report {manifest} as a package",
+        )
+    declared = package.get("features")
+    if not isinstance(declared, dict):
+        return ()
+    return tuple(
+        sorted(name for name in declared if isinstance(name, str) and name)
+    )
+
+
+def _cargo_declared_features(
+    workspace: Path, crate_dir: str, target: str
+) -> tuple[str, ...]:
+    """Read one crate's declared Cargo feature names without resolving deps.
+
+    ``--offline --no-deps`` makes the read safe for an installed CLI: it cannot
+    create or update ``Cargo.lock`` and never contacts a registry.
+    """
+    workspace = workspace.resolve()
+    manifest = (workspace / crate_dir / "Cargo.toml").resolve()
+    if not manifest.is_file():
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cannot validate --feature for crate {crate_dir!r}: no Cargo.toml at {manifest}",
+            [f"a Cargo.toml for crate {crate_dir!r}"],
+        )
+    argv = [
+        "cargo",
+        "metadata",
+        "--format-version",
+        "1",
+        "--offline",
+        "--no-deps",
+        "--filter-platform",
+        target,
+        "--manifest-path",
+        str(manifest),
+    ]
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=str(manifest.parent),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cannot read Cargo features for crate {crate_dir!r}: "
+            f"cargo metadata could not run: {exc}",
+            ["cargo on PATH", f"a readable Cargo.toml for crate {crate_dir!r}"],
+        ) from exc
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout).strip()
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cannot read Cargo features for crate {crate_dir!r}: "
+            f"cargo metadata failed: {detail[:800]}",
+            ["a readable Cargo.toml", "cargo metadata succeeding offline"],
+        )
+    try:
+        data = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise GenerationError(
+            "feature-metadata-unavailable",
+            f"cannot read Cargo features for crate {crate_dir!r}: "
+            f"cargo metadata returned invalid JSON: {exc}",
+        ) from exc
+    return _metadata_package_features(data, manifest, crate_dir)
+
+
+def _validate_requested_features(
+    workspace: Path,
+    descriptor: dict[str, Any],
+    functions: tuple[str, ...] | list[str],
+    features: list[str],
+    target: str,
+) -> None:
+    """Refuse a ``--feature`` no package crate declares, before any write.
+
+    ``default`` is not a literal feature a crate has to declare: it names
+    Cargo's default set (see ``verifier_run._cargo_feature_flags``), so it is
+    always accepted and never sent to ``cargo metadata``. Any other name must
+    be declared by at least one crate the plan's functions belong to; the
+    metadata feature graph includes optional-dependency implicit features.
+    """
+    explicit = sorted({feature for feature in features if feature != "default"})
+    if not explicit:
+        return
+    crate_dirs = _package_crate_dirs(descriptor, functions)
+    if not crate_dirs:
+        # The manifest derivation owns the dangling-function refusal; there is
+        # no crate here whose features could be checked.
+        return
+    declared = {
+        crate_dir: _cargo_declared_features(workspace, crate_dir, target)
+        for crate_dir in crate_dirs
+    }
+    available = {name for names in declared.values() for name in names}
+    unknown = [feature for feature in explicit if feature not in available]
+    if not unknown:
+        return
+    described = "; ".join(
+        f"{crate_dir} declares "
+        + (", ".join(names) if names else "no [features] entries")
+        for crate_dir, names in sorted(declared.items())
+    )
+    raise GenerationError(
+        "unknown-feature",
+        f"unknown --feature value(s) {', '.join(repr(name) for name in unknown)}: "
+        f"{described}; 'default' is always accepted",
+    )
+
+
 def _ledger_path(workspace: Path) -> Path:
     path = write_authorization.grant_ledger_path(workspace)
     resolved_root = workspace.resolve()
@@ -791,6 +957,9 @@ def generate(
         toolchain=toolchain,
         target=target,
         features=features,
+    )
+    _validate_requested_features(
+        workspace, state.descriptor, request.functions, features, target
     )
     try:
         manifest = work_package_manifest.derive_manifest(request, state)

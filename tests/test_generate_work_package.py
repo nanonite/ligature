@@ -820,6 +820,125 @@ def test_missing_grant_fails_without_creating_output(workspace):
     assert not workspace.manifest.exists()
 
 
+def test_unknown_feature_is_refused_before_any_write(workspace, monkeypatch):
+    """chainlink #231: ``--feature`` is checked against Cargo's declared graph
+    at generation time rather than failing later in ``run-verifier``."""
+    monkeypatch.setattr(
+        generate_work_package,
+        "_cargo_declared_features",
+        lambda *_args, **_kwargs: ("extra",),
+    )
+
+    code, refusal, _ = workspace.generate("--feature", "bogus")
+    assert code == 2
+    assert refusal["error"]["code"] == "unknown-feature"
+    message = refusal["error"]["message"]
+    assert "'bogus'" in message
+    assert "extra" in message
+    assert "'default' is always accepted" in message
+    assert not workspace.manifest.exists()
+    assert not workspace.ledger.exists()
+
+
+@pytest.mark.parametrize("declared", [(), ("extra",)], ids=["no-table", "table"])
+def test_default_feature_is_accepted_with_and_without_a_features_table(
+    workspace, monkeypatch, declared
+):
+    """``default`` names Cargo's default set and must never be sent through
+    the literal-feature check, whether or not the crate has a table."""
+    calls = []
+
+    def fake_declared(*args, **kwargs):
+        calls.append((args, kwargs))
+        return declared
+
+    monkeypatch.setattr(
+        generate_work_package, "_cargo_declared_features", fake_declared
+    )
+    grant_id = workspace.authorize()
+
+    code, record, error = workspace.generate("--grant-id", grant_id)
+    assert code == 0, error
+    assert record["result"] == "created"
+    assert calls == []
+
+
+def test_declared_feature_is_accepted_and_recorded(workspace, monkeypatch):
+    monkeypatch.setattr(
+        generate_work_package,
+        "_cargo_declared_features",
+        lambda *_args, **_kwargs: ("extra",),
+    )
+    original_state = workspace.state
+    interactions = tuple(
+        {
+            **interaction,
+            "realization": {
+                **interaction["realization"],
+                "config_scope": {
+                    **interaction["realization"]["config_scope"],
+                    "features": ["default", "extra"],
+                },
+            },
+        }
+        for interaction in original_state.interactions
+    )
+    monkeypatch.setattr(
+        generate_work_package,
+        "_load_authoritative_state",
+        lambda _workspace, _descriptor, **kwargs: dataclasses.replace(
+            original_state,
+            interactions=interactions,
+            features=tuple(sorted(kwargs["features"])),
+        ),
+    )
+    grant_id = workspace.authorize()
+
+    code, record, error = workspace.generate(
+        "--grant-id", grant_id, "--feature", "extra"
+    )
+    assert code == 0, error
+    assert record["result"] == "created"
+    manifest = json.loads(workspace.manifest.read_text())
+    assert manifest["provenance"]["features"] == ["default", "extra"]
+
+
+@pytest.mark.skipif(
+    shutil.which("cargo") is None, reason="cargo is required to read Cargo features"
+)
+def test_optional_dependency_implicit_feature_is_accepted(tmp_path):
+    """Cargo generates an implicit feature for an optional dependency; it is
+    declared by the metadata feature graph even with no literal table entry."""
+    crate = tmp_path / "crates" / "optional-dep"
+    (crate / "src").mkdir(parents=True)
+    (crate / "src/lib.rs").write_text("pub fn fixture() {}\n")
+    (crate / "Cargo.toml").write_text(
+        '[package]\nname = "optional-dep"\nversion = "0.1.0"\nedition = "2021"\n\n'
+        '[dependencies]\nhelper = { path = "helper", optional = true }\n\n'
+        "[features]\nextra = []\n"
+    )
+    helper = crate / "helper"
+    (helper / "src").mkdir(parents=True)
+    (helper / "src/lib.rs").write_text("pub fn helper() {}\n")
+    (helper / "Cargo.toml").write_text(
+        '[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+
+    declared = generate_work_package._cargo_declared_features(
+        tmp_path, "crates/optional-dep", "x86_64-unknown-linux-gnu"
+    )
+    assert "extra" in declared
+    assert "helper" in declared
+
+    generate_work_package._validate_requested_features(
+        tmp_path,
+        {"crates": [{"crate_dir": "crates/optional-dep"}]},
+        ("optional_dep::Thing::fixture",),
+        ["default", "helper"],
+        "x86_64-unknown-linux-gnu",
+    )
+
+
 @pytest.mark.parametrize(
     ("grant_options", "expected_code"),
     [

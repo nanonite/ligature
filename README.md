@@ -17,6 +17,22 @@ downstream patches around it.
 > doesn't depend on either language and could be extended to other
 > source/target pairs. This repository **does not support** other languages.
 
+> **Core design rule: derive it, don't ask for it.** Wherever Ligature needs a
+> fact about a proof (its input domain, its assumptions, the version that
+> produced it, what it covers), the fact must be read or recomputed from the
+> verifier's own output or from a hashed artifact by a deterministic step. A
+> human statement is a last resort, and it is never silently equivalent to a
+> derived value. Where the pinned verifier does not expose a fact, the answer is
+> to improve the reader (or to refuse and say what is missing), not to accept a
+> typed claim as if it were evidence. Where a human claim is unavoidable it is
+> recorded as a claim and is auditable (who declared it, against what), and the
+> report must not present it as machine-verified. The current exception is a
+> Verus proof's input domain (chainlink #246): the pinned Verus `--output-json`
+> carries no `requires` clause, so a declared `--verus-input-domain` is a human
+> claim that G14 compares with the manifest but cannot re-derive, unlike Kani,
+> whose scope is the harness Ligature hashes and G14 recomputes. Closing that
+> gap with a machine reader is preferred over extending the human path.
+
 ## Workflow
 
 ```mermaid

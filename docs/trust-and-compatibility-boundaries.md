@@ -2,6 +2,10 @@
 
 Chainlink #55. What is promised, what is not, and who may write what.
 
+Design rule (`plan.md` §1.0): facts about a proof are derived by a deterministic
+step from the verifier's output or a hashed artifact; a human statement is a
+last resort, recorded as a claim and never reported as machine-verified.
+
 ## 1. What is stable public API
 
 - The grammar in `docs/cli-contract.md` (top-level verbs, artifact-kind /

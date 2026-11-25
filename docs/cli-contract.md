@@ -659,13 +659,29 @@ Only `cargo-kani 0.67.0` regular output is accepted. Ligature requires exactly
 one `Checking harness <qualified-identity>...` line and the complete Kani run
 summary on stdout. It reads Kani's fresh per-harness text file at
 `<temporary-directory>/result_output_dir/<qualified-identity>`, which must contain a
-complete numbered `Check N:` sequence, one recognized status and description
-per check, `** 0 of N failed` with a matching optional unreachable count, and
+complete numbered `Check N:` sequence (empty for a zero-check assume-only
+run) with one recognized status and description per check,
+`** 0 of N failed` with a matching optional unreachable count, and
 `VERIFICATION:- SUCCESSFUL`. Every explicit assertion from the selected
 harness must be `SUCCESS`; at least one such assertion must be present.
-Ancillary safety checks with status `UNREACHABLE` are allowed because they do
-not establish the obligation, and their check names and descriptions are kept
-in `evidence.scope.kani_result_summary` for review. An unreachable assertion
+Kani 0.67 reports every assertion form under
+`<qualified-harness>.assertion.<n>`: `assert!`/`assert_eq!`/
+`debug_assert!` descriptions start with `assertion failed: <expr>` (or are
+the quoted custom message), and `kani::assert(cond, "msg")` reports the
+message verbatim with no prefix. All of these are accepted, including
+assertions inside a bounded loop. Compiler-inserted safety checks share the
+same `.assertion.<n>` namespace but describe overflow, bounds, `unwrap` and
+explicit-panic diagnostics; they are not explicit assertions. `kani::assume`
+alone emits no check at all (an empty `RESULTS:` with `** 0 of 0 failed` is a
+complete zero-check run), and `kani::cover` emits a `.cover.<n>` property, so
+neither counts. Checks named under another function (helper, std or library
+code) are not harness assertions. When no successful harness assertion
+remains, the refusal names the accepted forms, the counts found (harness
+assertion checks by status, compiler-safety checks, and checks attributed to
+other functions), and the change to make. Ancillary safety checks with
+status `UNREACHABLE` are allowed because they do not establish the
+obligation, and their check names and descriptions are kept in
+`evidence.scope.kani_result_summary` for review. An unreachable assertion
 is vacuous and rejected. Cover properties are not accepted by this assertion
 intake. `FAILURE`, `UNDETERMINED`, unknown statuses, malformed or incomplete
 check blocks, mismatched aggregates, missing summaries, and nonzero process
@@ -678,7 +694,8 @@ caller-provided copy. G14 reruns the same harness, checks the recorded result
 summary when one is present, and rechecks the allowed-source and harness
 SHA-256 values. If a legacy record lacks a summary but the fresh run contains
 unreachable checks, G14 refuses it until it is re-recorded. It never accepts
-a detached success line as proof.
+a detached success line as proof. The captured per-form outputs are in
+`docs/verifier-compatibility-evidence/kani-0.67-assertion-forms/`.
 
 The Kani record's `input_domain` is `the bounded model encoded by Kani harness
 <name>`, pinned to its exact harness and Rust-source hashes. Ligature does not

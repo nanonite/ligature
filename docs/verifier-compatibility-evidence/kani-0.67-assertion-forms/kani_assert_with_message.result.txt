@@ -1,0 +1,14 @@
+
+RESULTS:
+Check 1: proofs::kani_assert_with_message.assertion.1
+	 - Status: SUCCESS
+	 - Description: "x equals itself"
+	 - Location: src/lib.rs:5:9 in function proofs::kani_assert_with_message
+
+
+SUMMARY:
+ ** 0 of 1 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.013928979s
+

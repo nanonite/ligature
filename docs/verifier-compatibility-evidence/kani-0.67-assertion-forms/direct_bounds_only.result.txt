@@ -1,0 +1,14 @@
+
+RESULTS:
+Check 1: proofs::direct_bounds_only.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:43:17 in function proofs::direct_bounds_only
+
+
+SUMMARY:
+ ** 0 of 1 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.015357349s
+

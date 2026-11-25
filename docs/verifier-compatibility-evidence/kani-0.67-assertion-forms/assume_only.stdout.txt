@@ -1,0 +1,29 @@
+Kani Rust Verifier 0.67.0 (cargo plugin)
+   Compiling kani_assertion_forms v0.1.0 (/tmp/opencode/kani-fixture)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+Checking harness proofs::assume_only...
+CBMC 6.8.0 (cbmc-6.8.0)
+CBMC version 6.8.0 (cbmc-6.8.0) 64-bit x86_64 linux
+Reading GOTO program from file /tmp/opencode/kani-fixture-target/kani/x86_64-unknown-linux-gnu/debug/deps/kani_assertion_forms-78c4b7768fc5538a__RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs11assume_only.out
+Generating GOTO Program
+Adding CPROVER library (x86_64)
+Removal of function pointers and virtual functions
+Generic Property Instrumentation
+Running with 16 object bits, 48 offset bits (user-specified)
+Starting Bounded Model Checking
+Runtime Symex: 0.000376657s
+size of program expression: 41 steps
+slicing removed 12 assignments
+Generated 0 VCC(s), 0 remaining after simplification
+Runtime Postprocess Equation: 1.1231e-05s
+
+RESULTS:
+
+SUMMARY:
+ ** 0 of 0 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.013149678s
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.

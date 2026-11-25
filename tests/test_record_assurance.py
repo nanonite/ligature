@@ -702,7 +702,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             "    #[kani::proof]\n"
             f"    pub fn {self.HARNESS}() {{\n"
             "        let value: u8 = kani::any();\n"
-            "        assert_eq!(value.wrapping_add(0), value);\n"
+            '        kani::assert(value.wrapping_add(0) == value, "wrapping add zero is identity");\n'
             "    }\n"
             "}\n"
         )
@@ -721,24 +721,36 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         self.write_manifest(data)
 
     def kani_output(
-        self, *, status="SUCCESS", succeeded=1, failed=0, exit_code=0, extra_checks=()
+        self,
+        *,
+        status="SUCCESS",
+        succeeded=1,
+        failed=0,
+        exit_code=0,
+        extra_checks=(),
+        assertion_description="assertion failed: tag.len() == 16",
+        checks=None,
     ):
         verdict = "SUCCESSFUL" if failed == 0 else "FAILED"
-        checks = [
-            (
-                f"{self.HARNESS_IDENTITY}.assertion.1",
-                status,
-                "assertion failed: tag.len() == 16",
-                "src/kani_proofs.rs:140:5 in function " + self.HARNESS_IDENTITY,
-            ),
-            *extra_checks,
-        ]
+        if checks is None:
+            checks = [
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.1",
+                    status,
+                    assertion_description,
+                    "src/kani_proofs.rs:140:5 in function " + self.HARNESS_IDENTITY,
+                ),
+                *extra_checks,
+            ]
         check_blocks = []
         for number, (name, check_status, description, *location) in enumerate(checks, 1):
             block = (
                 f"Check {number}: {name}\n"
                 f"\t - Status: {check_status}\n"
-                f"\t - Description: {json.dumps(description)}\n"
+                # Kani 0.67 wraps descriptions in quotes without escaping
+                # quotes inside them (captured in
+                # docs/verifier-compatibility-evidence/kani-0.67-assertion-forms).
+                f'\t - Description: "{description}"\n'
             )
             if location:
                 block += f"\t - Location: {location[0]}\n"
@@ -994,6 +1006,213 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             with self.assertRaises(EvidenceNotEstablished):
                 self.record()
         self.assertFalse(self.report_exists())
+
+    def test_kani_assert_with_message_is_accepted(self):
+        # `kani::assert(cond, "msg")` reports the message verbatim, without the
+        # "assertion failed: " prefix (`kani_assert_with_message.result.txt`).
+        run = self.kani_output(assertion_description="x equals itself")
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            outcome = self.record()
+        self.assertEqual(outcome.recorded[0].evidence_kind, "kani-bounded-model-check")
+        summary = json.loads(
+            self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+            ["kani_result_summary"]
+        )
+        self.assertEqual(
+            summary["successful_claim_assertions"],
+            [f"{self.HARNESS_IDENTITY}.assertion.1"],
+        )
+
+    def test_assert_macro_with_custom_message_is_accepted(self):
+        # `assert!(cond, "msg")` reports the message quoted, and Kani's regular
+        # output does not escape the inner quotes (`assert_macro.result.txt`).
+        run = self.kani_output(assertion_description='"x equals itself"')
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            outcome = self.record()
+        self.assertEqual(outcome.recorded[0].evidence_kind, "kani-bounded-model-check")
+        summary = json.loads(
+            self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+            ["kani_result_summary"]
+        )
+        self.assertEqual(
+            summary["successful_claim_assertions"],
+            [f"{self.HARNESS_IDENTITY}.assertion.1"],
+        )
+
+    def test_assertions_in_a_bounded_loop_are_accepted(self):
+        # Captured loop output: compiler safety checks share the harness
+        # `.assertion.<n>` namespace with the explicit kani::assert/assert!
+        # checks (`assertions_in_bounded_loop.result.txt`).
+        location = "src/kani_proofs.rs:20:13 in function " + self.HARNESS_IDENTITY
+        run = self.kani_output(
+            checks=[
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.1",
+                    "SUCCESS",
+                    "index out of bounds: the length is less than or equal to the given index",
+                    location,
+                ),
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.2",
+                    "SUCCESS",
+                    "element reflexive",
+                    location,
+                ),
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.3",
+                    "SUCCESS",
+                    "assertion failed: xs[i] == xs[i]",
+                    location,
+                ),
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.4",
+                    "SUCCESS",
+                    "attempt to add with overflow",
+                    location,
+                ),
+                (
+                    f"{self.HARNESS_IDENTITY}.array_bounds.1",
+                    "SUCCESS",
+                    "index out of bounds: the length is less than or equal to the given index",
+                    location,
+                ),
+            ]
+        )
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            outcome = self.record()
+        self.assertEqual(outcome.recorded[0].evidence_kind, "kani-bounded-model-check")
+        summary = json.loads(
+            self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+            ["kani_result_summary"]
+        )
+        self.assertEqual(
+            summary["successful_claim_assertions"],
+            [
+                f"{self.HARNESS_IDENTITY}.assertion.2",
+                f"{self.HARNESS_IDENTITY}.assertion.3",
+            ],
+        )
+
+    def test_no_assertion_is_refused_with_actionable_counts(self):
+        run = self.kani_output(
+            checks=[
+                (
+                    f"{self.HARNESS_IDENTITY}.assertion.1",
+                    "SUCCESS",
+                    "index out of bounds: the length is less than or equal to the given index",
+                    "src/lib.rs:43:17 in function " + self.HARNESS_IDENTITY,
+                ),
+                (
+                    "poly1305::Poly1305State::update.assertion.1",
+                    "SUCCESS",
+                    "assertion failed: tag.len() == 16",
+                    "src/poly1305.rs:110:5 in function poly1305::Poly1305State::update",
+                ),
+            ]
+        )
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            with self.assertRaises(EvidenceNotEstablished) as caught:
+                self.record()
+        message = str(caught.exception)
+        self.assertIn("did not establish an explicit assertion", message)
+        self.assertIn("Found 2 check(s)", message)
+        self.assertIn("0 harness assertion check(s)", message)
+        self.assertIn("1 compiler-safety check(s)", message)
+        self.assertIn("1 check(s) attributed to other functions or library code", message)
+        self.assertIn("kani::assert(<condition>", message)
+        self.assertIn("assert!(<condition>)", message)
+        self.assertIn("assertion failed: <expr>", message)
+        self.assertFalse(self.report_exists())
+
+    def test_failed_kani_assert_with_message_is_still_refused(self):
+        run = self.kani_output(
+            status="FAILURE",
+            succeeded=0,
+            failed=1,
+            exit_code=1,
+            assertion_description="x equals itself",
+        )
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            with self.assertRaises(EvidenceNotEstablished) as caught:
+                self.record()
+        self.assertIn("FAILURE", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_assume_only_harness_is_refused_as_vacuous(self):
+        # Real assume-only output has an empty RESULTS section and a
+        # complete `** 0 of 0 failed` summary (`assume_only.result.txt`).
+        run = self.kani_output(checks=[])
+        with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
+            "record_assurance.subprocess.run", side_effect=self.fake_kani(proof_result=run)
+        ):
+            with self.assertRaises(EvidenceNotEstablished) as caught:
+                self.record()
+        message = str(caught.exception)
+        self.assertIn("did not establish an explicit assertion", message)
+        self.assertIn("kani::assume (emits no assertion check)", message)
+        self.assertIn("Found 0 check(s)", message)
+        self.assertFalse(self.report_exists())
+
+    def test_real_kani_067_assertion_form_fixtures(self):
+        """The captured Kani 0.67 output is the ground truth for acceptance."""
+        fixture_dir = (
+            ROOT
+            / "docs"
+            / "verifier-compatibility-evidence"
+            / "kani-0.67-assertion-forms"
+        )
+        accepted = {
+            "kani_assert_with_message": [
+                "proofs::kani_assert_with_message.assertion.1"
+            ],
+            "assert_macro": ["proofs::assert_macro.assertion.1"],
+            "assertions_in_bounded_loop": [
+                "proofs::assertions_in_bounded_loop.assertion.3",
+                "proofs::assertions_in_bounded_loop.assertion.6",
+            ],
+        }
+        for harness, expectations in accepted.items():
+            with self.subTest(harness=harness):
+                result_text = (fixture_dir / f"{harness}.result.txt").read_text()
+                driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
+                summary = record_assurance_module.parse_kani_067_result(
+                    result_text,
+                    driver_output,
+                    0,
+                    f"proofs::{harness}",
+                )
+                self.assertEqual(
+                    list(summary.successful_claim_assertions), expectations
+                )
+
+        refused = {
+            "assume_only": "did not establish an explicit assertion",
+            "cover_only": "cover results are unsupported",
+            "direct_bounds_only": "did not establish an explicit assertion",
+            "safety_only": "did not establish an explicit assertion",
+        }
+        for harness, expected_message in refused.items():
+            with self.subTest(harness=harness):
+                result_text = (fixture_dir / f"{harness}.result.txt").read_text()
+                driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
+                with self.assertRaises(EvidenceNotEstablished) as caught:
+                    record_assurance_module.parse_kani_067_result(
+                        result_text,
+                        driver_output,
+                        0,
+                        f"proofs::{harness}",
+                    )
+                self.assertIn(expected_message, str(caught.exception))
 
     def test_successful_claim_with_unreachable_safety_checks_records_and_g14_rechecks(self):
         run = self.kani_output(

@@ -1,0 +1,49 @@
+
+RESULTS:
+Check 1: proofs::read_at.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 2: proofs::read_at.pointer_dereference.1
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer NULL"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 3: proofs::read_at.pointer_dereference.2
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer invalid"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 4: proofs::read_at.pointer_dereference.3
+	 - Status: SUCCESS
+	 - Description: "dereference failure: deallocated dynamic object"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 5: proofs::read_at.pointer_dereference.4
+	 - Status: SUCCESS
+	 - Description: "dereference failure: dead object"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 6: proofs::read_at.pointer_dereference.5
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer outside object bounds"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 7: proofs::read_at.pointer_dereference.6
+	 - Status: SUCCESS
+	 - Description: "dereference failure: invalid integer address"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 8: proofs::read_at.array_bounds.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+
+SUMMARY:
+ ** 0 of 8 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.01551792s
+

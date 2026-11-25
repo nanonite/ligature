@@ -1,0 +1,104 @@
+Kani Rust Verifier 0.67.0 (cargo plugin)
+   Compiling kani_assertion_forms v0.1.0 (/tmp/opencode/kani-fixture)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+Checking harness proofs::assertions_in_bounded_loop...
+CBMC 6.8.0 (cbmc-6.8.0)
+CBMC version 6.8.0 (cbmc-6.8.0) 64-bit x86_64 linux
+Reading GOTO program from file /tmp/opencode/kani-fixture-target/kani/x86_64-unknown-linux-gnu/debug/deps/kani_assertion_forms-41bfbb7005337816__RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs26assertions_in_bounded_loop.out
+Generating GOTO Program
+Adding CPROVER library (x86_64)
+Removal of function pointers and virtual functions
+Generic Property Instrumentation
+Running with 16 object bits, 48 offset bits (user-specified)
+Starting Bounded Model Checking
+Unwinding loop _RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs26assertions_in_bounded_loop.0 iteration 1 file src/lib.rs line 19 column 9 function proofs::assertions_in_bounded_loop thread 0
+Unwinding loop _RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs26assertions_in_bounded_loop.0 iteration 2 file src/lib.rs line 19 column 9 function proofs::assertions_in_bounded_loop thread 0
+Unwinding loop _RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs26assertions_in_bounded_loop.0 iteration 3 file src/lib.rs line 19 column 9 function proofs::assertions_in_bounded_loop thread 0
+Runtime Symex: 0.00370449s
+size of program expression: 325 steps
+slicing removed 167 assignments
+Generated 54 VCC(s), 27 remaining after simplification
+Runtime Postprocess Equation: 4.3602e-05s
+Passing problem to propositional reduction
+converting SSA
+Runtime Convert SSA: 0.000185067s
+Running propositional reduction
+Post-processing
+Runtime Post-process: 4.138e-06s
+Solving with CaDiCaL 2.0.0
+25 variables, 0 clauses
+SAT checker: instance is SATISFIABLE
+Runtime Solver: 7.2797e-05s
+Runtime decision procedure: 0.00028783s
+Running propositional reduction
+Solving with CaDiCaL 2.0.0
+26 variables, 1 clauses
+SAT checker: instance is UNSATISFIABLE
+Runtime Solver: 1.638e-05s
+Runtime decision procedure: 2.4376e-05s
+
+RESULTS:
+Check 1: proofs::assertions_in_bounded_loop.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:26 in function proofs::assertions_in_bounded_loop
+
+Check 2: proofs::assertions_in_bounded_loop.assertion.2
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:35 in function proofs::assertions_in_bounded_loop
+
+Check 3: proofs::assertions_in_bounded_loop.assertion.3
+	 - Status: SUCCESS
+	 - Description: "element reflexive"
+	 - Location: src/lib.rs:20:13 in function proofs::assertions_in_bounded_loop
+
+Check 4: proofs::assertions_in_bounded_loop.assertion.4
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:21 in function proofs::assertions_in_bounded_loop
+
+Check 5: proofs::assertions_in_bounded_loop.assertion.5
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:30 in function proofs::assertions_in_bounded_loop
+
+Check 6: proofs::assertions_in_bounded_loop.assertion.6
+	 - Status: SUCCESS
+	 - Description: "assertion failed: xs[i] == xs[i]"
+	 - Location: src/lib.rs:21:13 in function proofs::assertions_in_bounded_loop
+
+Check 7: proofs::assertions_in_bounded_loop.assertion.7
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:22:13 in function proofs::assertions_in_bounded_loop
+
+Check 8: proofs::assertions_in_bounded_loop.array_bounds.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:26 in function proofs::assertions_in_bounded_loop
+
+Check 9: proofs::assertions_in_bounded_loop.array_bounds.2
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:35 in function proofs::assertions_in_bounded_loop
+
+Check 10: proofs::assertions_in_bounded_loop.array_bounds.3
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:21 in function proofs::assertions_in_bounded_loop
+
+Check 11: proofs::assertions_in_bounded_loop.array_bounds.4
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:30 in function proofs::assertions_in_bounded_loop
+
+
+SUMMARY:
+ ** 0 of 11 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.023272548s
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.

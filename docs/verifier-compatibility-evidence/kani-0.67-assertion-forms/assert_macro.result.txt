@@ -1,0 +1,14 @@
+
+RESULTS:
+Check 1: proofs::assert_macro.assertion.1
+	 - Status: SUCCESS
+	 - Description: ""x equals itself""
+	 - Location: src/lib.rs:11:9 in function proofs::assert_macro
+
+
+SUMMARY:
+ ** 0 of 1 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.013893722s
+

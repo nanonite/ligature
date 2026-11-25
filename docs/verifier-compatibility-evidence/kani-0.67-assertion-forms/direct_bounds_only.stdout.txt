@@ -1,0 +1,51 @@
+Kani Rust Verifier 0.67.0 (cargo plugin)
+   Compiling kani_assertion_forms v0.1.0 (/tmp/opencode/kani-fixture)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+Checking harness proofs::direct_bounds_only...
+CBMC 6.8.0 (cbmc-6.8.0)
+CBMC version 6.8.0 (cbmc-6.8.0) 64-bit x86_64 linux
+Reading GOTO program from file /tmp/opencode/kani-fixture-target/kani/x86_64-unknown-linux-gnu/debug/deps/kani_assertion_forms-3d7159b4224c1a1c__RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs18direct_bounds_only.out
+Generating GOTO Program
+Adding CPROVER library (x86_64)
+Removal of function pointers and virtual functions
+Generic Property Instrumentation
+Running with 16 object bits, 48 offset bits (user-specified)
+Starting Bounded Model Checking
+Runtime Symex: 0.00111767s
+size of program expression: 99 steps
+slicing removed 58 assignments
+Generated 2 VCC(s), 2 remaining after simplification
+Runtime Postprocess Equation: 1.3946e-05s
+Passing problem to propositional reduction
+converting SSA
+Runtime Convert SSA: 0.000113834s
+Running propositional reduction
+Post-processing
+Runtime Post-process: 3.797e-06s
+Solving with CaDiCaL 2.0.0
+132 variables, 137 clauses
+SAT checker: instance is SATISFIABLE
+Runtime Solver: 3.0107e-05s
+Runtime decision procedure: 0.000167053s
+Running propositional reduction
+Solving with CaDiCaL 2.0.0
+133 variables, 138 clauses
+SAT checker: instance is UNSATISFIABLE
+Runtime Solver: 7.885e-06s
+Runtime decision procedure: 1.5469e-05s
+
+RESULTS:
+Check 1: proofs::direct_bounds_only.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:43:17 in function proofs::direct_bounds_only
+
+
+SUMMARY:
+ ** 0 of 1 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.015357349s
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.

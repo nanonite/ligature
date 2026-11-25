@@ -1,0 +1,86 @@
+Kani Rust Verifier 0.67.0 (cargo plugin)
+   Compiling kani_assertion_forms v0.1.0 (/tmp/opencode/kani-fixture)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.07s
+Checking harness proofs::safety_only...
+CBMC 6.8.0 (cbmc-6.8.0)
+CBMC version 6.8.0 (cbmc-6.8.0) 64-bit x86_64 linux
+Reading GOTO program from file /tmp/opencode/kani-fixture-target/kani/x86_64-unknown-linux-gnu/debug/deps/kani_assertion_forms-501c9c85cd0d9e1d__RNvNtCsiQzxL0cjyk0_20kani_assertion_forms6proofs11safety_only.out
+Generating GOTO Program
+Adding CPROVER library (x86_64)
+Removal of function pointers and virtual functions
+Generic Property Instrumentation
+Running with 16 object bits, 48 offset bits (user-specified)
+Starting Bounded Model Checking
+Runtime Symex: 0.00128492s
+size of program expression: 122 steps
+slicing removed 71 assignments
+Generated 9 VCC(s), 3 remaining after simplification
+Runtime Postprocess Equation: 1.5078e-05s
+Passing problem to propositional reduction
+converting SSA
+Runtime Convert SSA: 0.000276108s
+Running propositional reduction
+Post-processing
+Runtime Post-process: 3.727e-06s
+Solving with CaDiCaL 2.0.0
+391 variables, 593 clauses
+SAT checker: instance is SATISFIABLE
+Runtime Solver: 3.6398e-05s
+Runtime decision procedure: 0.000336662s
+Running propositional reduction
+Solving with CaDiCaL 2.0.0
+392 variables, 594 clauses
+SAT checker: instance is UNSATISFIABLE
+Runtime Solver: 2.2893e-05s
+Runtime decision procedure: 3.2201e-05s
+
+RESULTS:
+Check 1: proofs::read_at.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 2: proofs::read_at.pointer_dereference.1
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer NULL"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 3: proofs::read_at.pointer_dereference.2
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer invalid"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 4: proofs::read_at.pointer_dereference.3
+	 - Status: SUCCESS
+	 - Description: "dereference failure: deallocated dynamic object"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 5: proofs::read_at.pointer_dereference.4
+	 - Status: SUCCESS
+	 - Description: "dereference failure: dead object"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 6: proofs::read_at.pointer_dereference.5
+	 - Status: SUCCESS
+	 - Description: "dereference failure: pointer outside object bounds"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 7: proofs::read_at.pointer_dereference.6
+	 - Status: SUCCESS
+	 - Description: "dereference failure: invalid integer address"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+Check 8: proofs::read_at.array_bounds.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:47:9 in function proofs::read_at
+
+
+SUMMARY:
+ ** 0 of 8 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.01551792s
+
+Manual Harness Summary:
+Complete - 1 successfully verified harnesses, 0 failures, 1 total.

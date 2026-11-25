@@ -229,6 +229,36 @@ VERUS_NOTE_PREFIX = "ligature:"
 KANI_VERSION = "cargo-kani 0.67.0"
 KANI_TIMEOUT_SECONDS = 900
 
+# Kani 0.67 regular output puts explicit assertions and compiler-inserted
+# safety checks in the same `<qualified-harness>.assertion.<n>` namespace
+# (docs/verifier-compatibility-evidence/kani-0.67-assertion-forms). An
+# explicit `kani::assert(cond, "msg")` description is the message verbatim;
+# `assert!`/`assert_eq!`/`debug_assert!` report either "assertion failed:
+# <expr>" or the quoted custom message. Compiler safety checks report the
+# Rust/CBMC diagnostics below instead, so they are not harness assertions.
+KANI_SAFETY_CHECK_DESCRIPTION_PREFIXES = (
+    "attempt to add with overflow",
+    "attempt to subtract with overflow",
+    "attempt to multiply with overflow",
+    "attempt to negate with overflow",
+    "attempt to divide with overflow",
+    "attempt to divide by zero",
+    "attempt to calculate the remainder with overflow",
+    "attempt to calculate the remainder with a divisor of zero",
+    "attempt to shift left with overflow",
+    "attempt to shift right with overflow",
+    "index out of bounds: ",
+    "range start index ",
+    "range end index ",
+    "slice index starts at ",
+    "called `Option::unwrap()`",
+    "called `Result::unwrap()`",
+    "called `Result::unwrap_err()`",
+    "explicit panic",
+    "internal error: entered unreachable code",
+    "not implemented",
+)
+
 CLAIM_KIND = "postcondition-holds"
 
 OBLIGATION_RE = re.compile(r"^[A-Z][A-Za-z0-9]*\.C[0-9]+$")
@@ -1534,6 +1564,23 @@ def parse_kani_target(target: str) -> tuple[str, str]:
     return crate_path, harness
 
 
+def kani_check_is_harness_assertion(check_name: str, harness_identity: str) -> bool:
+    """True for a check named exactly `<harness>.assertion.<n>`.
+
+    Checks from helper functions, std and library code carry their own
+    function's qualified name and must not be mistaken for harness
+    assertions.
+    """
+    return re.fullmatch(
+        rf"{re.escape(harness_identity)}\.assertion\.[0-9]+", check_name
+    ) is not None
+
+
+def kani_check_is_compiler_safety(description: str) -> bool:
+    """True for a compiler-inserted panic/safety diagnostic, not assertion text."""
+    return description.startswith(KANI_SAFETY_CHECK_DESCRIPTION_PREFIXES)
+
+
 def parse_kani_067_result(
     result_text: str, driver_output: str, returncode: int, harness_identity: str
 ) -> KaniResultSummary:
@@ -1544,8 +1591,13 @@ def parse_kani_067_result(
     with Ligature's own exact-harness rerun and requires the complete
     per-check, aggregate, and manual-harness success summaries. Explicit
     assertions from the selected harness must succeed and cannot be
-    unreachable. Ancillary unreachable safety checks are retained in the
-    record summary; cover properties are unsupported by this intake.
+    unreachable. Kani reports `kani::assert(cond, "msg")` as
+    `<harness>.assertion.<n>` with the message verbatim, and `assert!` as
+    `assertion failed: <expr>` or a quoted custom message; both are accepted.
+    Compiler-inserted safety checks share that namespace but describe overflow,
+    bounds or panic diagnostics and do not count as assertions. Ancillary
+    unreachable safety checks are retained in the record summary; cover
+    properties are unsupported by this intake.
     """
     if not isinstance(result_text, str) or not isinstance(driver_output, str):
         raise InvalidRecordInput("Kani 0.67 returned non-text output")
@@ -1567,10 +1619,14 @@ def parse_kani_067_result(
         raise InvalidRecordInput("Kani 0.67 SUMMARY section precedes its RESULTS section")
     checks_text = result_text[results_start:summary_start]
     check_headers = list(re.finditer(r"(?m)^Check ([0-9]+): (.+)$", checks_text))
-    if not check_headers:
+    if not check_headers and checks_text.strip():
         raise InvalidRecordInput(
             "Kani 0.67 output has no complete per-check status list; incomplete results are refused"
         )
+    # A real `kani::assume`-only harness arrives as an empty RESULTS section
+    # followed by `** 0 of 0 failed`; that is a complete run with zero checks,
+    # not a truncated transcript. The no-successful-assertion refusal below
+    # reports it as vacuous for this intake.
     checks: list[KaniCheckResult] = []
     for index, header in enumerate(check_headers):
         number = int(header.group(1))
@@ -1619,7 +1675,13 @@ def parse_kani_067_result(
                 f"Kani check {number} ({name}) has status {check.status}; "
                 "the harness does not establish the obligation"
             )
-        if check.status == "UNREACHABLE" and description.startswith("assertion failed:"):
+        if check.status == "UNREACHABLE" and (
+            check.description.startswith("assertion failed:")
+            or (
+                kani_check_is_harness_assertion(name, harness_identity)
+                and not kani_check_is_compiler_safety(description)
+            )
+        ):
             raise EvidenceNotEstablished(
                 f"Kani obligation assertion {name!r} is UNREACHABLE and therefore vacuous"
             )
@@ -1628,17 +1690,56 @@ def parse_kani_067_result(
     check_numbers = [check.number for check in checks]
     if check_numbers != list(range(1, len(checks) + 1)):
         raise InvalidRecordInput("Kani 0.67 per-check results are not a complete numbered sequence")
+    harness_assertion_checks = [
+        check
+        for check in checks
+        if kani_check_is_harness_assertion(check.name, harness_identity)
+    ]
+    explicit_assertion_checks = [
+        check
+        for check in harness_assertion_checks
+        if not kani_check_is_compiler_safety(check.description)
+    ]
+    compiler_safety_checks = [
+        check
+        for check in harness_assertion_checks
+        if kani_check_is_compiler_safety(check.description)
+    ]
+    other_checks = [
+        check
+        for check in checks
+        if not check.name.startswith(harness_identity + ".")
+    ]
     successful_claim_assertions = tuple(
         check.name
-        for check in checks
-        if check.name.startswith(harness_identity + ".assertion.")
-        and check.description.startswith("assertion failed:")
-        and check.status == "SUCCESS"
+        for check in explicit_assertion_checks
+        if check.status == "SUCCESS"
     )
     if not successful_claim_assertions:
+        status_counts = {
+            status: sum(check.status == status for check in explicit_assertion_checks)
+            for status in ("SUCCESS", "FAILURE", "UNREACHABLE", "UNDETERMINED")
+        }
         raise EvidenceNotEstablished(
             f"Kani did not establish an explicit assertion in harness {harness_identity!r}; "
-            "a successful run without a successful harness assertion is vacuous for this intake"
+            "a successful run without a successful harness assertion is vacuous for this intake. "
+            f"Found {len(checks)} check(s): {len(explicit_assertion_checks)} harness "
+            f"assertion check(s) ({status_counts['SUCCESS']} SUCCESS, "
+            f"{status_counts['FAILURE']} FAILURE, {status_counts['UNREACHABLE']} UNREACHABLE, "
+            f"{status_counts['UNDETERMINED']} UNDETERMINED), "
+            f"{len(compiler_safety_checks)} compiler-safety check(s) under the harness "
+            f"namespace, and {len(other_checks)} check(s) attributed to other functions or "
+            "library code. Accepted: a SUCCESS check named "
+            f"{harness_identity!r} + '.assertion.<n>' whose description is a Rust/Kani "
+            "assertion -- assert!/assert_eq!/debug_assert! report 'assertion failed: <expr>' "
+            "or a quoted custom message, and kani::assert(cond, \"msg\") reports the message "
+            "verbatim. Not accepted: kani::assume (emits no assertion check), kani::cover "
+            "(a '.cover.<n>' property), compiler safety checks (overflow, bounds, unwrap, "
+            "explicit panic) which Kani also names '.assertion.<n>', and checks attributed "
+            "to other functions or library code. Change: add "
+            "kani::assert(<condition>, \"<why this proves the obligation>\") or "
+            "assert!(<condition>)/assert_eq!(...) to the harness (inside a bounded loop is "
+            "fine) so Kani reports a successful assertion check, then re-run."
         )
 
     check_count = len(checks)

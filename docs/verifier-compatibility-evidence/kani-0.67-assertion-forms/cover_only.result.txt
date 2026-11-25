@@ -1,0 +1,17 @@
+
+RESULTS:
+Check 1: proofs::cover_only.cover.1
+	 - Status: SATISFIED
+	 - Description: "cover condition: x == 3"
+	 - Location: src/lib.rs:35:9 in function proofs::cover_only
+
+
+SUMMARY:
+ ** 0 of 0 failed
+
+ ** 1 of 1 cover properties satisfied
+
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.014292211s
+

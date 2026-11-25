@@ -1,0 +1,64 @@
+
+RESULTS:
+Check 1: proofs::assertions_in_bounded_loop.assertion.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:26 in function proofs::assertions_in_bounded_loop
+
+Check 2: proofs::assertions_in_bounded_loop.assertion.2
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:35 in function proofs::assertions_in_bounded_loop
+
+Check 3: proofs::assertions_in_bounded_loop.assertion.3
+	 - Status: SUCCESS
+	 - Description: "element reflexive"
+	 - Location: src/lib.rs:20:13 in function proofs::assertions_in_bounded_loop
+
+Check 4: proofs::assertions_in_bounded_loop.assertion.4
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:21 in function proofs::assertions_in_bounded_loop
+
+Check 5: proofs::assertions_in_bounded_loop.assertion.5
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:30 in function proofs::assertions_in_bounded_loop
+
+Check 6: proofs::assertions_in_bounded_loop.assertion.6
+	 - Status: SUCCESS
+	 - Description: "assertion failed: xs[i] == xs[i]"
+	 - Location: src/lib.rs:21:13 in function proofs::assertions_in_bounded_loop
+
+Check 7: proofs::assertions_in_bounded_loop.assertion.7
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:22:13 in function proofs::assertions_in_bounded_loop
+
+Check 8: proofs::assertions_in_bounded_loop.array_bounds.1
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:26 in function proofs::assertions_in_bounded_loop
+
+Check 9: proofs::assertions_in_bounded_loop.array_bounds.2
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:20:35 in function proofs::assertions_in_bounded_loop
+
+Check 10: proofs::assertions_in_bounded_loop.array_bounds.3
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:21 in function proofs::assertions_in_bounded_loop
+
+Check 11: proofs::assertions_in_bounded_loop.array_bounds.4
+	 - Status: SUCCESS
+	 - Description: "index out of bounds: the length is less than or equal to the given index"
+	 - Location: src/lib.rs:21:30 in function proofs::assertions_in_bounded_loop
+
+
+SUMMARY:
+ ** 0 of 11 failed
+
+VERIFICATION:- SUCCESSFUL
+Verification Time: 0.023272548s
+

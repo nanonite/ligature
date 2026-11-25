@@ -205,6 +205,8 @@ from validate_work_package import (
 from validate_work_package import (
     load_validator as load_work_package_validator,  # noqa: E402
 )
+import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 from verus_binary import verus_binary_sha256  # noqa: E402
 
 PROOF_FILE_NAME = "proof.json"
@@ -2187,6 +2189,7 @@ def read_proof_target(
     expected_verus_hash: str | None = None,
     expected_harness: str | None = None,
     expected_verus_version: str | None = None,
+    expected_verifier_version: str | None = None,
     expected_verus_source_hash: str | None = None,
     expected_verus_binary_hash: str | None = None,
     expected_kani_source_hash: str | None = None,
@@ -2232,6 +2235,13 @@ def read_proof_target(
                 f"{certificate.verifier_version!r}, not the recorded "
                 f"{expected_verus_version!r}"
             )
+        if expected_verifier_version is not None:
+            actual = verifier_pins.normalize_version("verus", certificate.verifier_version)
+            if actual != expected_verifier_version:
+                raise EvidenceNotEstablished(
+                    f"{_relative(path, workspace)} reports Verus version {actual!r}, not the "
+                    f"recorded supported version {expected_verifier_version!r}"
+                )
         if expected_verus_binary_hash is not None:
             current_binary_hash = _local_verus_binary_hash(workspace)
             if current_binary_hash is None:
@@ -2284,6 +2294,14 @@ def read_proof_target(
             raise InvalidRecordInput(
                 f"{target!r} does not record the supported Kani version {KANI_VERSION!r}"
             )
+        if expected_verifier_version is not None and (
+            verifier_pins.normalize_version("kani", expected_kani_version)
+            != expected_verifier_version
+        ):
+            raise InvalidRecordInput(
+                f"{target!r} records Kani version {expected_verifier_version!r}, which does "
+                f"not match the supported pin {KANI_VERSION!r}"
+            )
         crate_root = kani_crate_root(workspace, crate_spec)
         return read_kani_result(
             workspace,
@@ -2322,6 +2340,54 @@ def read_proof_target(
         raise InvalidRecordInput("Kani source or harness scope was recorded for non-Kani evidence")
     path = certificate_path_for(workspace, target, obligation_id)
     return read_certificate(path, workspace, obligation_id)
+
+
+def require_supported_verifier_version(
+    workspace: Path,
+    descriptor: dict | None,
+    verifier: str,
+    certificates: list[Certificate],
+) -> str | None:
+    """Refuse evidence whose recorded verifier version is not a supported pin.
+
+    ``why3find`` certificates do not carry cargo-creusot's version, so a
+    Creusot certificate legitimately has nothing to compare; Verus and Kani
+    evidence does carry one, and a missing Verus version is a refusal (an
+    exact supported pin cannot be established), not a silent pass.
+    """
+    observed = {
+        certificate.verifier_version
+        for certificate in certificates
+        if certificate.verifier_version
+    }
+    if not observed:
+        if verifier == "verus":
+            raise EvidenceNotEstablished(
+                "the Verus evidence records no verifier version; an exact supported "
+                "Verus pin cannot be established -- re-run the supported Verus release "
+                "and record assurance again"
+            )
+        return None
+    normalized: set[str] = set()
+    for raw in sorted(observed):
+        try:
+            version, problem = verifier_pins.check_evidence_version(
+                verifier, raw, workspace, descriptor
+            )
+        except verifier_matrix.MatrixError as exc:
+            raise InvalidRecordInput(
+                f"cannot read the verifier compatibility matrix: {exc}"
+            ) from exc
+        if problem is not None:
+            raise EvidenceNotEstablished(problem.message)
+        if version is not None:
+            normalized.add(version)
+    if len(normalized) != 1:
+        raise InvalidRecordInput(
+            f"the {verifier} evidence records more than one verifier version "
+            f"({sorted(normalized)}); one assurance record cannot name several pins"
+        )
+    return next(iter(normalized))
 
 
 def _record_for(
@@ -2388,6 +2454,17 @@ def _record_for(
             "for"
         )
     scope = {"proof_targets": ",".join(sorted({c.relative for c in certificates}))}
+    # chainlink #245: stamp the exact supported version the evidence reports.
+    # Optional/additive: why3find certificates carry no cargo-creusot
+    # version, so a Creusot record legitimately has no generic field.
+    evidence_versions = {
+        verifier_pins.normalize_version(verifier, certificate.verifier_version)
+        for certificate in certificates
+        if certificate.verifier_version
+    }
+    evidence_versions.discard(None)
+    if len(evidence_versions) == 1:
+        scope["verifier_version"] = next(iter(evidence_versions))
     if verifier == "creusot":
         # A why3find certificate is a full proof of the source contract, so
         # the verified input domain is the contract's whole domain -- recorded
@@ -2632,6 +2709,16 @@ def record_assurance(
             f"workspace does not exist or is not a directory: {workspace}"
         )
     workspace = workspace.resolve()
+    descriptor_file = descriptor_path or (workspace / "project-descriptor.json")
+    descriptor: dict | None = None
+    if descriptor_file.is_file():
+        try:
+            descriptor = load_project_descriptor(descriptor_file)
+        except (ProjectDescriptorError, OSError):
+            # The version check can still use the matrix's supported set;
+            # external evidence has its own, stricter descriptor refusal
+            # below. Falling back to None must never become a crash.
+            descriptor = None
     work_package, manifest, _manifest_path = resolve_manifest(workspace, target)
     declared = parse_proof_specs(proof_specs) if proof_specs else {}
     verus_functions = parse_verus_function_specs(verus_function_specs or [])
@@ -2721,14 +2808,11 @@ def record_assurance(
 
     external_declarations: dict[str, dict] = {}
     if external_results:
-        descriptor_file = descriptor_path or (workspace / "project-descriptor.json")
-        try:
-            descriptor = load_project_descriptor(descriptor_file)
-        except ProjectDescriptorError as exc:
+        if descriptor is None:
             raise InvalidRecordInput(
                 f"cannot read the project descriptor required for external evidence declarations "
-                f"({descriptor_file}): {exc}"
-            ) from exc
+                f"({descriptor_file})"
+            )
         external_declarations = {
             entry["kind"]: entry
             for entry in (descriptor.get("external_evidence") or ())
@@ -2883,6 +2967,9 @@ def record_assurance(
                 )
                 for spec in declared[obligation_id]
             ]
+        # chainlink #245: never record evidence for a version Ligature does
+        # not support, or one that contradicts the descriptor's exact pin.
+        require_supported_verifier_version(workspace, descriptor, verifier, certificates)
         record, evidence_kind = _record_for(guarantee, certificates, provenance)
         result = satisfies(guarantee["required_assurance"], record)
         if not result:

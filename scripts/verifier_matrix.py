@@ -296,6 +296,7 @@ def matrix_summary(matrix: dict | None = None, root: Path | None = None) -> dict
             "verifier": entry["verifier"],
             "status": entry["status"],
             "selectable": bool(entry["selectable"]),
+            "binary_sha256": entry.get("binary_sha256"),
             "platform": entry["platform"],
             "primary": dict(toolchain["primary"]),
             "supporting_tools": [dict(tool) for tool in toolchain["supporting_tools"]],

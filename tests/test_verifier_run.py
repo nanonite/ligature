@@ -2691,5 +2691,112 @@ class PipelineCommandTest(VerifierRunFixture):
         self.assertIn("generate-work-package --plan", err.getvalue())
 
 
+class VerifierVersionEnforcementTest(VerifierRunFixture):
+    """chainlink #245: run-verifier refuses an absent/unsupported verifier.
+
+    The fixture's manifest uses Creusot, so a declared backend is enough to
+    make its exact version required. ``with_command_executable`` is the
+    documented test/embedding substitution hook and deliberately clears the
+    real-plugin version refusal; these tests exercise the unsubstituted
+    path, where the real plugin identity is what a run would use.
+    """
+
+    def install_version_probe(self, output: str, name: str = "cargo-creusot"):
+        path = self.root / name
+        path.write_text(
+            "#!/usr/bin/env python3\n"
+            f"print({output!r})\n"
+        )
+        path.chmod(0o755)
+        return path
+
+    def declare_backend(self, verifier: str, command: str) -> None:
+        path = self.root / "project-descriptor.json"
+        descriptor = json.loads(path.read_text())
+        descriptor.setdefault("verifier_backends", {})[verifier] = {"command": command}
+        path.write_text(json.dumps(descriptor) + "\n")
+
+    def dry_run(self, run_id: str, verifier: str = "creusot"):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--work-package", "WP-DEMO",
+                "--verifier", verifier,
+                "--run-id", run_id,
+                "--dry-run",
+            ])
+        return code, json.loads(out.getvalue())
+
+    def test_exact_supported_version_is_recorded_and_revalidates(self):
+        executable = self.install_version_probe("cargo-creusot 0.12.0-dev")
+        self.declare_backend("creusot", f"{executable} creusot version")
+
+        run = self.fake_run(self.resolve(run_id="run-version-ok"))
+        self.assertIsNone(run.verifier_version_problem)
+        self.assertEqual(run.verifier_version, "0.12.0-dev")
+
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["verifier_version"], "0.12.0-dev")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_unsupported_version_refuses_before_executing_and_dry_run_warns(self):
+        executable = self.install_version_probe("cargo-creusot 9.9.9")
+        self.declare_backend("creusot", f"{executable} creusot version")
+
+        run = self.resolve(run_id="run-version-bad")
+        self.assertEqual(
+            run.verifier_version_problem["code"], "verifier-version-unsupported"
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "verifier-version-unsupported")
+        self.assertIn("9.9.9", raised.exception.message)
+        self.assertFalse(run.run_root.exists())
+
+        code, payload = self.dry_run("run-version-bad-dry")
+        self.assertEqual(code, 0)
+        pending = [
+            warning
+            for warning in payload["warnings"]
+            if warning["code"] == "verifier-version-unsupported"
+        ]
+        self.assertEqual(len(pending), 1)
+        self.assertIn("9.9.9", pending[0]["message"])
+        self.assertNotIn(
+            "verifier_version",
+            payload,
+            "a rejected run has no verified version to stamp",
+        )
+
+    def test_absent_verifier_refuses_before_executing_and_dry_run_warns(self):
+        missing = self.root / "missing" / "cargo-creusot"
+        self.declare_backend("creusot", f"{missing} creusot version")
+
+        run = self.resolve(run_id="run-version-absent")
+        self.assertEqual(
+            run.verifier_version_problem["code"], "verifier-version-unsupported"
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                run, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "verifier-version-unsupported")
+        self.assertIn("no executable resolves", raised.exception.message)
+
+        code, payload = self.dry_run("run-version-absent-dry")
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            any(
+                warning["code"] == "verifier-version-unsupported"
+                for warning in payload["warnings"]
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -66,6 +66,8 @@ from project_descriptor import (  # noqa: E402
 from extract_c_static import strip_noncode  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from validate_work_package import gate_g1a, load_validator  # noqa: E402
+import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 from verus_binary import verus_binary_sha256  # noqa: E402
 
 RUN_SCHEMA_VERSION = "1.0"
@@ -218,6 +220,15 @@ class VerifierRun:
     config_file: str
     why3find: dict | None = None
     verus_binary_sha256: str | None = None
+    # The installed verifier's exact reported version when a supported pin
+    # was observed (chainlink #245). Additive: absent on older records and
+    # when no executable resolves in an unenforced test harness.
+    verifier_version: str | None = None
+    # A pending absence/unsupported/binary mismatch, reported by --dry-run
+    # and refused only when execution starts. Keeping it on the resolved run
+    # (rather than raising during resolution) lets --dry-run and
+    # --fetch-cache report the same condition without creating anything.
+    verifier_version_problem: dict | None = None
     # None when metadata does not apply (non-Verus) or could not tell; False
     # when cargo metadata reports no verus opt-in. --dry-run reports False as a
     # pending requirement; the authoritative check is the post-run warning.
@@ -266,6 +277,12 @@ class VerifierRun:
             cargo=argv,
             command=command,
             input_hashes=input_hashes,
+            # A substituted runner owns execution in a test harness or an
+            # embedding caller; the real verifier plugin's version probe no
+            # longer describes what runs. Keep a successfully observed
+            # version in the record, but do not block the substituted run on
+            # an absent/unsupported plugin the caller deliberately replaced.
+            verifier_version_problem=None,
         )
         digest = _canonical_digest(_configuration_payload_for_run(candidate))
         return replace(candidate, config_digest=digest)
@@ -1691,6 +1708,44 @@ def resolve_verifier_run(
     toolchain_file = _toolchain_file(workspace, crate_dir, metadata)
     _check_toolchain_file(toolchain_file, toolchain)
     matrix_entry = _matrix_entry(descriptor, crate_dir, selected)
+    # chainlink #245: resolve the exact installed version now, but do not
+    # refuse resolution: --dry-run/--fetch-cache must be able to report the
+    # condition as pending, exactly like the cache and why3find checks.
+    # execute_verifier_run refuses before creating anything or invoking the
+    # verifier. with_command_executable() clears the problem for a
+    # test/embedding runner that substitutes the executable.
+    try:
+        version_observation = verifier_pins.observe(
+            selected,
+            workspace,
+            descriptor,
+            matrix_entry=matrix_entry,
+        )
+    except verifier_matrix.MatrixError as exc:  # pragma: no cover - bundled matrix is valid
+        version_observation = verifier_pins.Observation(
+            verifier=selected,
+            state=verifier_pins.UNAVAILABLE,
+            code=verifier_pins.PROBLEM_UNAVAILABLE,
+            message=f"cannot read the verifier compatibility matrix: {exc}",
+        )
+    verifier_version = (
+        version_observation.observed_version if version_observation.ok else None
+    )
+    version_problem = (
+        None
+        if version_observation.ok or not version_observation.enforced
+        else {
+            "code": version_observation.code or verifier_pins.PROBLEM_UNSUPPORTED,
+            "message": version_observation.message,
+            "required_inputs": [
+                (
+                    f"install exactly a supported {selected} version "
+                    f"({', '.join(version_observation.required_versions) or 'see the matrix'}) "
+                    "or update the descriptor's toolchains[] selection"
+                )
+            ],
+        }
+    )
     audit_errors = _audit_drift(workspace, descriptor, crate_dir)
     if audit_errors:
         raise VerifierRunError(
@@ -1880,6 +1935,8 @@ def resolve_verifier_run(
         config_file=_display_path(workspace, config_file),
         why3find=why3find,
         verus_binary_sha256=verus_binary_hash,
+        verifier_version=verifier_version,
+        verifier_version_problem=version_problem,
         verus_opt_in=verus_opt_in,
     )
 
@@ -1980,6 +2037,11 @@ def _record(
         **(
             {"verus_binary_sha256": run.verus_binary_sha256}
             if run.verus_binary_sha256 is not None
+            else {}
+        ),
+        **(
+            {"verifier_version": run.verifier_version}
+            if run.verifier_version is not None
             else {}
         ),
         "cache": {
@@ -2129,6 +2191,17 @@ def execute_verifier_run(
     timeout: int = 3600,
 ) -> dict:
     """Execute a resolved run, publish its record atomically and return it."""
+    # chainlink #245: refuse an absent/unsupported verifier before creating
+    # anything or invoking Cargo. --dry-run reports the same condition as a
+    # pending warning, and with_command_executable() clears it for a
+    # substituted test/embedding runner.
+    if run.verifier_version_problem is not None:
+        problem = run.verifier_version_problem
+        raise VerifierRunError(
+            str(problem["code"]),
+            str(problem["message"]),
+            list(problem.get("required_inputs") or []),
+        )
     if run.run_root.exists():
         raise VerifierRunError(
             "run-root-exists",
@@ -2452,6 +2525,34 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     if errors:
         return [f"{path} is not a valid verifier-run record: {error.message}" for error in errors[:5]]
     errors = []
+    # chainlink #245: a record that names the verified version must still
+    # name a supported/pinned one. Legacy records without the additive field
+    # stay valid.
+    recorded_version = record.get("verifier_version")
+    if recorded_version is not None:
+        descriptor = None
+        descriptor_file = workspace / "project-descriptor.json"
+        if descriptor_file.is_file():
+            try:
+                descriptor = load_project_descriptor(descriptor_file)
+            except (ProjectDescriptorError, OSError):
+                descriptor = None
+        try:
+            _normalized, version_problem = verifier_pins.check_evidence_version(
+                str(record.get("verifier")),
+                recorded_version,
+                workspace,
+                descriptor,
+            )
+        except verifier_matrix.MatrixError as exc:
+            version_problem = None
+            errors.append(f"cannot verify the recorded verifier version: {exc}")
+        else:
+            if version_problem is not None:
+                errors.append(
+                    f"{path} records verifier version {recorded_version!r}, which is not a "
+                    f"supported pin: {version_problem.message}"
+                )
     # A run that verified nothing is not evidence, whatever its status says.
     # This is checked before the command-shape gates so a legacy 1.6.3 record
     # that still says completed is rejected without a schema change (#243).
@@ -2978,6 +3079,15 @@ def main(argv: list[str]) -> int:
                     ),
                 }
             )
+        if run.verifier_version_problem is not None:
+            # chainlink #245: the real run refuses this before invoking the
+            # verifier; --dry-run names it as a pending requirement.
+            warnings.append(
+                {
+                    "code": str(run.verifier_version_problem["code"]),
+                    "message": str(run.verifier_version_problem["message"]),
+                }
+            )
         # The same condition the real run refuses on (cache-missing or
         # cache-stale), reported as a pending requirement (#233).
         problem = _cache_pending_problem(run, run.workspace / run.cache_path)
@@ -2994,6 +3104,11 @@ def main(argv: list[str]) -> int:
             **(
                 {"verus_binary_sha256": run.verus_binary_sha256}
                 if run.verus_binary_sha256 is not None
+                else {}
+            ),
+            **(
+                {"verifier_version": run.verifier_version}
+                if run.verifier_version is not None
                 else {}
             ),
             "configuration": {

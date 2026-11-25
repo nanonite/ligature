@@ -742,6 +742,12 @@
       "summary": "Load and semantically validate the versioned tested-verifier compatibility matrix, recompute pair/source/lock identities and verify retained evidence hashes."
     },
     {
+      "path": "scripts/verifier_pins.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "Derive the exact supported verifier-version table from the tested compatibility matrix, discover the verifiers a project actually uses (descriptor backends, toolchain selections, work-package harnesses), probe the installed executable's reported version (and optional binary hash), and expose blocking findings for doctor/check/run-verifier and record-assurance (chainlink #245)."
+    },
+    {
       "path": "scripts/verifier_policy.py",
       "role": "shared-loader",
       "disposition": "runtime-required",
@@ -1584,6 +1590,11 @@
       "path": "tests/test_scope_reduction.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_verifier_pins.py",
+      "disposition": "test-only",
+      "kind": "unit"
     }
   ],
   "fixtures": [
@@ -1738,15 +1749,15 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 123,
+      "runtime-required": 124,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 89,
+      "test-only": 90,
       "vendored-runtime": 1
     },
-    "total_entries": 233,
-    "test_count": 75,
+    "total_entries": 235,
+    "test_count": 76,
     "registered_cli_command_count": 58
   },
   "documentation_and_templates": [

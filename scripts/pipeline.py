@@ -402,6 +402,7 @@ import adjudicator  # noqa: E402
 import resources  # noqa: E402
 import toolchain  # noqa: E402
 import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 from schema_cli import SchemaError, export_schema, render_schema, render_schema_list  # noqa: E402
 import callsite_decisions  # noqa: E402
 import configure_cargo_profile  # noqa: E402
@@ -3613,6 +3614,38 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     print(f"  error: {error}")
                 return 1
             print("  toolchains: ok")
+    # chainlink #245: the project's own used verifiers must be present and
+    # report exactly a supported matrix version. Only declared uses are
+    # required -- a project that does not use Verus is never blocked for
+    # lacking cargo-verus. An absent or unsupported verifier is a blocking
+    # doctor state, so this returns 1 (the exit-code contract's blocking
+    # finding code) after printing the exact remedy.
+    print("Verifier versions:")
+    if descriptor is None:
+        print("  not checked -- no valid project descriptor")
+    else:
+        try:
+            verifier_observations = verifier_pins.evaluate_verifiers(
+                args.workspace, descriptor
+            )
+        except verifier_matrix.MatrixError as exc:
+            print(f"  error: {exc}")
+            return 1
+        if not verifier_observations:
+            print("  none in use")
+        else:
+            for observation in verifier_observations:
+                suffix = "" if observation.enforced else " (not required: no local verifier declared)"
+                print(
+                    f"  {observation.verifier}: {observation.state} "
+                    f"-- {observation.message}{suffix}"
+                )
+            if any(
+                not observation.ok and observation.enforced
+                for observation in verifier_observations
+            ):
+                return 1
+            print("  verifier versions: ok")
     print("Crate build profiles:")
     if descriptor is None:
         print("  not checked -- no valid project descriptor")

@@ -808,6 +808,9 @@ def check_record_certificates(
             verifier = verifier_for_manifest_harness(harness) if isinstance(harness, str) else None
             verus_hash = scope.get("verus_output_sha256") if isinstance(scope, dict) else None
             verus_version = scope.get("verus_version") if isinstance(scope, dict) else None
+            verifier_version = (
+                scope.get("verifier_version") if isinstance(scope, dict) else None
+            )
             verus_source_hash = scope.get("verus_source_sha256") if isinstance(scope, dict) else None
             verus_binary_hash = (
                 scope.get("verus_binary_sha256") if isinstance(scope, dict) else None
@@ -1049,6 +1052,11 @@ def check_record_certificates(
                         expected_harness=harness if isinstance(harness, str) else None,
                         expected_verus_version=(
                             verus_version if isinstance(verus_version, str) else None
+                        ),
+                        expected_verifier_version=(
+                            verifier_version
+                            if isinstance(verifier_version, str)
+                            else None
                         ),
                         expected_verus_source_hash=(
                             verus_source_hash if isinstance(verus_source_hash, str) else None

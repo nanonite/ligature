@@ -46,6 +46,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adjudicator  # noqa: E402
 import resources  # noqa: E402
 import scope_reduction  # noqa: E402
+import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 
 import exit_codes  # noqa: E402
 from project_descriptor import ProjectDescriptorError  # noqa: E402
@@ -2880,9 +2882,45 @@ def _next_action(analysis: Analysis) -> dict | None:
     return None
 
 
+def _verifier_version_findings(
+    workspace: Path, descriptor: dict | None
+) -> list[NormalizedFinding]:
+    """One blocking finding per used verifier that is absent or not pinned.
+
+    Every verifier the project declares -- descriptor backends, toolchain
+    selections, or work-package harnesses -- must be installed at exactly a
+    supported version. A project that declares none is never asked to
+    install anything. A matrix that cannot be read is reported by its own
+    integrity check, so this surface stays an honest empty list rather than
+    turning a data error into a second, misleading finding.
+    """
+    if descriptor is None:
+        return []
+    try:
+        observations = verifier_pins.evaluate_verifiers(workspace, descriptor)
+    except verifier_matrix.MatrixError:
+        return []
+    return [
+        NormalizedFinding(
+            gate_id="verifier-version",
+            severity="high",
+            subject=observation.verifier,
+            reason=observation.message,
+            authority="mechanized-gate",
+            provenance="scripts/verifier_pins.py:evaluate_verifiers",
+        )
+        for observation in observations
+        if not observation.ok and observation.enforced
+    ]
+
+
 def build_consolidated_check(workspace: Path, descriptor_path: Path, *, issue: int | None = None) -> dict:
     analysis = analyze(workspace, descriptor_path, issue=issue)
     findings = [f.as_dict() for f in analysis.findings]
+    findings.extend(
+        finding.as_dict()
+        for finding in _verifier_version_findings(workspace, analysis.descriptor)
+    )
     # Consolidate by dedup_key without double-counting; keep first
     # provenance (deterministic because findings are produced in a fixed
     # module/gate order).

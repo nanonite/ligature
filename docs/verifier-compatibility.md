@@ -59,6 +59,22 @@ None of these entries establishes production source proof coverage or
 resolves the 0.14 declared-shell mismatch (epic #2). The 0.14 row exists so
 that the mismatch cannot be mistaken for the tested 0.12 pair.
 
+## Exact supported versions are enforced (#245)
+
+The tested, selectable rows above are also the supported-version table.
+Ligature probes the installed executable's own reported version and requires
+an exact match; a prefix, a semver-compatible neighbour, or an older build
+is unsupported. The table is upgrade-only -- a release moves it forward and
+there is no downgrade path. `doctor` and `check` report an absent or
+unsupported verifier the project actually declares, `run-verifier` refuses
+before executing, and `record-assurance` refuses evidence that names an
+unsupported version. A matrix entry may add an optional `binary_sha256` for
+a measured executable; when declared, a same-version binary with a different
+hash is a finding, but the hash is never required. Only verifiers the
+project uses -- through `verifier_backends`, a `toolchains[]` selection, or
+a work-package harness -- are required, so a project that does not use Verus
+is never blocked for lacking `cargo-verus`.
+
 ## Per-project-root selection
 
 The project descriptor may select one entry per independent root:

@@ -215,7 +215,9 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
 
     FUNCTION = "scheduler::check_dispatch"
     OBLIGATION = "Scheduler.C001"
-    VERUS_VERSION = "0.2026.10.01"
+    # The matrix's tested, selectable Verus pin (chainlink #245): evidence
+    # naming any other exact version is refused at record time.
+    VERUS_VERSION = "0.2026.05.24.ecee80a"
 
     def setUp(self):
         super().setUp()
@@ -237,6 +239,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         proved_notes=None,
         failed_notes=(),
         function=FUNCTION,
+        version=None,
     ):
         self.verus_path.parent.mkdir(parents=True, exist_ok=True)
         self.verus_path.write_text(
@@ -256,7 +259,9 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
                         "errors": 0 if success else 1,
                         "is-verifying-entire-crate": True,
                     },
-                    "verus-build": {"version": self.VERUS_VERSION},
+                    "verus-build": {
+                        "version": self.VERUS_VERSION if version is None else version
+                    },
                 },
                 indent=2,
             )
@@ -283,12 +288,55 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             f"verus-json:ci/results/verus-output.json#{self.FUNCTION}",
         )
         self.assertEqual(record["evidence"]["scope"]["verus_version"], self.VERUS_VERSION)
+        # chainlink #245: the generic exact-version stamp is additive beside
+        # the pre-existing verus_version scope key.
+        self.assertEqual(
+            record["evidence"]["scope"]["verifier_version"], self.VERUS_VERSION
+        )
 
         manifests, closure, reports, findings = self.gate_view()
         self.assertEqual(findings, [])
         self.assertEqual(gate_g14.check_record_certificates(self.root, closure, reports), [])
         self.assertEqual(
             gate_g14.check_record_derivation(closure, manifests, reports), []
+        )
+
+    def test_an_unsupported_verus_version_is_refused(self):
+        self.write_verus_json(version="0.2026.10.01")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("supports exactly", str(caught.exception))
+        self.assertIn("0.2026.10.01", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_a_verus_result_without_a_version_is_refused(self):
+        self.write_verus_json()
+        data = json.loads(self.verus_path.read_text())
+        data.pop("verus-build", None)
+        self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("records no verifier version", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_g14_rejects_a_stale_generic_verifier_version(self):
+        self.record()
+        report_path = self.root / f"ci/results/{WORK_PACKAGE}.json"
+        report = json.loads(report_path.read_text())
+        record = report["obligation_records"][0]["record"]
+        record["evidence"]["scope"]["verifier_version"] = "0.2026.10.01"
+        report_path.write_text(json.dumps(report, indent=2) + "\n")
+
+        manifests, closure, reports, findings = self.gate_view()
+        certificates = gate_g14.check_record_certificates(
+            self.root, closure, reports
+        )
+        self.assertTrue(
+            any(
+                "not the recorded supported version" in str(finding)
+                for finding in certificates
+            ),
+            certificates,
         )
 
     def test_aggregate_success_without_the_exact_function_note_is_not_evidence(self):

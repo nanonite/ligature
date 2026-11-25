@@ -49,6 +49,11 @@
       "pattern": "^sha256:[0-9a-f]{64}$",
       "description": "Optional SHA-256 of the Verus executable selected for a Verus run (chainlink #242). The Verus JSON identifies a build by version, profile, platform, toolchain and commit but not by binary hash, and two builds can share a version string. Absent records stay valid; --check compares the hash when it is present."
     },
+    "verifier_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Optional exact version the installed verifier reported for this run, matched against a tested, selectable compatibility-matrix entry (chainlink #245). Additive: records without it stay valid. --check rejects a recorded version that is no longer supported or that contradicts a descriptor toolchain pin."
+    },
     "cache": {
       "type": "object",
       "description": "The shared pinned Cargo registry/git cache this run was seeded from. The listing digest covers names and sizes only.",

@@ -127,6 +127,11 @@
           "type": "boolean",
           "description": "Whether `toolchain plan` may select this entry. An entry with status other than `tested`, or a mismatched Creusot pair, must be false."
         },
+        "binary_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "description": "Optional SHA-256 of the exact verifier executable measured for this entry (chainlink #245). When declared, a project whose installed binary advertises the same version but a different hash is reported as a finding. Optional deliberately: the matrix's tested versions are the required pin and a hash is only compared when it is known."
+        },
         "platform": {
           "type": "object",
           "required": [
@@ -552,6 +557,11 @@
         "version": {
           "type": "string",
           "minLength": 1
+        },
+        "binary_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$",
+          "description": "Optional SHA-256 of this exact tool executable, when measured (chainlink #245). Either this or the entry-level `binary_sha256` may declare it; the hash is never required."
         }
       }
     }

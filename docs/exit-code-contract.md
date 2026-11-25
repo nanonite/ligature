@@ -39,6 +39,18 @@ current behavior, which is called out below as a known, open drift.
 
 Values 6+ are reserved; this contract does not assign them.
 
+**Verifier version enforcement (chainlink #245).** An absent or
+unsupported verifier the project actually uses is a blocking finding, never
+a new exit code: `doctor` returns **1**, `check` returns its normal
+blocking-findings code (**1**) through a high-severity `verifier-version`
+finding, `run-verifier` refuses resolution/execution with **2** and the
+stable `verifier-version-unsupported` code (or `verifier-binary-unsupported`
+for a declared-hash mismatch), and `record-assurance` refuses with **1**
+when the evidence's recorded version is absent or not a supported/pinned
+entry. A project that does not use a verifier is never failed for not
+having it. `--dry-run` still exits **0** and reports the verifier condition
+as a pending warning, like the cache and why3find pending checks.
+
 **Exit 0 is not a progress signal for `check next` (chainlink #234 defect
 5, documented by #235).** `check next` (`ligature check next`, or
 `check --json`) can exit **0** while `next_action.kind` is
@@ -116,7 +128,7 @@ generic envelope.
 | `check` | Returns `result.exit_code`: 0 clean/non-blocking, 1 blocking finding, 2 invalid input, 3 pending human decision, 4 backend unavailable, or 5 gate-integrity failure, with the shared precedence above. | yes |
 | `status` | 0 when the version 1.1 project-state report is produced. State findings are data, not an exit threshold. Default status checks recorded Kani source/harness freshness without rerunning Kani; `--revalidate` opts into G14 reruns. | yes |
 | `write-set-check` | 0 clean; 1 conformance violations; 2 when a valid write-set cannot be evaluated. | yes |
-| `doctor` | 0 current/healthy; 1 managed-file, descriptor, or policy state needs action; 2 installation metadata is unreadable/unavailable. | no |
+| `doctor` | 0 current/healthy; 1 managed-file, descriptor, policy state, or a used verifier being absent/unsupported needs action; 2 installation metadata is unreadable/unavailable. | no |
 | `version` | 0 for a version report or a successful `--verify`; 1 when `--verify` rejects the executable attestation. | no |
 | `toolchain` | 0 when `list`/`show`/`plan`/`lock` produces its report or `check` finds no selection/evidence/lock problem; 1 when `check` reports a matrix, evidence or locked-identity problem; 2 for an unknown entry, invalid selection, unreadable descriptor or invalid lock. Read-only. | yes |
 | `schema` | 0 when the bundled catalog/schema is inspected or exported; 1 for an unknown bundled schema, unreadable resource, or refused export. Argparse usage errors exit 2. | yes |
@@ -135,12 +147,12 @@ generic envelope.
 | `generate-feature-ledger`, `generate-contact-sheet` | 0 generated; 1 refusal or generation error. | no |
 | `extract-c-static`, `render-witness`, `check-bridges` | 0 operation succeeded; 1 dispatcher-caught refusal/error or failed bridge dispatch/check. | no |
 | `extract-scope` | 0 result written or `--check` reproduced the stored result exactly; 1 `--check` found stale/invalid evidence, an altered classification/site/count/binding, or a dispatcher-caught error; 2 declaration/selector/evidence refusal with nothing written. | no |
-| `run-verifier` | 0 verifier run completed (or `--dry-run`/`--check` succeeded); 1 verifier command failed/timed out, a shared input changed during the run, or `--check` found a stale/tampered record; 2 resolution/configuration refusal with nothing executed. | yes |
+| `run-verifier` | 0 verifier run completed (or `--dry-run`/`--check` succeeded); 1 verifier command failed/timed out, a shared input changed during the run, or `--check` found a stale/tampered record; 2 resolution/configuration refusal with nothing executed, including an absent/unsupported used verifier (`verifier-version-unsupported`) or a declared-hash mismatch (`verifier-binary-unsupported`). | yes |
 | `accept-promotion`, `record-ruling`, `draft`, `approve`, `approve-pair`, `approve-exemption-pair`, `promote-evidence` | 0 operation completed; 1 refusal, failed review/checkpoint, unavailable draft backend, or dispatcher-caught error. | no |
 | `decide-callsites` | 0 decisions recorded; 2 invalid/refused decisions file, an unknown/ambiguous/stale callsite id, or a C_static report set that is not currently valid. Nothing is written on nonzero exit. | no |
 | `accept-policy`, `accept-fixture-value` | 0 decision recorded; 2 command-handled invalid input/refusal. | no |
 | `reduce-scope`, `restore-scope` | 0 scope-reduction record appended; 2 command-handled refusal (invalid cluster/work-package/region, missing or escaping evidence, unreadable/tampered ledger chain, unknown/already-restored reduction, or a tool version that is not strictly newer for a restore). Nothing is written on nonzero exit. | no |
-| `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation; 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
+| `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation, including evidence whose recorded verifier version is absent or not a supported/pinned entry (`verifier-version-unsupported`); 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
 | `authorize-write` | 0 grant recorded; 2 invalid or refused grant request. | yes |
 | `scaffold-crate` | 0 created/already scaffolded; 1 post-generation validation failed; 2 invalid or refused request. | yes |
 | `configure-cargo-profile`, `configure-crate`, `generate-work-package` | 0 completed/unchanged; 2 command-handled invalid input or authorization refusal. | yes |

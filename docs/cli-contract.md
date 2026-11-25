@@ -585,8 +585,9 @@ recorded text is an error. A legacy Verus record with `input_domain` but no
 marker remains valid and non-blocking, and is reported as an `info` G14
 finding naming the re-recording command, so the claim is visibly flagged
 rather than silently trusted. `status --json` reports the same fact on each
-affected obligation as `declared_input_domain` (`value`, always
-`provenance: "declared"`, `declared_by`, `sha256`), and `status` text prints a
+affected obligation as `declared_input_domain` (`value`,
+`provenance` -- `"declared"`, or null for a legacy record that predates the marker --
+`declared_by`, `sha256`), emitted only for a supported record, and `status` text prints a
 `human-declared, not machine-verified` line; neither surface ever calls the
 domain verified.
 

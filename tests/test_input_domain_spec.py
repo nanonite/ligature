@@ -124,12 +124,35 @@ def test_bindings_are_named_typed_and_unique():
         )
 
 
+def _predicate(name, type_name):
+    return {
+        "language": "verus",
+        "bindings": [{"name": name, "type": type_name}],
+        "expression": f"{name} < 2" if type_name == "usize" else "true",
+    }
+
+
+def test_path_qualified_types_are_accepted():
+    for type_name in ("crate::Width", "vstd::seq::Seq<int>"):
+        input_domain_spec.render_input_domain_spec(
+            "Queue.C007", _predicate("width", type_name)
+        )
+
+
+def test_verus_clause_words_are_not_binding_names():
+    with pytest.raises(InputDomainSpecError):
+        input_domain_spec.render_input_domain_spec(
+            "Queue.C007", _predicate("invariant", "usize")
+        )
+
+
 @pytest.mark.parametrize(
     "type_name",
     [
         "usize, b: usize",
         "usize, b",
-        "crate::Width",
+        "usize:usize",
+        "crate:::Width",
         "(usize, usize",
         "usize)",
     ],

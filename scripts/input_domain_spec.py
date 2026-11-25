@@ -99,12 +99,28 @@ HASH_PREFIX = "sha256:"
 
 _OBLIGATION_RE = re.compile(r"^(?P<concept>[A-Z][A-Za-z0-9]*)\.(?P<code>[A-Z][0-9]+)$")
 _BINDING_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]()<>, 0-9]+$")
+_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]()<>:, 0-9]+$")
+# A path separator `::` is part of a type (`crate::Width`, `vstd::seq::Seq<int>`);
+# a lone `:` would read as the next binding.
+_LONE_COLON_RE = re.compile(r"(?<!:):(?!:)|:::")
 # Binding names are rendered as Rust/Verus parameter names, so a keyword
 # would produce a spec fn that does not parse. The list is the strict and
 # reserved Rust keyword set (the lowercase ones can match _BINDING_NAME_RE).
 _RUST_RESERVED_WORDS = frozenset(
     (
+        # Verus mode and clause words that also break a parameter list.
+        "tracked",
+        "ghost",
+        "proof",
+        "spec",
+        "exec",
+        "requires",
+        "ensures",
+        "decreases",
+        "invariant",
+        "forall",
+        "exists",
+        "via",
         "as",
         "break",
         "const",
@@ -277,6 +293,12 @@ def _validate_type_shape(type_name: str, index: int) -> None:
     brackets are allowed where they are balanced -- ``(usize, usize)`` is
     one tuple type and renders as one parameter."""
 
+    if _LONE_COLON_RE.search(type_name):
+        raise InputDomainSpecError(
+            "invalid-bindings",
+            f"input_domain_predicate.bindings[{index}].type {type_name!r} has a ':' that "
+            "is not part of a '::' path; it would read as another binding",
+        )
     pairs = {")": "(", "]": "[", ">": "<"}
     stack: list[str] = []
     for char in type_name:

@@ -241,7 +241,7 @@
           "properties": {
             "value": { "type": "string", "minLength": 1 },
             "provenance": {
-              "type": ["string", "null"],
+              "enum": ["declared", null],
               "description": "The provenance marker the record carries; 'declared' is a human claim, never verifier-derived. Null identifies a legacy record that predates the marker."
             },
             "declared_by": { "type": ["string", "null"] },

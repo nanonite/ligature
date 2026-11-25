@@ -2454,6 +2454,16 @@ def read_proof_target(
             raise InvalidRecordInput(
                 f"{target!r} does not record the supported Kani version {KANI_VERSION!r}"
             )
+        if expected_verifier_version is not None and (
+            verifier_pins.normalize_version("kani", expected_kani_version)
+            != expected_verifier_version
+        ):
+            # Cross-checks the two stamps one record carries: scope.kani_version
+            # and scope.verifier_version (a stale or tampered value is refused).
+            raise InvalidRecordInput(
+                f"{target!r} records Kani version {expected_verifier_version!r}, which does "
+                f"not match the supported pin {KANI_VERSION!r}"
+            )
         crate_root = kani_crate_root(workspace, crate_spec)
         return read_kani_result(
             workspace,

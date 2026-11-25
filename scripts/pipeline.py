@@ -3257,6 +3257,7 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
             args.descriptor,
             args.external_result,
             args.verus_input_domain,
+            args.verus_input_domain_declared_by,
         )
     except RecordAssuranceError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -4380,9 +4381,22 @@ def build_parser() -> argparse.ArgumentParser:
             "declare the input domain a Verus proof actually assumes, one repeatable mapping "
             "per obligation already bound by --verus-function. Verus's official --output-json "
             "exposes no `requires` clause, so this reviewed declaration is the only honest "
-            "source for evidence.scope.input_domain. The declared text is recorded verbatim "
-            "and compared exactly with the manifest's minimum_scope.input_domain; a missing or "
-            "mismatching declaration is refused, never guessed or copied from the requirement"
+            "source for evidence.scope.input_domain. The declared text is recorded verbatim, "
+            "labelled `declared` (a human claim, never machine-verified), and compared exactly "
+            "with the manifest's minimum_scope.input_domain; a missing or mismatching "
+            "declaration is refused, never guessed or copied from the requirement. It is also "
+            "refused when the manifest declares no minimum_scope.input_domain to answer. "
+            "Requires --verus-input-domain-declared-by"
+        ),
+    )
+    record_assurance_p.add_argument(
+        "--verus-input-domain-declared-by",
+        metavar="IDENTITY",
+        help=(
+            "the human who declares every --verus-input-domain value (for example a reviewer "
+            "name or `Name <email>`), recorded as evidence.scope.input_domain_declared_by "
+            "beside a SHA-256 of the declared text. No default: provenance is never inferred "
+            "or attributed to the tool"
         ),
     )
     record_assurance_p.add_argument(

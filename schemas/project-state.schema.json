@@ -233,6 +233,25 @@
           "type": "array",
           "items": { "$ref": "#/$defs/assurance_dimension" }
         },
+        "declared_input_domain": {
+          "type": "object",
+          "description": "chainlink #248: a Verus proof's input domain is the one fact the pinned verifier cannot derive, so a human declares it with record-assurance --verus-input-domain. Reported here with provenance 'declared' and its declaring human/hash so status never presents the claim as machine-verified. null provenance fields identify a legacy record that predates the marker; G14 flags it for re-recording rather than treating the record as invalid.",
+          "required": ["value", "provenance"],
+          "additionalProperties": false,
+          "properties": {
+            "value": { "type": "string", "minLength": 1 },
+            "provenance": {
+              "type": "string",
+              "const": "declared",
+              "description": "Always 'declared': this value is a human claim, never verifier-derived."
+            },
+            "declared_by": { "type": ["string", "null"] },
+            "sha256": {
+              "type": ["string", "null"],
+              "pattern": "^sha256:[0-9a-f]{64}$"
+            }
+          }
+        },
         "scope_reduced": {
           "$ref": "#/$defs/scope_reduction_marker",
           "description": "chainlink #240: present exactly when this obligation is in an active unverifiable region. Its required dimensions are reported with status 'scope-reduced' and achieved_assurance is empty, so the obligation is visible but never counted as covered."

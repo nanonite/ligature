@@ -563,6 +563,40 @@ refused. The refusal names the human-supplied declaration and the exact
 shape (`kind: human-decision`, `supplied_by: human`). Packages with no
 `minimum_scope`, and the Kani path, are unchanged.
 
+**The declaration is auditable and labelled a claim (chainlink #248).** A
+Verus input domain is the one fact the pinned verifier cannot re-derive, so a
+declaration carries its provenance rather than sitting beside machine-derived
+hashes as if it were one of them. `--verus-input-domain-declared-by
+<identity>` names the human who stated the domain and is required whenever
+`--verus-input-domain` is used, with no default. The record's scope gains
+three additive provenance keys beside `input_domain`:
+
+| key | value |
+|---|---|
+| `input_domain` | the domain text, verbatim |
+| `input_domain_provenance` | the literal `declared` |
+| `input_domain_declared_by` | the identity passed to `--verus-input-domain-declared-by` |
+| `input_domain_sha256` | `sha256:<hex>` over the UTF-8 bytes of the recorded `input_domain` |
+
+The last three keys are optional in the schema: an existing record from
+#246 stays structurally valid. `gate g14` and `check` recompute the hash and
+check `declared_by` when the marker is present; a marker that contradicts the
+recorded text is an error. A legacy Verus record with `input_domain` but no
+marker remains valid and non-blocking, and is reported as an `info` G14
+finding naming the re-recording command, so the claim is visibly flagged
+rather than silently trusted. `status --json` reports the same fact on each
+affected obligation as `declared_input_domain` (`value`, always
+`provenance: "declared"`, `declared_by`, `sha256`), and `status` text prints a
+`human-declared, not machine-verified` line; neither surface ever calls the
+domain verified.
+
+A declaration for an obligation whose manifest has no
+`minimum_scope.input_domain` requirement is **refused**, not warned about:
+there is no requirement for the human claim to answer, and recording it would
+attach a claim to nothing. `--verus-input-domain-declared-by` without any
+`--verus-input-domain` is likewise invalid. Refusals exit 2 and write
+nothing.
+
 The report records the JSON path and SHA-256, plus a
 hash of Rust source files covered by the manifest's `allowed_write_set`.
 `record-assurance` refuses a JSON result older than those sources, and

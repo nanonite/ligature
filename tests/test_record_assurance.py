@@ -12,6 +12,7 @@ certificate is about which obligation, a declaration that is checked.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -284,7 +285,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         ]
         self.write_manifest(manifest(self.provided))
 
-    def record(self, *, input_domain_specs=None):
+    def record(self, *, input_domain_specs=None, declared_by=None):
         return record_assurance(
             self.root,
             WORK_PACKAGE,
@@ -292,6 +293,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             verus_json="ci/results/verus-output.json",
             verus_function_specs=[f"{self.OBLIGATION}={self.FUNCTION}"],
             verus_input_domain_specs=input_domain_specs,
+            verus_input_domain_declared_by=declared_by,
         )
 
     def test_per_function_json_records_verus_and_g14_reopens_it(self):
@@ -321,11 +323,19 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
     def test_a_declared_verus_input_domain_satisfies_the_manifest_scope(self):
         self.write_bounded_manifest()
         outcome = self.record(
-            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"]
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
         )
         self.assertEqual([entry.obligation_id for entry in outcome.recorded], [self.OBLIGATION])
         record = self.report()["obligation_records"][0]["record"]
-        self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
+        scope = record["evidence"]["scope"]
+        self.assertEqual(scope["input_domain"], self.INPUT_DOMAIN)
+        self.assertEqual(scope["input_domain_provenance"], "declared")
+        self.assertEqual(scope["input_domain_declared_by"], "reviewer@example.test")
+        self.assertEqual(
+            scope["input_domain_sha256"],
+            "sha256:" + hashlib.sha256(self.INPUT_DOMAIN.encode("utf-8")).hexdigest(),
+        )
         self.assertEqual(outcome.scope_warnings, {})
 
         manifests, closure, reports, findings = self.gate_view()
@@ -359,7 +369,8 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.write_bounded_manifest()
         with self.assertRaises(EvidenceNotEstablished) as caught:
             self.record(
-                input_domain_specs=[f"{self.OBLIGATION}=a different input domain"]
+                input_domain_specs=[f"{self.OBLIGATION}=a different input domain"],
+                declared_by="reviewer@example.test",
             )
         message = str(caught.exception)
         self.assertIn("minimum_scope['input_domain']", message)
@@ -372,13 +383,89 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertIn("--verus-input-domain", action["command"])
         self.assertFalse(self.report_exists())
 
+    def test_a_declaration_without_a_declaring_identity_is_refused(self):
+        self.write_bounded_manifest()
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record(
+                input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"]
+            )
+        self.assertIn("--verus-input-domain-declared-by", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_a_declaring_identity_without_a_declaration_is_refused(self):
+        self.write_bounded_manifest()
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record(declared_by="reviewer@example.test")
+        self.assertIn("--verus-input-domain-declared-by", str(caught.exception))
+        self.assertIn("--verus-input-domain", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_a_declaration_for_an_obligation_with_no_domain_requirement_is_refused(self):
+        # No minimum_scope at all: there is no requirement for the human's
+        # claim to answer, so it is refused rather than recorded.
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record(
+                input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+                declared_by="reviewer@example.test",
+            )
+        message = str(caught.exception)
+        self.assertIn("no minimum_scope.input_domain", message)
+        self.assertIn("there is no requirement here", message)
+        self.assertFalse(self.report_exists())
+
+    def test_a_legacy_domain_without_the_provenance_marker_is_flagged_not_invalid(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        report = self.report()
+        scope = report["obligation_records"][0]["record"]["evidence"]["scope"]
+        for key in (
+            "input_domain_provenance",
+            "input_domain_declared_by",
+            "input_domain_sha256",
+        ):
+            scope.pop(key)
+        path = self.root / EMIT
+        path.write_text(json.dumps(report, indent=2) + "\n")
+
+        manifests, closure, reports, findings = self.gate_view()
+        self.assertEqual(findings, [])
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "info")
+        self.assertIn("declared", derivation[0].reason)
+        self.assertIn("input_domain_declared_by", derivation[0].reason)
+        self.assertIn("--verus-input-domain-declared-by", derivation[0].reason)
+
+    def test_a_tampered_domain_hash_is_refused_by_g14(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        report = self.report()
+        report["obligation_records"][0]["record"]["evidence"]["scope"][
+            "input_domain_sha256"
+        ] = "sha256:" + "0" * 64
+        (self.root / EMIT).write_text(json.dumps(report, indent=2) + "\n")
+
+        manifests, closure, reports, findings = self.gate_view()
+        self.assertEqual(findings, [])
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "error")
+        self.assertIn("input_domain_sha256", derivation[0].reason)
+
     def test_the_reserved_universal_value_cannot_be_declared_for_a_verus_domain(self):
         from satisfies import UNIVERSAL_SCOPE_VALUE
 
         self.write_bounded_manifest()
         with self.assertRaises(InvalidRecordInput) as caught:
             self.record(
-                input_domain_specs=[f"{self.OBLIGATION}={UNIVERSAL_SCOPE_VALUE}"]
+                input_domain_specs=[f"{self.OBLIGATION}={UNIVERSAL_SCOPE_VALUE}"],
+                declared_by="reviewer@example.test",
             )
         self.assertIn("reserved", str(caught.exception))
         self.assertFalse(self.report_exists())
@@ -425,16 +512,15 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
     def test_cli_records_a_declared_verus_input_domain(self):
         self.write_bounded_manifest()
         code, output, error = self.run_cli(
-            "--verus-input-domain", f"{self.OBLIGATION}={self.INPUT_DOMAIN}"
+            "--verus-input-domain", f"{self.OBLIGATION}={self.INPUT_DOMAIN}",
+            "--verus-input-domain-declared-by", "reviewer@example.test",
         )
         self.assertEqual(code, 0, error)
         self.assertIn("recorded assurance", output)
-        self.assertEqual(
-            self.report()["obligation_records"][0]["record"]["evidence"]["scope"][
-                "input_domain"
-            ],
-            self.INPUT_DOMAIN,
-        )
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["input_domain"], self.INPUT_DOMAIN)
+        self.assertEqual(scope["input_domain_provenance"], "declared")
+        self.assertEqual(scope["input_domain_declared_by"], "reviewer@example.test")
 
     def test_cli_refusal_surfaces_the_structured_verus_domain_action(self):
         self.write_bounded_manifest()
@@ -451,6 +537,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(caught.exception.code, 0)
         help_text = " ".join(output.getvalue().split())
         self.assertIn("--verus-input-domain", help_text)
+        self.assertIn("--verus-input-domain-declared-by", help_text)
         self.assertIn("exposes no `requires` clause", help_text)
         self.assertIn("compared exactly", help_text)
 

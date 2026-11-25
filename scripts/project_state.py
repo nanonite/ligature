@@ -904,6 +904,7 @@ def _obligations(
 ) -> list[dict]:
     required: dict[str, set[str]] = {}
     achieved: dict[str, dict[str, str]] = {}
+    declared_domains: dict[str, dict] = {}
     reduced_by = _scope_reduction_obligation_map(scope_reductions)
 
     if descriptor is not None:
@@ -964,6 +965,31 @@ def _obligations(
                 continue
             status = "achieved" if support.get("status") == "supported" else "missing"
             achieved.setdefault(obligation_id, {})[dim] = status
+            # chainlink #248: a Verus input domain is a human declaration,
+            # never a verifier-derived fact. Report it with its explicit
+            # provenance label so status cannot present it as machine-checked
+            # coverage. A legacy record without the marker keeps the label
+            # and shows null provenance; G14 flags it for re-recording.
+            scope = evidence.get("scope") or {}
+            if (
+                evidence.get("verifier") == "verus"
+                and isinstance(scope, dict)
+                and isinstance(scope.get("input_domain"), str)
+            ):
+                declared_domains[obligation_id] = {
+                    "value": scope["input_domain"],
+                    "provenance": "declared",
+                    "declared_by": (
+                        scope.get("input_domain_declared_by")
+                        if isinstance(scope.get("input_domain_declared_by"), str)
+                        else None
+                    ),
+                    "sha256": (
+                        scope.get("input_domain_sha256")
+                        if isinstance(scope.get("input_domain_sha256"), str)
+                        else None
+                    ),
+                }
 
     obligations: list[dict] = []
     for obligation_id in sorted(set(required) | set(achieved) | set(reduced_by)):
@@ -995,6 +1021,8 @@ def _obligations(
             "required_assurance": required_assurance,
             "achieved_assurance": achieved_assurance,
         }
+        if obligation_id in declared_domains and reduction is None:
+            entry["declared_input_domain"] = declared_domains[obligation_id]
         if reduction is not None:
             entry["scope_reduced"] = _obligation_scope_reduction(reduction)
         obligations.append(entry)
@@ -2997,6 +3025,23 @@ def render_status_text(document: dict) -> str:
         if any(d["status"] != "achieved" for d in o["required_assurance"])
     ]
     lines.append(f"obligations: {len(document['obligations'])} declared, {len(unmet)} with an unmet required dimension")
+    # chainlink #248: a Verus input domain is a human declaration, not
+    # verifier output. Give it its own line and label so status never
+    # presents the scope claim as machine-verified.
+    declared_domains = [
+        obligation
+        for obligation in document["obligations"]
+        if obligation.get("declared_input_domain")
+    ]
+    if declared_domains:
+        lines.append(
+            f"declared Verus input domains: {len(declared_domains)} "
+            "(human-declared, not machine-verified)"
+        )
+        for obligation in declared_domains:
+            declared = obligation["declared_input_domain"]
+            attributed = declared.get("declared_by") or "declared-by not recorded (legacy record)"
+            lines.append(f"  - {obligation['obligation_id']}: {declared['value']} ({attributed})")
     # chainlink #240: an active unverifiable region is named on its own
     # surface, never folded into the obligations/achieved counts. The
     # obligation rows already carry `scope_reduced`, but a region may also

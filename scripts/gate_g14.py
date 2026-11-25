@@ -145,6 +145,7 @@ finding this gate emits can name the closure path an edge failed on.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -1186,6 +1187,9 @@ def check_record_derivation(
             config = record.get("config") if isinstance(record, dict) else None
 
             mismatches: list[str] = []
+            domain_warnings: list[Finding] = []
+            recorded_scope = evidence.get("scope")
+            recorded_scope = recorded_scope if isinstance(recorded_scope, dict) else {}
             observed_verifier = evidence.get("verifier")
             if observed_verifier != expected_verifier:
                 mismatches.append(
@@ -1209,6 +1213,68 @@ def check_record_derivation(
                         f"records the bounded model encoded by its exact manifest harness "
                         f"{harness!r}"
                     )
+            if expected_verifier == "verus":
+                # chainlink #248: a Verus input domain is the one declared
+                # (human-stated) fact in an otherwise machine-derived record.
+                # A legacy record from chainlink #246 is still valid and is
+                # flagged non-blockingly for re-recording; a record that
+                # claims the provenance but contradicts it is an error.
+                requirement = guarantee.get("required_assurance") or {}
+                required_domain = (requirement.get("minimum_scope") or {}).get("input_domain")
+                observed_domain = recorded_scope.get("input_domain")
+                provenance = recorded_scope.get("input_domain_provenance")
+                declared_by = recorded_scope.get("input_domain_declared_by")
+                recorded_hash = recorded_scope.get("input_domain_sha256")
+                if observed_domain is None:
+                    if required_domain is not None:
+                        mismatches.append(
+                            f"the manifest requires minimum_scope.input_domain "
+                            f"{required_domain!r}, but the record carries no declared "
+                            "evidence.scope.input_domain"
+                        )
+                else:
+                    if required_domain is None:
+                        mismatches.append(
+                            f"evidence.scope.input_domain is the declared human claim "
+                            f"{observed_domain!r}, but this manifest declares no "
+                            "minimum_scope.input_domain for it to answer -- record-assurance "
+                            "refuses such a declaration"
+                        )
+                    if provenance != "declared":
+                        domain_warnings.append(
+                            Finding(
+                                "G14",
+                                record_ref,
+                                f"the Verus input domain {observed_domain!r} is declared "
+                                "(a human claim, not machine-verified) but carries no "
+                                "input_domain_provenance/input_domain_declared_by/"
+                                "input_domain_sha256 marker (chainlink #248). The record still "
+                                "loads, is not contradicted, and keeps its previous closure "
+                                "status; re-record it with "
+                                f"`ligature record-assurance {work_package} --verus-json "
+                                f"<output.json> --verus-function {obligation}=<func-details-key> "
+                                f"--verus-input-domain {obligation}=<domain> "
+                                "--verus-input-domain-declared-by <identity>` to make the "
+                                "human claim auditable",
+                                severity="info",
+                            )
+                        )
+                    else:
+                        if not isinstance(declared_by, str) or not declared_by.strip():
+                            mismatches.append(
+                                "evidence.scope.input_domain_provenance is 'declared', but "
+                                "input_domain_declared_by names no human -- the declaration's "
+                                "provenance cannot be audited"
+                            )
+                        expected_hash = "sha256:" + hashlib.sha256(
+                            observed_domain.encode("utf-8")
+                        ).hexdigest()
+                        if recorded_hash != expected_hash:
+                            mismatches.append(
+                                f"evidence.scope.input_domain_sha256 is {recorded_hash!r}, "
+                                f"but the recorded declared text hashes to {expected_hash!r} -- "
+                                "the recorded provenance does not match the claimed domain"
+                            )
             if external:
                 expected_kind = harness
                 scope = evidence.get("scope")
@@ -1301,6 +1367,7 @@ def check_record_derivation(
                         + " (chainlink #92). " + remediation,
                     )
                 )
+            findings.extend(domain_warnings)
     return findings
 
 

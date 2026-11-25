@@ -538,6 +538,75 @@ class ProjectStateDocumentTest(WorkspaceFixture):
         self.assertIn("kani-bounded-model-check", {d["dimension"] for d in obligation["achieved_assurance"]})
         self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
 
+    def test_a_declared_verus_input_domain_is_labelled_declared_in_status(self):
+        # chainlink #248: status must present the human-declared Verus input
+        # domain as a claim with its declaring identity, never as a
+        # verifier-derived fact.
+        self.write_descriptor()
+        self.write(
+            "crates/a/specs/_interactions/i.json",
+            {
+                "interaction_id": "I-1",
+                "reliances": [
+                    {
+                        "obligation_id": "TaskQueue.C003",
+                        "required_assurance": {
+                            "accepted_evidence_kinds": ["verus-deductive-check"],
+                            "minimum_scope": {"input_domain": "offset > 0"},
+                        },
+                    }
+                ],
+            },
+        )
+        self.write(
+            "ci/manifest/WP-1.json",
+            {"work_package": "WP-1", "report": {"emit": "ci/results/WP-1.json"}},
+        )
+        digest = "sha256:" + hashlib.sha256(b"offset > 0").hexdigest()
+        self.write(
+            "ci/results/WP-1.json",
+            {
+                "obligation_records": [
+                    {
+                        "obligation_id": "TaskQueue.C003",
+                        "record": {
+                            "evidence": {
+                                "kind": "verus-deductive-check",
+                                "verifier": "verus",
+                                "harness": "verus",
+                                "scope": {
+                                    "input_domain": "offset > 0",
+                                    "input_domain_provenance": "declared",
+                                    "input_domain_declared_by": "reviewer@example.test",
+                                    "input_domain_sha256": digest,
+                                },
+                            },
+                            "support": {"status": "supported"},
+                        },
+                    }
+                ]
+            },
+        )
+        code, doc = self.status()
+        self.assertEqual(code, 0)
+        obligation = next(o for o in doc["obligations"] if o["obligation_id"] == "TaskQueue.C003")
+        self.assertEqual(
+            obligation["declared_input_domain"],
+            {
+                "value": "offset > 0",
+                "provenance": "declared",
+                "declared_by": "reviewer@example.test",
+                "sha256": digest,
+            },
+        )
+        self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
+
+        _code, text = self.run_cli("status")
+        self.assertIn("declared Verus input domains: 1", text)
+        self.assertIn("human-declared, not machine-verified", text)
+        self.assertIn("reviewer@example.test", text)
+
+
     def test_witness_observations_are_separate_from_assurance(self):
         self.write_descriptor()
         self.write(

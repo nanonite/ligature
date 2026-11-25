@@ -160,7 +160,15 @@ recognized verifier output). A Verus guarantee that requires
 JSON exposes no `requires` clause, so the domain is stated, recorded
 verbatim, and then compared exactly with the requirement. A missing or
 mismatching declaration is refused with a structured `next_action` naming
-the human and the exact flag (chainlink #246).
+the human and the exact flag (chainlink #246). Since chainlink #248 that
+declaration also carries its provenance: `--verus-input-domain-declared-by`
+names the human who stated it, and `evidence.scope` records
+`input_domain_declared_by`, `input_domain_sha256` (the SHA-256 of the
+recorded text) and `input_domain_provenance: "declared"`. The domain is a
+human claim, never a machine-derived fact, and G14 labels it that way. A
+declaration for an obligation whose manifest has no
+`minimum_scope.input_domain` requirement is refused rather than recorded,
+because there is nothing for the claim to answer.
 """
 from __future__ import annotations
 
@@ -2548,6 +2556,7 @@ def _record_for(
     provenance: dict,
     *,
     verus_input_domain: str | None = None,
+    verus_input_domain_declared_by: str | None = None,
 ) -> tuple[dict, str]:
     """The achieved record for one provided guarantee, every field derived
     (see this module's docstring), with `config` taken from the manifest's
@@ -2660,7 +2669,20 @@ def _record_for(
             # clause, so the proof's input domain is an explicit, reviewed
             # declaration. It is recorded verbatim, never copied from the
             # requirement; satisfies() still refuses a mismatch.
+            # chainlink #248: record who declared it and a hash of the
+            # declared text, so the claim is auditable and can be labelled
+            # "declared" rather than mistaken for machine-derived evidence.
+            if not verus_input_domain_declared_by:
+                raise InvalidRecordInput(
+                    f"{obligation_id}: a declared Verus input domain needs the human "
+                    "identity that declared it (--verus-input-domain-declared-by)"
+                )
             scope["input_domain"] = verus_input_domain
+            scope["input_domain_provenance"] = "declared"
+            scope["input_domain_declared_by"] = verus_input_domain_declared_by
+            scope["input_domain_sha256"] = (
+                "sha256:" + hashlib.sha256(verus_input_domain.encode("utf-8")).hexdigest()
+            )
     elif verifier == "kani":
         if len(certificates) != 1:
             raise InvalidRecordInput(
@@ -2862,6 +2884,7 @@ def record_assurance(
     descriptor_path: Path | None = None,
     external_result_specs: list[str] | None = None,
     verus_input_domain_specs: list[str] | None = None,
+    verus_input_domain_declared_by: str | None = None,
 ) -> RecordOutcome:
     """Assemble and write one work package's assurance report.
 
@@ -2886,6 +2909,7 @@ def record_assurance(
     declared = parse_proof_specs(proof_specs) if proof_specs else {}
     verus_functions = parse_verus_function_specs(verus_function_specs or [])
     verus_input_domains = parse_verus_input_domain_specs(verus_input_domain_specs or [])
+    declared_by = (verus_input_domain_declared_by or "").strip()
     kani_harnesses = parse_kani_harness_specs(kani_harness_specs or [])
     external_results = parse_external_result_specs(external_result_specs or [])
     if (
@@ -2922,12 +2946,23 @@ def record_assurance(
                 "--verus-input-domain requires at least one --verus-function mapping -- "
                 "the domain belongs to a named Verus obligation"
             )
+        if not declared_by:
+            raise InvalidRecordInput(
+                "--verus-input-domain requires --verus-input-domain-declared-by <identity>: "
+                "a declared domain is a human claim, so the report must record who declared "
+                "it rather than presenting it as machine-derived evidence"
+            )
         stray_domains = sorted(set(verus_input_domains) - set(verus_functions))
         if stray_domains:
             raise InvalidRecordInput(
                 f"--verus-input-domain names {', '.join(stray_domains)}, which no "
                 "--verus-function mapping binds to a Verus guarantee"
             )
+    elif declared_by:
+        raise InvalidRecordInput(
+            "--verus-input-domain-declared-by requires at least one --verus-input-domain "
+            "mapping -- there is no declared domain to attribute"
+        )
     if verus_json and not verus_functions:
         raise InvalidRecordInput("--verus-json requires at least one --verus-function mapping")
     if kani_harnesses and not kani_crate:
@@ -2991,6 +3026,24 @@ def record_assurance(
             f"{', '.join(unknown)} is not a provided guarantee of {work_package} (it provides "
             f"{sorted(provided)}) -- only the work package that provides an obligation records it"
         )
+    # chainlink #248: a declaration answers a requirement. Recording one for
+    # an obligation whose manifest asks for no input domain would attach a
+    # human claim to nothing and invite it to be read as evidence later, so
+    # the declaration is refused rather than warned about.
+    for obligation_id in verus_input_domains:
+        guarantee = provided[obligation_id]
+        if verifier_for_manifest_harness(guarantee["harness"]) != "verus":
+            continue  # the Verus-path check below refuses the wrong verifier
+        minimum_scope = (guarantee["required_assurance"].get("minimum_scope") or {})
+        if "input_domain" not in minimum_scope:
+            raise InvalidRecordInput(
+                f"{obligation_id}: --verus-input-domain declares "
+                f"{verus_input_domains[obligation_id]!r}, but the manifest's "
+                "required_assurance declares no minimum_scope.input_domain to answer. "
+                "A declared input domain is a human claim about a requirement, and there is "
+                "no requirement here; remove the declaration or add the manifest requirement "
+                "first"
+            )
 
     external_declarations: dict[str, dict] = {}
     if external_results:
@@ -3161,6 +3214,7 @@ def record_assurance(
             certificates,
             provenance,
             verus_input_domain=verus_input_domains.get(obligation_id),
+            verus_input_domain_declared_by=declared_by or None,
         )
         result = satisfies(guarantee["required_assurance"], record)
         if not result:

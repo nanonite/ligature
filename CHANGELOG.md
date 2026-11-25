@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+
+## [1.6.4] - 2026-11-25
 ### Fixed
 - #251 review fixes: binding types again accept a `::` path (`crate::Width`, `vstd::seq::Seq<int>`); only a lone `:` or `:::` is refused, and Verus clause/mode words (`tracked`, `ghost`, `invariant`, `requires`, ...) are reserved binding names. The Kani cross-check between a record's `scope.kani_version` and `scope.verifier_version` is restored (it was not dead code: G14 passes the stamped value in). `status --json` `declared_input_domain.provenance` is constrained to `declared` or null. Not fixed: binding type shape checks are bracket/top-level-comma only (`usize usize`, `(,)` still pass and fail in Verus at verify time); a declared domain from an earlier supported report can remain attached when a later report for the same obligation is unsupported.
 - #251: `doctor`'s verifier summary now reflects the observations instead of printing `verifier versions: ok` for a non-ok state: a manifest-only absence reads `1 not ok (none blocking)` and a blocking problem reads `1 not ok (N blocking)`. A blocking verifier state no longer returns before the later sections; `doctor` prints the rest of the report and exits 1 at the end.

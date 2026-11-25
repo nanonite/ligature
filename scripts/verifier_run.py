@@ -956,6 +956,21 @@ def _cache_fetch_shape(cache_root: Path) -> int | None:
     return shape
 
 
+def _cache_stale_message(run: VerifierRun) -> str:
+    """The refusal/pending text for a cache fetched by an older shape.
+
+    Shared so --dry-run's pending warning and execute's refusal name the same
+    exact refresh command.
+    """
+    return (
+        f"the pinned Cargo cache {run.cache_path} was not fetched with the "
+        f"current command shape (the whole locked graph, including "
+        f"dependencies reachable only on other targets); refresh it with "
+        f"`ligature run-verifier --fetch-cache "
+        f"--work-package {run.work_package} --verifier {run.verifier}` first"
+    )
+
+
 def _write_cache_metadata(cache_root: Path) -> None:
     # Keep this file byte-identical across repeated fetches: the listing
     # digest covers names and sizes, so verifier-specific content here would
@@ -2154,14 +2169,7 @@ def execute_verifier_run(
         )
     cache_entries = _cache_entries(cache_root)
     if _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
-        raise VerifierRunError(
-            "cache-stale",
-            f"the pinned Cargo cache {run.cache_path} was not fetched with the "
-            f"current command shape (the whole locked graph, including "
-            f"dependencies reachable only on other targets); refresh it with "
-            f"`ligature run-verifier --fetch-cache "
-            f"--work-package {run.work_package} --verifier {run.verifier}` first",
-        )
+        raise VerifierRunError("cache-stale", _cache_stale_message(run))
     if _cache_listing_digest(cache_entries) != run.cache_listing_sha256:
         raise VerifierRunError(
             "cache-changed",
@@ -2956,6 +2964,15 @@ def main(argv: list[str]) -> int:
                         package=run.package, crate_dir=run.crate_dir
                     ),
                 }
+            )
+        cache_root = run.workspace / run.cache_path
+        # A missing cache keeps its existing behavior (the real run refuses
+        # with cache-missing); only an existing cache fetched by an older shape
+        # is a pending requirement here, because the real run refuses it with
+        # cache-stale (#233).
+        if cache_root.is_dir() and _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
+            warnings.append(
+                {"code": "cache-stale", "message": _cache_stale_message(run)}
             )
         payload = {
             "work_package": run.work_package,

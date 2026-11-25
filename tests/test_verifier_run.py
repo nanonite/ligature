@@ -1553,6 +1553,74 @@ class ExecutionTest(VerifierRunFixture):
         self.assertIn("crates/demo/why3find.json", payload["warnings"][0]["message"])
         self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
+    def _dry_run(self, run_id):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = verifier_run.main([
+                "--workspace", str(self.root),
+                "--work-package", "WP-DEMO",
+                "--verifier", "creusot",
+                "--run-id", run_id,
+                "--dry-run",
+            ])
+        return code, json.loads(buffer.getvalue())
+
+    def test_dry_run_reports_a_stale_cache_as_pending(self):
+        run = self.resolve(run_id="run-dry-stale-cache")
+        cache_root = self.root / run.cache_path
+        metadata = cache_root / verifier_run.CACHE_METADATA_FILENAME
+
+        def drop_marker():
+            metadata.unlink()
+
+        def write_old_shape():
+            metadata.write_text(
+                json.dumps(
+                    {
+                        "schema": "ligature-cargo-cache/1",
+                        "fetch_shape": verifier_run.CACHE_FETCH_SHAPE - 1,
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+
+        for label, mutate in (
+            ("no marker", drop_marker),
+            ("old marker value", write_old_shape),
+        ):
+            with self.subTest(label):
+                mutate()
+                code, payload = self._dry_run(f"run-dry-stale-{label.split()[0]}")
+
+                self.assertEqual(code, 0)
+                pending = [
+                    warning
+                    for warning in payload["warnings"]
+                    if warning["code"] == "cache-stale"
+                ]
+                self.assertEqual(len(pending), 1)
+                self.assertIn("--fetch-cache", pending[0]["message"])
+                self.assertIn("--work-package WP-DEMO", pending[0]["message"])
+                self.assertIn("--verifier creusot", pending[0]["message"])
+                # --dry-run still creates nothing, even though the real run
+                # would refuse this cache with cache-stale.
+                self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
+    def test_dry_run_has_no_cache_warning_for_a_current_shape_cache(self):
+        code, payload = self._dry_run("run-dry-current-cache")
+
+        self.assertEqual(code, 0)
+        self.assertFalse(
+            [
+                warning
+                for warning in payload["warnings"]
+                if warning["code"] == "cache-stale"
+            ]
+        )
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
     def test_a_fetched_cache_is_copied_and_the_run_is_offline(self):
         shutil.rmtree(self.root / "ci/cache")
         run = self.fake_run(self.resolve(run_id="run-fetch"))

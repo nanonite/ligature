@@ -1,0 +1,15 @@
+captured: 2026-11-25
+host: Linux 6.8.0-149-generic x86_64
+wrapper: /nix/store/27i6r8lidzkiqnnkrnn8l4gajcyfhdv6-verus-tools/bin/verus
+f71946b1e403fa4521a9183332a53a9ecb14a2b723508427e46d33b90474b8fd  /nix/store/27i6r8lidzkiqnnkrnn8l4gajcyfhdv6-verus-tools/bin/verus
+real binary: /nix/store/4rdwz9gjzqhcjp9bfi34j7bk0xr7q3sf-source/verus
+c5911ee43c7a92c49a48d2c8646c604d252a38c71c87bda88ad4d33eb9e7e0fc  /nix/store/4rdwz9gjzqhcjp9bfi34j7bk0xr7q3sf-source/verus
+rust_verify: /nix/store/4rdwz9gjzqhcjp9bfi34j7bk0xr7q3sf-source/rust_verify
+ace0fdcc87e617089547144aa27f143540e5dbca182f795249042e6b9eee10f5  /nix/store/4rdwz9gjzqhcjp9bfi34j7bk0xr7q3sf-source/rust_verify
+rustc: rustc 1.99.1 (58cf8f9c3 2026-10-13)
+version:
+Verus
+  Version: 0.2026.05.24.ecee80a
+  Profile: release
+  Platform: linux_x86_64
+  Toolchain: 1.95.0-x86_64-unknown-linux-gnu

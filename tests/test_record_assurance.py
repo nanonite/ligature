@@ -273,25 +273,31 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         "any in-bounds copy whose offset is positive and at most the output position"
     )
 
-    def write_bounded_manifest(self):
+    def write_bounded_manifest(self, *, predicate=None):
         """A Verus guarantee carrying the exact pilot-shaped scope (#246)."""
-        self.provided = [
-            guarantee(
-                self.OBLIGATION,
-                harness="verus",
-                evidence=("verus-deductive-check",),
-                minimum_scope={"input_domain": self.INPUT_DOMAIN},
-            )
-        ]
+        entry = guarantee(
+            self.OBLIGATION,
+            harness="verus",
+            evidence=("verus-deductive-check",),
+            minimum_scope={"input_domain": self.INPUT_DOMAIN},
+        )
+        if predicate is not None:
+            # #249's machine representation beside the prose label. It is a
+            # reviewed predicate, not a coverage proof; record-assurance must
+            # not treat it as one.
+            entry["required_assurance"]["input_domain_predicate"] = predicate
+        self.provided = [entry]
         self.write_manifest(manifest(self.provided))
 
-    def record(self, *, input_domain_specs=None, declared_by=None):
+    def record(self, *, input_domain_specs=None, declared_by=None, function=None):
         return record_assurance(
             self.root,
             WORK_PACKAGE,
             [],
             verus_json="ci/results/verus-output.json",
-            verus_function_specs=[f"{self.OBLIGATION}={self.FUNCTION}"],
+            verus_function_specs=[
+                f"{self.OBLIGATION}={function or self.FUNCTION}"
+            ],
             verus_input_domain_specs=input_domain_specs,
             verus_input_domain_declared_by=declared_by,
         )
@@ -348,6 +354,57 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports),
             [],
         )
+
+    def test_a_coverage_lemma_note_does_not_supply_the_input_domain(self):
+        """#250: a proof note on a separate lemma is not domain coverage.
+
+        The pinned Verus can prove a note we attach to a generated spec fn,
+        but the note identifies only an expression we wrote, not a proof that
+        the target's own requires implies it. The human declaration remains
+        required; a note on a coverage-shaped function must not become
+        evidence.scope.input_domain by itself."""
+        self.write_bounded_manifest(
+            predicate={
+                "language": "verus",
+                "bindings": [
+                    {"name": "offset", "type": "usize"},
+                    {"name": "out_len", "type": "usize"},
+                ],
+                "expression": "0 < offset && offset <= out_len",
+            }
+        )
+        self.write_verus_json(function="coverage_lemma")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record(function="coverage_lemma")
+        message = str(caught.exception)
+        self.assertIn("minimum_scope['input_domain']", message)
+        self.assertIn("--verus-input-domain", message)
+        action = caught.exception.next_action
+        self.assertIsNotNone(action)
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertFalse(self.report_exists())
+
+    def test_the_declared_domain_still_works_beside_the_reviewed_predicate(self):
+        """#250 keeps #246/#248 reachable when #249 supplied a predicate."""
+        self.write_bounded_manifest(
+            predicate={
+                "language": "verus",
+                "bindings": [
+                    {"name": "offset", "type": "usize"},
+                    {"name": "out_len", "type": "usize"},
+                ],
+                "expression": "0 < offset && offset <= out_len",
+            }
+        )
+        outcome = self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        self.assertEqual([entry.obligation_id for entry in outcome.recorded], [self.OBLIGATION])
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["input_domain"], self.INPUT_DOMAIN)
+        self.assertEqual(scope["input_domain_provenance"], "declared")
+        self.assertEqual(scope["input_domain_declared_by"], "reviewer@example.test")
 
     def test_a_verus_scope_without_a_declared_input_domain_is_refused_with_the_flag(self):
         self.write_bounded_manifest()

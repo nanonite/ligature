@@ -1,0 +1,13 @@
+error: postcondition not satisfied
+  --> coverage_call_requires.rs:32:9
+   |
+27 | proof fn domain_covered_Test_C001(offset: usize, out_len: usize)
+   |       ---------------------------------------------------------- at the end of the function body
+...
+32 |         input_domain_Test_C001(offset, out_len),
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |         |
+   |         failed this postcondition
+   |         note: ligature:Test.C001
+
+error: aborting due to 1 previous error

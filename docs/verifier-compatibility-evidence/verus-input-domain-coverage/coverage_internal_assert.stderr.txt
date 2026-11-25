@@ -1,0 +1,7 @@
+error: assertion failed
+  --> coverage_internal_assert.rs:28:12
+   |
+28 |     assert(input_domain_Test_C001(offset, out_len)) by(compute);
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ simplified to 0 < offset && offset <= out_len
+
+error: aborting due to 1 previous error

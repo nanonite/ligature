@@ -1,0 +1,9 @@
+warning: function `domain_covered_Test_C001` should have a snake case name
+  --> coverage_sibling_module_public.rs:24:14
+   |
+24 |     proof fn domain_covered_Test_C001(offset: usize, out_len: usize)
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `domain_covered_test_c001`
+   |
+   = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: 1 warning emitted

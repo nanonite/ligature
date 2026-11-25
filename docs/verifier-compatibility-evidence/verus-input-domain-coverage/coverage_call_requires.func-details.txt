@@ -1,0 +1,6 @@
+verification-results: {"encountered-error": true, "encountered-vir-error": false, "errors": 1, "is-verifying-entire-crate": true, "success": false, "verified": 1}
+coverage_call_requires::target: {"failed_proof_notes": [], "obligation_proof_notes": []}
+coverage_call_requires::input_domain_Test_C001: {"failed_proof_notes": [], "obligation_proof_notes": []}
+coverage_call_requires::domain_covered_Test_C001: {"failed_proof_notes": ["ligature:Test.C001"], "obligation_proof_notes": ["ligature:Test.C001"]}
+func-details entry keys are exactly: [('failed_proof_notes', 'obligation_proof_notes')]
+top-level keys: ['func-details', 'verification-results', 'verus']

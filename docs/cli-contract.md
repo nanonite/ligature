@@ -597,6 +597,43 @@ attach a claim to nothing. `--verus-input-domain-declared-by` without any
 `--verus-input-domain` is likewise invalid. Refusals exit 2 and write
 nothing.
 
+**Coverage lemma research (chainlink #250).** The intended mechanical route
+was a generated `proof fn domain_covered_<obl>(...) requires <target requires>
+ensures input_domain_<obl>(...)` whose proved `proof_note` would let
+`record-assurance` derive `evidence.scope.input_domain` from `--output-json`
+without a declaration. Against the pinned Verus build that route is not
+supported, so it is not implemented and the declaration above remains
+required. The real captured probes and the exact output shape are under
+`docs/verifier-compatibility-evidence/verus-input-domain-coverage/`; the
+short version is:
+
+- A lemma needs the target's own `requires` as its hypothesis. The pinned
+  `call_requires`/`target.requires(args)` exposes only
+  `user requires ==> call_requires(target, args)`; the reverse is not
+  available, so a lemma cannot learn the target's requires from it.
+- The only lemma shape that verified copied the requires expression into the
+  lemma. `--output-json` does not contain that expression (each `func-details`
+  entry has exactly `obligation_proof_notes` and `failed_proof_notes`), and
+  `--log vir`/`--export` are an internal S-expression dump and a bincode blob,
+  not a documented requires contract.
+- A Ligature-owned `ci/harness/` lemma is a sibling module. It cannot name a
+  private target; the pilot's `incremental_copy_slow` is private, and putting
+  the lemma in that module would be a source edit rather than a derivation
+  from verifier output.
+- A failed lemma is not distinguishable by notes alone: a failed `ensures`
+  puts the note in both lists, but a failed internal assertion can leave the
+  note in `obligation_proof_notes` with `failed_proof_notes` empty. Whole-crate
+  success and zero errors are mandatory, and the JSON still does not identify
+  the expression the note belongs to.
+
+Verus would have to expose at least one of: the reverse generic axiom for a
+named function (so a proof can assume its declared requires), a documented
+`--output-json` requires expression, a supported way to attach a coverage
+proof to an existing function/module without editing it, or per-obligation
+expression identity in the output. Until then a generated predicate is a bound
+reviewed artifact, never a coverage proof, and the declared domain is reported
+as a claim.
+
 **Verus-expressible input domain (chainlink #249).** A prose domain cannot be
 checked against a Verus proof, so a reviewed interaction may carry an additive
 machine representation beside the label it already declares:
@@ -662,8 +699,15 @@ parameter order follows `bindings`. Ligature checks the predicate's lexical
 envelope before rendering it: one line, no statements (`;`, `{`, `}`), no
 comments, no string literals or attribute syntax, ASCII only, and balanced
 parentheses/brackets. That envelope is not a Verus parser and proves nothing
-about the predicate; step 3's coverage lemma (chainlink #250) is what relates
-it to the proof's own `requires` clause. A predicate with no
+about the predicate. chainlink #250 tested the generated coverage-lemma route
+against the pinned Verus and found no supported mechanical way to relate it to
+the proof's own `requires` clause: `call_requires` carries only
+`user requires ==> call_requires` (not the reverse), `--output-json` exposes
+only proof-note lists, and a Ligature-owned `ci/harness` file is a sibling
+module that cannot name a private target. The captured probes are under
+`docs/verifier-compatibility-evidence/verus-input-domain-coverage/`; the
+predicate remains a bound reviewed artifact and the declared domain from
+#246/#248 remains required. A predicate with no
 `minimum_scope.input_domain` prose label, a non-Verus `language`, or a
 provided guarantee whose harness is not `verus` is refused before any
 manifest or source file is written.
@@ -2600,7 +2644,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `decide-callsites` | stable human checkpoint for Stage 8A; records bulk human risk-tier decisions for C_static call sites. `--decisions <file>` is a JSON document with a non-empty `decisions` array of `{callsite_id, risk_tier, rationale, report_id?}`; every id is resolved against a **currently valid** report before anything is written, so an unknown, ambiguous (same id in two reports without `report_id`) or stale id refuses the whole set. Writes `risk_tier`, `risk_tier_source: human`, and a `risk_review` carrying the reviewer, date and rationale, then appends one entry to `ci/results/callsite_decisions.jsonl` whose SHA-256 binds the exact reviewed set. `--issuer-kind` accepts only `human` (G16's medium tier is explicitly a human decision, not a supervisor one); `--decided-at` defaults to today. `validate-callsites` G1b rejects a `human` tier with no rationale or no matching latest ledger entry, so a hand-edited tier is not a decision (#211, §9.1) |
 | `reduce-scope` | stable human checkpoint (#232/#238); records one unverifiable region — functions and/or obligation ids a pinned Creusot/Kani/Verus cannot handle — as a `reduce` entry in `ci/results/scope_reductions.jsonl`, validated against `docs/scope-reduction-schema.json` and hash-chained to the prior entry. The canonical `ci/manifest/<work_package>.json` must declare every named member, the evidence path must be workspace-relative/existing and is pinned by SHA-256, and a region already active in another reduction is refused. Writes only the ledger — never a manifest; `generate-work-package --regenerate` subtracts the region and records the reduction id (#239), and `check`/`status`/`gate g14` report it as scope-reduced, never as covered (#240). `--reviewer` is required and has no default; never run it on a human's behalf. Exit 0 recorded / 2 refused |
 | `restore-scope` | stable human checkpoint (#232/#238); records a `restore` entry that widens the region named by `--reduction-id` back. Refuses an unknown id, an id naming a restore entry, an already-restored reduction, a reduction whose recorded evidence no longer hashes to its pinned value, and any `--tool-version` that is not **strictly newer** than the reduction's — Ligature is upgrade-only, so there is no downgrade path. The region, cluster, work package, verifier and capability gap are copied from the reduction; the new evidence is hashed and pinned. Writes only the ledger. Exit 0 recorded / 2 refused |
-| `record-assurance` | stable; Kani evidence invokes an exact harness rerun with per-harness progress; this can take minutes and several GB per harness (#166). It assembles a work package's assurance report at its manifest's own `report.emit` path from verifier evidence and writes it atomically -- the achieved side `gate g14` reads (#87, §1). It stamps the evidence's exact supported verifier version as optional `evidence.scope.verifier_version` and refuses evidence whose version is unsupported or contradicts a descriptor pin (#245). Creusot uses `--proof <obligation>=<path>` and records a complete certificate's verifier-derived universal input domain, which `satisfies()` treats as strictly stronger than a narrower `minimum_scope.input_domain` (#163) -- never as a copy of the requirement; Verus uses official `--output-json` with `--verus-json <path>` and repeatable `--verus-function` mappings (#129), plus an optional repeatable `--verus-input-domain <obligation>=<domain>` declaration recorded verbatim as `evidence.scope.input_domain` because that JSON exposes no `requires` clause; a missing or mismatching declaration is refused with a structured human `next_action` rather than guessed or copied from the requirement, while the Kani path is unchanged (#246); Kani uses `--kani-crate`/`--kani-harness`, resolves the manifest's bare function through feature-selected Kani 0.67 compile metadata, and reruns one exact qualified identity (#132/#133). Successful harness assertions are required; ancillary unreachable safety checks are retained in the report summary, and G14 compares that summary against its fresh rerun (#140). Kani scope names the bounded model and never copies a broader `minimum_scope`; G14 consumes the record but leaves that guarantee unmet. A package with no provided guarantees and required bridges uses `--bridges-only`, which requires a clean G9 validation and copies only the package's passing bridge records (#141). Verus requires whole-crate success and the exact proof note in its `ensures` clause; because the pinned Verus does not assume a proof_note-bearing item at call sites, the supported shape keeps the original unannotated postcondition and an annotated duplicate, and the command warns if the two expressions are not textually identical (chainlink #242). The Verus scope also records an optional `verus_binary_sha256` when the selected executable resolves; G14 compares it when present, so same-version/different-hash builds are reported rather than conflated. `--external-result <obligation>=<path>` (#171) ingests a project-declared `external-<name>` observation described by `docs/external-evidence-result-schema.json`: the result must match the descriptor's pinned tool version/hash, the manifest's external kind, a non-functional claim the declaration permits, its closure ceiling, and the current Rust source snapshot; G14 re-reads the same binding. External evidence can never satisfy a deductive claim, and a closure containing it must declare `closure_kind: partial` rather than deductive/bounded. Every record is derived from verifier evidence and manifest provenance. Feature-ledger collision warns; unknown content is refused. Exits 0/1/2 per docs/exit-code-contract.md |
+| `record-assurance` | stable; Kani evidence invokes an exact harness rerun with per-harness progress; this can take minutes and several GB per harness (#166). It assembles a work package's assurance report at its manifest's own `report.emit` path from verifier evidence and writes it atomically -- the achieved side `gate g14` reads (#87, §1). It stamps the evidence's exact supported verifier version as optional `evidence.scope.verifier_version` and refuses evidence whose version is unsupported or contradicts a descriptor pin (#245). Creusot uses `--proof <obligation>=<path>` and records a complete certificate's verifier-derived universal input domain, which `satisfies()` treats as strictly stronger than a narrower `minimum_scope.input_domain` (#163) -- never as a copy of the requirement; Verus uses official `--output-json` with `--verus-json <path>` and repeatable `--verus-function` mappings (#129), plus an optional repeatable `--verus-input-domain <obligation>=<domain>` declaration recorded verbatim as `evidence.scope.input_domain` because that JSON exposes no `requires` clause; a missing or mismatching declaration is refused with a structured human `next_action` rather than guessed or copied from the requirement, while the Kani path is unchanged (#246; #250 confirmed no generated coverage lemma can replace that declaration in the pinned Verus); Kani uses `--kani-crate`/`--kani-harness`, resolves the manifest's bare function through feature-selected Kani 0.67 compile metadata, and reruns one exact qualified identity (#132/#133). Successful harness assertions are required; ancillary unreachable safety checks are retained in the report summary, and G14 compares that summary against its fresh rerun (#140). Kani scope names the bounded model and never copies a broader `minimum_scope`; G14 consumes the record but leaves that guarantee unmet. A package with no provided guarantees and required bridges uses `--bridges-only`, which requires a clean G9 validation and copies only the package's passing bridge records (#141). Verus requires whole-crate success and the exact proof note in its `ensures` clause; because the pinned Verus does not assume a proof_note-bearing item at call sites, the supported shape keeps the original unannotated postcondition and an annotated duplicate, and the command warns if the two expressions are not textually identical (chainlink #242). The Verus scope also records an optional `verus_binary_sha256` when the selected executable resolves; G14 compares it when present, so same-version/different-hash builds are reported rather than conflated. `--external-result <obligation>=<path>` (#171) ingests a project-declared `external-<name>` observation described by `docs/external-evidence-result-schema.json`: the result must match the descriptor's pinned tool version/hash, the manifest's external kind, a non-functional claim the declaration permits, its closure ceiling, and the current Rust source snapshot; G14 re-reads the same binding. External evidence can never satisfy a deductive claim, and a closure containing it must declare `closure_kind: partial` rather than deductive/bounded. Every record is derived from verifier evidence and manifest provenance. Feature-ledger collision warns; unknown content is refused. Exits 0/1/2 per docs/exit-code-contract.md |
 | `select-pilot-cluster` | alias → `report pilot-cluster` |
 | `measure-gold-set` | alias → `report gold-set-measurement` |
 | `generate-feature-ledger` | alias → `report feature-ledger` |

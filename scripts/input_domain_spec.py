@@ -65,10 +65,15 @@ block.  Ligature checks the lexical envelope here -- ASCII only, no
 newlines, no ``;``/``{``/``}``, no comments, no backticks or backslashes,
 balanced ``()`` and ``[]`` -- and rejects anything outside it before it is
 rendered.  This is deliberately an envelope, not a Verus parser: the
-expression is still a reviewed human statement, and the owning Verus
-proof (step 3's coverage lemma, chainlink #250) is what must show that the
-proof's own ``requires`` clause implies it.  Nothing in this module claims
-the predicate is proved, and no existing refusal is weakened.
+expression is still a reviewed human statement.  chainlink #250 tested the
+generated coverage-lemma route against the pinned Verus
+(0.2026.05.24.ecee80a) and found no supported mechanical way to state the
+target's own ``requires`` as the lemma's hypothesis: ``call_requires`` only
+carries the one-way axiom ``user requires ==> call_requires`` and
+``--output-json`` exposes no expression.  Nothing in this module claims the
+predicate is proved, and no existing refusal is weakened.  The captured
+probes and the gap in what Verus would have to expose are recorded under
+``docs/verifier-compatibility-evidence/verus-input-domain-coverage/``.
 
 Additive by construction
 ------------------------

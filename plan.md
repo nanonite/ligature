@@ -75,10 +75,19 @@ chainlink #249 takes the representational half: a Verus guarantee's domain can
 also be stated as a reviewed `input_domain_predicate`, which
 generate-work-package renders into a hashed, Ligature-owned
 `ci/harness/input_domain_<obligation>.rs` spec fn that G14 re-derives. The
-prose `minimum_scope.input_domain` remains the human label, and the coverage
-lemma relating the generated predicate to the proof's `requires` clause is
-step 3 (chainlink #250); until then the predicate is a bound artifact, not a
-claim that the proof's domain was proved equal to it.
+prose `minimum_scope.input_domain` remains the human label. chainlink #250
+tested the step-3 coverage lemma against the pinned Verus and found no
+supported mechanical route: `--output-json` exposes only proof-note lists (no
+`requires`/expressions), and `call_requires`/`target.requires(args)` carries
+only the one-way axiom `user requires ==> call_requires`, not the reverse, so
+a generated lemma cannot assume the target's own requires without copying a
+source/VIR expression Verus does not publish as a contract; a separately
+generated lemma also cannot name a private target. The predicate therefore
+remains a bound, reviewed artifact, not a claim that the proof's domain was
+proved, and the declared `--verus-input-domain` path from #246/#248 remains
+the only supported route. The real probes and the exact gap in what Verus
+would have to expose are recorded under
+`docs/verifier-compatibility-evidence/verus-input-domain-coverage/`.
 
 ### 1.1 Project structure descriptor (Stage P0)
 

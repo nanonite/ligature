@@ -1,0 +1,27 @@
+# Captured from verus-lang/verus at commit ecee80a2139923d503338e6989f79fb690ec7847
+# (the pinned Verus 0.2026.05.24.ecee80a source), file source/docs/guide/src/reference-signature-fnonce.md.
+1: # Specifications on FnOnce
+2:
+3: For any function object, i.e., a value of any type that implements `FnOnce`
+4: (for example, a named function, or a closure) the signature can be reasoned about generically
+5: via the Verus built-in functions `call_requires` and `call_ensures`.
+6:
+7:  * `call_requires(f, args)` is a predicate indicating if `f` is safe to call with the given `args`. For any non-static call, Verus requires the developer to prove that `call_requires(f, args)` is satisfied at the call-site.
+8:  * `call_ensures(f, args, output)` is a predicate indicating if it is possible for `f` to return the given `output` when called with `args`. For any non-static call, Verus will assume that `call_ensures(f, args, output)` holds after the call-site.
+9:  * At this time, the `opens_invariants` aspect of the signature is not treated generically. Verus conservatively treats any non-static call as if it might open any invariant.
+10:
+11: The `args` is always given as a tuple (possibly a 0-tuple or 1-tuple).
+12:
+13: See [the tutorial chapter](./exec_funs_as_values.md) for examples and more tips.
+14:
+15: For any function with a Verus signature (whether a named function or a closure), Verus generates
+16: axioms resembling the following:
+17:
+18: ```
+19: (user-declared requires clause) ==> call_requires(f, args)
+20: call_ensures(f, args, output) ==> (user-declared ensures clauses)
+21: ```
+22:
+23: Using implication (`==>`) rather than a strict equivalence (`<==>`) in part to allow
+24: [flexible signatures in traits](./reference-signature-inheritance.md).
+25: However, our axioms use this form for all functions, not just trait functions.

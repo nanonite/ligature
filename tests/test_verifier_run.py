@@ -133,6 +133,28 @@ class VerusBinaryResolutionTest(unittest.TestCase):
             verus_binary.verus_binary_sha256(self.root, descriptor), expected
         )
 
+    def test_a_bare_declared_verus_word_is_looked_up_on_path(self):
+        """Review of #242: a slash-free declared `verus` word is a PATH
+        lookup (as in configure-crate), not a workspace-relative file."""
+        descriptor = {"verifier_backends": {"verus": {"command": "verus --version"}}}
+        with patch("verus_binary.shutil.which", return_value=str(self.executable)):
+            self.assertEqual(
+                verus_binary.resolve_verus_binary(self.root, descriptor),
+                self.executable.resolve(),
+            )
+        with patch("verus_binary.shutil.which", return_value=None):
+            self.assertIsNone(verus_binary.resolve_verus_binary(self.root, descriptor))
+
+    def test_workspace_level_verus_opt_in_is_honoured(self):
+        package = {"metadata": None}
+        self.assertFalse(verifier_run._verus_opt_in(package, None))
+        self.assertTrue(
+            verifier_run._verus_opt_in(package, {"verus": {"verify": True}})
+        )
+        self.assertTrue(
+            verifier_run._verus_opt_in({"metadata": {"verus": {"verify": True}}}, None)
+        )
+
     def test_a_declared_but_missing_verus_does_not_fall_back_to_path(self):
         descriptor = {
             "verifier_backends": {

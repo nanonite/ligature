@@ -2689,14 +2689,9 @@ def record_assurance(
     if verus_path is not None:
         verus_sources = rust_source_snapshot(workspace, manifest)
         require_fresh_verus_json(verus_path, workspace, verus_sources)
-        verus_descriptor = None
-        descriptor_file = descriptor_path or (workspace / "project-descriptor.json")
-        if descriptor_file.is_file():
-            try:
-                verus_descriptor = load_project_descriptor(descriptor_file)
-            except ProjectDescriptorError:
-                verus_descriptor = None
-        verus_binary_hash = verus_binary_sha256(workspace, verus_descriptor)
+        # Same resolution as the later G14/--check re-hash, so an explicit
+        # --descriptor cannot record a binary the checks never re-resolve.
+        verus_binary_hash = _local_verus_binary_hash(workspace)
 
     guarantees = manifest["definition_of_done"]["provided_guarantees"]
     provided = {entry["obligation_id"]: entry for entry in guarantees}

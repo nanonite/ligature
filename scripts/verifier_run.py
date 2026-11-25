@@ -134,8 +134,8 @@ _NO_CRATE_OPT_IN_PREFIX = "did not find any crates that opted into verification"
 _NO_VERIFICATION_REASON = (
     "verus verified no crates: cargo verus reported that it "
     f"'{_NO_CRATE_OPT_IN_PREFIX}'. Add [package.metadata.verus] verify = true "
-    "to the crate's Cargo.toml (or move the proofs into verus! blocks) before "
-    "treating this run as verification evidence"
+    "(or the workspace's) Cargo.toml before treating this run as "
+    "verification evidence"
 )
 _VERUS_OPT_IN_PENDING = (
     "cargo metadata reports no [package.metadata.verus] verify = true for "
@@ -619,22 +619,20 @@ def _package_for_manifest(metadata: dict, manifest_path: Path) -> tuple[dict, di
     }
 
 
-def _verus_opt_in(package: dict) -> bool | None:
+def _verus_opt_in(package: dict, workspace_metadata: dict | None = None) -> bool | None:
     """Whether ``cargo metadata`` shows the package's Verus opt-in.
 
     cargo-verus verifies a package only when ``[package.metadata.verus]
-    verify = true`` is set (or the proofs live in ``verus!`` blocks it scans).
-    The metadata table is enough to warn before a run; it is deliberately not
+    verify = true`` is set on the package, or a workspace-level
+    ``[workspace.metadata.verus]`` table sets it.  The metadata table is enough to warn before a run; it is deliberately not
     a refusal, because the post-run warning is authoritative and an unusual
     opt-in must not be rejected on a guess (chainlink #243).
     """
-    metadata = package.get("metadata")
-    if not isinstance(metadata, dict):
-        return False
-    verus = metadata.get("verus")
-    if not isinstance(verus, dict):
-        return False
-    return verus.get("verify") is True
+    for source in (package.get("metadata"), workspace_metadata):
+        verus = source.get("verus") if isinstance(source, dict) else None
+        if isinstance(verus, dict) and verus.get("verify") is True:
+            return True
+    return False
 
 
 def _lockfile(workspace: Path, metadata: dict, crate_dir: str) -> Path:
@@ -1631,7 +1629,11 @@ def resolve_verifier_run(
     )
     metadata = _metadata(cargo_argv, workspace, cargo_manifest)
     package, target = _package_for_manifest(metadata, cargo_manifest)
-    verus_opt_in = _verus_opt_in(package) if selected == "verus" else None
+    verus_opt_in = (
+        _verus_opt_in(package, metadata.get("metadata"))
+        if selected == "verus"
+        else None
+    )
     provenance = manifest.get("provenance") or {}
     if not isinstance(provenance, dict):
         raise VerifierRunError("provenance-missing", "the manifest has no provenance object")
@@ -1911,8 +1913,8 @@ def _recorded_no_verification(record: dict) -> str | None:
     return (
         "the record is a run that verified nothing: cargo verus reported that "
         f"it '{_NO_CRATE_OPT_IN_PREFIX}'; add [package.metadata.verus] "
-        "verify = true to the crate's Cargo.toml (or move the proofs into "
-        "verus! blocks) and re-run the verifier to publish a new record"
+        "verify = true to the crate's (or the workspace's) Cargo.toml and "
+        "re-run the verifier to publish a new record"
     )
 
 

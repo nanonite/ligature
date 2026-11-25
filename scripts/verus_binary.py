@@ -10,7 +10,9 @@ version alone cannot distinguish them.
 This module resolves the executable the same way ``configure-crate`` does --
 an explicit ``verifier_backends.verus.command`` word that names ``verus`` when
 one is declared, otherwise ``verus`` on ``PATH`` -- and hashes exactly that
-file.  Resolution is best-effort: callers record the hash when it is available
+file.  The hash identifies the executable resolved when the record was made,
+not a hash carried by the evidence itself; a later change of the resolved
+executable is what the checks detect.  Resolution is best-effort: callers record the hash when it is available
 and leave the optional field absent when it is not, so a workspace without a
 local Verus installation can still read and re-check older evidence.
 """
@@ -60,7 +62,13 @@ def resolve_verus_binary(
             candidate = Path(word)
             if candidate.name != "verus":
                 continue
-            if not candidate.is_absolute():
+            if "/" not in word:
+                # A slash-free word is a PATH lookup, like configure-crate's.
+                found = shutil.which(word)
+                if found is None:
+                    continue
+                candidate = Path(found)
+            elif not candidate.is_absolute():
                 candidate = workspace / candidate
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 return candidate.resolve()
@@ -79,8 +87,11 @@ def verus_binary_sha256(
     path = resolve_verus_binary(workspace, descriptor)
     if path is None:
         return None
+    digest = hashlib.sha256()
     try:
-        raw = path.read_bytes()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
     except OSError:
         return None
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
+    return "sha256:" + digest.hexdigest()

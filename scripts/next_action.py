@@ -368,8 +368,8 @@ def verus_input_domain_next_action(
     )
     command = (
         f"ligature record-assurance {work_package} --verus-json {verus_json} "
-        f"{function_args} --verus-input-domain {obligation}=<the domain the verified "
-        "function assumes>"
+        f"{function_args} --verus-input-domain "
+        f"'{obligation}=<domain the verified function assumes>'"
     )
     if declared_domain is None:
         description = (

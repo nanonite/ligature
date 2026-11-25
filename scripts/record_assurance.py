@@ -568,8 +568,10 @@ def parse_verus_input_domain_specs(specs: list[str]) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for spec in specs:
         obligation, sep, domain = spec.partition("=")
-        obligation, domain = obligation.strip(), domain.strip()
-        if not sep or not obligation or not domain:
+        # Only the obligation id is trimmed; the domain is recorded exactly as
+        # stated (whitespace is emptiness-checked, never silently altered).
+        obligation = obligation.strip()
+        if not sep or not obligation or not domain.strip():
             raise InvalidRecordInput(
                 f"--verus-input-domain {spec!r} is not of the form "
                 "<obligation>=<input-domain> (e.g. "
@@ -579,6 +581,15 @@ def parse_verus_input_domain_specs(specs: list[str]) -> dict[str, str]:
             raise InvalidRecordInput(
                 f"--verus-input-domain obligation {obligation!r} does not match the "
                 "`<Concept>.C<n>` obligation id grammar"
+            )
+        if domain.strip() == UNIVERSAL_SCOPE_VALUE:
+            # Reserved for verifier-derived complete deductive proofs. A
+            # human-typed value must never claim a domain stronger than any
+            # requirement without stating one.
+            raise InvalidRecordInput(
+                f"--verus-input-domain for {obligation} may not be the reserved "
+                f"universal value {UNIVERSAL_SCOPE_VALUE!r}; state the domain the "
+                "verified function actually assumes"
             )
         if obligation in mapping and mapping[obligation] != domain:
             raise InvalidRecordInput(
@@ -3055,7 +3066,7 @@ def record_assurance(
             domain_requirement = (
                 guarantee["required_assurance"].get("minimum_scope") or {}
             ).get("input_domain")
-            if verifier == "verus" and domain_requirement is not None and any(
+            if verifier == "verus" and domain_requirement is not None and result.reasons and all(
                 reason.startswith("minimum_scope['input_domain']")
                 for reason in result.reasons
             ):

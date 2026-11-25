@@ -372,6 +372,29 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertIn("--verus-input-domain", action["command"])
         self.assertFalse(self.report_exists())
 
+    def test_the_reserved_universal_value_cannot_be_declared_for_a_verus_domain(self):
+        from satisfies import UNIVERSAL_SCOPE_VALUE
+
+        self.write_bounded_manifest()
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record(
+                input_domain_specs=[f"{self.OBLIGATION}={UNIVERSAL_SCOPE_VALUE}"]
+            )
+        self.assertIn("reserved", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_the_suggested_verus_command_survives_a_shell_split(self):
+        import shlex
+
+        self.write_bounded_manifest()
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        command = caught.exception.next_action["command"]
+        tokens = shlex.split(command)
+        index = tokens.index("--verus-input-domain")
+        self.assertTrue(tokens[index + 1].startswith(f"{self.OBLIGATION}="))
+        self.assertNotIn("<", "".join(tokens[:index]))
+
     def test_a_verus_input_domain_without_a_function_mapping_is_invalid(self):
         with self.assertRaises(InvalidRecordInput) as caught:
             record_assurance(

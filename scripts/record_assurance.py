@@ -154,7 +154,13 @@ does not establish the obligation (stuck goals, unsuccessful Verus run,
 missing proof note, a stale certificate, a record satisfies() would not
 accept -- the check ran and found a real problem), 2 invalid input (a
 malformed mapping, a missing or misplaced manifest, or input that is not
-recognized verifier output).
+recognized verifier output). A Verus guarantee that requires
+`minimum_scope.input_domain` needs the caller's explicit, reviewed
+`--verus-input-domain OBLIGATION=DOMAIN` declaration: the pinned Verus
+JSON exposes no `requires` clause, so the domain is stated, recorded
+verbatim, and then compared exactly with the requirement. A missing or
+mismatching declaration is refused with a structured `next_action` naming
+the human and the exact flag (chainlink #246).
 """
 from __future__ import annotations
 
@@ -545,6 +551,40 @@ def parse_verus_function_specs(specs: list[str]) -> dict[str, list[str]]:
         functions = mapping.setdefault(obligation, [])
         if function not in functions:
             functions.append(function)
+    return mapping
+
+
+def parse_verus_input_domain_specs(specs: list[str]) -> dict[str, str]:
+    """Parse repeatable ``--verus-input-domain OBLIGATION=DOMAIN`` values.
+
+    The pinned Verus ``--output-json`` result carries no ``requires`` clause
+    (chainlink #242), so the input domain is the one thing a human states
+    explicitly rather than something this reader can derive. Like
+    ``--kani-harness``, one obligation maps to exactly one declaration; a
+    second, different domain for the same obligation is refused rather than
+    silently overwriting the first. The declared text is recorded verbatim
+    and compared with the manifest requirement by exact string equality.
+    """
+    mapping: dict[str, str] = {}
+    for spec in specs:
+        obligation, sep, domain = spec.partition("=")
+        obligation, domain = obligation.strip(), domain.strip()
+        if not sep or not obligation or not domain:
+            raise InvalidRecordInput(
+                f"--verus-input-domain {spec!r} is not of the form "
+                "<obligation>=<input-domain> (e.g. "
+                "--verus-input-domain Scheduler.C001='offset > 0 && offset <= output_pos')"
+            )
+        if not OBLIGATION_RE.match(obligation):
+            raise InvalidRecordInput(
+                f"--verus-input-domain obligation {obligation!r} does not match the "
+                "`<Concept>.C<n>` obligation id grammar"
+            )
+        if obligation in mapping and mapping[obligation] != domain:
+            raise InvalidRecordInput(
+                f"--verus-input-domain maps {obligation} to more than one domain"
+            )
+        mapping[obligation] = domain
     return mapping
 
 
@@ -2391,7 +2431,11 @@ def require_supported_verifier_version(
 
 
 def _record_for(
-    guarantee: dict, certificates: list[Certificate], provenance: dict
+    guarantee: dict,
+    certificates: list[Certificate],
+    provenance: dict,
+    *,
+    verus_input_domain: str | None = None,
 ) -> tuple[dict, str]:
     """The achieved record for one provided guarantee, every field derived
     (see this module's docstring), with `config` taken from the manifest's
@@ -2499,6 +2543,12 @@ def _record_for(
         }
         if len(binary_hashes) == 1:
             scope["verus_binary_sha256"] = next(iter(binary_hashes))
+        if verus_input_domain is not None:
+            # chainlink #246: the pinned Verus JSON exposes no `requires`
+            # clause, so the proof's input domain is an explicit, reviewed
+            # declaration. It is recorded verbatim, never copied from the
+            # requirement; satisfies() still refuses a mismatch.
+            scope["input_domain"] = verus_input_domain
     elif verifier == "kani":
         if len(certificates) != 1:
             raise InvalidRecordInput(
@@ -2699,6 +2749,7 @@ def record_assurance(
     bridges_only: bool = False,
     descriptor_path: Path | None = None,
     external_result_specs: list[str] | None = None,
+    verus_input_domain_specs: list[str] | None = None,
 ) -> RecordOutcome:
     """Assemble and write one work package's assurance report.
 
@@ -2722,11 +2773,13 @@ def record_assurance(
     work_package, manifest, _manifest_path = resolve_manifest(workspace, target)
     declared = parse_proof_specs(proof_specs) if proof_specs else {}
     verus_functions = parse_verus_function_specs(verus_function_specs or [])
+    verus_input_domains = parse_verus_input_domain_specs(verus_input_domain_specs or [])
     kani_harnesses = parse_kani_harness_specs(kani_harness_specs or [])
     external_results = parse_external_result_specs(external_result_specs or [])
     if (
         not declared
         and not verus_functions
+        and not verus_input_domains
         and not kani_harnesses
         and not external_results
         and not bridges_only
@@ -2741,6 +2794,7 @@ def record_assurance(
         declared
         or verus_json
         or verus_functions
+        or verus_input_domains
         or kani_harnesses
         or kani_crate
         or external_results
@@ -2748,6 +2802,20 @@ def record_assurance(
         raise InvalidRecordInput("--bridges-only cannot be combined with obligation proof inputs")
     if verus_functions and not verus_json:
         raise InvalidRecordInput("--verus-function requires --verus-json <output.json>")
+    if verus_input_domains:
+        if not verus_json:
+            raise InvalidRecordInput("--verus-input-domain requires --verus-json <output.json>")
+        if not verus_functions:
+            raise InvalidRecordInput(
+                "--verus-input-domain requires at least one --verus-function mapping -- "
+                "the domain belongs to a named Verus obligation"
+            )
+        stray_domains = sorted(set(verus_input_domains) - set(verus_functions))
+        if stray_domains:
+            raise InvalidRecordInput(
+                f"--verus-input-domain names {', '.join(stray_domains)}, which no "
+                "--verus-function mapping binds to a Verus guarantee"
+            )
     if verus_json and not verus_functions:
         raise InvalidRecordInput("--verus-json requires at least one --verus-function mapping")
     if kani_harnesses and not kani_crate:
@@ -2797,7 +2865,13 @@ def record_assurance(
             f"--bridges-only is only valid when {work_package} requires at least one bridge"
         )
     unknown = sorted(
-        (set(declared) | set(verus_functions) | set(kani_harnesses) | set(external_results))
+        (
+            set(declared)
+            | set(verus_functions)
+            | set(verus_input_domains)
+            | set(kani_harnesses)
+            | set(external_results)
+        )
         - set(provided)
     )
     if unknown:
@@ -2970,10 +3044,50 @@ def record_assurance(
         # chainlink #245: never record evidence for a version Ligature does
         # not support, or one that contradicts the descriptor's exact pin.
         require_supported_verifier_version(workspace, descriptor, verifier, certificates)
-        record, evidence_kind = _record_for(guarantee, certificates, provenance)
+        record, evidence_kind = _record_for(
+            guarantee,
+            certificates,
+            provenance,
+            verus_input_domain=verus_input_domains.get(obligation_id),
+        )
         result = satisfies(guarantee["required_assurance"], record)
         if not result:
-            if verifier == "kani" and all(
+            domain_requirement = (
+                guarantee["required_assurance"].get("minimum_scope") or {}
+            ).get("input_domain")
+            if verifier == "verus" and domain_requirement is not None and any(
+                reason.startswith("minimum_scope['input_domain']")
+                for reason in result.reasons
+            ):
+                declared_domain = verus_input_domains.get(obligation_id)
+                raise EvidenceNotEstablished(
+                    f"{obligation_id}: the record this Verus evidence yields would not satisfy "
+                    "the manifest's own required_assurance -- "
+                    + "; ".join(result.reasons)
+                    + (
+                        ". Verus's official --output-json exposes no `requires` clause, so "
+                        "record-assurance cannot derive the proof's input domain; a human must "
+                        f"state it with `--verus-input-domain {obligation_id}=<the domain the "
+                        "verified function assumes>`, and the declared text is compared exactly "
+                        "with the manifest requirement"
+                        if declared_domain is None
+                        else f". The declared --verus-input-domain {declared_domain!r} does not "
+                        f"match the manifest requirement {domain_requirement!r}; state the "
+                        "domain the verified function actually assumes with "
+                        f"`--verus-input-domain {obligation_id}=<domain>`, which is then "
+                        "compared exactly with the manifest requirement"
+                    )
+                    + ". A requirement this reader cannot honestly state is refused, not guessed",
+                    next_action=next_action.verus_input_domain_next_action(
+                        work_package=work_package,
+                        obligation=obligation_id,
+                        verus_json=verus_json or "<output.json>",
+                        functions=verus_functions[obligation_id],
+                        required_domain=domain_requirement,
+                        declared_domain=declared_domain,
+                    ),
+                )
+            elif verifier == "kani" and all(
                 reason.startswith("minimum_scope[") for reason in result.reasons
             ):
                 # Preserve the real, narrower bounded result. G14 will read

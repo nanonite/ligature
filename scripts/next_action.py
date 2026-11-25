@@ -346,6 +346,64 @@ def work_package_manifest_next_action(
     )
 
 
+def verus_input_domain_next_action(
+    *,
+    work_package: str,
+    obligation: str,
+    verus_json: str,
+    functions: Iterable[str],
+    required_domain: str,
+    declared_domain: str | None = None,
+) -> dict:
+    """Guidance when a Verus record cannot satisfy ``minimum_scope.input_domain``.
+
+    The pinned Verus ``--output-json`` result exposes no ``requires`` clause
+    (chainlink #242), so Ligature cannot derive the proof's input domain from
+    the evidence.  A human must state it explicitly with the same
+    repeatable mapping shape Kani uses, and the declared value is compared
+    exactly with the manifest's requirement (chainlink #246).
+    """
+    function_args = " ".join(
+        f"--verus-function {obligation}={function}" for function in functions
+    )
+    command = (
+        f"ligature record-assurance {work_package} --verus-json {verus_json} "
+        f"{function_args} --verus-input-domain {obligation}=<the domain the verified "
+        "function assumes>"
+    )
+    if declared_domain is None:
+        description = (
+            f"{obligation} needs the proof's input domain, but Verus's official "
+            "`--output-json` exposes no `requires` clause, so record-assurance cannot "
+            "derive it. A human must state the domain the verified function assumes "
+            f"with `--verus-input-domain {obligation}=<domain>`; the declared text is "
+            f"then compared exactly with the manifest's required {required_domain!r}."
+        )
+        missing = (
+            f"the declared Verus input domain for {obligation} "
+            f"(manifest requires {required_domain!r})"
+        )
+    else:
+        description = (
+            f"The declared Verus input domain for {obligation} is {declared_domain!r}, "
+            f"which does not match the manifest's required {required_domain!r}. State the "
+            "domain the verified function actually assumes with "
+            f"`--verus-input-domain {obligation}=<domain>`; a mismatching declaration is "
+            "refused, never adjusted to fit."
+        )
+        missing = (
+            f"a declared Verus input domain for {obligation} matching the manifest's "
+            f"required {required_domain!r} (declared {declared_domain!r} does not match)"
+        )
+    return make_next_action(
+        kind="human-decision",
+        description=description,
+        missing=missing,
+        supplied_by="human",
+        command=command,
+    )
+
+
 def render_next_action_text(action: dict | None) -> str:
     """Render one structured action for a human-facing CLI refusal.
 

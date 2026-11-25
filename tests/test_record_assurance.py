@@ -268,13 +268,30 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             + "\n"
         )
 
-    def record(self):
+    INPUT_DOMAIN = (
+        "any in-bounds copy whose offset is positive and at most the output position"
+    )
+
+    def write_bounded_manifest(self):
+        """A Verus guarantee carrying the exact pilot-shaped scope (#246)."""
+        self.provided = [
+            guarantee(
+                self.OBLIGATION,
+                harness="verus",
+                evidence=("verus-deductive-check",),
+                minimum_scope={"input_domain": self.INPUT_DOMAIN},
+            )
+        ]
+        self.write_manifest(manifest(self.provided))
+
+    def record(self, *, input_domain_specs=None):
         return record_assurance(
             self.root,
             WORK_PACKAGE,
             [],
             verus_json="ci/results/verus-output.json",
             verus_function_specs=[f"{self.OBLIGATION}={self.FUNCTION}"],
+            verus_input_domain_specs=input_domain_specs,
         )
 
     def test_per_function_json_records_verus_and_g14_reopens_it(self):
@@ -300,6 +317,119 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(
             gate_g14.check_record_derivation(closure, manifests, reports), []
         )
+
+    def test_a_declared_verus_input_domain_satisfies_the_manifest_scope(self):
+        self.write_bounded_manifest()
+        outcome = self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"]
+        )
+        self.assertEqual([entry.obligation_id for entry in outcome.recorded], [self.OBLIGATION])
+        record = self.report()["obligation_records"][0]["record"]
+        self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
+        self.assertEqual(outcome.scope_warnings, {})
+
+        manifests, closure, reports, findings = self.gate_view()
+        self.assertEqual(findings, [])
+        self.assertEqual(gate_g14.check_record_certificates(self.root, closure, reports), [])
+        self.assertEqual(
+            gate_g14.check_record_derivation(closure, manifests, reports), []
+        )
+        self.assertEqual(
+            gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports),
+            [],
+        )
+
+    def test_a_verus_scope_without_a_declared_input_domain_is_refused_with_the_flag(self):
+        self.write_bounded_manifest()
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        message = str(caught.exception)
+        self.assertIn("minimum_scope['input_domain']", message)
+        self.assertIn("--verus-input-domain", message)
+        self.assertIn(self.INPUT_DOMAIN, message)
+        action = caught.exception.next_action
+        self.assertIsNotNone(action)
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("input domain", action["missing"])
+        self.assertIn("--verus-input-domain", action["command"])
+        self.assertIn(self.OBLIGATION, action["command"])
+        self.assertFalse(self.report_exists())
+
+    def test_a_mismatching_declared_verus_input_domain_is_refused(self):
+        self.write_bounded_manifest()
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record(
+                input_domain_specs=[f"{self.OBLIGATION}=a different input domain"]
+            )
+        message = str(caught.exception)
+        self.assertIn("minimum_scope['input_domain']", message)
+        self.assertIn("a different input domain", message)
+        self.assertIn(self.INPUT_DOMAIN, message)
+        self.assertIn("--verus-input-domain", message)
+        action = caught.exception.next_action
+        self.assertIsNotNone(action)
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertIn("--verus-input-domain", action["command"])
+        self.assertFalse(self.report_exists())
+
+    def test_a_verus_input_domain_without_a_function_mapping_is_invalid(self):
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(
+                self.root,
+                WORK_PACKAGE,
+                [],
+                verus_json="ci/results/verus-output.json",
+                verus_input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            )
+        self.assertIn("--verus-input-domain", str(caught.exception))
+        self.assertIn("--verus-function", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def run_cli(self, *extra_args):
+        output, errors = StringIO(), StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = pipeline.main(
+                [
+                    "--workspace", str(self.root),
+                    "record-assurance", WORK_PACKAGE,
+                    "--verus-json", "ci/results/verus-output.json",
+                    "--verus-function", f"{self.OBLIGATION}={self.FUNCTION}",
+                    *extra_args,
+                ]
+            )
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_cli_records_a_declared_verus_input_domain(self):
+        self.write_bounded_manifest()
+        code, output, error = self.run_cli(
+            "--verus-input-domain", f"{self.OBLIGATION}={self.INPUT_DOMAIN}"
+        )
+        self.assertEqual(code, 0, error)
+        self.assertIn("recorded assurance", output)
+        self.assertEqual(
+            self.report()["obligation_records"][0]["record"]["evidence"]["scope"][
+                "input_domain"
+            ],
+            self.INPUT_DOMAIN,
+        )
+
+    def test_cli_refusal_surfaces_the_structured_verus_domain_action(self):
+        self.write_bounded_manifest()
+        code, _output, error = self.run_cli()
+        self.assertEqual(code, 1)
+        self.assertIn("--verus-input-domain", error)
+        self.assertIn("next action", error)
+        self.assertIn("supplied by human", error)
+
+    def test_cli_help_documents_the_declared_verus_input_domain(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as caught:
+            pipeline.main(["record-assurance", "--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = " ".join(output.getvalue().split())
+        self.assertIn("--verus-input-domain", help_text)
+        self.assertIn("exposes no `requires` clause", help_text)
+        self.assertIn("compared exactly", help_text)
 
     def test_an_unsupported_verus_version_is_refused(self):
         self.write_verus_json(version="0.2026.10.01")

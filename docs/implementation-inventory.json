@@ -903,13 +903,13 @@
       "path": "scripts/next_action.py",
       "role": "helper",
       "disposition": "runtime-required",
-      "summary": "chainlink #235: the single structured `next_action` builder shared by `status` stage guidance and `check next`. Every action carries required `missing` and `supplied_by` (`human`|`agent`) fields, an optional ordered `prerequisite` list of the same records, and the existing kind/description/command/action_id shape. Distinguishes an empty Stage 3-6 (agent drafts, then human approve/accept-promotion) from a genuinely started Stage 7 so guidance names the prerequisite that `generate-work-package` actually validates first."
+      "summary": "chainlink #235/#246: the single structured `next_action` builder shared by `status` stage guidance and `check next`. Every action carries required `missing` and `supplied_by` (`human`|`agent`) fields, an optional ordered `prerequisite` list of the same records, and the existing kind/description/command/action_id shape. Distinguishes an empty Stage 3-6 (agent drafts, then human approve/accept-promotion) from a genuinely started Stage 7 so guidance names the prerequisite that `generate-work-package` actually validates first. Also builds the human-decision action record-assurance uses when a Verus guarantee needs an explicit `--verus-input-domain` declaration."
     },
     {
       "path": "scripts/record_assurance.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #87/#129/#132/#133/#141: assembles a work package's assurance report from why3find proof certificates, official whole-crate Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves the manifest's bare kani_... function to one qualified identity using fresh feature-selected compiler metadata, records scoped Rust-source/harness hashes and bounded input_domain, and G14 repeats the resolution and proof; broader minimum_scope requirements remain unmet rather than being copied into the record. For packages with no provided guarantees, `--bridges-only` requires clean G9 validation and copies only current records for the manifest's required bridges."
+      "summary": "chainlink #87/#129/#132/#133/#141/#246: assembles a work package's assurance report from why3find proof certificates, official whole-crate Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves the manifest's bare kani_... function to one qualified identity using fresh feature-selected compiler metadata, records scoped Rust-source/harness hashes and bounded input_domain, and G14 repeats the resolution and proof; broader minimum_scope requirements remain unmet rather than being copied into the record. Verus records an explicit, reviewed `--verus-input-domain` declaration as evidence.scope.input_domain because the pinned JSON exposes no requires clause; a missing or mismatching declaration is refused with the shared human next_action shape. For packages with no provided guarantees, `--bridges-only` requires clean G9 validation and copies only current records for the manifest's required bridges."
     },
     {
       "path": "scripts/scope_analysis.py",

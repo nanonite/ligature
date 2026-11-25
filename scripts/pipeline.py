@@ -3256,6 +3256,7 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
             args.bridges_only,
             args.descriptor,
             args.external_result,
+            args.verus_input_domain,
         )
     except RecordAssuranceError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -4368,6 +4369,20 @@ def build_parser() -> argparse.ArgumentParser:
             "bind a guarantee whose manifest harness is 'verus' to the exact func-details key; "
             "repeatable, and the function "
             "must put #![verifier::proof_note(\"ligature:<obligation>\")] inside its ensures clause"
+        ),
+    )
+    record_assurance_p.add_argument(
+        "--verus-input-domain",
+        action="append",
+        default=[],
+        metavar="OBLIGATION=DOMAIN",
+        help=(
+            "declare the input domain a Verus proof actually assumes, one repeatable mapping "
+            "per obligation already bound by --verus-function. Verus's official --output-json "
+            "exposes no `requires` clause, so this reviewed declaration is the only honest "
+            "source for evidence.scope.input_domain. The declared text is recorded verbatim "
+            "and compared exactly with the manifest's minimum_scope.input_domain; a missing or "
+            "mismatching declaration is refused, never guessed or copied from the requirement"
         ),
     )
     record_assurance_p.add_argument(

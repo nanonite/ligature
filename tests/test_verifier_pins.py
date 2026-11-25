@@ -44,6 +44,19 @@ def _script(path: Path, output: str) -> Path:
     return path
 
 
+class UnresolvedSelectionTest(unittest.TestCase):
+    def test_a_selection_that_resolves_to_no_pin_does_not_widen_to_every_version(self):
+        descriptor = {
+            "toolchains": [{"verifier": "verus", "matrix_entry": "no-such-entry"}]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            pins = verifier_pins._required_pins("verus", Path(tmp), descriptor, None)
+            self.assertEqual(pins, [])
+            # Without a selection the whole supported set still applies.
+            widened = verifier_pins._required_pins("verus", Path(tmp), {}, None)
+            self.assertTrue(widened)
+
+
 class SupportedTableTest(unittest.TestCase):
     def test_table_is_the_matrix_tested_selectable_versions(self):
         table = verifier_pins.supported_version_table()
@@ -236,6 +249,9 @@ class DoctorAndCheckTest(unittest.TestCase):
         self.assertEqual(findings[0]["severity"], "high")
         self.assertIn("9.9.9", findings[0]["reason"])
         self.assertEqual(code, 1)
+        # The document's own result says so too, not only the process exit.
+        self.assertEqual(document["result"]["exit_code"], 1)
+        self.assertIn("blocking_findings", document["result"]["conditions"])
 
     def test_doctor_and_check_block_an_absent_used_verifier(self):
         missing = self.workspace / "missing" / "cargo-creusot"

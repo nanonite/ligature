@@ -1650,6 +1650,17 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
     gates whose inputs cannot exist yet are `skipped` ("not yet reached"),
     not `not-applicable`."""
 
+    def setUp(self):
+        super().setUp()
+        # These tests are about stage reporting; they declare Creusot/Verus
+        # toolchains, and whether the host has them installed (#245's
+        # verifier-version finding) must not change their exit codes.
+        patcher = mock.patch.object(
+            project_state.verifier_pins, "evaluate_verifiers", return_value=[]
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def pilot_workspace(self):
         descriptor = self.init_workspace(crates=("rust/icl-creusot", "rust/icl-verus"))
         descriptor["toolchains"] = [

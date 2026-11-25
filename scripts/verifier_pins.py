@@ -502,7 +502,22 @@ def _required_pins(
         pins = [pin for pin in pins if pin.matrix_entry == matrix_entry] or pins
     if pins:
         return pins
+    if _has_toolchain_selection(descriptor, verifier):
+        # The project named a matrix entry for this verifier but it resolves
+        # to no pin (unknown, untested, not selectable or for another
+        # verifier). Widening to every supported version would silently
+        # drop the reviewed pin, so nothing is accepted until the selection
+        # is fixed (`toolchain check` names the cause).
+        return []
     return supported_pins(matrix).get(verifier, [])
+
+
+def _has_toolchain_selection(descriptor: dict | None, verifier: str) -> bool:
+    selections = descriptor.get("toolchains") if isinstance(descriptor, dict) else None
+    return isinstance(selections, list) and any(
+        isinstance(selection, dict) and selection.get("verifier") == verifier
+        for selection in selections
+    )
 
 
 def observe(

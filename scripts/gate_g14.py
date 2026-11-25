@@ -214,10 +214,17 @@ def assurance_record_command(work_package: str, guarantee: dict) -> str:
             f"--kani-harness {obligation}={harness}"
         )
     if verifier == "verus":
-        return (
+        command = (
             f"ligature record-assurance {work_package} --verus-json <output.json> "
             f"--verus-function {obligation}=<func-details-key>"
         )
+        requirement = guarantee.get("required_assurance") or {}
+        if (requirement.get("minimum_scope") or {}).get("input_domain") is not None:
+            command += (
+                f" --verus-input-domain '{obligation}=<domain>' "
+                "--verus-input-domain-declared-by <identity>"
+            )
+        return command
     if is_external_evidence_kind(harness):
         return (
             f"ligature record-assurance {work_package} "
@@ -1255,7 +1262,17 @@ def check_record_derivation(
                             f"{required_domain!r}, but the record carries no declared "
                             "evidence.scope.input_domain"
                         )
+                elif not isinstance(observed_domain, str):
+                    mismatches.append(
+                        f"evidence.scope.input_domain is {observed_domain!r}, not text"
+                    )
                 else:
+                    if required_domain is not None and observed_domain != required_domain:
+                        mismatches.append(
+                            f"evidence.scope.input_domain is {observed_domain!r}, but the "
+                            f"manifest requires minimum_scope.input_domain {required_domain!r} "
+                            "-- record-assurance compares them exactly"
+                        )
                     if required_domain is None:
                         mismatches.append(
                             f"evidence.scope.input_domain is the declared human claim "

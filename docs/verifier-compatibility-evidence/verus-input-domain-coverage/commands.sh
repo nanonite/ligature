@@ -5,7 +5,8 @@
 # find it on PATH. It execs the real binary recorded in verus-identity.txt.
 set -euo pipefail
 
-VERUS="${VERUS:-/nix/store/27i6r8lidzkiqnnkrnn8l4gajcyfhdv6-verus-tools/bin/verus}"
+VERUS="${VERUS:-$(command -v verus || true)}"
+[ -n "$VERUS" ] || { echo "set VERUS to the pinned verus binary (see verus-identity.txt)" >&2; exit 2; }
 OUT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 run() {

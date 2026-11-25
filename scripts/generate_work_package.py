@@ -1210,7 +1210,11 @@ def generate(
                 ) from exc
         prior_specs: list[tuple[Path, bytes | None]] = []
         try:
-            prior_specs = input_domain_spec.ensure_spec_files(workspace, manifest)
+            prior_specs = input_domain_spec.ensure_spec_files(
+                workspace,
+                manifest,
+                overwrite=existing is None or changes_existing or regenerate,
+            )
         except input_domain_spec.InputDomainSpecError as exc:
             if existing is None or changes_existing:
                 _restore_manifest(destination, existing)

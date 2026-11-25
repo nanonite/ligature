@@ -219,6 +219,30 @@ def test_ensure_spec_files_is_idempotent_and_restores_prior_bytes(tmp_path):
     assert not target.exists()
 
 
+def test_ensure_spec_files_creates_nothing_for_a_manifest_without_predicates(tmp_path):
+    prior = input_domain_spec.ensure_spec_files(tmp_path, {"definition_of_done": {}})
+    assert prior == []
+    assert not (tmp_path / "ci").exists()
+
+
+def test_ensure_spec_files_refuses_to_overwrite_an_edited_file_unless_allowed(tmp_path):
+    manifest = _manifest()
+    spec = input_domain_spec.render_input_domain_spec(
+        "IncrementalCopySlow.C001", PREDICATE
+    )
+    target = tmp_path / spec.path
+    target.parent.mkdir(parents=True)
+    target.write_text("edited by hand")
+
+    with pytest.raises(input_domain_spec.InputDomainSpecError) as caught:
+        input_domain_spec.ensure_spec_files(tmp_path, manifest, overwrite=False)
+    assert caught.value.code == "spec-edited"
+    assert target.read_text() == "edited by hand"
+
+    input_domain_spec.ensure_spec_files(tmp_path, manifest, overwrite=True)
+    assert target.read_text() == spec.source
+
+
 def test_recognized_spec_paths_accepts_only_the_regenerated_bytes(tmp_path):
     manifest = _manifest()
     spec = input_domain_spec.render_input_domain_spec(

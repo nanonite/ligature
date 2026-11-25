@@ -484,7 +484,7 @@ def manifest_binding_errors(
 
 
 def ensure_spec_files(
-    workspace: Path, manifest: Mapping[str, Any]
+    workspace: Path, manifest: Mapping[str, Any], *, overwrite: bool = True
 ) -> list[tuple[Path, bytes | None]]:
     """Write every bound spec file atomically; return prior bytes for rollback.
 
@@ -492,7 +492,13 @@ def ensure_spec_files(
     state if a later step of the same command refuses.  Every path is
     checked to be exactly the Ligature-owned ``ci/harness`` file the
     manifest binds; a symlinked component or an escaping path is refused
-    instead of followed."""
+    instead of followed.
+
+    The ``ci/harness`` directory is created only when a spec file is actually
+    written, so a manifest with no predicate leaves the workspace untouched.
+    With ``overwrite=False`` an existing file that differs from the regenerated
+    source is refused (``spec-edited``) rather than silently replaced; only a
+    missing file is written."""
 
     root = workspace.resolve()
     spec_root = workspace.joinpath(*SPEC_DIR).resolve()
@@ -503,7 +509,6 @@ def ensure_spec_files(
             "unsafe-spec-path",
             f"{'/'.join(SPEC_DIR)} resolves outside the workspace",
         ) from None
-    spec_root.mkdir(parents=True, exist_ok=True)
     prior: list[tuple[Path, bytes | None]] = []
     try:
         for entry in _provided_guarantees(manifest):
@@ -550,6 +555,15 @@ def ensure_spec_files(
                 ) from exc
             prior.append((path, existing))
             if existing != generated.source.encode("utf-8"):
+                if existing is not None and not overwrite:
+                    raise InputDomainSpecError(
+                        "spec-edited",
+                        f"{obligation}: generated input-domain spec {generated.path!r} "
+                        "differs from the source regenerated from the reviewed predicate "
+                        "(it was edited); restore it or run `generate-work-package "
+                        "--regenerate` under a fresh grant to replace it",
+                    )
+                spec_root.mkdir(parents=True, exist_ok=True)
                 atomic_write.write_atomically(path, generated.source)
     except Exception:
         restore_spec_files(prior)

@@ -515,6 +515,47 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(derivation[0].severity, "error")
         self.assertIn("input_domain_sha256", derivation[0].reason)
 
+    def _rewrite_domain(self, value, *, rehash=True):
+        report = self.report()
+        scope = report["obligation_records"][0]["record"]["evidence"]["scope"]
+        scope["input_domain"] = value
+        if rehash and isinstance(value, str):
+            import hashlib
+
+            scope["input_domain_sha256"] = (
+                "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+            )
+        (self.root / EMIT).write_text(json.dumps(report, indent=2) + "\n")
+
+    def test_a_recorded_domain_that_contradicts_the_manifest_is_refused_by_g14(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        # A coherent forgery: new text, recomputed hash, same declared_by.
+        self._rewrite_domain("anything at all")
+
+        manifests, closure, reports, findings = self.gate_view()
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "error")
+        self.assertIn("requires minimum_scope.input_domain", derivation[0].reason)
+
+    def test_a_non_text_recorded_domain_is_a_finding_not_a_crash(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        self._rewrite_domain(5, rehash=False)
+
+        manifests, closure, reports, findings = self.gate_view()
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "error")
+        self.assertIn("not text", derivation[0].reason)
+
     def test_the_reserved_universal_value_cannot_be_declared_for_a_verus_domain(self):
         from satisfies import UNIVERSAL_SCOPE_VALUE
 

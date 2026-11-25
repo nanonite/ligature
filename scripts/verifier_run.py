@@ -956,6 +956,25 @@ def _cache_fetch_shape(cache_root: Path) -> int | None:
     return shape
 
 
+def _cache_pending_problem(
+    run: VerifierRun, cache_root: Path
+) -> tuple[str, str] | None:
+    """Return the (code, message) execution refuses the pinned cache with, if any.
+
+    Shared by execution and ``--dry-run`` so the two cannot drift (#233).
+    """
+    if not cache_root.is_dir() or run.cache_listing_sha256 is None:
+        return (
+            "cache-missing",
+            f"no pinned Cargo cache exists for lockfile {run.lockfile_sha256} at "
+            f"{run.cache_path}; run `ligature run-verifier --fetch-cache "
+            f"--work-package {run.work_package} --verifier {run.verifier}` first",
+        )
+    if _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
+        return ("cache-stale", _cache_stale_message(run))
+    return None
+
+
 def _cache_stale_message(run: VerifierRun) -> str:
     """The refusal/pending text for a cache fetched by an older shape.
 
@@ -2160,16 +2179,10 @@ def execute_verifier_run(
             "an executable verifier-tool passthrough changed between resolve and execute",
         )
     cache_root = run.workspace / run.cache_path
-    if not cache_root.is_dir() or run.cache_listing_sha256 is None:
-        raise VerifierRunError(
-            "cache-missing",
-            f"no pinned Cargo cache exists for lockfile {run.lockfile_sha256} at "
-            f"{run.cache_path}; run `ligature run-verifier --fetch-cache "
-            f"--work-package {run.work_package} --verifier {run.verifier}` first",
-        )
+    problem = _cache_pending_problem(run, cache_root)
+    if problem is not None:
+        raise VerifierRunError(*problem)
     cache_entries = _cache_entries(cache_root)
-    if _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
-        raise VerifierRunError("cache-stale", _cache_stale_message(run))
     if _cache_listing_digest(cache_entries) != run.cache_listing_sha256:
         raise VerifierRunError(
             "cache-changed",
@@ -2965,15 +2978,11 @@ def main(argv: list[str]) -> int:
                     ),
                 }
             )
-        cache_root = run.workspace / run.cache_path
-        # A missing cache keeps its existing behavior (the real run refuses
-        # with cache-missing); only an existing cache fetched by an older shape
-        # is a pending requirement here, because the real run refuses it with
-        # cache-stale (#233).
-        if cache_root.is_dir() and _cache_fetch_shape(cache_root) != CACHE_FETCH_SHAPE:
-            warnings.append(
-                {"code": "cache-stale", "message": _cache_stale_message(run)}
-            )
+        # The same condition the real run refuses on (cache-missing or
+        # cache-stale), reported as a pending requirement (#233).
+        problem = _cache_pending_problem(run, run.workspace / run.cache_path)
+        if problem is not None:
+            warnings.append({"code": problem[0], "message": problem[1]})
         payload = {
             "work_package": run.work_package,
             "verifier": run.verifier,

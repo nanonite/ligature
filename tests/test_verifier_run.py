@@ -1621,6 +1621,21 @@ class ExecutionTest(VerifierRunFixture):
         )
         self.assertFalse((self.root / "ci/results/verifier-runs").exists())
 
+    def test_dry_run_reports_a_missing_cache_as_pending_without_refusing(self):
+        shutil.rmtree(self.root / "ci/cache")
+        code, payload = self._dry_run("run-dry-missing-cache")
+
+        self.assertEqual(code, 0)
+        pending = [
+            warning
+            for warning in payload["warnings"]
+            if warning["code"] == "cache-missing"
+        ]
+        self.assertEqual(len(pending), 1)
+        self.assertIn("--fetch-cache", pending[0]["message"])
+        self.assertIn("--work-package WP-DEMO", pending[0]["message"])
+        self.assertFalse((self.root / "ci/results/verifier-runs").exists())
+
     def test_a_fetched_cache_is_copied_and_the_run_is_offline(self):
         shutil.rmtree(self.root / "ci/cache")
         run = self.fake_run(self.resolve(run_id="run-fetch"))

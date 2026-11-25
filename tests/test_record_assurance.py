@@ -657,6 +657,32 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertIn("records no verifier version", str(caught.exception))
         self.assertFalse(self.report_exists())
 
+    def test_official_top_level_verus_object_supplies_the_version(self):
+        # chainlink #252: `cargo verus verify -- --output-json` reports the
+        # release in a top-level `verus` object, not `verus-build`.
+        self.write_verus_json()
+        data = json.loads(self.verus_path.read_text())
+        data.pop("verus-build", None)
+        data["verus"] = {
+            "profile": "release",
+            "version": self.VERUS_VERSION,
+            "platform": "linux",
+            "toolchain": "1.95.0-x86_64-unknown-linux-gnu",
+            "commit": "ecee80a2139923d503338e6989f79fb690ec7847",
+        }
+        self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
+        self.record()
+        self.assertTrue(self.report_exists())
+
+    def test_a_missing_verus_version_message_names_the_fields_read(self):
+        self.write_verus_json()
+        data = json.loads(self.verus_path.read_text())
+        data.pop("verus-build", None)
+        self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("`verus.version`", str(caught.exception))
+
     def test_g14_rejects_a_stale_generic_verifier_version(self):
         self.record()
         report_path = self.root / f"ci/results/{WORK_PACKAGE}.json"

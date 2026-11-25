@@ -2285,8 +2285,17 @@ def read_verus_function_result(
             f"{relative} reports Verus errors={errors}; a successful whole-crate result "
             "must have zero errors"
         )
-    build = data.get("verus-build")
-    version = build.get("version") if isinstance(build, dict) else None
+    # Official `verus --output-json` / `cargo verus verify -- --output-json`
+    # output carries the release in a top-level `verus` object
+    # ({profile, version, platform, toolchain, commit}); older shapes used
+    # `verus-build` or flat keys.
+    version = None
+    for key in ("verus", "verus-build"):
+        build = data.get(key)
+        candidate = build.get("version") if isinstance(build, dict) else None
+        if isinstance(candidate, str) and candidate:
+            version = candidate
+            break
     if not isinstance(version, str) or not version:
         version = data.get("verus-version") or data.get("version")
     if not isinstance(version, str) or not version:
@@ -2525,9 +2534,11 @@ def require_supported_verifier_version(
     if not observed:
         if verifier == "verus":
             raise EvidenceNotEstablished(
-                "the Verus evidence records no verifier version; an exact supported "
-                "Verus pin cannot be established -- re-run the supported Verus release "
-                "and record assurance again"
+                "the Verus evidence records no verifier version (looked for "
+                "`verus.version`, `verus-build.version`, `verus-version`, `version` and "
+                "`times-ms.verus-build.version` in the JSON); an exact supported Verus "
+                "pin cannot be established -- re-run the supported Verus release with "
+                "`--output-json` and record assurance again"
             )
         return None
     normalized: set[str] = set()

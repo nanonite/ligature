@@ -3620,9 +3620,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # report exactly a supported matrix version. Only declared uses are
     # required -- a project that does not use Verus is never blocked for
     # lacking cargo-verus. An absent or unsupported verifier is a blocking
-    # doctor state, so this returns 1 (the exit-code contract's blocking
-    # finding code) after printing the exact remedy.
+    # doctor state; #251 keeps printing the later sections and returns 1 at
+    # the end, and the summary never says "ok" for a non-ok observation (a
+    # manifest-only absence is reported, just not required).
     print("Verifier versions:")
+    verifier_blocking = False
     if descriptor is None:
         print("  not checked -- no valid project descriptor")
     else:
@@ -3632,22 +3634,29 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
         except verifier_matrix.MatrixError as exc:
             print(f"  error: {exc}")
-            return 1
-        if not verifier_observations:
-            print("  none in use")
+            verifier_blocking = True
         else:
-            for observation in verifier_observations:
-                suffix = "" if observation.enforced else " (not required: no local verifier declared)"
-                print(
-                    f"  {observation.verifier}: {observation.state} "
-                    f"-- {observation.message}{suffix}"
-                )
-            if any(
-                not observation.ok and observation.enforced
-                for observation in verifier_observations
-            ):
-                return 1
-            print("  verifier versions: ok")
+            if not verifier_observations:
+                print("  none in use")
+            else:
+                for observation in verifier_observations:
+                    suffix = "" if observation.enforced else " (not required: no local verifier declared)"
+                    print(
+                        f"  {observation.verifier}: {observation.state} "
+                        f"-- {observation.message}{suffix}"
+                    )
+                not_ok = [
+                    observation for observation in verifier_observations if not observation.ok
+                ]
+                blocking = [observation for observation in not_ok if observation.enforced]
+                if not_ok:
+                    required = f"{len(blocking)} blocking" if blocking else "none blocking"
+                    print(
+                        f"  verifier versions: {len(not_ok)} not ok ({required})"
+                    )
+                    verifier_blocking = bool(blocking)
+                else:
+                    print("  verifier versions: ok")
     print("Crate build profiles:")
     if descriptor is None:
         print("  not checked -- no valid project descriptor")
@@ -3690,6 +3699,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # remedy named on the document's own inventory line rather than listing
     # the file as merely user-owned.
     if report.policy_markers:
+        return 1
+    if verifier_blocking:
         return 1
     return 0
 

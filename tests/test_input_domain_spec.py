@@ -124,6 +124,57 @@ def test_bindings_are_named_typed_and_unique():
         )
 
 
+@pytest.mark.parametrize(
+    "type_name",
+    [
+        "usize, b: usize",
+        "usize, b",
+        "crate::Width",
+        "(usize, usize",
+        "usize)",
+    ],
+)
+def test_binding_types_reject_separators_colons_and_unbalanced_delimiters(type_name):
+    # chainlink #251: a ':' or top-level comma would render as another
+    # binding (or split the parameter list), so neither is accepted as a type.
+    with pytest.raises(InputDomainSpecError) as error:
+        input_domain_spec.render_input_domain_spec(
+            "Queue.C007",
+            {
+                "language": "verus",
+                "bindings": [{"name": "x", "type": type_name}],
+                "expression": "true",
+            },
+        )
+    assert error.value.code == "invalid-bindings"
+
+
+def test_binding_names_reject_rust_reserved_words():
+    with pytest.raises(InputDomainSpecError) as error:
+        input_domain_spec.render_input_domain_spec(
+            "Queue.C007",
+            {
+                "language": "verus",
+                "bindings": [{"name": "match", "type": "usize"}],
+                "expression": "true",
+            },
+        )
+    assert error.value.code == "invalid-bindings"
+    assert "reserved word" in str(error.value)
+
+
+def test_tuple_binding_type_is_accepted_and_rendered():
+    spec = input_domain_spec.render_input_domain_spec(
+        "Queue.C007",
+        {
+            "language": "verus",
+            "bindings": [{"name": "range", "type": "(usize, usize)"}],
+            "expression": "range.0 < range.1",
+        },
+    )
+    assert "    range: (usize, usize),\n" in spec.source
+
+
 def test_only_verus_has_a_rendering():
     with pytest.raises(InputDomainSpecError) as error:
         input_domain_spec.render_input_domain_spec(

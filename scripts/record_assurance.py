@@ -2454,14 +2454,6 @@ def read_proof_target(
             raise InvalidRecordInput(
                 f"{target!r} does not record the supported Kani version {KANI_VERSION!r}"
             )
-        if expected_verifier_version is not None and (
-            verifier_pins.normalize_version("kani", expected_kani_version)
-            != expected_verifier_version
-        ):
-            raise InvalidRecordInput(
-                f"{target!r} records Kani version {expected_verifier_version!r}, which does "
-                f"not match the supported pin {KANI_VERSION!r}"
-            )
         crate_root = kani_crate_root(workspace, crate_spec)
         return read_kani_result(
             workspace,
@@ -2897,13 +2889,17 @@ def record_assurance(
     workspace = workspace.resolve()
     descriptor_file = descriptor_path or (workspace / "project-descriptor.json")
     descriptor: dict | None = None
+    descriptor_error: str | None = None
     if descriptor_file.is_file():
         try:
             descriptor = load_project_descriptor(descriptor_file)
-        except (ProjectDescriptorError, OSError):
+        except (ProjectDescriptorError, OSError) as exc:
             # The version check can still use the matrix's supported set;
             # external evidence has its own, stricter descriptor refusal
-            # below. Falling back to None must never become a crash.
+            # below. Falling back to None must never become a crash -- but the
+            # cause is kept so that refusal can name why the descriptor was
+            # unreadable instead of only that it was.
+            descriptor_error = str(exc)
             descriptor = None
     work_package, manifest, _manifest_path = resolve_manifest(workspace, target)
     declared = parse_proof_specs(proof_specs) if proof_specs else {}
@@ -3048,9 +3044,10 @@ def record_assurance(
     external_declarations: dict[str, dict] = {}
     if external_results:
         if descriptor is None:
+            cause = f": {descriptor_error}" if descriptor_error else ""
             raise InvalidRecordInput(
                 f"cannot read the project descriptor required for external evidence declarations "
-                f"({descriptor_file})"
+                f"({descriptor_file}){cause}"
             )
         external_declarations = {
             entry["kind"]: entry

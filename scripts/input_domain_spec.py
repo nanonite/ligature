@@ -99,7 +99,65 @@ HASH_PREFIX = "sha256:"
 
 _OBLIGATION_RE = re.compile(r"^(?P<concept>[A-Z][A-Za-z0-9]*)\.(?P<code>[A-Z][0-9]+)$")
 _BINDING_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]<>, :0-9]+$")
+_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]()<>, 0-9]+$")
+# Binding names are rendered as Rust/Verus parameter names, so a keyword
+# would produce a spec fn that does not parse. The list is the strict and
+# reserved Rust keyword set (the lowercase ones can match _BINDING_NAME_RE).
+_RUST_RESERVED_WORDS = frozenset(
+    (
+        "as",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "true",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while",
+        "async",
+        "await",
+        "dyn",
+        "abstract",
+        "become",
+        "box",
+        "do",
+        "final",
+        "macro",
+        "override",
+        "priv",
+        "typeof",
+        "unsized",
+        "virtual",
+        "yield",
+        "try",
+        "gen",
+    )
+)
 _ALLOWED_EXPRESSION_CHARS = set(
     "abcdefghijklmnopqrstuvwxyz"
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -108,7 +166,7 @@ _ALLOWED_EXPRESSION_CHARS = set(
     "_.:,()[]<>=!&|+-*/%@^'~"
 )
 
-FORBIDDEN_TYPE_CHARS = set(';{}()=!|"`\\')
+FORBIDDEN_TYPE_CHARS = set(';{}=!|"`\\')
 
 
 class InputDomainSpecError(Exception):
@@ -211,6 +269,41 @@ def _validate_delimiters(text: str) -> None:
         )
 
 
+def _validate_type_shape(type_name: str, index: int) -> None:
+    """Reject shapes that would split the rendered parameter list.
+
+    A top-level comma would read as the next parameter and a ``:`` would
+    read as another binding, so neither is a type. Commas, parentheses and
+    brackets are allowed where they are balanced -- ``(usize, usize)`` is
+    one tuple type and renders as one parameter."""
+
+    pairs = {")": "(", "]": "[", ">": "<"}
+    stack: list[str] = []
+    for char in type_name:
+        if char in "([<":
+            stack.append(char)
+        elif char in pairs:
+            if not stack or stack.pop() != pairs[char]:
+                raise InputDomainSpecError(
+                    "invalid-bindings",
+                    f"input_domain_predicate.bindings[{index}].type {type_name!r} has "
+                    "unbalanced delimiters",
+                )
+        elif char == "," and not stack:
+            raise InputDomainSpecError(
+                "invalid-bindings",
+                f"input_domain_predicate.bindings[{index}].type {type_name!r} has a "
+                "top-level comma; a type is one Rust/Verus type (tuple components "
+                "belong inside parentheses)",
+            )
+    if stack:
+        raise InputDomainSpecError(
+            "invalid-bindings",
+            f"input_domain_predicate.bindings[{index}].type {type_name!r} has "
+            "unbalanced delimiters",
+        )
+
+
 def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
     if isinstance(bindings, (str, bytes, Mapping)) or not isinstance(bindings, Sequence):
         raise InputDomainSpecError(
@@ -233,6 +326,12 @@ def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
                 f"input_domain_predicate.bindings[{index}].name {name!r} must be a "
                 "snake_case Rust/Verus parameter name",
             )
+        if name in _RUST_RESERVED_WORDS:
+            raise InputDomainSpecError(
+                "invalid-bindings",
+                f"input_domain_predicate.bindings[{index}].name {name!r} is a Rust "
+                "reserved word and cannot be a parameter name",
+            )
         if name in seen:
             raise InputDomainSpecError(
                 "invalid-bindings",
@@ -250,6 +349,7 @@ def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
                 f"input_domain_predicate.bindings[{index}].type {type_name!r} is not a "
                 "plain Rust/Verus type name",
             )
+        _validate_type_shape(type_name.strip(), index)
         validated.append((name, type_name.strip()))
     return tuple(validated)
 

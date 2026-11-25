@@ -606,6 +606,88 @@ class ProjectStateDocumentTest(WorkspaceFixture):
         self.assertIn("human-declared, not machine-verified", text)
         self.assertIn("reviewer@example.test", text)
 
+    def write_input_domain_record(
+        self, *, support_status: str, provenance: str | None
+    ) -> None:
+        self.write_descriptor()
+        self.write(
+            "crates/a/specs/_interactions/i.json",
+            {
+                "interaction_id": "I-1",
+                "reliances": [
+                    {
+                        "obligation_id": "TaskQueue.C003",
+                        "required_assurance": {
+                            "accepted_evidence_kinds": ["verus-deductive-check"],
+                            "minimum_scope": {"input_domain": "offset > 0"},
+                        },
+                    }
+                ],
+            },
+        )
+        self.write(
+            "ci/manifest/WP-1.json",
+            {"work_package": "WP-1", "report": {"emit": "ci/results/WP-1.json"}},
+        )
+        scope = {"input_domain": "offset > 0"}
+        if provenance is not None:
+            scope["input_domain_provenance"] = provenance
+            scope["input_domain_declared_by"] = "reviewer@example.test"
+            scope["input_domain_sha256"] = (
+                "sha256:" + hashlib.sha256(b"offset > 0").hexdigest()
+            )
+        self.write(
+            "ci/results/WP-1.json",
+            {
+                "obligation_records": [
+                    {
+                        "obligation_id": "TaskQueue.C003",
+                        "record": {
+                            "evidence": {
+                                "kind": "verus-deductive-check",
+                                "verifier": "verus",
+                                "harness": "verus",
+                                "scope": scope,
+                            },
+                            "support": {"status": support_status},
+                        },
+                    }
+                ]
+            },
+        )
+
+    def test_a_declared_domain_on_a_non_supported_record_is_not_reported(self):
+        # chainlink #251: the domain belongs to achieved evidence. A record
+        # whose support is unsupported has no achieved input domain to show,
+        # and reporting one would read as coverage the record does not claim.
+        self.write_input_domain_record(support_status="unsupported", provenance="declared")
+        _, doc = self.status()
+        obligation = next(o for o in doc["obligations"] if o["obligation_id"] == "TaskQueue.C003")
+        self.assertNotIn("declared_input_domain", obligation)
+        self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
+
+        _code, text = self.run_cli("status")
+        self.assertNotIn("declared Verus input domains", text)
+
+    def test_a_legacy_domain_record_reports_null_provenance(self):
+        # chainlink #251: report what the record carries instead of always
+        # asserting 'declared'; a pre-#248 record carries no marker.
+        self.write_input_domain_record(support_status="supported", provenance=None)
+        _, doc = self.status()
+        obligation = next(o for o in doc["obligations"] if o["obligation_id"] == "TaskQueue.C003")
+        self.assertEqual(
+            obligation["declared_input_domain"],
+            {
+                "value": "offset > 0",
+                "provenance": None,
+                "declared_by": None,
+                "sha256": None,
+            },
+        )
+        self.assertValid(PROJECT_STATE_SCHEMA, doc, "project-state")
+
+        _code, text = self.run_cli("status")
+        self.assertIn("declared-by not recorded (legacy record)", text)
 
     def test_witness_observations_are_separate_from_assurance(self):
         self.write_descriptor()

@@ -35,6 +35,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import verifier_matrix
+from bridge_harness import verifier_for_manifest_harness
 from verus_binary import resolve_verus_binary
 
 VERIFIERS = ("creusot", "kani", "verus")
@@ -153,14 +154,14 @@ def supported_version_table(matrix: dict | None = None) -> dict[str, list[str]]:
 
 
 def verifier_for_harness(harness: object) -> str | None:
-    """Map a work-package harness declaration to a verifier, else None."""
+    """Map a work-package harness declaration to a verifier, else None.
+
+    Uses ``bridge_harness.verifier_for_manifest_harness`` so this module and
+    the bridge compiler cannot drift apart on what a harness name means."""
     if not isinstance(harness, str):
         return None
-    if harness in ("creusot", "verus", "kani"):
-        return harness
-    if harness.startswith("kani_"):
-        return "kani"
-    return None
+    verifier = verifier_for_manifest_harness(harness)
+    return verifier if verifier in VERIFIERS else None
 
 
 def used_verifiers(

@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pipeline
 import verifier_matrix
 import verifier_pins
+from bridge_harness import verifier_for_manifest_harness
 
 
 def run_cli(*args: str) -> tuple[int, str, str]:
@@ -204,6 +205,21 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(problem.state, verifier_pins.UNAVAILABLE)
 
 
+class HarnessMappingTest(unittest.TestCase):
+    def test_harness_mapping_is_shared_with_the_bridge_compiler(self):
+        # chainlink #251: two independent mappings could disagree about what
+        # a manifest harness names. verifier_for_harness is the bridge
+        # compiler's mapping, narrowed to a known verifier.
+        for harness in ("creusot", "verus", "kani", "kani_queue"):
+            self.assertEqual(
+                verifier_pins.verifier_for_harness(harness),
+                verifier_for_manifest_harness(harness),
+            )
+        self.assertEqual(verifier_pins.verifier_for_harness("kani_queue"), "kani")
+        self.assertIsNone(verifier_pins.verifier_for_harness("external-dudect"))
+        self.assertIsNone(verifier_pins.verifier_for_harness(None))
+
+
 class DoctorAndCheckTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -273,6 +289,41 @@ class DoctorAndCheckTest(unittest.TestCase):
             )
         )
         self.assertEqual(code, 1)
+
+    def test_doctor_continues_past_a_blocking_verifier_problem(self):
+        # chainlink #251: a blocking verifier state must not return before
+        # the rest of the report, and its summary must not claim "ok".
+        missing = self.workspace / "missing" / "cargo-creusot"
+        self.declare_backend(f"{missing} creusot version")
+
+        code, stdout, _stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("verifier versions: 1 not ok (1 blocking)", stdout)
+        self.assertNotIn("verifier versions: ok", stdout)
+        self.assertIn("Crate build profiles:", stdout)
+
+    def test_doctor_does_not_report_a_manifest_only_absence_as_ok(self):
+        # A manifest-only absence is visible but not required. It is still
+        # not "ok", and doctor still prints the later sections.
+        (self.workspace / "ci" / "manifest").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "ci" / "manifest" / "WP-VERUS.json").write_text(
+            json.dumps(
+                {
+                    "work_package": "WP-VERUS",
+                    "definition_of_done": {
+                        "provided_guarantees": [
+                            {"obligation_id": "Q.C001", "harness": "verus"}
+                        ]
+                    },
+                }
+            )
+        )
+
+        _code, stdout, _stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertIn("not required: no local verifier declared", stdout)
+        self.assertIn("verifier versions: 1 not ok (none blocking)", stdout)
+        self.assertNotIn("verifier versions: ok", stdout)
+        self.assertIn("Crate build profiles:", stdout)
 
     def test_doctor_accepts_an_exact_supported_used_verifier(self):
         executable = _script(

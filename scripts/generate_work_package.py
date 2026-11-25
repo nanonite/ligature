@@ -25,6 +25,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import input_domain_spec
 import next_action
 import resources
 import scope_reduction
@@ -1207,16 +1208,34 @@ def generate(
                 raise GenerationError(
                     "atomic-write-failed", f"could not atomically write {rel}: {exc}"
                 ) from exc
+        prior_specs: list[tuple[Path, bytes | None]] = []
+        try:
+            prior_specs = input_domain_spec.ensure_spec_files(workspace, manifest)
+        except input_domain_spec.InputDomainSpecError as exc:
+            if existing is None or changes_existing:
+                _restore_manifest(destination, existing)
+            raise GenerationError(
+                "input-domain-spec-write-failed", str(exc)
+            ) from exc
+        except OSError as exc:
+            if existing is None or changes_existing:
+                _restore_manifest(destination, existing)
+            raise GenerationError(
+                "input-domain-spec-write-failed",
+                f"could not write the generated input-domain spec: {exc}",
+            ) from exc
         try:
             written_bytes = destination.read_bytes()
         except OSError as exc:
             _restore_manifest(destination, existing)
+            input_domain_spec.restore_spec_files(prior_specs)
             raise GenerationError(
                 "write-verification-failed",
                 f"cannot verify generated file {rel}: {exc}",
             ) from exc
         if written_bytes != rendered:
             _restore_manifest(destination, existing)
+            input_domain_spec.restore_spec_files(prior_specs)
             raise GenerationError(
                 "write-verification-failed",
                 f"bytes at {rel} differ from the canonical renderer output; refusing to audit them",
@@ -1233,6 +1252,7 @@ def generate(
                     _restore_manifest(destination, existing)
             except OSError:
                 pass
+            input_domain_spec.restore_spec_files(prior_specs)
             raise
         return GenerationResult(record=record, manifest=manifest, findings=findings)
     finally:

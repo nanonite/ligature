@@ -121,7 +121,8 @@
               "harness": {
                 "$ref": "#/$defs/assurance_harness",
                 "description": "Verifier declaration for provided assurance: creusot or verus names the deductive verifier; kani_<function> names the exact Kani harness. For Verus, the function key is supplied by record-assurance --verus-function, not here."
-              }
+              },
+              "input_domain_spec": { "$ref": "#/$defs/input_domain_spec" }
             },
             "allOf": [
               {
@@ -139,6 +140,14 @@
               {
                 "if": { "properties": { "harness": { "pattern": "^external-[a-z0-9]+(?:-[a-z0-9]+)*$" } }, "required": ["harness"] },
                 "then": { "properties": { "required_assurance": { "properties": { "accepted_evidence_kinds": { "contains": { "pattern": "^external-[a-z0-9]+(?:-[a-z0-9]+)*$" } } } } } }
+              },
+              {
+                "if": { "required": ["required_assurance"], "properties": { "required_assurance": { "required": ["input_domain_predicate"] } } },
+                "then": { "properties": { "harness": { "const": "verus" } } }
+              },
+              {
+                "if": { "required": ["input_domain_spec"] },
+                "then": { "required": ["required_assurance"], "properties": { "required_assurance": { "required": ["input_domain_predicate"] } } }
               }
             ]
           }
@@ -332,6 +341,7 @@
           "description": "Open on purpose -- scope vocabulary (input_domain, feature_set, etc.) is domain-specific and not pinned down elsewhere in this pipeline either.",
           "additionalProperties": { "type": "string" }
         },
+        "input_domain_predicate": { "$ref": "#/$defs/input_domain_predicate" },
         "trust_policy": {
           "type": "object",
           "required": ["assumptions_allowed"],
@@ -343,6 +353,40 @@
             }
           }
         }
+      }
+    },
+    "input_domain_predicate": {
+      "type": "object",
+      "required": ["language", "bindings", "expression"],
+      "additionalProperties": false,
+      "description": "chainlink #249: the Verus-expressible input-domain representation copied from the reviewed interaction reliance. minimum_scope.input_domain remains the human label; generate-work-package renders this object into a Ligature-owned, hashed spec fn and records input_domain_spec beside the provided guarantee.",
+      "properties": {
+        "language": { "const": "verus" },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "type"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "pattern": "^[a-z][a-z0-9_]*$" },
+              "type": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "expression": { "type": "string", "minLength": 1 }
+      }
+    },
+    "input_domain_spec": {
+      "type": "object",
+      "required": ["language", "path", "function", "sha256"],
+      "additionalProperties": false,
+      "description": "chainlink #249: the generated, Ligature-owned source binding for a provided guarantee's input_domain_predicate. G14 regenerates the source from the reviewed predicate and compares the file bytes and hash, like a generated Kani/bridge harness.",
+      "properties": {
+        "language": { "const": "verus" },
+        "path": { "type": "string", "pattern": "^ci/harness/input_domain_[A-Za-z0-9_]+\\.rs$" },
+        "function": { "type": "string", "pattern": "^input_domain_[A-Za-z0-9_]+$" },
+        "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
       }
     },
     "change_request_action": {

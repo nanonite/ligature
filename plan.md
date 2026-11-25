@@ -71,6 +71,14 @@ carries no `requires` clause, so a declared `--verus-input-domain` is a human
 claim that G14 compares with the manifest but cannot re-derive, unlike Kani,
 whose scope is the harness Ligature hashes and G14 recomputes. Closing that
 gap with a machine reader is preferred over extending the human path.
+chainlink #249 takes the representational half: a Verus guarantee's domain can
+also be stated as a reviewed `input_domain_predicate`, which
+generate-work-package renders into a hashed, Ligature-owned
+`ci/harness/input_domain_<obligation>.rs` spec fn that G14 re-derives. The
+prose `minimum_scope.input_domain` remains the human label, and the coverage
+lemma relating the generated predicate to the proof's `requires` clause is
+step 3 (chainlink #250); until then the predicate is a bound artifact, not a
+claim that the proof's domain was proved equal to it.
 
 ### 1.1 Project structure descriptor (Stage P0)
 

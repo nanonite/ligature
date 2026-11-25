@@ -108,6 +108,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import input_domain_spec
 import validate_work_package
 from external_evidence import external_kinds, is_external_evidence_kind
 from verifier_policy import (
@@ -1884,13 +1885,20 @@ def _derive_provided_guarantees(
                 f"{harness!r}, but its required_assurance.accepted_evidence_kinds "
                 f"{assurance.get('accepted_evidence_kinds')!r} does not accept it",
             )
-        provided.append(
-            {
-                "obligation_id": obligation_id,
-                "required_assurance": assurance,
-                "harness": harness,
-            }
-        )
+        try:
+            spec_binding = input_domain_spec.binding_for_provided_guarantee(
+                obligation_id, harness, assurance
+            )
+        except input_domain_spec.InputDomainSpecError as exc:
+            raise ManifestDerivationError(exc.code, str(exc)) from exc
+        entry = {
+            "obligation_id": obligation_id,
+            "required_assurance": assurance,
+            "harness": harness,
+        }
+        if spec_binding is not None:
+            entry["input_domain_spec"] = spec_binding
+        provided.append(entry)
     return provided
 
 

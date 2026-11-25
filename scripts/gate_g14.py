@@ -155,6 +155,7 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
 import assumption_registry  # noqa: E402
+import input_domain_spec  # noqa: E402
 import next_action  # noqa: E402
 import scope_analysis  # noqa: E402
 import scope_reduction  # noqa: E402
@@ -629,6 +630,28 @@ def _record_consumption(
         "used_by": list(used_by or []),
         "record": record if isinstance(record, dict) else {},
     }
+
+
+def check_input_domain_bindings(
+    workspace: Path, manifests: dict[str, dict]
+) -> list[Finding]:
+    """Re-derive every generated Verus input-domain spec (#249).
+
+    An input-domain predicate is a reviewed human declaration; the value
+    this gate adds is that the manifest's bound source file really is the
+    deterministic projection of that declaration. The check mirrors the
+    Kani harness hash rule: regenerate from the manifest, then require the
+    file on disk to be byte-identical, so a hand edit or a stale predicate
+    blocks closure instead of passing as an unexamined generated file."""
+
+    findings: list[Finding] = []
+    for work_package in sorted(manifests):
+        manifest = manifests[work_package]
+        for problem in input_domain_spec.manifest_binding_errors(
+            workspace, work_package, manifest
+        ):
+            findings.append(Finding("G14", work_package, problem))
+    return findings
 
 
 def check_provided_guarantees(
@@ -4293,6 +4316,7 @@ def gate_workspace(
 
     manifests, manifest_findings = load_manifests(workspace)
     workspace_findings.extend(manifest_findings)
+    workspace_findings.extend(check_input_domain_bindings(workspace, manifests))
     providers, provider_findings = build_provider_index(manifests)
     workspace_findings.extend(provider_findings)
     bridges, bridge_findings = load_bridges(workspace, descriptor)

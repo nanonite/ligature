@@ -597,6 +597,88 @@ attach a claim to nothing. `--verus-input-domain-declared-by` without any
 `--verus-input-domain` is likewise invalid. Refusals exit 2 and write
 nothing.
 
+**Verus-expressible input domain (chainlink #249).** A prose domain cannot be
+checked against a Verus proof, so a reviewed interaction may carry an additive
+machine representation beside the label it already declares:
+
+```json
+"required_assurance": {
+  "required_claims": ["postcondition-holds"],
+  "accepted_evidence_kinds": ["verus-deductive-check"],
+  "minimum_scope": {
+    "input_domain": "positive in-bounds copy",
+    "feature_set": "default"
+  },
+  "input_domain_predicate": {
+    "language": "verus",
+    "bindings": [
+      {"name": "offset", "type": "usize"},
+      {"name": "out_len", "type": "usize"}
+    ],
+    "expression": "0 < offset && offset <= out_len"
+  },
+  "trust_policy": {"assumptions_allowed": []}
+}
+```
+
+`minimum_scope.input_domain` stays the human-readable label and remains exactly
+what `record-assurance` compares with `evidence.scope.input_domain`.
+`input_domain_predicate` is a closed object: `language` is `verus`, `bindings`
+are the ordered, snake_case parameters of the generated function, and
+`expression` is one Verus boolean expression. The predicate is optional; a
+manifest or interaction without one is unchanged.
+
+For a **provided** guarantee whose manifest harness is `verus`,
+`generate-work-package` renders the predicate into a deterministic,
+Ligature-owned source file and records the binding beside the guarantee:
+
+```json
+"input_domain_spec": {
+  "language": "verus",
+  "path": "ci/harness/input_domain_IncrementalCopySlow_C001.rs",
+  "function": "input_domain_IncrementalCopySlow_C001",
+  "sha256": "sha256:..."
+}
+```
+
+The generated file is a `pub open spec fn input_domain_<Concept>_<ID>(...) ->
+bool` whose source is a pure function of the reviewed predicate:
+
+```rust
+verus! {
+
+pub open spec fn input_domain_IncrementalCopySlow_C001(
+    offset: usize,
+    out_len: usize,
+) -> bool {
+    0 < offset && offset <= out_len
+}
+
+}
+```
+
+The file name and function name are derived from the obligation id, and the
+parameter order follows `bindings`. Ligature checks the predicate's lexical
+envelope before rendering it: one line, no statements (`;`, `{`, `}`), no
+comments, no string literals or attribute syntax, ASCII only, and balanced
+parentheses/brackets. That envelope is not a Verus parser and proves nothing
+about the predicate; step 3's coverage lemma (chainlink #250) is what relates
+it to the proof's own `requires` clause. A predicate with no
+`minimum_scope.input_domain` prose label, a non-Verus `language`, or a
+provided guarantee whose harness is not `verus` is refused before any
+manifest or source file is written.
+
+The binding is hashed and bound, not merely placed in a directory:
+`gate g14` and `check` regenerate the spec from the manifest's reviewed
+predicate and require the file's bytes and SHA-256 to match, exactly as a
+generated Kani/bridge harness is re-derived. An edited, missing or stale
+`ci/harness/input_domain_*.rs` file is a blocking G14 finding;
+`write-set-check` recognizes only the byte-identical regenerated file and
+reports a hand edit as an out-of-set/protected-root write rather than
+excusing everything under `ci/harness/`. A workspace with no Verus predicate
+gains no `input_domain_spec` key and no generated file, so its canonical
+manifest bytes are unchanged.
+
 The report records the JSON path and SHA-256, plus a
 hash of Rust source files covered by the manifest's `allowed_write_set`.
 `record-assurance` refuses a JSON result older than those sources, and
@@ -2161,7 +2243,11 @@ unregistered id is refused where it is authored rather than only by a later
 workspace-wide G21 pass (#210).
 
 The only output path is `ci/manifest/<work_package>.json`, where the package
-id comes from the plan. The plan's `issue` must equal `--issue`; the grant
+id comes from the plan. When the selected authoritative interaction declares a
+Verus `input_domain_predicate` for a provided guarantee, the command also owns
+the deterministic `ci/harness/input_domain_<obligation>.rs` source files its
+manifest binds (chainlink #249), and writes nothing else. The plan's `issue`
+must equal `--issue`; the grant
 must be active for that same issue, have `op: write`, and name that exact
 canonical path as an exact grant. Pattern grants are not accepted. The target
 is atomically created; different existing bytes are left untouched unless
@@ -2333,6 +2419,8 @@ file hashes before Stage 7 accepts it.
 | `invalid-closure-input`, `invalid-promotion-input` | an authoritative artifact is invalid, missing, or stale against its recorded hash |
 | `missing-source`, `contradictory-source` | the selected cluster, obligation, bridge, crate, or configuration cannot be resolved consistently |
 | `derived-manifest-invalid` | the candidate did not pass the same G1a/§10.1 checks as `validate-work-package` |
+| `input-domain-spec-write-failed` | the manifest declares an `input_domain_predicate` but the generated `ci/harness/input_domain_*.rs` source could not be rendered or written; a refusal restores any source files it changed |
+| `invalid-expression`, `invalid-bindings`, `unsupported-language`, `input-domain-not-verus`, `input-domain-label-missing` | the reviewed `input_domain_predicate` is outside the accepted representation, its guarantee is not `verus`, or its prose `minimum_scope.input_domain` label is missing |
 | `target-conflict` | canonical output exists with different bytes; it is left untouched |
 | `grant-replayed` | a successful grant is being used to recreate a deleted manifest |
 | `ledger-invalid` | the protected-write audit history contains malformed grant or generation data |

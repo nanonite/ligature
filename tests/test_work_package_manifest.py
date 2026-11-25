@@ -858,3 +858,94 @@ def test_derivation_does_not_write_to_the_workspace(tmp_path):
     derive_manifest(make_request(), state)
     after = sorted(str(path.relative_to(tmp_path)) for path in tmp_path.rglob("*"))
     assert after == before
+
+
+VERUS_PREDICATE = {
+    "language": "verus",
+    "bindings": [{"name": "queue_len", "type": "usize"}],
+    "expression": "queue_len <= 8",
+}
+
+
+def _verus_state(**assurance_updates):
+    state = make_state()
+    descriptor = copy.deepcopy(state.descriptor)
+    descriptor["verifier_policy"] = {"default": "verus"}
+    closure = copy.deepcopy(state.closure_profiles)
+    closure[0]["conditions"]["owning_verifier"] = "verus"
+    interactions = copy.deepcopy(state.interactions)
+    assurance = {
+        "required_claims": ["postcondition-holds"],
+        "accepted_evidence_kinds": ["verus-deductive-check"],
+        "minimum_scope": {
+            "input_domain": "queue length at most eight",
+            "feature_set": "default",
+        },
+        "input_domain_predicate": copy.deepcopy(VERUS_PREDICATE),
+        "trust_policy": {"assumptions_allowed": []},
+    }
+    assurance.update(assurance_updates)
+    interactions[0]["reliances"][0]["required_assurance"] = assurance
+    return make_state(
+        descriptor=descriptor, closure_profiles=closure, interactions=interactions
+    )
+
+
+def _verus_request(**updates):
+    values = {"harnesses": {"TaskQueue.C003": "verus"}}
+    values.update(updates)
+    return make_request(**values)
+
+
+def test_verus_input_domain_predicate_binds_a_hashed_spec_fn():
+    manifest = derive_manifest(_verus_request(), _verus_state())
+    guarantee = manifest["definition_of_done"]["provided_guarantees"][0]
+
+    binding = guarantee["input_domain_spec"]
+    assert binding["language"] == "verus"
+    assert binding["function"] == "input_domain_TaskQueue_C003"
+    assert binding["path"] == "ci/harness/input_domain_TaskQueue_C003.rs"
+    assert binding["sha256"].startswith("sha256:")
+    # The prose label is untouched and remains the human-readable value.
+    assert (
+        guarantee["required_assurance"]["minimum_scope"]["input_domain"]
+        == "queue length at most eight"
+    )
+    assert (
+        guarantee["required_assurance"]["input_domain_predicate"] == VERUS_PREDICATE
+    )
+
+
+def test_manifest_without_a_predicate_stays_identical():
+    manifest = derive_manifest(make_request(), make_state())
+    for guarantee in manifest["definition_of_done"]["provided_guarantees"]:
+        assert "input_domain_spec" not in guarantee
+        assert "input_domain_predicate" not in guarantee["required_assurance"]
+
+
+def test_input_domain_predicate_requires_a_verus_harness():
+    with pytest.raises(ManifestDerivationError) as error:
+        derive_manifest(
+            _verus_request(harnesses={"TaskQueue.C003": "creusot"}), _verus_state()
+        )
+    assert error.value.code == "input-domain-not-verus"
+
+
+def test_input_domain_predicate_requires_the_human_prose_label():
+    state = _verus_state(minimum_scope={"feature_set": "default"})
+    with pytest.raises(ManifestDerivationError) as error:
+        derive_manifest(_verus_request(), state)
+    assert error.value.code == "input-domain-label-missing"
+
+
+def test_input_domain_predicate_is_validated_before_a_manifest_exists():
+    state = _verus_state(
+        input_domain_predicate={
+            "language": "verus",
+            "bindings": [{"name": "queue_len", "type": "usize"}],
+            "expression": "queue_len <= 8; assume(false)",
+        }
+    )
+    with pytest.raises(ManifestDerivationError) as error:
+        derive_manifest(_verus_request(), state)
+    assert error.value.code == "invalid-expression"

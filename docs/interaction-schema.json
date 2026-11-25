@@ -160,6 +160,7 @@
           "additionalProperties": { "type": "string" },
           "description": "Verifier-specific scope keys (e.g. input_domain, feature_set) -- deliberately open, since the vocabulary is not fixed across verifiers (mirrors promotion-receipt-schema.json's schema_versions)."
         },
+        "input_domain_predicate": { "$ref": "#/$defs/input_domain_predicate" },
         "trust_policy": {
           "type": "object",
           "required": ["assumptions_allowed"],
@@ -170,6 +171,44 @@
               "items": { "type": "string", "minLength": 1 }
             }
           }
+        }
+      }
+    },
+    "input_domain_predicate": {
+      "type": "object",
+      "required": ["language", "bindings", "expression"],
+      "additionalProperties": false,
+      "description": "chainlink #249: the Verus-expressible representation of a provided guarantee's input domain. minimum_scope.input_domain stays the reviewed human label; this object is what generate-work-package renders into a hashed spec fn. Only meaningful beside accepted_evidence_kinds containing verus-deductive-check, which the generator checks along with the manifest harness.",
+      "properties": {
+        "language": {
+          "const": "verus",
+          "description": "Only Verus has a defined rendering; a non-Verus predicate is refused rather than guessed at."
+        },
+        "bindings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "type"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "description": "The generated spec fn parameter name, snake_case so a binding and a signature cannot disagree."
+              },
+              "type": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A plain Rust/Verus type name. The generator rejects statement and attribute punctuation; the owning Verus context is what resolves the type."
+              }
+            }
+          },
+          "description": "Ordered parameters of the generated input_domain_<obligation> spec fn."
+        },
+        "expression": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A single Verus boolean expression. generate-work-package checks the lexical envelope (one line, no statements/comments/attribute syntax, balanced delimiters); the owning proof and the later coverage lemma are what establish its relation to the proof."
         }
       }
     },

@@ -1313,6 +1313,34 @@ class StagedDraftInertTest(unittest.TestCase):
             [str(f) for f in findings],
         )
 
+    def test_input_domain_predicate_is_an_additive_schema_shape(self):
+        """chainlink #249: the reviewed predicate is optional, and the
+        prose minimum_scope.input_domain remains required beside it."""
+        validator = load_validator()
+        data = load_valid()
+        data["reliances"][0]["required_assurance"]["accepted_evidence_kinds"] = [
+            "verus-deductive-check"
+        ]
+        data["reliances"][0]["required_assurance"]["input_domain_predicate"] = {
+            "language": "verus",
+            "bindings": [{"name": "queue_len", "type": "usize"}],
+            "expression": "queue_len <= 8",
+        }
+        self.assertEqual(list(validator.iter_errors(data)), [])
+
+        for mutation in (
+            {"language": "kani", "bindings": [], "expression": "true"},
+            {"language": "verus", "bindings": [], "expression": "true", "extra": 1},
+            {
+                "language": "verus",
+                "bindings": [{"name": "Bad-Name", "type": "usize"}],
+                "expression": "true",
+            },
+        ):
+            bad = load_valid()
+            bad["reliances"][0]["required_assurance"]["input_domain_predicate"] = mutation
+            self.assertTrue(list(validator.iter_errors(bad)), mutation)
+
 
 if __name__ == "__main__":
     unittest.main()

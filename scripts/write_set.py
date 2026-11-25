@@ -670,6 +670,7 @@ def _pipeline_artifacts(workspace: Path, descriptor: dict | None) -> tuple[set[s
     # write. Membership in this directory alone does not vouch for bytes.
     owned_dirs.add("ci/harness")
     recognized: set[str] = set()
+    manifest_payloads: list[dict] = []
     for kind, path in _discover_artifact_files(workspace, descriptor):
         rel = _rel_to_workspace(path, workspace)
         data = _load_data(path)
@@ -681,11 +682,22 @@ def _pipeline_artifacts(workspace: Path, descriptor: dict | None) -> tuple[set[s
 
             if not looks_like_work_package_manifest(data):
                 continue
+            manifest_payloads.append(data)
         else:
             id_field = _ARTIFACT_KINDS.get(kind, (None, None, None))[2]
             if not isinstance(data.get(id_field), str):
                 continue
         recognized.add(rel)
+
+    # chainlink #249: a generated Verus input-domain spec under ci/harness
+    # is pipeline output, but membership in that directory does not vouch
+    # for its bytes. Recognize only the exact file a manifest's reviewed
+    # predicate regenerates to, the same way bridge harnesses are vouched
+    # by recompilation below.
+    from input_domain_spec import recognized_spec_paths
+
+    for payload in manifest_payloads:
+        recognized.update(recognized_spec_paths(workspace, payload))
 
     # Stage 8A bridge harnesses are the one generated pipeline artifact that
     # is not JSON and therefore is not covered by project_state's artifact

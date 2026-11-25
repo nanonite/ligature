@@ -547,7 +547,7 @@
       "path": "scripts/gate_g14.py",
       "role": "gate",
       "disposition": "runtime-required",
-      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed."
+      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed. chainlink #249: re-derives every manifest-bound Verus input_domain_spec from its reviewed predicate and requires the generated ci/harness source bytes and SHA-256 to match, so an edited or missing generated spec is a blocking finding."
     },
     {
       "path": "scripts/gate_g18.py",
@@ -813,7 +813,7 @@
       "path": "scripts/write_set.py",
       "role": "validator",
       "disposition": "runtime-required",
-      "summary": "chainlink #77, #103: read-only write-set conformance check -- the descriptor's allowed_roots/protected_roots evaluated against the workspace's actual files, behind `ligature write-set-check` and `status --json`'s write_set state. A protected root is ENFORCED rather than accounted for (#103): a file inside one is a violation unless a declaration vouches for that file, and the two location carve-outs #77 shipped (the `ci/` canonical prefix, and any file under a declared crate's specs/ tree) are replaced by recognizing a pipeline artifact through project_state's own discovery, so the protected surface is judged by the artifact system the pipeline actually runs. #114 adds the sanctioned case: this module is the conformance-report consumer of issue-scoped write grants; scaffold-crate and generate-work-package use the shared grant reader for their bounded writes in ci/results/protected-writes.jsonl, consulted on the protected branch only, and it holds the writer's own refusal -- a ledger inside a declared protected root authorizes nothing (status `ledger-protected`), so a trail cannot vouch for its own presence in the surface it must stay outside of. Every authorized write is reported rather than excused (`authorized_writes`, plus its pattern's `authorized` count), and a --one-shot grant's write is reported `spent` as an attribution with the limit stated in `details`: a snapshot counts no edits, so the grant's TTL is what bounds it."
+      "summary": "chainlink #77, #103: read-only write-set conformance check -- the descriptor's allowed_roots/protected_roots evaluated against the workspace's actual files, behind `ligature write-set-check` and `status --json`'s write_set state. A protected root is ENFORCED rather than accounted for (#103): a file inside one is a violation unless a declaration vouches for that file, and the two location carve-outs #77 shipped (the `ci/` canonical prefix, and any file under a declared crate's specs/ tree) are replaced by recognizing a pipeline artifact through project_state's own discovery, so the protected surface is judged by the artifact system the pipeline actually runs. #114 adds the sanctioned case: this module is the conformance-report consumer of issue-scoped write grants; scaffold-crate and generate-work-package use the shared grant reader for their bounded writes in ci/results/protected-writes.jsonl, consulted on the protected branch only, and it holds the writer's own refusal -- a ledger inside a declared protected root authorizes nothing (status `ledger-protected`), so a trail cannot vouch for its own presence in the surface it must stay outside of. Every authorized write is reported rather than excused (`authorized_writes`, plus its pattern's `authorized` count), and a --one-shot grant's write is reported `spent` as an attribution with the limit stated in `details`: a snapshot counts no edits, so the grant's TTL is what bounds it. chainlink #249: recognizes a generated `ci/harness/input_domain_*.rs` file only when it is byte-for-byte the source a manifest's reviewed predicate regenerates to, so a hand-edited generated domain spec remains a write-set finding rather than being excused by its directory."
     },
     {
       "path": "scripts/write_authorization.py",
@@ -843,13 +843,13 @@
       "path": "scripts/work_package_manifest.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #121/#134: pure Stage 7 work-package derivation. Resolves selected obligations, bridges, assumptions, dependencies, verifier assurance, promotion provenance, and gate hashes only from validated project artifacts; accepts manifest-first bootstrap without a closure profile while deferring profile-dependent membership to G14, and retains strict membership checks when a profile exists. chainlink #239: an optional scope_reductions argument subtracts active unverifiable regions (functions, flat obligation/bridge ids, provided guarantees) for the request's cluster/work package and records their ids in provenance.scope_reductions; no argument is a byte-identical no-op. Emits schema-checked canonical JSON without writing files or authorization records."
+      "summary": "chainlink #121/#134: pure Stage 7 work-package derivation. Resolves selected obligations, bridges, assumptions, dependencies, verifier assurance, promotion provenance, and gate hashes only from validated project artifacts; accepts manifest-first bootstrap without a closure profile while deferring profile-dependent membership to G14, and retains strict membership checks when a profile exists. chainlink #239: an optional scope_reductions argument subtracts active unverifiable regions (functions, flat obligation/bridge ids, provided guarantees) for the request's cluster/work package and records their ids in provenance.scope_reductions; no argument is a byte-identical no-op. chainlink #249: a provided Verus guarantee carrying a reviewed required_assurance.input_domain_predicate gets a deterministic input_domain_spec path/function/SHA-256 binding; manifests without a predicate are unchanged. Emits schema-checked canonical JSON without writing files or authorization records."
     },
     {
       "path": "scripts/generate_work_package.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #122/#134: Stage 7 command boundary. Loads canonical inputs through existing validators, verifies an active exact issue/path/write capability, derives and validates before writing ci/manifest/<WP>.json atomically, and appends a strict use-audit event that prevents replay after deletion; supports manifest-first ordering when the closure profile is not yet present. chainlink #239: reads and hash-verifies the scope-reduction ledger before deriving, passes the active regions to the derivation, and records the reduction ids in the generation audit event; a broken ledger refuses with scope-reduction-ledger-invalid."
+      "summary": "chainlink #122/#134: Stage 7 command boundary. Loads canonical inputs through existing validators, verifies an active exact issue/path/write capability, derives and validates before writing ci/manifest/<WP>.json atomically, and appends a strict use-audit event that prevents replay after deletion; supports manifest-first ordering when the closure profile is not yet present. chainlink #239: reads and hash-verifies the scope-reduction ledger before deriving, passes the active regions to the derivation, and records the reduction ids in the generation audit event; a broken ledger refuses with scope-reduction-ledger-invalid. chainlink #249: when a provided Verus guarantee binds an input_domain_spec, writes the deterministic ci/harness/input_domain_<obligation>.rs source atomically beside the manifest and restores any changed source files if the command refuses after writing; a workspace with no predicate writes no source file."
     },
     {
       "path": "scripts/promote_evidence.py",
@@ -892,6 +892,12 @@
       "role": "generator",
       "disposition": "excluded",
       "summary": "Release build tool (#57): derives the bundle from this inventory, writes a deterministic attested zipapp plus SHA256SUMS/PROVENANCE/NOTICE/THIRD_PARTY_NOTICES. Records the working tree's source provenance (`source_commit`, `source_dirty`, `working_tree_diff_hash`) honestly rather than assuming a clean tree (#64). Source-only; never itself bundled into the artifact."
+    },
+    {
+      "path": "scripts/input_domain_spec.py",
+      "role": "generator",
+      "disposition": "runtime-required",
+      "summary": "chainlink #249: renders a reviewed Verus input-domain predicate (language, ordered typed bindings, one boolean expression) into a deterministic Ligature-owned `ci/harness/input_domain_<Concept>_<ID>.rs` spec fn and returns its SHA-256 binding. generate-work-package records that binding on the provided guarantee; G14 re-derives the source from the manifest predicate and requires the file bytes to match, and write-set-check vouches only for the regenerated bytes. The prose `minimum_scope.input_domain` remains the human label, and manifests without a predicate are unchanged."
     },
     {
       "path": "scripts/manifest_input.py",
@@ -1502,6 +1508,11 @@
       "disposition": "test-only"
     },
     {
+      "path": "tests/test_input_domain_spec.py",
+      "kind": "unit",
+      "disposition": "test-only"
+    },
+    {
       "path": "tests/test_generate_work_package.py",
       "kind": "regression",
       "disposition": "test-only"
@@ -1749,15 +1760,15 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 124,
+      "runtime-required": 125,
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 90,
+      "test-only": 91,
       "vendored-runtime": 1
     },
-    "total_entries": 235,
-    "test_count": 76,
+    "total_entries": 237,
+    "test_count": 77,
     "registered_cli_command_count": 58
   },
   "documentation_and_templates": [

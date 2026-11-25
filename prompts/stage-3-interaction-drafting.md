@@ -168,7 +168,16 @@ Each reliance:
     or `verus-deductive-check`.
   - `minimum_scope` — an object with at least one verifier-specific key
     (e.g. `input_domain`, `feature_set`); the vocabulary is open, not
-    fixed across verifiers.
+    fixed across verifiers. For a Verus guarantee, `input_domain` stays the
+    human-readable label.
+  - `input_domain_predicate` — optional, and only for a `verus` guarantee
+    with a prose `minimum_scope.input_domain`. Give the machine
+    representation as `{"language": "verus", "bindings": [{"name":
+    "<snake_case>", "type": "<type>"}], "expression": "<one Verus boolean
+    expression>"}`. `generate-work-package` renders it into a hashed
+    `input_domain_<obligation>` spec fn. Do not put a claim you cannot
+    express as one Verus expression here; an absent predicate leaves the
+    manifest unchanged.
   - `trust_policy.assumptions_allowed` — an array (possibly empty) of
     assumption ids this reliance is allowed to depend on.
 

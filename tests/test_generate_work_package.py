@@ -18,10 +18,12 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import gate_g14
 import generate_work_package
+import input_domain_spec
 import pipeline
 import project_state
 import scope_reduction
 import write_authorization
+import write_set
 from schema_utils import make_validator
 from test_work_package_manifest import make_request, make_state
 
@@ -1783,3 +1785,98 @@ def test_dependency_feature_forwarding_is_not_refused(monkeypatch):
     """`dep/feature` and `dep?/feature` are valid Cargo syntax the offline
     no-deps metadata cannot check."""
     _validate_with(monkeypatch, {"a": (), "b": ()}, ["serde/derive", "helper?/std"])
+
+
+def _install_verus_predicate_state(workspace: Workspace) -> dict:
+    descriptor = json.loads(json.dumps(workspace.descriptor))
+    descriptor["verifier_policy"] = {"default": "verus"}
+    base = make_state(workspace.root, descriptor=descriptor)
+    closure = json.loads(json.dumps(base.closure_profiles))
+    closure[0]["conditions"]["owning_verifier"] = "verus"
+    interactions = json.loads(json.dumps(base.interactions))
+    interactions[0]["reliances"][0]["required_assurance"] = {
+        "required_claims": ["postcondition-holds"],
+        "accepted_evidence_kinds": ["verus-deductive-check"],
+        "minimum_scope": {
+            "input_domain": "queue length at most eight",
+            "feature_set": "default",
+        },
+        "input_domain_predicate": {
+            "language": "verus",
+            "bindings": [{"name": "queue_len", "type": "usize"}],
+            "expression": "queue_len <= 8",
+        },
+        "trust_policy": {"assumptions_allowed": []},
+    }
+    state = make_state(
+        workspace.root,
+        descriptor=descriptor,
+        closure_profiles=closure,
+        interactions=interactions,
+    )
+    request = make_request(
+        issue="chainlink:122", harnesses={"TaskQueue.C003": "verus"}
+    )
+    workspace.plan_path.write_text(json.dumps(dataclasses.asdict(request), indent=2) + "\n")
+    return state
+
+
+def test_generation_writes_and_binds_the_verus_input_domain_spec(workspace):
+    state = _install_verus_predicate_state(workspace)
+    workspace.state = generate_work_package.work_package_manifest.AuthoritativeState(
+        **state.__dict__
+    )
+    workspace.authorize()
+
+    code, document, error = workspace.generate()
+    assert code == 0, error
+    assert document["result"] == "created"
+
+    manifest = json.loads(workspace.manifest.read_text())
+    guarantee = manifest["definition_of_done"]["provided_guarantees"][0]
+    binding = guarantee["input_domain_spec"]
+    spec_path = workspace.root / binding["path"]
+    assert spec_path == workspace.root / "ci/harness/input_domain_TaskQueue_C003.rs"
+    assert spec_path.is_file()
+    assert (
+        "sha256:" + hashlib.sha256(spec_path.read_bytes()).hexdigest()
+        == binding["sha256"]
+    )
+    assert (
+        guarantee["required_assurance"]["minimum_scope"]["input_domain"]
+        == "queue length at most eight"
+    )
+    # The reviewed predicate stays in the manifest; the source is a pure
+    # projection of it.
+    assert input_domain_spec.render_input_domain_spec(
+        "TaskQueue.C003", guarantee["required_assurance"]["input_domain_predicate"]
+    ).source == spec_path.read_text()
+
+    # G14 re-derives the file and the write set recognizes exactly that
+    # byte content, not merely its location under ci/harness.
+    assert gate_g14.check_input_domain_bindings(
+        workspace.root, {"WP-SCHED-001": manifest}
+    ) == []
+    recognized, _dirs = write_set._pipeline_artifacts(
+        workspace.root, workspace.descriptor
+    )
+    assert binding["path"] in recognized
+
+    spec_path.write_text(spec_path.read_text() + "// hand edit\n")
+    problems = gate_g14.check_input_domain_bindings(
+        workspace.root, {"WP-SCHED-001": manifest}
+    )
+    assert problems
+    recognized, _dirs = write_set._pipeline_artifacts(
+        workspace.root, workspace.descriptor
+    )
+    assert binding["path"] not in recognized
+
+    # Regeneration restores the deterministic file and the same manifest is
+    # still an unchanged no-op once it matches.
+    workspace.authorize(extra=("--ttl", "1800"))
+    code, document, error = workspace.generate("--regenerate")
+    assert code == 0, error
+    assert spec_path.read_text() == input_domain_spec.render_input_domain_spec(
+        "TaskQueue.C003", guarantee["required_assurance"]["input_domain_predicate"]
+    ).source

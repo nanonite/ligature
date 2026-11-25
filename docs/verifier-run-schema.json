@@ -209,7 +209,16 @@
         "exit_code": { "oneOf": [{ "type": "null" }, { "type": "integer" }] },
         "timed_out": { "type": "boolean" },
         "stdout_tail": { "type": "string" },
-        "stderr_tail": { "type": "string" }
+        "stderr_tail": { "type": "string" },
+        "verification_evidence": {
+          "type": "object",
+          "description": "Structured evidence about whether the verifier actually checked anything (chainlink #243). Absent on records published before this field and on Kani/Creusot, which have no captured zero-check signature. `no_crates_opted_in: true` means cargo-verus reported that no crate opted into verification, so the run is not verification evidence and --check rejects it.",
+          "required": ["no_crates_opted_in"],
+          "additionalProperties": false,
+          "properties": {
+            "no_crates_opted_in": { "type": "boolean" }
+          }
+        }
       }
     }
   }

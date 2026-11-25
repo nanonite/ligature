@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+### Fixed
+- #243: `run-verifier` no longer records a Verus run as `completed` when cargo-verus exits 0 after verifying nothing (its "did not find any crates that opted into verification" warning on stdout or stderr). The run is published as `failed` with a reason naming the `[package.metadata.verus] verify = true` Cargo.toml opt-in (or `verus!` blocks); the match scans the full captured output, not just the 4000-character tails, and exits nonzero from `run-verifier`.
+- #243: `run-verifier --check` rejects a record that verified no Verus crate, including a legacy 1.6.3 record that still says `completed` and carries only the warning in its recorded `stdout_tail`/`stderr_tail`, so it cannot be used as a basis for `record-assurance`. The message names the Cargo.toml opt-in.
+### Added
+- #243: `run.json` records optional `process.verification_evidence = {"no_crates_opted_in": true|false}` for Verus runs. The field is additive; records without it stay schema-valid, and the command shape version is unchanged.
+- #243: `run-verifier --dry-run` reports a missing `[package.metadata.verus] verify = true` (from `cargo metadata`) as a pending `no-verification-opt-in` requirement, like the pending Creusot why3find stage, rather than refusing the run.
+### Unverified
+- #243: Kani and Creusot zero-harness/zero-goal detection is not implemented. No real captured Kani/Creusot output with a stable zero-work signature was found in the test fixtures or the pilot evidence (Creusot's `No files to prove` already exits nonzero, and cargo-kani exits nonzero when it checks nothing), so inventing one was avoided; this remains unverified for Kani/Creusot.
+
 
 ### Added
 - #242: documented that the pinned Verus `--output-json` `func-details` entry exposes only `obligation_proof_notes` and `failed_proof_notes` per function — no `ensures` items, indexes, expressions or function-level marker — so an obligation cannot be bound to an `ensures` index and the supported evidence shape is an unannotated real postcondition plus an annotated duplicate. `record-assurance` now emits a warning-level finding when the annotated `proof_note` item is not textually identical to an unannotated item (or a top-level conjunction of them) in the same function, naming the obligation, function and file so the pair cannot drift unnoticed; proof functions are exempt because their annotated postconditions remain visible to callers. Verus evidence now records an optional `verus_binary_sha256` in `evidence.scope` when the selected executable resolves, and G14 compares it when present, so two builds with the same version string and different binary hashes are reported rather than conflated. `run-verifier` records the same optional top-level `verus_binary_sha256` for Verus runs and `--check` compares it when present; existing records without the field stay valid and the command shape is unchanged. Updated `docs/cli-contract.md` and `docs/verifier-run-schema.json`.

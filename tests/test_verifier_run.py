@@ -2173,6 +2173,230 @@ class ExecutionTest(VerifierRunFixture):
         self.assertTrue(any("input crates/demo/src/lib.rs changed" in error for error in errors), errors)
 
 
+class NoVerificationEvidenceTest(VerifierRunFixture):
+    """A verifier run that checked nothing must not be completed evidence (#243)."""
+
+    WARNING = (
+        "WARNING: You asked for verification, but cargo did not find any crates "
+        "that opted into verification.\n"
+        "         If this is unexpected, try adding this entry to your Cargo.toml file:\n"
+        "            [package.metadata.verus]\n"
+        "            verify = true\n"
+    )
+
+    def prepare_verus(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+
+    def execute_verus(self, run_id, *, stdout="", stderr=""):
+        self.prepare_verus()
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "verus", run_id=run_id
+            )
+        )
+        with patch(
+            "verifier_run._run_process", return_value=(0, stdout, stderr, False)
+        ):
+            record = verifier_run.execute_verifier_run(run)
+        return run, record
+
+    def test_the_opt_in_warning_on_stderr_fails_the_run(self):
+        run, record = self.execute_verus(
+            "run-no-verification", stderr=self.WARNING + "    Finished dev profile\n"
+        )
+
+        self.assertEqual(record["status"], "failed")
+        self.assertEqual(
+            record["process"]["verification_evidence"], {"no_crates_opted_in": True}
+        )
+        self.assertIn("[package.metadata.verus]", record["reason"])
+        self.assertIn("verify = true", record["reason"])
+        # The record is still published as evidence of what happened.
+        self.assertTrue(run.record_path.is_file())
+        findings = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "did not find any crates that opted into verification" in finding
+                for finding in findings
+            ),
+            findings,
+        )
+
+    def test_the_opt_in_warning_on_stdout_fails_the_run(self):
+        _run, record = self.execute_verus(
+            "run-no-verification-stdout", stdout=self.WARNING
+        )
+
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record["process"]["verification_evidence"]["no_crates_opted_in"])
+        self.assertIn("[package.metadata.verus]", record["reason"])
+
+    def test_the_warning_outside_the_tail_is_still_detected(self):
+        # The 4000-character tails are what run.json stores; the decision must
+        # use the full captured output, so a warning followed by more than
+        # 4000 characters of output still fails the run.
+        _run, record = self.execute_verus(
+            "run-no-verification-long",
+            stderr=self.WARNING + "padding line\n" * 600,
+        )
+
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn(
+            "did not find any crates that opted into verification",
+            record["process"]["stderr_tail"],
+        )
+        self.assertTrue(record["process"]["verification_evidence"]["no_crates_opted_in"])
+
+    def test_a_clean_verus_run_still_completes(self):
+        run, record = self.execute_verus(
+            "run-clean-verus",
+            stdout="verification results:: 3 verified, 0 errors\n",
+        )
+
+        self.assertEqual(record["status"], "completed")
+        self.assertEqual(
+            record["process"]["verification_evidence"], {"no_crates_opted_in": False}
+        )
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_check_rejects_a_legacy_completed_record_containing_the_warning(self):
+        # A 1.6.3 record has no verification_evidence field and still says
+        # completed; the recorded tail alone must make --check fail it.
+        run, record = self.execute_verus(
+            "run-legacy-warning",
+            stdout="verification results:: 3 verified, 0 errors\n",
+        )
+        self.assertEqual(record["status"], "completed")
+        record["process"]["stderr_tail"] = self.WARNING
+        record["process"].pop("verification_evidence", None)
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        findings = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("[package.metadata.verus]" in finding for finding in findings),
+            findings,
+        )
+        self.assertTrue(
+            any("verify = true" in finding for finding in findings), findings
+        )
+
+    def test_check_rejects_the_structured_flag_without_the_warning_text(self):
+        run, record = self.execute_verus(
+            "run-flag-no-warning",
+            stdout="verification results:: 3 verified, 0 errors\n",
+        )
+        self.assertEqual(record["status"], "completed")
+        record["process"]["stderr_tail"] = ""
+        record["process"]["verification_evidence"] = {"no_crates_opted_in": True}
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        findings = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("[package.metadata.verus]" in finding for finding in findings),
+            findings,
+        )
+
+    def test_run_verifier_exits_nonzero_when_nothing_was_verified(self):
+        self.prepare_verus()
+        with patch(
+            "verifier_run._run_process", return_value=(0, "", self.WARNING, False)
+        ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = verifier_run.main(
+                [
+                    "--workspace",
+                    str(self.root),
+                    "--work-package",
+                    "WP-DEMO",
+                    "--verifier",
+                    "verus",
+                    "--run-id",
+                    "run-cli-no-verification",
+                ]
+            )
+        self.assertEqual(code, 1)
+
+        with patch(
+            "verifier_run._run_process",
+            return_value=(0, "verification results:: 1 verified, 0 errors\n", "", False),
+        ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            code = verifier_run.main(
+                [
+                    "--workspace",
+                    str(self.root),
+                    "--work-package",
+                    "WP-DEMO",
+                    "--verifier",
+                    "verus",
+                    "--run-id",
+                    "run-cli-clean-verification",
+                ]
+            )
+        self.assertEqual(code, 0)
+
+    def test_dry_run_reports_a_missing_verus_opt_in_as_pending(self):
+        self.prepare_verus()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = verifier_run.main(
+                [
+                    "--workspace",
+                    str(self.root),
+                    "--work-package",
+                    "WP-DEMO",
+                    "--verifier",
+                    "verus",
+                    "--run-id",
+                    "run-dry-no-opt-in",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        pending = [
+            warning
+            for warning in payload["warnings"]
+            if warning["code"] == "no-verification-opt-in"
+        ]
+        self.assertEqual(len(pending), 1)
+        self.assertIn("[package.metadata.verus]", pending[0]["message"])
+
+        manifest = self.root / "crates/demo/Cargo.toml"
+        manifest.write_text(
+            manifest.read_text()
+            + "\n[package.metadata.verus]\nverify = true\n"
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = verifier_run.main(
+                [
+                    "--workspace",
+                    str(self.root),
+                    "--work-package",
+                    "WP-DEMO",
+                    "--verifier",
+                    "verus",
+                    "--run-id",
+                    "run-dry-opt-in",
+                    "--dry-run",
+                ]
+            )
+        self.assertEqual(code, 0)
+        payload = json.loads(out.getvalue())
+        self.assertFalse(
+            [
+                warning
+                for warning in payload["warnings"]
+                if warning["code"] == "no-verification-opt-in"
+            ]
+        )
+
+
 class DotCrateSourceIsolationTest(VerifierRunFixture):
     def setUp(self):
         super().setUp()

@@ -125,6 +125,24 @@ _INCLUDE_CALL = re.compile(
 )
 _NONLITERAL_PATH_ATTR = re.compile(r'#\s*\[\s*path\s*=\s*[^"\s]')
 _NONLITERAL_INCLUDE = re.compile(r'\binclude(?:_str|_bytes)?!\s*\(\s*[^"\s)]')
+# cargo-verus exits 0 and prints only this warning when no crate opted into
+# verification. A run that proves nothing must never become completed evidence
+# (chainlink #243). The prefix is stable across the Verus versions captured in
+# the pilots; match it case-insensitively on the full captured output, not the
+# 4000-character tails.
+_NO_CRATE_OPT_IN_PREFIX = "did not find any crates that opted into verification"
+_NO_VERIFICATION_REASON = (
+    "verus verified no crates: cargo verus reported that it "
+    f"'{_NO_CRATE_OPT_IN_PREFIX}'. Add [package.metadata.verus] verify = true "
+    "to the crate's Cargo.toml (or move the proofs into verus! blocks) before "
+    "treating this run as verification evidence"
+)
+_VERUS_OPT_IN_PENDING = (
+    "cargo metadata reports no [package.metadata.verus] verify = true for "
+    "package {package!r}; cargo verus will verify no crates until the opt-in "
+    "is added to {crate_dir}/Cargo.toml (or the proofs are placed in verus! "
+    "blocks)"
+)
 _EXECUTABLE_PASSTHROUGH = {"Z3_EXE", "VERUS_Z3_PATH"}
 _VERIFIER_PASSTHROUGH = {
     "creusot": ("WHY3CONFIG", "Z3_EXE", "LD_LIBRARY_PATH"),
@@ -200,6 +218,10 @@ class VerifierRun:
     config_file: str
     why3find: dict | None = None
     verus_binary_sha256: str | None = None
+    # None when metadata does not apply (non-Verus) or could not tell; False
+    # when cargo metadata reports no verus opt-in. --dry-run reports False as a
+    # pending requirement; the authoritative check is the post-run warning.
+    verus_opt_in: bool | None = None
 
     @property
     def build_dir(self) -> Path:
@@ -595,6 +617,24 @@ def _package_for_manifest(metadata: dict, manifest_path: Path) -> tuple[dict, di
         "name": selected["name"],
         "src_path": selected.get("src_path"),
     }
+
+
+def _verus_opt_in(package: dict) -> bool | None:
+    """Whether ``cargo metadata`` shows the package's Verus opt-in.
+
+    cargo-verus verifies a package only when ``[package.metadata.verus]
+    verify = true`` is set (or the proofs live in ``verus!`` blocks it scans).
+    The metadata table is enough to warn before a run; it is deliberately not
+    a refusal, because the post-run warning is authoritative and an unusual
+    opt-in must not be rejected on a guess (chainlink #243).
+    """
+    metadata = package.get("metadata")
+    if not isinstance(metadata, dict):
+        return False
+    verus = metadata.get("verus")
+    if not isinstance(verus, dict):
+        return False
+    return verus.get("verify") is True
 
 
 def _lockfile(workspace: Path, metadata: dict, crate_dir: str) -> Path:
@@ -1591,6 +1631,7 @@ def resolve_verifier_run(
     )
     metadata = _metadata(cargo_argv, workspace, cargo_manifest)
     package, target = _package_for_manifest(metadata, cargo_manifest)
+    verus_opt_in = _verus_opt_in(package) if selected == "verus" else None
     provenance = manifest.get("provenance") or {}
     if not isinstance(provenance, dict):
         raise VerifierRunError("provenance-missing", "the manifest has no provenance object")
@@ -1803,6 +1844,7 @@ def resolve_verifier_run(
         config_file=_display_path(workspace, config_file),
         why3find=why3find,
         verus_binary_sha256=verus_binary_hash,
+        verus_opt_in=verus_opt_in,
     )
 
 
@@ -1828,6 +1870,50 @@ def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
 
 def _tail(text: str, limit: int = 4000) -> str:
     return text[-limit:] if len(text) > limit else text
+
+
+def _verification_evidence(verifier: str, stdout: str, stderr: str) -> dict | None:
+    """Structured evidence about whether the verifier checked anything.
+
+    Only Verus has a captured, stable zero-work signature: the opt-in warning
+    (chainlink #243). Kani and Creusot keep the field absent until real captured
+    output with an equally stable signature exists.
+    """
+    if verifier != "verus":
+        return None
+    return {
+        "no_crates_opted_in": _NO_CRATE_OPT_IN_PREFIX in (stdout + "\n" + stderr).lower()
+    }
+
+
+def _recorded_no_verification(record: dict) -> str | None:
+    """Return a --check finding when a record cannot be verification evidence.
+
+    Both the structured flag and the recorded output tails are inspected, so a
+    legacy 1.6.3 record that still says ``completed`` is rejected without a
+    schema change.
+    """
+    process = record.get("process")
+    if not isinstance(process, dict):
+        return None
+    evidence = process.get("verification_evidence")
+    flagged = (
+        isinstance(evidence, dict)
+        and evidence.get("no_crates_opted_in") is True
+    )
+    warned = any(
+        isinstance(process.get(key), str)
+        and _NO_CRATE_OPT_IN_PREFIX in process[key].lower()
+        for key in ("stdout_tail", "stderr_tail")
+    )
+    if not flagged and not warned:
+        return None
+    return (
+        "the record is a run that verified nothing: cargo verus reported that "
+        f"it '{_NO_CRATE_OPT_IN_PREFIX}'; add [package.metadata.verus] "
+        "verify = true to the crate's Cargo.toml (or move the proofs into "
+        "verus! blocks) and re-run the verifier to publish a new record"
+    )
 
 
 def _record(
@@ -2172,6 +2258,7 @@ def execute_verifier_run(
     )
     added = sorted(set(after) - set(before))
     removed = sorted(set(before) - set(after))
+    evidence = _verification_evidence(run.verifier, stdout, stderr)
     reason = None
     if changed or added or removed:
         reason = (
@@ -2184,23 +2271,32 @@ def execute_verifier_run(
     elif timed_out:
         status = "failed"
         reason = f"verifier run timed out after {timeout}s"
+    elif evidence is not None and evidence["no_crates_opted_in"]:
+        # cargo-verus exits 0 with this warning when it verified no crate. The
+        # record is still published (it is evidence of what happened), but it
+        # is a failed run and --check refuses it as verification evidence.
+        status = "failed"
+        reason = _NO_VERIFICATION_REASON
     elif exit_code != 0:
         status = "failed"
         reason = f"verifier command exited {exit_code}"
     else:
         status = "completed"
     outputs = _output_files(run.run_root, run.proof_dir)
+    process = {
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout_tail": _tail(stdout),
+        "stderr_tail": _tail(stderr),
+    }
+    if evidence is not None:
+        process["verification_evidence"] = evidence
     record = _record(
         run,
         status=status,
         started_at=started_at,
         ended_at=ended_at,
-        process={
-            "exit_code": exit_code,
-            "timed_out": timed_out,
-            "stdout_tail": _tail(stdout),
-            "stderr_tail": _tail(stderr),
-        },
+        process=process,
         outputs=outputs,
         reason=reason,
         input_hashes=after,
@@ -2332,30 +2428,35 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
     errors = list(make_validator(_run_schema()).iter_errors(record))
     if errors:
         return [f"{path} is not a valid verifier-run record: {error.message}" for error in errors[:5]]
+    errors = []
+    # A run that verified nothing is not evidence, whatever its status says.
+    # This is checked before the command-shape gates so a legacy 1.6.3 record
+    # that still says completed is rejected without a schema change (#243).
+    no_verification = _recorded_no_verification(record)
+    if no_verification is not None:
+        errors.append(no_verification)
     configuration = record.get("configuration") or {}
     # A record published by an older command builder cannot be compared with
     # the current one. Say so explicitly instead of reporting a misleading
     # flag mismatch or digest failure; the record must be re-published.
     recorded_shape = configuration.get("command_shape")
     if recorded_shape != RUN_COMMAND_SHAPE:
-        return [
-            (
-                f"{path} predates the current verifier command shape "
-                f"(record command_shape {recorded_shape!r}, current "
-                f"{RUN_COMMAND_SHAPE!r}); re-run the verifier to publish a current record"
-            )
-        ]
+        errors.append(
+            f"{path} predates the current verifier command shape "
+            f"(record command_shape {recorded_shape!r}, current "
+            f"{RUN_COMMAND_SHAPE!r}); re-run the verifier to publish a current record"
+        )
+        return errors
     recorded_command = configuration.get("command")
     if isinstance(recorded_command, list):
         for index, token in enumerate(recorded_command[:-1]):
             if token == "--features" and "default" in str(recorded_command[index + 1]).split(","):
-                return [
-                    (
-                        f"{path} records a command that forwards the literal feature "
-                        "`default` (Ligature 1.6.1 command builder); re-run the verifier "
-                        "to publish a record built with the resolved default feature set"
-                    )
-                ]
+                errors.append(
+                    f"{path} records a command that forwards the literal feature "
+                    "`default` (Ligature 1.6.1 command builder); re-run the verifier "
+                    "to publish a record built with the resolved default feature set"
+                )
+                return errors
     target = configuration.get("target") if isinstance(configuration.get("target"), dict) else {}
     lockfile = configuration.get("lockfile") if isinstance(configuration.get("lockfile"), dict) else {}
     expected_digest = _canonical_digest(
@@ -2842,6 +2943,18 @@ def main(argv: list[str]) -> int:
                 # missing/stale staged copy is reported as a pending
                 # requirement here and refused only when executing.
                 warnings.append({"code": exc.code, "message": exc.message})
+        if run.verifier == "verus" and run.verus_opt_in is False:
+            # The post-run warning is authoritative; this is an early
+            # pending requirement, not a refusal, so an unusual opt-in the
+            # metadata table does not show is still allowed to run (#243).
+            warnings.append(
+                {
+                    "code": "no-verification-opt-in",
+                    "message": _VERUS_OPT_IN_PENDING.format(
+                        package=run.package, crate_dir=run.crate_dir
+                    ),
+                }
+            )
         payload = {
             "work_package": run.work_package,
             "verifier": run.verifier,

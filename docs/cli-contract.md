@@ -1729,9 +1729,15 @@ so cannot vouch for its own path out of it), or a **pipeline artifact** --
 a file the pipeline's own artifact system recognizes, by the same
 discriminators `status` uses (the kind's identity field; the
 `work_package` / `definition_of_done` keys for a work-package manifest).
-The broad carve-outs are gone: only `ci/results/` remains a canonical
-pipeline-output prefix, and no canonical path excuses a file inside
-`protected_roots`. `ci/harness/` is audited as an ordinary write-set path,
+The broad carve-outs are gone: only `ci/results/` and `ci/cache/cargo-home/`
+remain canonical pipeline-output prefixes, and no canonical path excuses a
+file inside `protected_roots`. `ci/cache/cargo-home/` is where
+`run-verifier --fetch-cache` writes its pinned Cargo cache
+(`<lockfile-sha256>/.ligature-cache.json`, `.package-cache`, the registry
+tree), so a sanctioned verb's own output cannot trip the check a worker runs
+under (#244); the exemption is narrow -- sibling paths under `ci/cache/`
+remain ordinary write-set paths because nothing else writes there.
+`ci/harness/` is audited as an ordinary write-set path,
 so a generated harness outside all declared roots is reported. The two
 violation classes are reported separately, each labelled, because only the
 second is a breach of the installed skill's authority boundary 5:

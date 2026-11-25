@@ -239,9 +239,10 @@ _SKIP_DIRS = frozenset(
 # agent writes; these are where the pipeline writes, so files there are
 # accounted for by the pipeline rather than by the write set.
 _CANONICAL_PREFIXES = (
-    "ci/results/",       # pipeline reports and generated check results
-    "evidence/",         # evidence records (plan.md §11)
-    "docs/witnesses/",   # contact-sheet projection
+    "ci/results/",            # pipeline reports and generated check results
+    "ci/cache/cargo-home/",   # `run-verifier --fetch-cache`'s pinned Cargo cache (#244)
+    "evidence/",              # evidence records (plan.md §11)
+    "docs/witnesses/",        # contact-sheet projection
 )
 
 _DETAILS_LIST_LIMIT = 10
@@ -548,10 +549,12 @@ def _is_canonical(rel: str) -> bool:
 
     Only ever an accounting for a file OUTSIDE every protected root (the
     protected branch below runs first, so a declared protected root is
-    never excused by this heuristic). The canonical prefix is limited to
-    `ci/results/`; generated `ci/harness/` files receive a narrower,
-    byte-verified exemption in `_pipeline_artifacts` rather than being
-    waved through by location alone."""
+    never excused by this heuristic). The canonical prefixes are limited to
+    `ci/results/` and `run-verifier --fetch-cache`'s own
+    `ci/cache/cargo-home/` directory (#244) -- not all of `ci/cache/`;
+    generated `ci/harness/` files receive a narrower, byte-verified
+    exemption in `_pipeline_artifacts` rather than being waved through by
+    location alone."""
     if any(rel.startswith(prefix) for prefix in _CANONICAL_PREFIXES):
         return True
     # Workspace-level pipeline spec artifacts: specs/_<kind>/...

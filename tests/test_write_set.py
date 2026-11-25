@@ -229,6 +229,40 @@ class WriteSetViolationTest(WriteSetFixture):
         self.assertEqual(code, 0)
         self.assertEqual(doc["write_set"]["state"], "clean")
 
+    def test_run_verifier_cache_files_are_accounted_for(self):
+        """chainlink #244: `run-verifier --fetch-cache` writes its pinned
+        Cargo cache under `ci/cache/cargo-home/<key>/`. A sanctioned verb's
+        own output must not be a write-set violation in the workspace a
+        worker runs the check in."""
+        self.init_workspace()
+        key = "8047597c" + "0" * 56
+        for name in (
+            ".global-cache",
+            ".ligature-cache.json",
+            ".package-cache",
+            ".package-cache-mutate",
+            "hand-written.txt",
+        ):
+            self.write(f"ci/cache/cargo-home/{key}/{name}", "{}")
+        self.write(f"ci/cache/cargo-home/{key}/registry/index/seed", "seed\n")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["write_set"]["state"], "clean")
+        self.assertEqual(doc["write_set"]["violations"], [])
+
+    def test_unrelated_ci_cache_paths_are_still_out_of_set(self):
+        """The #244 exemption is the verb's own `ci/cache/cargo-home/`
+        directory, not all of `ci/cache/`: nothing else writes there."""
+        self.init_workspace()
+        self.write("ci/cache/rogue/notes.txt")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["write_set"]["state"], "violations")
+        self.assertEqual(
+            [v["path"] for v in doc["write_set"]["violations"]],
+            ["ci/cache/rogue/notes.txt"],
+        )
+
     def test_managed_files_are_accounted_for(self):
         self.init_workspace()
         # the init-installed managed files are accounted for by the
@@ -384,6 +418,31 @@ class ProtectedWriteTest(WriteSetFixture):
         for finding in findings:
             self.assertEqual(finding["severity"], "high")
             self.assertEqual(finding["authority"], "mechanized-gate")
+
+    def test_a_protected_pattern_covering_the_verifier_cache_is_still_honored(self):
+        """chainlink #244 adds `ci/cache/cargo-home/` as a canonical prefix,
+        not as an exemption that outranks a project's own boundary: a
+        declared protected pattern covering it is checked before the
+        canonical-prefix accounting, exactly as `ci/results/` is."""
+        self.init_workspace()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["protected_roots"].extend(
+            ["ci/cache/cargo-home/**", "ci/results/**"]
+        )
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        cache_file = "ci/cache/cargo-home/" + "a" * 64 + "/rogue.txt"
+        results_file = "ci/results/rogue.txt"
+        self.write(cache_file, "rogue\n")
+        self.write(results_file, "rogue\n")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 0)
+        # Reported, not silently excused by the canonical prefix -- the same
+        # treatment a protected `ci/results/` file receives.
+        self.assertIn(cache_file, doc["write_set"]["protected_unvouched"])
+        self.assertIn(results_file, doc["write_set"]["protected_unvouched"])
+        violations = [violation["path"] for violation in doc["write_set"]["violations"]]
+        self.assertNotIn(cache_file, violations)
+        self.assertNotIn(results_file, violations)
 
     def test_status_state_is_violations(self):
         self.init_workspace()
@@ -780,6 +839,10 @@ class WriteSetUnitTest(unittest.TestCase):
         # write_set._OWNERSHIP_MANIFEST_REL -- not as a canonical location.
         self.assertFalse(write_set._is_canonical("ci/manifest/installation.json"))
         self.assertTrue(write_set._is_canonical("ci/results/c_static/target.json"))
+        self.assertTrue(write_set._is_canonical("ci/cache/cargo-home/" + "a" * 64 + "/.package-cache"))
+        # #244 is narrow: only the verifier's own cargo-home cache dir, not
+        # every sibling under ci/cache/
+        self.assertFalse(write_set._is_canonical("ci/cache/rogue/notes.txt"))
         self.assertTrue(write_set._is_canonical("evidence/E-0001.json"))
         self.assertTrue(write_set._is_canonical("specs/_closure/date-creusot.json"))
         self.assertTrue(write_set._is_canonical("docs/witnesses/_contact_sheet.svg"))

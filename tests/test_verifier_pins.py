@@ -338,6 +338,9 @@ class DoctorAndCheckTest(unittest.TestCase):
                 {
                     "work_package": "WP-SWISSTABLE",
                     "functions": ["ControlBytes::is_empty"],
+                    "definition_of_done": {
+                        "provided_guarantees": [{"harness": "verus"}]
+                    },
                 }
             )
         )

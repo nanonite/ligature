@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Review of #222/#227/#252: the Verus capture accepts only a document with both `verification-results` and `func-details` and copies the release `verus` object from an earlier document when the crate document lacks it; `--check` requires `proof/verus.json` only for completed Verus runs; the unresolved-crate-identifier finding applies only to manifests with a Creusot, Verus or Kani guarantee; `release_diff` refuses an asymmetric `--no-revalidate` comparison (use `--revalidate`), requires an allowlist selector, rejects path-like project names, and compares per-identity severity multisets.
+
+### Fixed
+
 - #252: `record-assurance` (and G14's re-open) now accepts the official `cargo verus verify -- --output-json` stream, which can be two concatenated JSON documents (the toolchain/vstd pass first, the crate result last). It parses the documents separately instead of rejecting the second with `Extra data`, takes the last document that carries both `verification-results` and `func-details` as the crate result, reads the release from that document's top-level `verus` object (falling back to an earlier document's `verus` object), and refuses with a message naming the two required objects when no document qualifies.
 - #222: module-tree source pinning no longer mistakes a literal `#[path = "..."]` for a non-literal attribute (it tested the blanked literal and matched the closing `]`), which forced whole-directory hashing on real Verus crates such as swisstable-verus. `mod` declarations inside `verus! { }` blocks are followed through the normal module tree; an inline `mod name { ... }` still falls back to conservative directory hashing, and `run.json` records that reason.
 

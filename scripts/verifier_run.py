@@ -2003,11 +2003,23 @@ def _verus_json_documents(text: str) -> tuple[list[dict], str | None]:
 
 
 def _crate_verus_document(documents: list[dict]) -> dict | None:
-    """The crate result from a Verus document stream (last qualifying one)."""
-    for document in reversed(documents):
+    """The crate result from a Verus document stream (last qualifying one).
+
+    A document qualifies only with both ``verification-results`` and
+    ``func-details``. The release object (``verus``) is copied from an earlier
+    document when the crate document lacks it, so the captured file keeps the
+    version record-assurance needs.
+    """
+    for index in range(len(documents) - 1, -1, -1):
+        document = documents[index]
         if "verification-results" in document and "func-details" in document:
+            if not isinstance(document.get("verus"), dict):
+                for earlier in reversed(documents[:index]):
+                    if isinstance(earlier.get("verus"), dict):
+                        document = {**document, "verus": earlier["verus"]}
+                        break
             return document
-    return documents[-1] if documents else None
+    return None
 
 
 def _verification_evidence(verifier: str, stdout: str, stderr: str) -> dict | None:
@@ -2410,6 +2422,11 @@ def execute_verifier_run(
             verus_json_error = (
                 "cargo-verus's -- --output-json output is not readable JSON: "
                 + parse_error
+            )
+        elif documents:
+            verus_json_error = (
+                "cargo-verus printed JSON but no crate result (a document with "
+                "`verification-results` and `func-details`)"
             )
         else:
             verus_json_error = (
@@ -2887,7 +2904,7 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
             errors.append(f"output {relative} is missing or a symlink")
         elif _sha256_file(output_path) != expected:
             errors.append(f"output {relative} changed after the run")
-    if record.get("verifier") == "verus":
+    if record.get("verifier") == "verus" and record.get("status") == "completed":
         # chainlink #222: a Verus record is only consumable by
         # record-assurance --verus-json when the captured crate document is
         # listed and therefore hash-checked. The output entry was just

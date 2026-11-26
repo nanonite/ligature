@@ -2598,7 +2598,7 @@ def require_supported_verifier_version(
         if verifier == "verus":
             raise EvidenceNotEstablished(
                 "the Verus evidence records no verifier version (looked for "
-                "`verus.version`/`verus.commit` in the JSON document that carries "
+                "`verus.version` in the JSON document that carries "
                 "`verification-results` and `func-details`, and in every earlier document, "
                 "plus legacy `verus-build.version`, `verus-version`, `version` and "
                 "`times-ms.verus-build.version`); an exact supported Verus pin cannot be "

@@ -2417,8 +2417,10 @@ class VerusMachineReadableResultTest(VerifierRunFixture):
         self.assertEqual(record["status"], "failed")
         self.assertIn("--output-json", record["reason"])
         self.assertIn("proof/verus.json", record["reason"])
+        # A failed run is explained by its reason; --check must not pile a
+        # misleading missing-output error on top (review of #222).
         errors = verifier_run.validate_verifier_run(self.root, run.record_path)
-        self.assertTrue(
+        self.assertFalse(
             any("no hashed proof/verus.json output" in error for error in errors),
             errors,
         )
@@ -3000,3 +3002,14 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_crate_verus_document_requires_both_keys_and_keeps_the_release():
+    import verifier_run
+
+    release = {"version": "0.2026.05.24.ecee80a"}
+    toolchain = {"verus": release, "func-details": {}}
+    crate = {"verification-results": {}, "func-details": {"f": {}}}
+    assert verifier_run._crate_verus_document([toolchain, {"note": 1}]) is None
+    merged = verifier_run._crate_verus_document([toolchain, crate])
+    assert merged["verus"] == release and merged["func-details"] == {"f": {}}

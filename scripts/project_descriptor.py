@@ -608,6 +608,20 @@ def unresolved_manifest_crate_identifiers(
     ``"."``) is exempt: its function identifiers name the package/target, not
     a directory basename.
     """
+    # Only manifests that run through run-verifier (a Creusot, Verus or Kani
+    # guarantee) need crate-qualified functions; other manifests keep the
+    # documented module-path shape.
+    guarantees = (manifest.get("definition_of_done") or {}).get("provided_guarantees")
+    if not any(
+        isinstance(guarantee, dict)
+        and isinstance(guarantee.get("harness"), str)
+        and (
+            guarantee["harness"] in ("creusot", "verus", "kani")
+            or guarantee["harness"].startswith("kani_")
+        )
+        for guarantee in (guarantees if isinstance(guarantees, list) else [])
+    ):
+        return []
     declared = crate_directories_by_identifier(descriptor)
     all_directories = {directory for matches in declared.values() for directory in matches}
     unresolved: list[tuple[str, str]] = []

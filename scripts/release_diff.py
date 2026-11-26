@@ -170,6 +170,10 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
             raise ReleaseDiffError(f"{path}: project #{index} has no name")
         if name in seen:
             raise ReleaseDiffError(f"{path}: duplicate project name {name!r}")
+        if name in (".", "..") or "/" in name or "\\" in name or "\0" in name:
+            raise ReleaseDiffError(
+                f"{path}: project name {name!r} must be a simple name (no path separators)"
+            )
         seen.add(name)
         if not isinstance(commit, str) or not commit:
             raise ReleaseDiffError(f"project {name!r}: 'commit' must be a non-empty string")
@@ -220,6 +224,12 @@ def load_allowlist(path: Path | None) -> list[dict]:
         if not entry.get("changelog") and not entry.get("decision_record"):
             raise ReleaseDiffError(
                 f"{path}: allowlist entry #{index} must name a 'changelog' or 'decision_record'"
+            )
+        if not any(entry.get(key) for key in ("project", "kind", "gate_id", "condition")):
+            raise ReleaseDiffError(
+                f"{path}: allowlist entry #{index} must name at least one of "
+                "'project', 'kind', 'gate_id' or 'condition' (an entry with only a "
+                "changelog reference would allow every difference)"
             )
         validated.append(dict(entry))
     return validated
@@ -455,9 +465,11 @@ def diff_fingerprints(baseline: dict, candidate: dict) -> list[dict]:
                     }
                 )
             continue
-        old_severities = sorted({str(f.get("severity")) for f in old})
-        new_severities = sorted({str(f.get("severity")) for f in new})
-        if old_severities != new_severities:
+        old_all = sorted(str(f.get("severity")) for f in old)
+        new_all = sorted(str(f.get("severity")) for f in new)
+        old_severities = sorted(set(old_all))
+        new_severities = sorted(set(new_all))
+        if old_all != new_all:
             old_rank = max(_severity_rank(value) for value in old_severities)
             new_rank = max(_severity_rank(value) for value in new_severities)
             difference = {
@@ -552,6 +564,24 @@ def build_report(
         temporary_path = Path(temporary)
         baseline_support = _supports_no_revalidate(baseline, temporary_path, timeout)
         candidate_support = _supports_no_revalidate(candidate, temporary_path, timeout)
+        if not revalidate and not (baseline_support and candidate_support):
+            # One side would revalidate (rerun Kani/Verus) while the other
+            # does not, so the diff would measure verifier availability, not
+            # policy. Refuse rather than report a spurious clean/dirty diff.
+            lacking = [
+                label
+                for label, supported in (
+                    ("baseline", baseline_support),
+                    ("candidate", candidate_support),
+                )
+                if not supported
+            ]
+            raise ReleaseDiffError(
+                f"the {' and '.join(lacking)} bundle does not support "
+                f"{NO_REVALIDATE_FLAG}, so the comparison cannot isolate policy from "
+                "verifier availability; pass --revalidate to run both bundles with "
+                "revalidation on a machine that has the verifiers"
+            )
         for entry in entries:
             try:
                 root = entry.resolved_root(corpus_dir, environ)

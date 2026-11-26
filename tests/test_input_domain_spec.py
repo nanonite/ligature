@@ -329,3 +329,14 @@ def test_recognized_spec_paths_accepts_only_the_regenerated_bytes(tmp_path):
     assert input_domain_spec.recognized_spec_paths(tmp_path, manifest) == {spec.path}
     target.write_text(spec.source + "// edit\n")
     assert input_domain_spec.recognized_spec_paths(tmp_path, manifest) == set()
+
+
+def test_crate_identifier_check_only_applies_to_cargo_verifier_manifests():
+    from project_descriptor import unresolved_manifest_crate_identifiers
+
+    descriptor = {"crates": [{"crate_dir": "rust/core"}]}
+    functions = ["scheduler::TaskQueue::pop_ready"]
+    lean = {"functions": functions, "definition_of_done": {"provided_guarantees": [{"harness": "lean"}]}}
+    verus = {"functions": functions, "definition_of_done": {"provided_guarantees": [{"harness": "verus"}]}}
+    assert unresolved_manifest_crate_identifiers(lean, descriptor) == []
+    assert unresolved_manifest_crate_identifiers(verus, descriptor) != []

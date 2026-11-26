@@ -279,24 +279,49 @@ class ReleaseDiffTest(unittest.TestCase):
         for record in self.logged_args():
             self.assertNotIn("--no-revalidate", record["args"])
 
-    def test_older_binary_without_no_revalidate_still_runs(self) -> None:
+    def test_older_binary_without_no_revalidate_is_refused_unless_revalidating(self) -> None:
+        # Review of #227: one side rerunning Kani/Verus while the other does
+        # not would measure verifier availability, not policy.
         payload = document(0, findings=[finding("info")])
         baseline = self.make_release(
             "v1.5.2", {"alpha": payload}, supports_no_revalidate=False
         )
         candidate = self.make_release("v1.6.0", {"alpha": payload})
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = release_diff.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--corpus", str(self.write_corpus()),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot isolate policy from verifier availability", err.getvalue())
+
         code, report, _ = self.run_gate(
             baseline,
             candidate,
             self.write_corpus(),
+            "--revalidate",
             environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
         )
         self.assertEqual(code, 0, report)
-        self.assertFalse(report["baseline"]["no_revalidate_supported"])
-        self.assertTrue(report["candidate"]["no_revalidate_supported"])
-        by_release = {record["release"]: record["args"] for record in self.logged_args()}
-        self.assertNotIn("--no-revalidate", by_release["v1.5.2"])
-        self.assertIn("--no-revalidate", by_release["v1.6.0"])
+
+    def test_allowlist_entry_needs_a_selector_and_names_are_simple(self) -> None:
+        bad = self.root / "bad-allowlist.json"
+        bad.write_text(json.dumps({"entries": [{"changelog": "1.6.0"}]}))
+        with self.assertRaises(release_diff.ReleaseDiffError):
+            release_diff.load_allowlist(bad)
+        corpus = self.root / "bad-corpus.json"
+        corpus.write_text(
+            json.dumps(
+                {"projects": [{"name": "../x", "commit": "abc", "root": "/tmp/x"}]}
+            )
+        )
+        with self.assertRaises(release_diff.ReleaseDiffError):
+            release_diff.load_corpus(corpus)
 
     def test_committed_two_release_fixture_runs_from_env_root_and_allowlist(self) -> None:
         """Acceptance 3: a fixture for each release, runnable without live pilots."""

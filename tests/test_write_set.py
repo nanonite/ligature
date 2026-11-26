@@ -739,6 +739,28 @@ class VacuousWriteSetTest(WriteSetFixture):
         self.assertEqual(doc["write_set"]["state"], "violations")
         self.assertTrue(any("protected_roots" in v["reason"] for v in doc["write_set"]["violations"]))
 
+    def test_allowed_closure_artifacts_are_a_declaration_violation(self):
+        """chainlink #131: closure profiles and degradation records are
+        protected pipeline artifacts. A descriptor that makes their canonical
+        directory ordinary writable space cannot be called clean -- an exact
+        path grant cannot cover it, and a hand-written profile would be
+        indistinguishable from a sanctioned one."""
+        self.init_workspace()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["allowed_roots"].append("specs/_closure/**")
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["write_set"]["state"], "violations")
+        self.assertTrue(
+            any(
+                "specs/_closure/<cluster>.json" in v["reason"]
+                and "protected pipeline artifacts" in v["reason"]
+                for v in doc["write_set"]["violations"]
+            ),
+            doc["write_set"]["violations"],
+        )
+
     def test_empty_protected_roots_also_unaccounts_previously_protected_files(self):
         """With protected_roots emptied, the pilot's own protected files are
         outside every allowed root and unaccounted -- out-of-set, not merely

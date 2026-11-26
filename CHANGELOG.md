@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
+### Fixed
+- closure profiles and degradation records now require their canonical workspace path to be protected. `init` adds `specs/_closure/**` to both descriptor templates; `draft`/`approve` refuse a closure artifact under an `allowed_roots`-only or undeclared path before staging, with the descriptor remediation and the sanctioned draft/approve sequence; and `write-set-check` reports an `allowed_roots` declaration covering `specs/_closure/**` as a blocking declaration violation instead of calling the write set clean. This is the M4 pilot prerequisite: a workspace that put `specs/_closure/**` in `allowed_roots` could not use an exact-path grant for the profile's canonical file, and a hand-written profile was indistinguishable from a sanctioned one (mirrored from full-ligature-port-workspace chainlink #131, follow-up to #134).
 
 ## [1.6.6] - 2026-11-26
 

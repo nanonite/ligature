@@ -1900,8 +1900,14 @@ repro, which every v1.0 command reported nothing for. It also reports the
 files inside `protected_roots` that nothing vouches for (the
 protected-surface audit, non-blocking), and flags the vacuous
 declaration shapes the schema accepts -- an `allowed_roots` pattern
-matching every path (`"**"`) and an empty `protected_roots` -- as
-violations of the write set's own purpose. `status --json` carries the
+matching every path (`"**"`), an empty `protected_roots`, and an
+`allowed_roots` pattern that makes the canonical `specs/_closure/**`
+closure-artifact directory ordinary writable space while no protected
+pattern covers it -- as violations of the write set's own purpose. The
+last one is the M4-pilot prerequisite (chainlink #131): closure profiles
+and degradation records are protected pipeline artifacts, so allowing that
+path would silently make a hand-written profile undetectable and leave no
+exact-path grant able to cover its canonical file. `status --json` carries the
 verdict as `write_set.state` (`clean` / `violations` / `unknown`),
 `check --json` carries one high-severity `write-set` finding per
 violation (so `check` exits 1 on an out-of-set file, the same
@@ -2410,6 +2416,18 @@ from that profile. In manifest-first order, generate all cluster manifests
 from approved plans before drafting the profile. In either order, approve the
 profile through the human checkpoint, then run G14; a missing, extra, or
 cross-cluster package blocks closure.
+Both orders require one descriptor prerequisite: `specs/_closure/**` must be
+declared in `write_set.protected_roots`, not `allowed_roots`. Closure profiles
+and degradation records are protected pipeline artifacts, so the protected
+declaration is what lets `draft`, the human `approve` checkpoint,
+`write-set-check`, and an exact-path grant enforce the same boundary. A
+descriptor that instead allows the path (or declares neither root) is refused
+by `draft`/`approve` before staging with the remediation, and
+`write-set-check` reports the allowed declaration as a violation. An
+exact-path grant cannot cover the canonical profile path until the user-owned
+descriptor is corrected; do not hand-write the profile or promote it from an
+unprotected path. `init` installs this protected declaration in both the
+greenfield and port templates.
 
 Profile-first:
 

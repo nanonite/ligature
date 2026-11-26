@@ -293,6 +293,39 @@ class CmdDraftEndToEndTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("must be a JSON array of WP ids", error.getvalue())
 
+    def test_closure_profile_draft_requires_a_protected_canonical_path(self):
+        """chainlink #131: a closure profile is a protected artifact, so its
+        canonical path must be in write_set.protected_roots. A descriptor
+        that only allows it would make the profile ordinary writable space
+        and leave an exact-path grant unable to cover it; refuse before
+        rendering the prompt and name the remediation."""
+        descriptor = dict(VALID_DESCRIPTOR)
+        descriptor["write_set"] = {
+            "allowed_roots": ["specs/_closure/**"],
+            "protected_roots": [],
+        }
+        self.descriptor_path.write_text(json.dumps(descriptor))
+        target = self.workspace / "specs" / "_closure" / "scheduling.json"
+        error = io.StringIO()
+        with redirect_stderr(error):
+            code = pipeline.main(
+                [
+                    "--workspace", str(self.workspace),
+                    "--descriptor", str(self.descriptor_path),
+                    "draft", "3", "closure-profile-drafting", str(target),
+                    "--var", "cluster=scheduling",
+                    "--var", 'work_packages=["WP-SCHED-001"]',
+                ]
+            )
+        self.assertEqual(code, 1)
+        refusal = error.getvalue()
+        self.assertIn("write_set.protected_roots", refusal)
+        self.assertIn('"specs/_closure/**"', refusal)
+        self.assertIn("allowed_roots", refusal)
+        self.assertIn("No grant can cover this path", refusal)
+        self.assertIn("must not be promoted or hand-written", refusal)
+        self.assertFalse(pipeline.draft_path_for(target).exists())
+
     def _run_draft(self, target: Path) -> int:
         return pipeline.main([
             "--workspace", str(self.workspace),
@@ -5205,7 +5238,12 @@ class CmdApproveClosureIntegrationTest(unittest.TestCase):
         self.workspace = Path(self.tmp.name)
         (self.workspace / "specs" / "_closure").mkdir(parents=True)
         self.descriptor_path = self.workspace / "project-descriptor.json"
-        self.descriptor_path.write_text(json.dumps(VALID_DESCRIPTOR))
+        descriptor = dict(VALID_DESCRIPTOR)
+        descriptor["write_set"] = {
+            "allowed_roots": [],
+            "protected_roots": ["specs/_closure/**"],
+        }
+        self.descriptor_path.write_text(json.dumps(descriptor))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -5255,6 +5293,30 @@ class CmdApproveClosureIntegrationTest(unittest.TestCase):
         self.assertTrue(target.exists())
         written = json.loads(target.read_text())
         self.assertEqual(written["review"]["reviewer"], "alice")
+
+    def test_approve_refuses_a_closure_profile_on_an_unprotected_path(self):
+        """chainlink #131: approval is the human promotion checkpoint, so it
+        may not promote a closure artifact the descriptor has not declared
+        protected. Staged bytes stay staged and no target appears."""
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"] = {
+            "allowed_roots": ["specs/_closure/**"],
+            "protected_roots": [],
+        }
+        self.descriptor_path.write_text(json.dumps(descriptor))
+        target = self.workspace / "specs" / "_closure" / "scheduler-core.json"
+        draft = target.with_suffix(".json.draft")
+        draft.write_text(json.dumps(self._profile_data()))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            rc = self._run("approve", str(target), "--reviewer", "alice")
+        self.assertEqual(rc, 1)
+        refusal = err.getvalue()
+        self.assertIn("write_set.protected_roots", refusal)
+        self.assertIn('"specs/_closure/**"', refusal)
+        self.assertIn("must not be promoted or hand-written", refusal)
+        self.assertFalse(target.exists())
+        self.assertTrue(draft.exists())
 
     def test_approve_valid_degradation_record_succeeds_with_no_profile_on_disk(self):
         """Approve-time validation for a degradation record is G1a/G1b

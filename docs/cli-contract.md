@@ -33,7 +33,7 @@ ligature schema show <name> [--json]         # #157 -- inspect one bundled schem
 ligature schema export <name> --output <path>  # #157 -- write a build-pinned, self-contained schema export
 ligature contract [--json]                    # #167 -- print this build's bundled per-command CLI contract
 ligature status [--json] [--revalidate]      # #56/#166 -- project state; Kani reruns are explicit
-ligature check [--json] [next]               # #56 -- consolidated gate run + next action
+ligature check [--json] [next] [--issue N] [--no-revalidate]  # #56/#227 -- consolidated gate run + next action; --no-revalidate reads recorded Kani evidence without rerunning it
 ligature write-set-check [--json] [--issue N]  # #77, #103, #114 -- read-only write-set conformance
 ligature authorize-write --issue N --path P --op K --issuer <name>  # #114 -- record one issue-scoped capability for a sanctioned protected-root write
 ligature scaffold-crate --issue N --crate <name>  # #115 -- deterministic Cargo.toml + canonical src skeleton for a missing declared crate of a port-mode project

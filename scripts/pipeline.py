@@ -3872,7 +3872,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     `--issue N` (chainlink #114) scopes the write-set finding's write grants
     to that issue, exactly as `write-set-check --issue N` and
     `status --issue N` do."""
-    document = build_consolidated_check(args.workspace, args.descriptor, issue=args.issue)
+    document = build_consolidated_check(
+        args.workspace,
+        args.descriptor,
+        issue=args.issue,
+        revalidate_kani=not getattr(args, "no_revalidate", False),
+    )
     if args.json:
         sys.stdout.write(canonical_json(document))
     elif args.next:
@@ -4972,6 +4977,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     check_p.add_argument("--json", action="store_true", help="emit schemas/consolidated-check.schema.json JSON")
     check_p.add_argument("next", nargs="?", help="print only the recommended next action")
+    check_p.add_argument(
+        "--no-revalidate",
+        action="store_true",
+        help=(
+            "read recorded Kani evidence without rerunning it (chainlink #227). Release-prep "
+            "cross-release diffs use this so the comparison isolates policy from verifier availability"
+        ),
+    )
     check_p.add_argument(
         "--issue",
         type=int,

@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "result": {
+    "exit_code": 0,
+    "conditions": []
+  },
+  "findings": [
+    {
+      "severity": "info",
+      "gate_id": "g1b",
+      "subject": "alpha::widget",
+      "dedup_key": "g1b:alpha::widget:rationale"
+    },
+    {
+      "severity": "info",
+      "gate_id": "r1-g16",
+      "subject": "alpha::widget",
+      "dedup_key": "r1-g16:alpha::widget:unresolved"
+    }
+  ]
+}

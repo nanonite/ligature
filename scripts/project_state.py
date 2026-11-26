@@ -2949,8 +2949,19 @@ def _verifier_version_findings(
     ]
 
 
-def build_consolidated_check(workspace: Path, descriptor_path: Path, *, issue: int | None = None) -> dict:
-    analysis = analyze(workspace, descriptor_path, issue=issue)
+def build_consolidated_check(
+    workspace: Path,
+    descriptor_path: Path,
+    *,
+    issue: int | None = None,
+    revalidate_kani: bool = True,
+) -> dict:
+    analysis = analyze(
+        workspace,
+        descriptor_path,
+        issue=issue,
+        revalidate_kani=revalidate_kani,
+    )
     findings = [f.as_dict() for f in analysis.findings]
     version_findings = _verifier_version_findings(workspace, analysis.descriptor)
     findings.extend(finding.as_dict() for finding in version_findings)

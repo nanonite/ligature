@@ -200,6 +200,15 @@ integrity check; the `content_hash` in the attestation is the executable's
 own identity, pinned by `gate_integrity`. They are different values because
 they answer different questions.
 
+A build is not a release until it passes the release-prep gate in
+[`docs/release-process.md`](release-process.md): the cross-release behavior
+diff (`scripts/release_diff.py`) over the pinned pilot corpus, with every
+exit-code or severity change mapped to a changelog entry or decision record.
+That gate runs at release-prep time, not in the default CI lane, because it
+uses real released binaries and pilot trees. Breaking `check` behavior is
+defined in that document and in
+[`docs/decisions/0001-breaking-change-policy.md`](decisions/0001-breaking-change-policy.md).
+
 ## 6. Out-of-checkout verification
 
 `tests/test_zipapp_out_of_checkout.py` builds the artifact, copies only the

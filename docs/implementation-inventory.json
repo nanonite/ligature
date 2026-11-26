@@ -940,6 +940,12 @@
       "role": "shared-loader",
       "disposition": "runtime-required",
       "summary": "Resolve the Verus executable selected by a descriptor command or PATH and hash it. The official Verus JSON carries version/profile/platform/toolchain/commit but no binary hash, and two builds can share a version string, so run records and assurance evidence record this optional hash and re-check it when present (chainlink #242)."
+    },
+    {
+      "path": "scripts/release_diff.py",
+      "role": "helper",
+      "disposition": "excluded",
+      "summary": "chainlink #227: release-prep cross-release behavior gate. Exports pinned pilot commits with git archive, runs check --json with two released bundles, and fails on any exit-code/condition/severity/finding difference not mapped by the allowlist to a changelog entry or decision record. Never bundled."
     }
   ],
   "schemas": [
@@ -1611,6 +1617,11 @@
       "path": "tests/test_verus_input_domain_coverage.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_release_diff.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1688,6 +1699,11 @@
       "path": "tests/fixtures/work_packages",
       "disposition": "test-only",
       "note": "valid/ work-package manifest fixture."
+    },
+    {
+      "path": "tests/fixtures/release_diff",
+      "disposition": "test-only",
+      "note": "chainlink #227 cross-release gate fixtures: two fake release binaries (v1.5.2 and v1.6.0), canned check --json responses, a synthetic alpha pilot, a corpus example using root_env only, and an allowlist example. No real pilot path is committed."
     }
   ],
   "vendored_runtime_assets": [
@@ -1771,14 +1787,14 @@
   "counts": {
     "by_disposition": {
       "runtime-required": 125,
-      "excluded": 1,
-      "documentation": 15,
+      "excluded": 2,
+      "documentation": 16,
       "installed-template": 4,
-      "test-only": 93,
+      "test-only": 95,
       "vendored-runtime": 1
     },
-    "total_entries": 239,
-    "test_count": 78,
+    "total_entries": 243,
+    "test_count": 79,
     "registered_cli_command_count": 58
   },
   "documentation_and_templates": [
@@ -1831,6 +1847,11 @@
       "path": "docs/verifier-compatibility.md",
       "disposition": "documentation",
       "summary": "Human-readable tested verifier/toolchain matrix, result-class distinctions, per-root selection and reproducible Creusot Nix identity (#174)."
+    },
+    {
+      "path": "docs/release-process.md",
+      "disposition": "documentation",
+      "summary": "chainlink #227: release checklist, cross-release behavior diff gate, corpus/allowlist format, and the breaking-change policy (exit-code and severity-escalation changes require a Changed (behavior) changelog heading, migration guidance, decision record, and cross-release diff)."
     }
   ]
 }

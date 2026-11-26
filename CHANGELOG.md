@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.6.6] - 2026-11-26
+
 ### Fixed
 
 - Review of #222/#227/#252: the Verus capture accepts only a document with both `verification-results` and `func-details` and copies the release `verus` object from an earlier document when the crate document lacks it; `--check` requires `proof/verus.json` only for completed Verus runs; the unresolved-crate-identifier finding applies only to manifests with a Creusot, Verus or Kani guarantee; `release_diff` refuses an asymmetric `--no-revalidate` comparison (use `--revalidate`), requires an allowlist selector, rejects path-like project names, and compares per-identity severity multisets.

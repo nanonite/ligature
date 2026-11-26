@@ -367,5 +367,36 @@ class ReleaseDiffTest(unittest.TestCase):
         )
 
 
+class CheckNoRevalidateFlagTest(unittest.TestCase):
+    def test_check_advertises_and_forwards_no_revalidate(self) -> None:
+        import pipeline
+
+        parser = pipeline.build_parser()
+        help_output = io.StringIO()
+        with redirect_stdout(help_output), self.assertRaises(SystemExit) as raised:
+            parser.parse_args(["check", "--help"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("--no-revalidate", help_output.getvalue())
+
+        args = parser.parse_args(["--workspace", ".", "check", "--json", "--no-revalidate"])
+        document = {"result": {"exit_code": 0, "conditions": []}}
+        with mock.patch.object(
+            pipeline, "build_consolidated_check", return_value=document
+        ) as build, redirect_stdout(io.StringIO()):
+            self.assertEqual(pipeline.cmd_check(args), 0)
+        self.assertFalse(build.call_args.kwargs["revalidate_kani"])
+
+    def test_check_default_still_revalidates(self) -> None:
+        import pipeline
+
+        args = pipeline.build_parser().parse_args(["--workspace", ".", "check", "--json"])
+        document = {"result": {"exit_code": 0, "conditions": []}}
+        with mock.patch.object(
+            pipeline, "build_consolidated_check", return_value=document
+        ) as build, redirect_stdout(io.StringIO()):
+            self.assertEqual(pipeline.cmd_check(args), 0)
+        self.assertTrue(build.call_args.kwargs["revalidate_kani"])
+
+
 if __name__ == "__main__":
     unittest.main()

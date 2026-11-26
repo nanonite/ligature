@@ -61,6 +61,7 @@ import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
 from project_descriptor import (  # noqa: E402
     ProjectDescriptorError,
+    crate_directories_by_identifier,
     load_project_descriptor,
 )
 from extract_c_static import strip_noncode  # noqa: E402
@@ -78,7 +79,10 @@ RUN_KIND = "verifier-run"
 # Manifest feature "default" is resolved as Cargo's default set for Creusot
 # and Verus (#228). That does not bump the shape: only a record whose recorded
 # command forwards a literal `default` feature is stale, and --check names it.
-RUN_COMMAND_SHAPE = 2
+# Shape 3 adds Verus's `-- --output-json` forwarding and the captured
+# `proof/verus.json` output (chainlink #222), so a shape-2 record has no
+# machine-readable Verus result and must be re-run.
+RUN_COMMAND_SHAPE = 3
 # Bumped whenever the recorded Cargo fetch shape changes. A cache fetched by
 # an older shape cannot satisfy the current verifier's offline resolution, so
 # execution refuses it and --check asks for a refresh instead of accepting it.
@@ -492,21 +496,7 @@ def _selected_verifier(manifest: dict, verifier: str | None) -> str:
 
 
 def _crate_directories(descriptor: dict) -> dict[str, tuple[str, ...]]:
-    by_identifier: dict[str, list[str]] = {}
-    for crate in descriptor.get("crates") or []:
-        if not isinstance(crate, dict):
-            continue
-        crate_dir = crate.get("crate_dir")
-        if not isinstance(crate_dir, str) or not crate_dir.strip():
-            continue
-        canonical = PurePosixPath(crate_dir.strip()).as_posix()
-        identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
-        if identifier:
-            by_identifier.setdefault(identifier, []).append(canonical)
-    return {
-        identifier: tuple(sorted(directories))
-        for identifier, directories in by_identifier.items()
-    }
+    return crate_directories_by_identifier(descriptor)
 
 
 def _manifest_crate_dir(
@@ -1033,6 +1023,14 @@ def _is_code_position(stripped: str, index: int) -> bool:
     return index < len(stripped) and stripped[index] not in (" ", "\n", "\t", "\r")
 
 
+def _first_code_match(pattern: re.Pattern[str], text: str, stripped: str):
+    """First match in `text` whose start is code in the blanked `stripped`."""
+    for match in pattern.finditer(text):
+        if _is_code_position(stripped, match.start()):
+            return match
+    return None
+
+
 def _module_base(file: Path) -> Path:
     if file.name in ("lib.rs", "main.rs", "mod.rs"):
         return file.parent
@@ -1077,10 +1075,15 @@ def _module_tree_files(start: Path, package_root: Path) -> tuple[set[Path], str 
             fallback = f"cannot read {file}: {exc}"
             break
         stripped = strip_noncode(text)
-        if _NONLITERAL_PATH_ATTR.search(stripped):
+        # Scan the original text for these guards and use `stripped` only to
+        # reject matches inside a comment or literal. `strip_noncode` blanks
+        # the value of a literal `#[path = "..."]`, which made the guard match
+        # the closing `]` and forced a directory fallback for every real
+        # `#[path]` module (chainlink #222).
+        if _first_code_match(_NONLITERAL_PATH_ATTR, text, stripped):
             fallback = f"{file} has a non-literal #[path] attribute"
             break
-        if _NONLITERAL_INCLUDE.search(stripped):
+        if _first_code_match(_NONLITERAL_INCLUDE, text, stripped):
             fallback = f"{file} has a non-literal include! target"
             break
         if re.search(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
@@ -1632,7 +1635,16 @@ def _verifier_command(
     # target-dir/locked/offline/features/config) therefore come first, and
     # the `--lib`/`--bin` selector last. `--target` is not one of its
     # recognised options, so the target triple is pinned through
-    # `--config build.target=...`; `--output-json` is not accepted at all.
+    # `--config build.target=...`. The machine-readable result is requested
+    # from the Verus binary (not cargo-verus) after the selector with
+    # `-- --output-json`; cargo-verus rejects it before the `--`
+    # (chainlink #222, measured on swisstable-verus/icl-creusot-verus).
+    if "--output-json" in extra_args:
+        raise VerifierRunError(
+            "output-json-reserved",
+            "--output-json is reserved by run-verifier for the Verus result it "
+            "captures to proof/verus.json; remove it from --extra-arg",
+        )
     argv.extend([
         "--manifest-path", cargo_manifest,
         "--package", package,
@@ -1644,6 +1656,7 @@ def _verifier_command(
     argv.extend(["--config", f'build.target="{target}"'])
     argv.extend(target_args)
     argv.extend(extra_args)
+    argv.extend(["--", "--output-json"])
     return argv
 
 def resolve_verifier_run(
@@ -1963,6 +1976,38 @@ def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
 
 def _tail(text: str, limit: int = 4000) -> str:
     return text[-limit:] if len(text) > limit else text
+
+
+def _verus_json_documents(text: str) -> tuple[list[dict], str | None]:
+    """Decode the JSON document stream ``cargo verus ... -- --output-json`` prints.
+
+    A real workspace emits more than one concatenated document: the
+    toolchain/vstd pass first, the crate result last (#252). Each document is
+    decoded separately so the second is not rejected as ``Extra data``.
+    """
+    decoder = json.JSONDecoder()
+    documents: list[dict] = []
+    index = 0
+    while True:
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        if index >= len(text):
+            return documents, None
+        try:
+            document, index = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as exc:
+            return documents, str(exc)
+        if not isinstance(document, dict):
+            return documents, "printed a JSON value that is not a Verus JSON object"
+        documents.append(document)
+
+
+def _crate_verus_document(documents: list[dict]) -> dict | None:
+    """The crate result from a Verus document stream (last qualifying one)."""
+    for document in reversed(documents):
+        if "verification-results" in document and "func-details" in document:
+            return document
+    return documents[-1] if documents else None
 
 
 def _verification_evidence(verifier: str, stdout: str, stderr: str) -> dict | None:
@@ -2347,6 +2392,31 @@ def execute_verifier_run(
             stderr = f"verifier run failed before completion: {exc}"
     ended_at = _now()
 
+    # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
+    # binary, which prints a JSON document stream on stdout. Capture the crate
+    # result under the run's own proof directory so record-assurance can read
+    # it from a path bound to run.json (outputs carries its SHA-256).
+    verus_json_path = run.proof_dir / "verus.json"
+    verus_json_error: str | None = None
+    if run.verifier == "verus":
+        documents, parse_error = _verus_json_documents(stdout)
+        crate_document = _crate_verus_document(documents)
+        if crate_document is not None:
+            write_atomically(
+                verus_json_path,
+                json.dumps(crate_document, indent=2, sort_keys=True) + "\n",
+            )
+        elif parse_error is not None:
+            verus_json_error = (
+                "cargo-verus's -- --output-json output is not readable JSON: "
+                + parse_error
+            )
+        else:
+            verus_json_error = (
+                "cargo-verus printed no JSON document on stdout despite "
+                "-- --output-json"
+            )
+
     after = _current_input_hashes(run)
     after[run.config_file] = _sha256_file(config_path)
     changed = sorted(
@@ -2376,6 +2446,16 @@ def execute_verifier_run(
     elif exit_code != 0:
         status = "failed"
         reason = f"verifier command exited {exit_code}"
+    elif verus_json_error is not None:
+        # A completed Verus run must carry the machine-readable result the
+        # command requested; otherwise record-assurance has nothing to
+        # consume and --check has no hashed output (chainlink #222).
+        status = "failed"
+        reason = (
+            verus_json_error
+            + "; the run is not verification evidence until it publishes "
+            "proof/verus.json"
+        )
     else:
         status = "completed"
     outputs = _output_files(run.run_root, run.proof_dir)
@@ -2807,6 +2887,36 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
             errors.append(f"output {relative} is missing or a symlink")
         elif _sha256_file(output_path) != expected:
             errors.append(f"output {relative} changed after the run")
+    if record.get("verifier") == "verus":
+        # chainlink #222: a Verus record is only consumable by
+        # record-assurance --verus-json when the captured crate document is
+        # listed and therefore hash-checked. The output entry was just
+        # validated by the loop above; this only requires its presence.
+        verus_outputs = [
+            output
+            for output in record.get("outputs") or []
+            if isinstance(output, dict) and output.get("path") == "proof/verus.json"
+        ]
+        if not verus_outputs:
+            errors.append(
+                "the Verus record has no hashed proof/verus.json output; the "
+                "machine-readable result is not bound to run.json, so "
+                "record-assurance cannot use it -- re-run the verifier "
+                "with the current command shape"
+            )
+        else:
+            verus_path = run_root / "proof" / "verus.json"
+            try:
+                document = json.loads(verus_path.read_text())
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                errors.append(
+                    f"the Verus result proof/verus.json is not readable JSON: {exc}"
+                )
+            else:
+                if not isinstance(document, dict):
+                    errors.append(
+                        "the Verus result proof/verus.json is not a JSON object"
+                    )
     if record.get("status") == "completed" and not (run_root / "run.json").is_file():
         errors.append("the published run record is not present in its run root")
     return errors

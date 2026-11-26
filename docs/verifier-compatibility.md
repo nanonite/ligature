@@ -75,6 +75,32 @@ project uses -- through `verifier_backends`, a `toolchains[]` selection, or
 a work-package harness -- are required, so a project that does not use Verus
 is never blocked for lacking `cargo-verus`.
 
+## Verus remains supported (#222)
+
+Verus is a supported verifier, not an experimental or refused one. A
+`run-verifier` Verus run now forwards `-- --output-json` in the position
+cargo-verus accepts, captures the crate document to `proof/verus.json`, and
+lists it in `run.json` `outputs` by SHA-256, so `record-assurance
+--verus-json` consumes a result bound to the run record and `--check`
+re-hashes it. The remaining gaps are named rather than implied:
+
+- A manifest written before 1.6.1 may use concept/type names in
+  `functions[]` (`ControlBytes::is_empty`) instead of a crate-prefixed Rust
+  path. `run-verifier` cannot resolve it; `validate-work-package` and
+  `doctor` now report the exact prefix/regeneration fix. The swisstable-verus
+  baseline needs that traceable manifest regeneration before it can be a
+  1.6.1 Verus control.
+- `record-assurance` still requires the exact
+  `#![verifier::proof_note("ligature:<obligation>")]` annotation in the
+  verified source. A workspace with none (swisstable-verus) can produce the
+  JSON but cannot record obligation assurance without a source change. This
+  is an evidence-intake requirement, not a Verus run failure.
+- The Verus input domain remains a reviewed human declaration (#246/#248)
+  because the pinned `--output-json` exposes no `requires` clause; it is
+  never reported as machine-verified.
+- `gate-g14` still requires closure profiles. A workspace with no
+  `specs/_closure` is not a release pass.
+
 ## Per-project-root selection
 
 The project descriptor may select one entry per independent root:

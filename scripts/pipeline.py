@@ -442,7 +442,9 @@ from project_descriptor import ProjectDescriptorError  # noqa: E402
 from project_descriptor import boundary_dir_for as _boundary_dir_for  # noqa: E402
 from project_descriptor import boundary_dirs_for_descriptor  # noqa: E402
 from project_descriptor import bridge_dir_for as _bridge_dir_for  # noqa: E402
+from project_descriptor import crate_directories_by_identifier  # noqa: E402
 from project_descriptor import crate_root_scope_diagnostics  # noqa: E402
+from project_descriptor import unresolved_manifest_crate_identifiers  # noqa: E402
 from project_descriptor import conflict_dir_for as _conflict_dir_for  # noqa: E402
 from project_descriptor import evidence_dir_for as _evidence_dir_for  # noqa: E402
 from project_descriptor import exemption_dir_for as _exemption_dir_for  # noqa: E402
@@ -3657,6 +3659,58 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     verifier_blocking = bool(blocking)
                 else:
                     print("  verifier versions: ok")
+    # chainlink #222: a work-package manifest whose functions[] first segment
+    # names no descriptor crate directory cannot be resolved by run-verifier at
+    # all. Report it here, with the fix, instead of letting Stage 8 discover it
+    # (the swisstable-verus ControlBytes::is_empty case).
+    print("Work-package manifests:")
+    manifest_blocking = False
+    if descriptor is None:
+        print("  not checked -- no valid project descriptor")
+    else:
+        declared = ", ".join(sorted(crate_directories_by_identifier(descriptor))) or "none"
+        manifest_dir = args.workspace / "ci" / "manifest"
+        checked = 0
+        unresolved_rows: list[str] = []
+        if manifest_dir.is_dir():
+            for manifest_path in sorted(manifest_dir.glob("*.json")):
+                if manifest_path.name == "installation.json":
+                    continue
+                try:
+                    manifest_data = json.loads(manifest_path.read_text())
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(manifest_data, dict) or not isinstance(
+                    manifest_data.get("functions"), list
+                ):
+                    continue
+                checked += 1
+                for function, identifier in unresolved_manifest_crate_identifiers(
+                    manifest_data, descriptor
+                ):
+                    unresolved_rows.append(
+                        f"{manifest_path.name}: functions[] entry {function!r} names "
+                        f"crate identifier {identifier!r}, but no project-descriptor "
+                        f"crates[].crate_dir normalizes to it (declared identifiers: "
+                        f"{declared}); prefix the function with the crate/package "
+                        "identifier (for example "
+                        "'swisstable_verus_core::ControlBytes::is_empty' for crate_dir "
+                        "'rust/swisstable-verus-core') or declare the crate in "
+                        "project-descriptor.json and regenerate the manifest with "
+                        "generate-work-package"
+                    )
+        if unresolved_rows:
+            for row in unresolved_rows:
+                print(f"  error: {row}")
+            print(
+                f"  functions: {len(unresolved_rows)} unresolved crate identifier(s) "
+                f"in {checked} manifest(s)"
+            )
+            manifest_blocking = True
+        elif checked:
+            print(f"  {checked} checked; functions: ok")
+        else:
+            print("  none")
     print("Crate build profiles:")
     if descriptor is None:
         print("  not checked -- no valid project descriptor")
@@ -3700,7 +3754,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # the file as merely user-owned.
     if report.policy_markers:
         return 1
-    if verifier_blocking:
+    if verifier_blocking or manifest_blocking:
         return 1
     return 0
 

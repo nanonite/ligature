@@ -568,6 +568,59 @@ def protocol_debt_dirs_for_descriptor(descriptor: dict, workspace: Path) -> list
     return [protocol_debt_dir_for(crate, workspace) for crate in descriptor["crates"]]
 
 
+def crate_directories_by_identifier(descriptor: dict) -> dict[str, tuple[str, ...]]:
+    """Map each crate-directory basename (Cargo's ``-`` -> ``_``) to its dirs.
+
+    ``run-verifier`` resolves a work-package manifest's ``functions[]``
+    first path segment against this map; the same derivation is used by
+    ``validate-work-package`` and ``doctor`` so all three report the same
+    identifier (chainlink #222).
+    """
+    by_identifier: dict[str, list[str]] = {}
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        crate_dir = crate.get("crate_dir")
+        if not isinstance(crate_dir, str) or not crate_dir.strip():
+            continue
+        canonical = PurePosixPath(crate_dir.strip()).as_posix()
+        identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
+        if identifier:
+            by_identifier.setdefault(identifier, []).append(canonical)
+    return {
+        identifier: tuple(sorted(directories))
+        for identifier, directories in by_identifier.items()
+    }
+
+
+def unresolved_manifest_crate_identifiers(
+    manifest: dict, descriptor: dict
+) -> list[tuple[str, str]]:
+    """Return ``(function, identifier)`` pairs no descriptor crate normalizes to.
+
+    ``run-verifier`` accepts the literal first path segment of a manifest
+    function only when it equals a descriptor ``crates[].crate_dir`` basename
+    (``rust/swisstable-verus-core`` -> ``swisstable_verus_core``). A manifest
+    whose functions are concept/type names (``ControlBytes::is_empty``) is a
+    Stage 7 input ``run-verifier`` cannot resolve, so this is a check/doctor
+    finding rather than a refusal discovered at run time (chainlink #222).
+    A single-crate workspace declared at the workspace root (``crate_dir``
+    ``"."``) is exempt: its function identifiers name the package/target, not
+    a directory basename.
+    """
+    declared = crate_directories_by_identifier(descriptor)
+    all_directories = {directory for matches in declared.values() for directory in matches}
+    unresolved: list[tuple[str, str]] = []
+    for function in manifest.get("functions") or []:
+        if not isinstance(function, str):
+            continue
+        identifier = function.split("::", 1)[0]
+        if identifier in declared or all_directories == {"."}:
+            continue
+        unresolved.append((function, identifier))
+    return unresolved
+
+
 def evidence_dir_for(workspace: Path) -> Path:
     """plan.md §11's canonical layout: evidence/*.json. Unlike every dir
     helper above, this takes no `crate` -- evidence is workspace-level,

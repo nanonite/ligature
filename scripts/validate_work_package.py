@@ -132,6 +132,8 @@ from manifest_input import (
 )
 from project_descriptor import (
     ProjectDescriptorError,  # noqa: E402
+    crate_directories_by_identifier,  # noqa: E402
+    unresolved_manifest_crate_identifiers,  # noqa: E402
     boundary_dirs_for_descriptor,  # noqa: E402
     load_project_descriptor,  # noqa: E402
 )
@@ -773,6 +775,44 @@ def check_write_set_coverage_of_functions(path: Path, data: dict) -> list[Findin
     ]
 
 
+def check_function_crate_identifiers(
+    path: Path, data: dict, descriptor: dict | None
+) -> list[Finding]:
+    """Every ``functions[]`` entry must name a descriptor crate directory.
+
+    ``run-verifier`` resolves the first path segment against each
+    ``crates[].crate_dir`` basename with Cargo's ``-`` -> ``_`` normalisation.
+    A manifest written from concept/type names (the swisstable-verus
+    ``ControlBytes::is_empty`` case, chainlink #222) cannot be run at all, so
+    the manifest check reports it with the exact fix instead of leaving it to
+    be discovered at Stage 8. A single root crate (``crate_dir`` ``"."``) is
+    exempt because its identifiers name the package/target.
+    """
+    if descriptor is None:
+        return []
+    unresolved = unresolved_manifest_crate_identifiers(data, descriptor)
+    if not unresolved:
+        return []
+    declared = ", ".join(sorted(crate_directories_by_identifier(descriptor))) or "none"
+    findings: list[Finding] = []
+    for function, identifier in unresolved:
+        findings.append(
+            Finding(
+                "10.1",
+                path,
+                f"functions[] entry {function!r} names crate identifier {identifier!r}, "
+                f"but no project-descriptor crates[].crate_dir normalizes to it "
+                f"(declared identifiers: {declared}); prefix the function with the "
+                "crate/package identifier (for example "
+                "'swisstable_verus_core::ControlBytes::is_empty' for crate_dir "
+                "'rust/swisstable-verus-core') or declare the crate in "
+                "project-descriptor.json and regenerate the manifest with "
+                "generate-work-package",
+            )
+        )
+    return findings
+
+
 def check_external_evidence_declarations(
     path: Path, data: dict, descriptor: dict | None
 ) -> list[Finding]:
@@ -872,6 +912,7 @@ def validate_data(
     findings.extend(check_assumption_risk_tiers(path, data))
     findings.extend(check_promotion_reference(path, data))
     findings.extend(check_write_set_coverage_of_functions(path, data))
+    findings.extend(check_function_crate_identifiers(path, data, descriptor))
     findings.extend(check_external_evidence_declarations(path, data, descriptor))
     return findings
 

@@ -217,7 +217,7 @@
     {
       "name": "run-verifier",
       "func": "cmd_run_verifier",
-      "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; `--check` revalidates a published record without executing (plan.md \u00a78.6, chainlink #219)."
+      "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; a Verus run forwards `-- --output-json` and captures the crate document to `proof/verus.json` as a hashed output, while `validate-work-package`/`doctor` report a manifest function that no descriptor crate directory resolves; `--check` revalidates a published record, including the Verus result, without executing (plan.md \u00a78.6, chainlink #219/#222)."
     },
     {
       "name": "validate",

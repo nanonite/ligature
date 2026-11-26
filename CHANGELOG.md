@@ -9,6 +9,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - #252: `record-assurance` (and G14's re-open) now accepts the official `cargo verus verify -- --output-json` stream, which can be two concatenated JSON documents (the toolchain/vstd pass first, the crate result last). It parses the documents separately instead of rejecting the second with `Extra data`, takes the last document that carries both `verification-results` and `func-details` as the crate result, reads the release from that document's top-level `verus` object (falling back to an earlier document's `verus` object), and refuses with a message naming the two required objects when no document qualifies.
+- #222: module-tree source pinning no longer mistakes a literal `#[path = "..."]` for a non-literal attribute (it tested the blanked literal and matched the closing `]`), which forced whole-directory hashing on real Verus crates such as swisstable-verus. `mod` declarations inside `verus! { }` blocks are followed through the normal module tree; an inline `mod name { ... }` still falls back to conservative directory hashing, and `run.json` records that reason.
+
+### Added
+
+- #222: `run-verifier` now asks Verus for its machine-readable result with `-- --output-json` after the target selector, captures stdout's JSON document stream, keeps the crate document (the last one carrying `verification-results` and `func-details`), writes it to `proof/verus.json`, and lists it in `run.json` `outputs` by SHA-256. A completed Verus run with no such document is published `failed`; `--check` requires the hashed output and a readable JSON object. `record-assurance --verus-json` can therefore consume a result bound to the run record instead of a separately generated file.
+- #222: `validate-work-package` and `doctor` report a manifest `functions[]` entry whose first path segment names no descriptor `crates[].crate_dir` basename (after Cargo's `-`/`_` normalization), with the exact fix. The swisstable-verus `ControlBytes::is_empty` baseline is now caught before Stage 8 instead of only as a `run-verifier` refusal.
+
+### Changed
+
+- #222: Verus remains supported (not experimental and not refused). The run command shape is now 3: a shape-2 Verus record has no machine-readable result and `--check` asks for a re-run. Verus command validation is the builder's exact flag list, so a dropped `--offline`, `--locked`, `--lib`/`--bin` selector or resolved `--no-default-features` is a finding. The remaining gaps are documented explicitly in `docs/cli-contract.md` and `docs/verifier-compatibility.md`: a pre-1.6.1 manifest may need crate-prefix regeneration, `record-assurance` still requires the exact `ligature:` proof note in source, the input domain remains a human declaration, and `gate-g14` still requires closure profiles.
 
 ## [1.6.5] - 2026-11-25
 

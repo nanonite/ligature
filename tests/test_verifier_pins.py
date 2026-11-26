@@ -325,6 +325,36 @@ class DoctorAndCheckTest(unittest.TestCase):
         self.assertNotIn("verifier versions: ok", stdout)
         self.assertIn("Crate build profiles:", stdout)
 
+    def test_doctor_reports_a_manifest_function_with_no_matching_crate_directory(self):
+        # chainlink #222: the swisstable-verus baseline's functions[] were
+        # concept/type names, so run-verifier could not resolve a crate at all.
+        path = self.workspace / "project-descriptor.json"
+        descriptor = json.loads(path.read_text())
+        descriptor["crates"][0]["crate_dir"] = "rust/swisstable-verus-core"
+        path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        (self.workspace / "ci" / "manifest").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "ci" / "manifest" / "WP-SWISSTABLE.json").write_text(
+            json.dumps(
+                {
+                    "work_package": "WP-SWISSTABLE",
+                    "functions": ["ControlBytes::is_empty"],
+                }
+            )
+        )
+
+        code, stdout, _stderr = run_cli(
+            "--workspace", str(self.workspace), "doctor"
+        )
+
+        self.assertEqual(code, 1)
+        self.assertIn("Work-package manifests:", stdout)
+        self.assertIn("ControlBytes", stdout)
+        self.assertIn(
+            "no project-descriptor crates[].crate_dir normalizes", stdout
+        )
+        self.assertIn("swisstable_verus_core::ControlBytes::is_empty", stdout)
+        self.assertIn("generate-work-package", stdout)
+
     def test_doctor_accepts_an_exact_supported_used_verifier(self):
         executable = _script(
             self.workspace / "cargo-creusot", "cargo-creusot 0.12.0-dev"

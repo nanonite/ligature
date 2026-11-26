@@ -56,6 +56,60 @@ class ValidWorkPackageTest(unittest.TestCase):
         self.assertIn("promotion_id", reasons)
         self.assertIn("allowed_write_set", reasons)
 
+    def test_unresolved_function_crate_identifier_names_the_fix(self):
+        # The swisstable-verus baseline: functions[] were concept/type names,
+        # so run-verifier could not resolve a crate directory (chainlink #222).
+        data = load_valid()
+        data["functions"] = ["ControlBytes::is_empty"]
+        descriptor = json.loads(
+            (FIXTURE_ROOT / "project-descriptor.json").read_text()
+        )
+        findings = validate_data(
+            MANIFEST_PATH,
+            data,
+            load_validator(),
+            FIXTURE_ROOT,
+            SPECS_SEARCH_ROOT,
+            None,
+            descriptor,
+        )
+        errors = errors_of(findings)
+        matching = [
+            finding
+            for finding in errors
+            if "no project-descriptor crates[].crate_dir normalizes" in finding.reason
+        ]
+        self.assertEqual(len(matching), 1, [str(finding) for finding in errors])
+        self.assertIn("ControlBytes", matching[0].reason)
+        self.assertIn(
+            "swisstable_verus_core::ControlBytes::is_empty", matching[0].reason
+        )
+        self.assertIn("generate-work-package", matching[0].reason)
+
+    def test_a_single_root_crate_identifier_is_accepted(self):
+        data = load_valid()
+        data["functions"] = ["demo::run"]
+        descriptor = json.loads(
+            (FIXTURE_ROOT / "project-descriptor.json").read_text()
+        )
+        descriptor["crates"][0]["crate_dir"] = "."
+        findings = validate_data(
+            MANIFEST_PATH,
+            data,
+            load_validator(),
+            FIXTURE_ROOT,
+            SPECS_SEARCH_ROOT,
+            None,
+            descriptor,
+        )
+        self.assertFalse(
+            [
+                finding
+                for finding in errors_of(findings)
+                if "crate identifier" in finding.reason
+            ]
+        )
+
     def test_canonical_yaml_manifest_validates_too(self):
         """plan.md §10's own worked example is ci/manifest/WP-MCMC-004.yaml
         -- an external review found only .json was ever accepted, so the

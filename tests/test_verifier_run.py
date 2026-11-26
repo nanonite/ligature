@@ -83,6 +83,21 @@ def _manifest(harness="creusot", features=("default",), target="x86_64-unknown-l
     }
 
 
+def _verus_json_stream(crate_version="test-crate"):
+    """The two concatenated documents a real cargo-verus --output-json emits."""
+    toolchain = {
+        "verus": {"version": "test-toolchain"},
+        "verification-results": {"success": True},
+        "func-details": {"std": {}},
+    }
+    crate = {
+        "verus": {"version": crate_version},
+        "verification-results": {"success": True, "verified": 1, "errors": 0},
+        "func-details": {"demo::run": {}},
+    }
+    return json.dumps(toolchain) + "\n" + json.dumps(crate) + "\n"
+
+
 def _descriptor(toolchains=None):
     data = {
         "schema_version": "1.0",
@@ -259,7 +274,13 @@ class VerifierRunFixture(unittest.TestCase):
             "    path = pathlib.Path(proof)\n"
             "    path.mkdir(parents=True, exist_ok=True)\n"
             "    (path / 'proof.json').write_text(json.dumps({'proved': True}) + '\\n')\n"
-            "print('synthetic verifier completed')\n"
+            "if 'verus' in args:\n"
+            "    # The real cargo-verus -- --output-json stream has two concatenated\n"
+            "    # documents (toolchain pass, then the crate result).\n"
+            "    print(json.dumps({'verus': {'version': 'test-toolchain'}, 'verification-results': {'success': True}, 'func-details': {'std': {}}}))\n"
+            "    print(json.dumps({'verus': {'version': 'test-crate'}, 'verification-results': {'success': True, 'verified': 1, 'errors': 0}, 'func-details': {'demo::run': {}}}))\n"
+            "else:\n"
+            "    print('synthetic verifier completed')\n"
         )
         self.fake.chmod(0o755)
         self.seed_cache()
@@ -495,12 +516,13 @@ class ResolutionTest(VerifierRunFixture):
 
         self.assertIn("verus", command)
         self.assertIn("verify", command)
-        # cargo-verus refuses --target and --output-json and rejects any
-        # Cargo-forwarded option after the target selector.
+        # cargo-verus refuses --target before the selector, rejects
+        # --output-json before `--`, and rejects any Cargo-forwarded option
+        # after the target selector. The machine-readable result is requested
+        # from the Verus binary after `--` (#222).
         self.assertNotIn("--target", command)
-        self.assertNotIn("--output-json", command)
+        self.assertEqual(command[-3:], ["--lib", "--", "--output-json"])
         self.assertIn('build.target="x86_64-unknown-linux-gnu"', command)
-        self.assertEqual(command[-1], "--lib")
         for flag in ("--manifest-path", "--package", "--target-dir", "--locked"):
             self.assertGreater(command.index("--lib"), command.index(flag))
 
@@ -987,6 +1009,61 @@ class PathDependencyAndModuleTreeTest(VerifierRunFixture):
         self.assertIn("crates/demo/src/target/spec.rs", run.input_hashes)
         self.assertIn("crates/demo/src/target.rs", run.input_hashes)
         self.assertNotIn("crates/demo/src/unused.rs", run.input_hashes)
+
+    def test_a_literal_path_attribute_is_followed_not_a_fallback(self):
+        # strip_noncode blanks a literal path's value; the non-literal guard
+        # used to match the closing `]` and fall back for every real #[path]
+        # module (chainlink #222).
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            source.read_text() + '\n#[path = "verif/spec.rs"]\nmod spec;\n'
+        )
+        spec = self.root / "crates/demo/src/verif/spec.rs"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("pub fn nested() -> u32 { 1 }\n")
+        unreached = self.root / "crates/demo/src/unreached.rs"
+        unreached.write_text("pub fn unused() {}\n")
+
+        run = self.resolve(run_id="run-literal-path")
+
+        self.assertEqual(run.source_scan["mode"], "module-tree")
+        self.assertIn("crates/demo/src/verif/spec.rs", run.input_hashes)
+        self.assertNotIn("crates/demo/src/unreached.rs", run.input_hashes)
+
+    def test_mod_declarations_inside_a_verus_block_are_followed(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            "verus! {\n"
+            "mod target;\n"
+            "}\n"
+        )
+        target = self.root / "crates/demo/src/target.rs"
+        target.write_text("pub fn nested() -> u32 { 1 }\n")
+
+        run = self.resolve(run_id="run-verus-block-mod")
+
+        self.assertEqual(run.source_scan["mode"], "module-tree")
+        self.assertIn("crates/demo/src/target.rs", run.input_hashes)
+
+    def test_an_inline_module_inside_a_verus_block_uses_the_documented_fallback(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            "verus! {\n"
+            "mod inner {\n"
+            "    pub fn nested() -> u32 { 1 }\n"
+            "}\n"
+            "}\n"
+        )
+        extra = self.root / "crates/demo/src/unreached.rs"
+        extra.write_text("pub fn extra() {}\n")
+
+        run = self.resolve(run_id="run-verus-inline-mod")
+
+        self.assertIn(run.source_scan["mode"], ("directory-fallback", "mixed"))
+        self.assertIn(
+            "inline module", run.source_scan["fallbacks"][0]["reason"]
+        )
+        self.assertIn("crates/demo/src/unreached.rs", run.input_hashes)
 
     def test_registry_dependencies_are_not_walked_as_path_sources(self):
         package = {
@@ -2278,6 +2355,129 @@ class ExecutionTest(VerifierRunFixture):
         self.assertTrue(any("input crates/demo/src/lib.rs changed" in error for error in errors), errors)
 
 
+class VerusMachineReadableResultTest(VerifierRunFixture):
+    """A Verus run publishes the --output-json crate document (#222)."""
+
+    def prepare_verus(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+
+    def execute_verus(self, run_id, *, stdout=None):
+        self.prepare_verus()
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "verus", run_id=run_id
+            )
+        )
+        if stdout is None:
+            return run, verifier_run.execute_verifier_run(run)
+        with patch(
+            "verifier_run._run_process", return_value=(0, stdout, "", False)
+        ):
+            return run, verifier_run.execute_verifier_run(run)
+
+    def test_the_run_captures_the_crate_document_as_a_hashed_output(self):
+        run, record = self.execute_verus("run-verus-result")
+
+        self.assertEqual(record["status"], "completed")
+        outputs = {output["path"]: output["sha256"] for output in record["outputs"]}
+        self.assertIn("proof/verus.json", outputs)
+        self.assertEqual(
+            outputs["proof/verus.json"],
+            verifier_run._sha256_file(run.proof_dir / "verus.json"),
+        )
+        document = json.loads((run.proof_dir / "verus.json").read_text())
+        # The fake emits the toolchain document first and the crate document
+        # last; only the crate document is retained.
+        self.assertEqual(document["verus"]["version"], "test-crate")
+        self.assertEqual(document["func-details"], {"demo::run": {}})
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_two_concatenated_documents_keep_the_last_crate_document(self):
+        run, record = self.execute_verus(
+            "run-verus-two-documents", stdout=_verus_json_stream("real-crate")
+        )
+
+        self.assertEqual(record["status"], "completed")
+        document = json.loads((run.proof_dir / "verus.json").read_text())
+        self.assertEqual(document["verus"]["version"], "real-crate")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_a_completed_run_without_a_json_document_fails(self):
+        run, record = self.execute_verus(
+            "run-verus-no-json",
+            stdout="verification results:: 3 verified, 0 errors\n",
+        )
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("--output-json", record["reason"])
+        self.assertIn("proof/verus.json", record["reason"])
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any("no hashed proof/verus.json output" in error for error in errors),
+            errors,
+        )
+
+    def test_check_rejects_a_verus_record_without_the_hashed_output(self):
+        run, record = self.execute_verus(
+            "run-verus-output-removed", stdout=_verus_json_stream()
+        )
+        record["outputs"] = [
+            output
+            for output in record["outputs"]
+            if output["path"] != "proof/verus.json"
+        ]
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("no hashed proof/verus.json output" in error for error in errors),
+            errors,
+        )
+
+    def test_check_rejects_a_dropped_offline_locked_selector_or_feature_flag(self):
+        run, record = self.execute_verus(
+            "run-verus-strict-flags", stdout=_verus_json_stream()
+        )
+        for flag in ("--offline", "--locked", "--lib", "--no-default-features"):
+            with self.subTest(flag=flag):
+                tampered = copy.deepcopy(record)
+                command = tampered["configuration"]["command"]
+                command.remove(flag)
+                run.record_path.write_text(
+                    json.dumps(tampered, indent=2, sort_keys=True) + "\n"
+                )
+                errors = verifier_run.validate_verifier_run(
+                    self.root, run.record_path
+                )
+                self.assertTrue(
+                    any(
+                        "does not pin the verus command builder's flags exactly"
+                        in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+    def test_a_caller_supplied_output_json_is_reserved(self):
+        self.prepare_verus()
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.resolve_verifier_run(
+                self.root,
+                "WP-DEMO",
+                "verus",
+                run_id="run-verus-reserved",
+                extra_args=("--output-json",),
+            )
+        self.assertEqual(raised.exception.code, "output-json-reserved")
+
+
 class NoVerificationEvidenceTest(VerifierRunFixture):
     """A verifier run that checked nothing must not be completed evidence (#243)."""
 
@@ -2357,7 +2557,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
     def test_a_clean_verus_run_still_completes(self):
         run, record = self.execute_verus(
             "run-clean-verus",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
 
         self.assertEqual(record["status"], "completed")
@@ -2373,7 +2573,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
         # completed; the recorded tail alone must make --check fail it.
         run, record = self.execute_verus(
             "run-legacy-warning",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
         self.assertEqual(record["status"], "completed")
         record["process"]["stderr_tail"] = self.WARNING
@@ -2393,7 +2593,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
     def test_check_rejects_the_structured_flag_without_the_warning_text(self):
         run, record = self.execute_verus(
             "run-flag-no-warning",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
         self.assertEqual(record["status"], "completed")
         record["process"]["stderr_tail"] = ""
@@ -2428,7 +2628,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
 
         with patch(
             "verifier_run._run_process",
-            return_value=(0, "verification results:: 1 verified, 0 errors\n", "", False),
+            return_value=(0, _verus_json_stream(), "", False),
         ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = verifier_run.main(
                 [

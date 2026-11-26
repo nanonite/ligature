@@ -2226,6 +2226,71 @@ def read_certificate(path: Path, workspace: Path, obligation_id: str) -> Certifi
     )
 
 
+def _decode_verus_json_documents(raw: bytes, relative: str) -> list[dict]:
+    """Decode the JSON document stream Verus can write to ``--output-json``.
+
+    ``cargo verus verify -- --output-json`` can emit several concatenated
+    JSON documents in one file: the toolchain/vstd pass first, the crate
+    result last. Each document is parsed on its own instead of calling
+    ``json.loads`` on the whole file, which rejects the second document with
+    ``Extra data``.
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise InvalidRecordInput(
+            f"{relative} is not a readable Verus `--output-json` result: {exc}"
+        ) from exc
+    decoder = json.JSONDecoder()
+    documents: list[dict] = []
+    index = 0
+    while True:
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        if index >= len(text):
+            break
+        try:
+            document, index = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as exc:
+            raise InvalidRecordInput(
+                f"{relative} is not a readable Verus `--output-json` result: {exc}"
+            ) from exc
+        if not isinstance(document, dict):
+            raise InvalidRecordInput(
+                f"{relative} contains a JSON value that is not a Verus JSON object"
+            )
+        documents.append(document)
+    if not documents:
+        raise InvalidRecordInput(
+            f"{relative} is not a readable Verus `--output-json` result: the file is empty"
+        )
+    return documents
+
+
+def _verus_version_from_document(document: dict) -> str | None:
+    """Return the release a Verus JSON document names, if any.
+
+    Official ``verus --output-json`` / ``cargo verus verify -- --output-json``
+    output carries the release in a top-level ``verus`` object
+    (``{profile, version, platform, toolchain, commit}``); older shapes used
+    ``verus-build`` or flat keys.
+    """
+    for key in ("verus", "verus-build"):
+        build = document.get(key)
+        candidate = build.get("version") if isinstance(build, dict) else None
+        if isinstance(candidate, str) and candidate:
+            return candidate
+    candidate = document.get("verus-version") or document.get("version")
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    times = document.get("times-ms")
+    timing_build = times.get("verus-build") if isinstance(times, dict) else None
+    candidate = timing_build.get("version") if isinstance(timing_build, dict) else None
+    if isinstance(candidate, str) and candidate:
+        return candidate
+    return None
+
+
 def read_verus_function_result(
     path: Path,
     workspace: Path,
@@ -2236,7 +2301,10 @@ def read_verus_function_result(
 ) -> Certificate:
     """Read Verus's official JSON and bind one obligation to one function.
 
-    The top-level result must describe a successful whole-crate run. The
+    The result may be a stream of concatenated JSON documents (the official
+    ``cargo verus verify -- --output-json`` shape); the last document that
+    carries both ``verification-results`` and ``func-details`` is the crate
+    result. That document must describe a successful whole-crate run. The
     per-function entry must contain the obligation's exact Ligature
     ``proof_note`` in ``obligation_proof_notes`` and must not list it among
     ``failed_proof_notes``. Verus's documented ``func-details`` format
@@ -2246,20 +2314,29 @@ def read_verus_function_result(
     relative = _relative(path, workspace)
     try:
         raw = path.read_bytes()
-        data = json.loads(raw)
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except OSError as exc:
         raise InvalidRecordInput(
             f"{relative} is not a readable Verus `--output-json` result: {exc}"
         ) from exc
-    if not isinstance(data, dict):
-        raise InvalidRecordInput(f"{relative} is not a Verus JSON object")
-
-    verification = data.get("verification-results")
-    if not isinstance(verification, dict):
+    documents = _decode_verus_json_documents(raw, relative)
+    crate_index = None
+    for index in range(len(documents) - 1, -1, -1):
+        document = documents[index]
+        if isinstance(document.get("verification-results"), dict) and isinstance(
+            document.get("func-details"), dict
+        ):
+            crate_index = index
+            break
+    if crate_index is None:
         raise InvalidRecordInput(
-            f"{relative} has no official `verification-results` object; expected Verus "
-            "`--output-json` output"
+            f"{relative} has no Verus crate result: no JSON document in it carries both "
+            "`verification-results` and `func-details`; expected official Verus "
+            "`--output-json` output (re-run the supported Verus release with "
+            "`--output-json`)"
         )
+    data = documents[crate_index]
+
+    verification = data["verification-results"]
     if verification.get("is-verifying-entire-crate") is not True:
         raise EvidenceNotEstablished(
             f"{relative} is not a whole-crate Verus run -- a function-filtered or partial "
@@ -2285,31 +2362,17 @@ def read_verus_function_result(
             f"{relative} reports Verus errors={errors}; a successful whole-crate result "
             "must have zero errors"
         )
-    # Official `verus --output-json` / `cargo verus verify -- --output-json`
-    # output carries the release in a top-level `verus` object
-    # ({profile, version, platform, toolchain, commit}); older shapes used
-    # `verus-build` or flat keys.
-    version = None
-    for key in ("verus", "verus-build"):
-        build = data.get(key)
-        candidate = build.get("version") if isinstance(build, dict) else None
-        if isinstance(candidate, str) and candidate:
-            version = candidate
-            break
-    if not isinstance(version, str) or not version:
-        version = data.get("verus-version") or data.get("version")
-    if not isinstance(version, str) or not version:
-        times = data.get("times-ms")
-        timing_build = times.get("verus-build") if isinstance(times, dict) else None
-        version = timing_build.get("version") if isinstance(timing_build, dict) else None
-    if not isinstance(version, str) or not version:
-        version = None
+    # Take the release from the crate document. When it omits the `verus`
+    # object, an earlier document in the same stream (the toolchain/vstd
+    # pass) names the same release.
+    version = _verus_version_from_document(data)
+    if version is None:
+        for earlier in reversed(documents[:crate_index]):
+            version = _verus_version_from_document(earlier)
+            if version is not None:
+                break
 
-    function_details = data.get("func-details")
-    if not isinstance(function_details, dict):
-        raise InvalidRecordInput(
-            f"{relative} has no official `func-details` function map"
-        )
+    function_details = data["func-details"]
     details = function_details.get(function)
     if not isinstance(details, dict):
         raise EvidenceNotEstablished(
@@ -2535,10 +2598,12 @@ def require_supported_verifier_version(
         if verifier == "verus":
             raise EvidenceNotEstablished(
                 "the Verus evidence records no verifier version (looked for "
-                "`verus.version`, `verus-build.version`, `verus-version`, `version` and "
-                "`times-ms.verus-build.version` in the JSON); an exact supported Verus "
-                "pin cannot be established -- re-run the supported Verus release with "
-                "`--output-json` and record assurance again"
+                "`verus.version`/`verus.commit` in the JSON document that carries "
+                "`verification-results` and `func-details`, and in every earlier document, "
+                "plus legacy `verus-build.version`, `verus-version`, `version` and "
+                "`times-ms.verus-build.version`); an exact supported Verus pin cannot be "
+                "established -- re-run the supported Verus release with `--output-json` "
+                "and record assurance again"
             )
         return None
     normalized: set[str] = set()

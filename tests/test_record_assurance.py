@@ -683,6 +683,82 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.assertIn("`verus.version`", str(caught.exception))
 
+    # chainlink #252: official `cargo verus verify -- --output-json` output
+    # can be two concatenated JSON documents -- the toolchain/vstd pass
+    # first, the crate result last. The fixture carries the official
+    # top-level `verus` release object in both documents.
+    OFFICIAL_STREAM_FIXTURE = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "verus"
+        / "official-output-stream.json"
+    )
+
+    @staticmethod
+    def read_json_stream(text):
+        decoder = json.JSONDecoder()
+        documents = []
+        index = 0
+        while True:
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index >= len(text):
+                return documents
+            document, index = decoder.raw_decode(text, index)
+            documents.append(document)
+
+    def write_official_stream(self, documents=None):
+        text = (
+            self.OFFICIAL_STREAM_FIXTURE.read_text()
+            if documents is None
+            else "\n".join(json.dumps(document, indent=2) for document in documents) + "\n"
+        )
+        self.verus_path.parent.mkdir(parents=True, exist_ok=True)
+        self.verus_path.write_text(text)
+        return text
+
+    def test_official_concatenated_output_records_the_crate_document(self):
+        self.write_official_stream()
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
+        self.assertEqual(scope["verifier_version"], self.VERUS_VERSION)
+
+    def test_official_concatenated_output_with_a_wrong_version_is_refused(self):
+        text = self.write_official_stream()
+        self.verus_path.write_text(text.replace(self.VERUS_VERSION, "0.2026.10.01"))
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("supports exactly", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_a_stream_without_a_crate_document_is_refused(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[1].pop("func-details", None)
+        self.write_official_stream(documents)
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record()
+        message = str(caught.exception)
+        self.assertIn("verification-results", message)
+        self.assertIn("func-details", message)
+        self.assertFalse(self.report_exists())
+
+    def test_the_crate_document_supplies_the_version_not_an_earlier_pass(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[0]["verus"]["version"] = "0.2026.10.01"
+        self.write_official_stream(documents)
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
+
+    def test_a_crate_document_without_verus_falls_back_to_an_earlier_document(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[1].pop("verus", None)
+        self.write_official_stream(documents)
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
+
     def test_g14_rejects_a_stale_generic_verifier_version(self):
         self.record()
         report_path = self.root / f"ci/results/{WORK_PACKAGE}.json"

@@ -1675,6 +1675,11 @@
       "note": "valid/, mislocated/, invalid_false_attestation/ protocol-debt fixtures."
     },
     {
+      "path": "tests/fixtures/verus",
+      "disposition": "test-only",
+      "note": "official-output-stream.json: the official `cargo verus verify -- --output-json` shape as two concatenated JSON documents (toolchain/vstd pass, then the crate result), each carrying the top-level `verus` release object (chainlink #252)."
+    },
+    {
       "path": "tests/fixtures/witnesses",
       "disposition": "test-only",
       "note": "Contains stand_in_producer.py -- a deliberate TEST-ONLY stand-in for a real witness producer, never a runtime witness generator despite living next to real ones in scripts/."
@@ -1769,10 +1774,10 @@
       "excluded": 1,
       "documentation": 15,
       "installed-template": 4,
-      "test-only": 92,
+      "test-only": 93,
       "vendored-runtime": 1
     },
-    "total_entries": 238,
+    "total_entries": 239,
     "test_count": 78,
     "registered_cli_command_count": 58
   },

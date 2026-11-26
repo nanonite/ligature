@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- #252: `record-assurance` (and G14's re-open) now accepts the official `cargo verus verify -- --output-json` stream, which can be two concatenated JSON documents (the toolchain/vstd pass first, the crate result last). It parses the documents separately instead of rejecting the second with `Extra data`, takes the last document that carries both `verification-results` and `func-details` as the crate result, reads the release from that document's top-level `verus` object (falling back to an earlier document's `verus` object), and refuses with a message naming the two required objects when no document qualifies.
+
 ## [1.6.5] - 2026-11-25
 
 ### Fixed

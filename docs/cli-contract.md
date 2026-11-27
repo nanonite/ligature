@@ -202,6 +202,20 @@ the *obligations and report*, not a new `closure_kind` and not a synonym
 for `degraded`: a cluster can be scope-reduced while still `blocked`, and
 a `degraded` cluster with no active region is not scope-reduced.
 
+**Degradation targets and the CG3 ceiling (#253).** `affected_edges` locates
+the shortfall on a real target, spelled `boundary:<id>`, `bridge:<id>` or
+`obligation:<id>` (a bare legacy id is accepted only when it resolves to
+exactly one kind). An obligation is a real target when a cluster-local gap —
+the normal Kani CG3 case — has no boundary or bridge artifact; never invent
+an edge to fill the array. `validate-closure` cross-references every entry
+against real workspace artifacts and `gate-g14` re-checks it against the
+cluster's own closure scope; an unknown, wrong-kind, ambiguous, or
+out-of-cluster target refuses the record and keeps the cluster blocked. A
+record naming `generic_callees_type_universal_or_creusot_owned` (or declaring
+`capability_gap: CG3`) must use `ceiling: per-instantiation`; `harness-tested`
+is CG1's ceiling and is not a synonym. The G14 `--json` report's
+`degradation.affected_edges` shows the targets the accepted record names.
+
 **Upgrade-only (#241).** Ligature supports verifier-version upgrades only;
 there is no downgrade path. "Degradation" always means narrowing the
 verifier scope of the codebase, never switching to an older tool or

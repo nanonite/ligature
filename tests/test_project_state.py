@@ -132,7 +132,7 @@ def accepted_record(
         "failed_conditions": (
             list(failed_conditions) if isinstance(failed_conditions, (list, tuple)) else failed_conditions
         ),
-        "affected_edges": ["mcmc__to__sample_prior"],
+        "affected_edges": ["boundary:scheduler_dispatch__to__task_queue_pop_ready"],
         "ceiling": "documented",
         "tracking_issue": "chainlink:101",
         "review": {"reviewer": "alice", "reviewed_at": "2026-09-04"},
@@ -223,6 +223,14 @@ class WorkspaceFixture(unittest.TestCase):
 
     def boundary_path(self, name="scheduler_dispatch__to__task_queue_pop_ready") -> Path:
         return self.workspace / "crates" / "a" / "specs" / "_boundaries" / f"{name}.json"
+
+    def write_degradation_target(self) -> Path:
+        """The real boundary `accepted_record()` locates its shortfall on
+        (chainlink #253: `affected_edges` is cross-referenced)."""
+        return self.write(
+            "crates/a/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json",
+            BOUNDARY,
+        )
 
     def run_cli(self, *args):
         buffer = io.StringIO()
@@ -718,6 +726,7 @@ class ProjectStateDocumentTest(WorkspaceFixture):
         # this fixture's (deliberately evidence-free) closure, which has
         # nothing to do with the record.
         self.write_descriptor()
+        self.write_degradation_target()
         self.write("specs/_closure/mcmc-chain.json", minimal_closure_profile())
         self.write_accepted_record(
             "specs/_closure/mcmc-chain.degradation.json", accepted_record()
@@ -1004,6 +1013,7 @@ class CanonicalDegradationRecordLoaderTest(WorkspaceFixture):
         beside an unreadable profile is refused for exactly that
         reason."""
         self.write_descriptor()
+        self.write_degradation_target()
         self.write("specs/_closure/mcmc-chain.json", minimal_closure_profile())
 
     def test_a_valid_record_is_the_one_the_loader_hands_status(self):
@@ -1045,6 +1055,7 @@ class CanonicalDegradationRecordLoaderTest(WorkspaceFixture):
 
     def test_a_record_with_no_profile_is_refused_not_reported_degraded(self):
         self.write_descriptor()
+        self.write_degradation_target()
         self.write(self.RECORD, self.degraded_record())
         records = self.load()
         self.assertEqual(records.record_for("mcmc-chain"), None)
@@ -1098,6 +1109,7 @@ class StatusReadsRecordsThroughTheCanonicalLoaderTest(WorkspaceFixture):
     def setUp(self):
         super().setUp()
         self.write_descriptor()
+        self.write_degradation_target()
         self.write("specs/_closure/mcmc-chain.json", minimal_closure_profile())
 
     def cluster(self) -> dict:

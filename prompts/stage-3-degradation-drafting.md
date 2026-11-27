@@ -30,7 +30,7 @@ as an accepted shortfall.
   "schema_version": "1.0",
   "cluster": "<{{cluster}}, verbatim>",
   "failed_conditions": ["<closure condition key that does not hold>"],
-  "affected_edges": ["<boundary_id or bridge_id the shortfall lands on>"],
+  "affected_edges": ["<one or more of boundary:<id>, bridge:<id>, obligation:<id>>"],
   "ceiling": "documented | tested | harness-tested | assumed | per-instantiation | human-risk-acceptance",
   "capability_gap": "CG1 | CG2 | CG3 | CG4 | CG5 | CG6",
   "tracking_issue": "<e.g. chainlink:713>"
@@ -38,8 +38,12 @@ as an accepted shortfall.
 ```
 
 `capability_gap` is optional — omit it when the shortfall is ordinary
-project debt rather than one of plan.md §3's permanent gaps; do **not**
-emit a `review` field: see "review block" at the end of this document.
+project debt rather than one of plan.md §3's permanent gaps. If you name
+`generic_callees_type_universal_or_creusot_owned`, declare
+`capability_gap: CG3` (or omit the field); declaring a different gap beside
+that condition is refused, and CG3 without that condition is refused too.
+Do **not** emit a `review` field: see "review block" at the end of this
+document.
 
 ## Inputs
 
@@ -85,15 +89,41 @@ A record can excuse a *condition* and nothing else: no achieved record, no
 proof, no missing evidence is ever in this vocabulary, and `gate g14` keeps
 those blocking with a record present (plan.md §4).
 
-### 2. `affected_edges` — the edges the shortfall lands on
+### 2. `affected_edges` — the real targets the shortfall lands on
 
-At least one `boundary_id` or `bridge_id` from the cluster's own
-`specs/_boundaries/` / `specs/_bridges/` artifacts — the edges the failing
-condition actually touches. This array is non-empty by construction: a
-degradation with no located edge is an unfalsifiable claim about the whole
-cluster, which is exactly what plan.md §4 refuses. Never invent an edge id
-to fill it: an id that names no real interaction or bridge is a
-fabrication, and nothing downstream cross-references it for you.
+At least one **located target**, in canonical `kind:id` form. Exactly
+three kinds are supported:
+
+- `boundary:<boundary_id>` — a real boundary contract from the cluster's
+  own `specs/_boundaries/` artifacts;
+- `bridge:<bridge_id>` — a real bridge specification from the cluster's
+  own `specs/_bridges/` artifacts; and
+- `obligation:<obligation_id>` — an obligation declared by a work package
+  in the cluster's own closure scope.
+
+The obligation form is the sound representation of a **cluster-local**
+shortfall that has no boundary or bridge artifact at all. That is the
+normal shape of a Kani CG3 gap: the bounded obligations are the real
+objects the generic-callee limit lands on, so name them instead of
+inventing an edge. For example:
+
+```json
+"affected_edges": [
+  "obligation:BoundedScanners.C001",
+  "obligation:BoundedScanners.C002"
+]
+```
+
+A bare id (no `kind:` prefix) is read for compatibility with older
+records, but only when it resolves to exactly one real kind. New drafts
+must use the typed form; it is the only form that distinguishes "this is
+a bridge" from "this is an obligation with a similar name".
+
+This array stays non-empty by construction: a degradation with no located
+target is an unfalsifiable claim about the whole cluster, which is
+exactly what plan.md §4 refuses. Never invent an edge id to fill it: an
+unknown id, a typo, or an id belonging to another cluster is refused by
+`validate-closure` and `gate-g14`, not silently accepted.
 
 ### 3. `ceiling` — the strongest permitted claim
 
@@ -105,8 +135,20 @@ plan.md §3's Ceiling column and §8.1's vocabulary:
 - `tested` / `harness-tested` — a bounded amount of checking backs it;
   CG1 (cross-verifier composition) is `harness-tested`.
 - `assumed` / `per-instantiation` / `human-risk-acceptance` — the
-  remaining vocabulary; CG3 (generics under Kani) is `per-instantiation`,
-  CG5 (non-falsifiable assumptions) is `human-risk-acceptance`.
+  remaining vocabulary; CG5 (non-falsifiable assumptions) is
+  `human-risk-acceptance`.
+
+CG3 (generics under Kani) is `per-instantiation`, and that is not a
+synonym for `harness-tested`: `harness-tested` says a bounded set of
+harnesses backs the claim, while `per-instantiation` says exactly what
+the CG3 gap leaves open -- the claim holds only for the enumerated
+monomorphizations, not for every type parameter. A record that names
+`generic_callees_type_universal_or_creusot_owned` (or declares
+`capability_gap: CG3`) therefore **must** use `per-instantiation`;
+`harness-tested` is CG1's ceiling and is refused there. Run
+`ligature draft 3 degradation-drafting <cluster>` again and have the
+corrected record re-reviewed and re-ruled, because the human ruling is
+pinned to the record's exact bytes.
 
 Pick the ceiling the evidence actually supports, not the one the finding
 would like. Overstating a ceiling is the same defect as understating a

@@ -916,6 +916,149 @@ class GateTestCase(unittest.TestCase):
         return [str(f) for f in outcome.findings if f.severity == "degraded"]
 
 
+class DegradationTargetTest(GateTestCase):
+    """chainlink #253: a degradation record must locate its shortfall on
+    a real target, and a cluster-local CG3 gap with no boundary or bridge
+    uses its own obligations rather than an invented edge."""
+
+    CG3 = "generic_callees_type_universal_or_creusot_owned"
+    BRIDGE = "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json"
+    BOUNDARY = (
+        "crates/scheduler/specs/_boundaries/"
+        "scheduler_dispatch__to__task_queue_pop_ready.json"
+    )
+
+    def no_edge_kani_cluster(self) -> None:
+        """The pilot's shape: a Kani-owned CG3 cluster with no boundary
+        or bridge artifact. Remove the fixture's edge artifacts and the
+        bridge requirement/record so nothing but the CG3 gap remains."""
+        make_closure_kani_only(self.ws)
+        shutil.rmtree(self.ws.root / "crates/scheduler/specs/_bridges", ignore_errors=True)
+        shutil.rmtree(self.ws.root / "crates/scheduler/specs/_boundaries", ignore_errors=True)
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: data["definition_of_done"].__setitem__(
+                "required_preconditions_to_establish", []
+            ),
+        )
+        self.ws.patch("ci/results/WP-A.json", lambda data: data["bridge_records"].clear())
+
+    def cg3_obligation_record(self, target="obligation:Scheduler.C001", ceiling="per-instantiation") -> dict:
+        record = valid_degradation()
+        record["failed_conditions"] = [self.CG3]
+        record["capability_gap"] = "CG3"
+        record["ceiling"] = ceiling
+        record["tracking_issue"] = "chainlink:253"
+        record["affected_edges"] = [target]
+        return record
+
+    def test_a_no_edge_local_cg3_cluster_releases_on_its_own_obligation(self):
+        """Obligations are supported targets precisely so this cluster
+        can release honestly without inventing an edge."""
+        self.no_edge_kani_cluster()
+        record = self.cg3_obligation_record()
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+        self.assertEqual(outcome.degraded_conditions, (self.CG3,))
+        self.assertEqual(
+            outcome.as_dict()["degradation"]["affected_edges"],
+            ["obligation:Scheduler.C001"],
+        )
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_OK, printed)
+        self.assertIn("released under an accepted degradation record", printed)
+        self.assertIn("obligation:Scheduler.C001", outcome.as_dict()["degradation"]["affected_edges"])
+
+    def test_an_obligation_outside_the_cluster_scope_blocks(self):
+        """The canonical loader only knows the obligation exists; the
+        gate requires it to be in THIS cluster's closure scope. A
+        sibling's obligation cannot locate this cluster's gap."""
+        condition = "protocol_class_all_pairwise"
+        self.ws.write(self.BRIDGE, bridge_spec(protocol_class="non-pairwise"))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["conditions"].update({condition: False}),
+        )
+        self.ws.write(
+            "ci/manifest/WP-OTHER.json",
+            manifest("WP-OTHER", provided=[("Other.C001", required_assurance())]),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = [condition]
+        record["affected_edges"] = ["obligation:Other.C001"]
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertTrue(
+            any(
+                "does not locate its shortfall in a real target" in error
+                and "Other.C001" in error
+                for error in self.errors(outcome)
+            ),
+            self.errors(outcome),
+        )
+        self.assertEqual(self.degraded(outcome), [], "the record must excuse nothing")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        self.assertIn("Other.C001", printed)
+
+    def test_cg3_harness_tested_is_schema_valid_but_refused_by_the_gate(self):
+        """Distinguish structural schema acceptance from the semantic
+        release outcome: the schema accepts the enum value, but a CG3
+        record must state CG3's ceiling."""
+        record = self.cg3_obligation_record(ceiling="harness-tested")
+        self.assertTrue(
+            validate_closure.load_degradation_validator().is_valid(
+                {**record, "review": REVIEW}
+            ),
+            "the JSON Schema is structural and accepts the enum value",
+        )
+        self.no_edge_kani_cluster()
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(self.degraded(outcome), [], "the record must excuse nothing")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        # The gate reaches the validator through the canonical loader and
+        # names the invalid record; the exact ceiling reason is the
+        # validate-closure CLI's to print, and this is the reproducible
+        # command an operator runs next.
+        self.assertIn("ignored as invalid", printed)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(validate_closure.main([str(self.ws.root)]), 1)
+        self.assertIn("CG3 record must use ceiling 'per-instantiation'", buffer.getvalue())
+
+    def test_an_invented_bare_target_blocks_through_the_cli(self):
+        condition = "protocol_class_all_pairwise"
+        self.ws.write(self.BRIDGE, bridge_spec(protocol_class="non-pairwise"))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["conditions"].update({condition: False}),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = [condition]
+        record["affected_edges"] = ["invented-edge-that-does-not-exist"]
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(validate_closure.main([str(self.ws.root)]), 1)
+        self.assertIn("invented-edge-that-does-not-exist", buffer.getvalue())
+
+
 class CStaticFreshnessGateTest(GateTestCase):
     def test_stale_report_is_a_g14_blocker_with_reextraction_guidance(self):
         source = self.ws.root / "crates/scheduler/src/lib.rs"
@@ -3900,6 +4043,11 @@ class ScopeReductionReportingTest(GateTestCase):
             "protocol_class_all_pairwise",
             "generic_callees_type_universal_or_creusot_owned",
         ]
+        # The record instantiates CG3 as well as the protocol failure;
+        # chainlink #253's ceiling contract is per-instantiation whenever
+        # the CG3 condition is named.
+        record["ceiling"] = "per-instantiation"
+        record["capability_gap"] = "CG3"
         self.ws.write_accepted_record(
             record, relative="specs/_closure/scheduler-consumer.degradation.json"
         )
@@ -4689,13 +4837,17 @@ class DegradationProvenanceTest(GateTestCase):
         anything, tracking issue names an issue nobody filed. The review
         block is schema-valid -- reviewer non-empty, reviewed_at a real
         date -- and nothing on disk distinguishes it from an approved
-        one, which is exactly why it cannot be trusted."""
+        one, which is exactly why it cannot be trusted.
+
+        chainlink #253 gives the record a real target so this test stays
+        about the provenance defect alone; an invented edge is its own
+        refusal, covered by DegradationTargetTest."""
         condition = self.make_pairwise_failure()
         self.ws.write(
             self.ws.DEGRADATION_RECORD,
             self.record_naming(
                 condition,
-                affected_edges=["invented-edge-that-does-not-exist"],
+                affected_edges=["scheduler_dispatch__to__task_queue_pop_ready"],
                 tracking_issue="chainlink:999999",
                 review={"reviewer": "nobody-reviewed-this", "reviewed_at": "1999-01-01"},
             ),

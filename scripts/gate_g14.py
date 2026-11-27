@@ -163,6 +163,12 @@ from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
     verifier_for_manifest_harness,  # noqa: E402
 )
+from degradation_targets import (  # noqa: E402
+    CG3_CONDITION,
+    TargetIndex,
+    discover_target_index,
+    resolve_affected_edges,
+)
 from external_evidence import declaration_for, is_external_evidence_kind  # noqa: E402
 from gate_r1_g16 import RISK_TIER_ORDER, callsite_at_or_above_medium  # noqa: E402
 from project_descriptor import boundary_dir_for, bridge_dir_for  # noqa: E402
@@ -3116,6 +3122,7 @@ class ClusterOutcome:
     scope_reduced_functions: list[str] = field(default_factory=list)
     degradation_ceiling: str | None = None
     degraded_conditions: tuple[str, ...] = ()
+    degradation_targets: tuple[str, ...] = ()
     callsite_scope: dict = field(
         default_factory=lambda: {
             "state": "absent",
@@ -3278,6 +3285,7 @@ class ClusterOutcome:
             "degradation": {
                 "ceiling": self.degradation_ceiling,
                 "conditions": list(self.degraded_conditions),
+                "affected_edges": list(self.degradation_targets),
             },
             "findings": [
                 {
@@ -3397,6 +3405,86 @@ def check_degradation_provenance(
             "the record's exact bytes.",
         )
     ], None
+
+
+def check_degradation_targets(
+    workspace: Path,
+    cluster: str,
+    record: dict | None,
+    scope: Closure,
+    manifests: dict[str, dict],
+    bridges: dict[str, dict],
+    descriptor: dict | None,
+) -> list[Finding]:
+    """chainlink #253: every `affected_edges` entry must resolve to a
+    real, usable target in THIS cluster's context.
+
+    The canonical loader already refuses an id that names no artifact at
+    all.  This gate-side pass is stricter where it can be: boundaries and
+    bridges come from the same validated lookups the gate uses for every
+    other cross-reference, and obligations are limited to the manifests
+    in this cluster's closure scope -- an obligation in a sibling cluster
+    cannot locate this cluster's shortfall.  That is the representation a
+    cluster-local CG3 gap with no boundary or bridge uses instead of an
+    invented edge.
+
+    The findings are untagged.  A target defect is not a closure
+    condition, so no `failed_conditions` entry can excuse it; the caller
+    passes `None` to apply_degradation() when these fire, exactly as it
+    does for an unprovenanced record."""
+    if record is None:
+        return []
+
+    if descriptor is not None:
+        boundary_ids = frozenset(_boundary_contracts_for(workspace, descriptor))
+        bridge_ids = frozenset(bridges)
+        index = TargetIndex(
+            boundary_ids=boundary_ids,
+            bridge_ids=bridge_ids,
+            obligation_ids=_scope_obligation_ids(scope, manifests),
+        )
+    else:
+        # No descriptor: keep the structural workspace index rather than
+        # silently accepting any string or rejecting every boundary.
+        index = discover_target_index(
+            workspace, work_packages=set(scope.work_packages)
+        )
+
+    _, problems = resolve_affected_edges(record.get("affected_edges"), index)
+    return [
+        Finding(
+            "G14",
+            cluster,
+            "this cluster's degradation record does not locate its shortfall in a real target, so "
+            f"it excuses nothing and the cluster stays blocked: {problem}. A cluster-local gap "
+            "with no boundary or bridge uses an obligation declared by a work package in its own "
+            "closure scope (for example 'obligation:BoundedScanners.C001'); never invent an edge "
+            "(chainlink #253).",
+        )
+        for problem in problems
+    ]
+
+
+def _scope_obligation_ids(scope: Closure, manifests: dict[str, dict]) -> frozenset[str]:
+    """The obligation ids declared by the manifests a cluster's scope
+    actually reaches -- the set a cluster-local degradation may locate
+    its shortfall on."""
+    found: set[str] = set()
+    for work_package in scope.work_packages:
+        manifest = manifests.get(work_package)
+        if not isinstance(manifest, dict):
+            continue
+        done = manifest.get("definition_of_done")
+        if not isinstance(done, dict):
+            continue
+        for field_name in ("provided_guarantees", "required_guarantees"):
+            entries = done.get(field_name)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("obligation_id"), str):
+                    found.add(entry["obligation_id"])
+    return frozenset(found)
 
 
 def apply_degradation(findings: list[Finding], degradation: dict | None) -> list[Finding]:
@@ -3629,6 +3717,21 @@ def gate_cluster(
     # missing one blocks here, exactly like any closure work package's).
     dependency_reached, _ = depends_on_scope(closure, manifests)
     scope = Closure(work_packages=[*closure.work_packages, *dependency_reached])
+
+    # chainlink #253: a record whose `affected_edges` does not resolve to
+    # a real target in THIS cluster's scope excuses nothing. The canonical
+    # loader already refuses an unknown id structurally; this is the
+    # gate's stricter, scope-aware pass (valid boundaries/bridges and the
+    # cluster's own manifest obligations). Untagged finding, and accepted
+    # degradation dropped, so no `failed_conditions` vocabulary can excuse
+    # an invented or wrong-kind edge.
+    target_findings = check_degradation_targets(
+        workspace, cluster, degradation_record, scope, manifests, bridges, descriptor
+    )
+    if target_findings:
+        findings.extend(target_findings)
+        accepted_degradation = None
+
     if scope_result is not None:
         scheduling_only = sorted(
             set(dependency_reached) - set(closure.work_packages)
@@ -4211,6 +4314,11 @@ def gate_cluster(
         ),
         degraded_conditions=tuple(
             sorted({finding.condition for finding in degraded if finding.condition is not None})
+        ),
+        degradation_targets=(
+            tuple(str(target) for target in (accepted_degradation.get("affected_edges") or ()))
+            if accepted_degradation is not None and degraded
+            else ()
         ),
         callsite_scope=scope_observation.as_dict(),
     )

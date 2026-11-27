@@ -514,6 +514,12 @@
       "summary": "Bridge harness generation: compile a promoted bridge's typed logic to a verifier-dispatched check. Owns the compilable expression fragment; its verifier-independent front half (compile_bridge_logic) is also what validate_bridge.py enforces at draft/approve time (#112), so the fragment has one implementation."
     },
     {
+      "path": "scripts/degradation_targets.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "chainlink #253: the one semantic vocabulary for a degradation record's affected_edges. Resolves boundary:/bridge:/obligation: targets (and unambiguous legacy bare ids) against real artifacts, refuses unknown/wrong-kind/ambiguous targets, and owns the CG3 ceiling rule (per-instantiation, not harness-tested). validate-closure and gate-g14 both use it."
+    },
+    {
       "path": "scripts/degradation_review.py",
       "role": "shared-loader",
       "disposition": "runtime-required",
@@ -547,7 +553,7 @@
       "path": "scripts/gate_g14.py",
       "role": "gate",
       "disposition": "runtime-required",
-      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed. chainlink #249: re-derives every manifest-bound Verus input_domain_spec from its reviewed predicate and requires the generated ci/harness source bytes and SHA-256 to match, so an edited or missing generated spec is a blocking finding."
+      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed. chainlink #249: re-derives every manifest-bound Verus input_domain_spec from its reviewed predicate and requires the generated ci/harness source bytes and SHA-256 to match, so an edited or missing generated spec is a blocking finding. chainlink #253: a degradation record's affected_edges is re-checked against the cluster-scoped valid boundary/bridge lookups and its own manifest obligations; an unknown, wrong-kind, ambiguous or out-of-cluster target drops the accepted record, and the versioned report's degradation object includes affected_edges."
     },
     {
       "path": "scripts/gate_g18.py",
@@ -697,7 +703,7 @@
       "path": "scripts/validate_closure.py",
       "role": "validator",
       "disposition": "runtime-required",
-      "summary": "Closure-profile and degradation-record validation: G1a, G1b, G17; also the one validated degradation-record loader every command reads records through (chainlink #99); draft/approve-time discovery excludes staged *.json.draft files (chainlink #98)."
+      "summary": "Closure-profile and degradation-record validation: G1a, G1b, G17; also the one validated degradation-record loader every command reads records through (chainlink #99); draft/approve-time discovery excludes staged *.json.draft files (chainlink #98). chainlink #253: affected_edges is resolved against real boundary/bridge artifacts and manifest-declared obligations (a bare id only when unambiguous), and a CG3 record's ceiling must be per-instantiation."
     },
     {
       "path": "scripts/validate_conflict_resolution.py",
@@ -1786,14 +1792,14 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 125,
+      "runtime-required": 126,
       "excluded": 2,
       "documentation": 16,
       "installed-template": 4,
       "test-only": 95,
       "vendored-runtime": 1
     },
-    "total_entries": 243,
+    "total_entries": 244,
     "test_count": 79,
     "registered_cli_command_count": 58
   },

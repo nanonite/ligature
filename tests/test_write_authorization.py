@@ -821,6 +821,31 @@ class AuthorizeWriteTest(WorkspaceFixture):
             path="docs/notes.md",
         )
 
+    def test_allowed_coverage_wins_even_when_protected_also_covers_the_path(self):
+        """chainlink #131 review: an overlapping protected pattern does not
+        add a boundary. `authorize-write` checks allowed coverage first, so
+        the canonical closure path is still refused as an ordinary writable
+        file rather than becoming grant-eligible."""
+        descriptor = {
+            "write_set": {
+                "allowed_roots": ["specs/_closure/**"],
+                "protected_roots": ["specs/_closure/**"],
+            }
+        }
+        with self.assertRaises(wa.WriteAuthorizationError) as raised:
+            wa.authorize_write(
+                self.workspace,
+                issue=131,
+                path="specs/_closure/cluster.json",
+                op="write",
+                issuer="operator",
+                issued_at=ISSUED,
+                ttl_seconds=HOUR,
+                descriptor=descriptor,
+            )
+        self.assertIn("is already under allowed_roots pattern", str(raised.exception))
+        self.assertFalse(self.ledger.exists())
+
     def test_a_workspace_declaring_no_protected_roots_is_told_so(self):
         with self.assertRaises(wa.WriteAuthorizationError) as raised:
             wa.authorize_write(

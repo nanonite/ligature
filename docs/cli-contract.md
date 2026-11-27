@@ -1902,8 +1902,11 @@ protected-surface audit, non-blocking), and flags the vacuous
 declaration shapes the schema accepts -- an `allowed_roots` pattern
 matching every path (`"**"`), an empty `protected_roots`, and an
 `allowed_roots` pattern that makes the canonical `specs/_closure/**`
-closure-artifact directory ordinary writable space while no protected
-pattern covers it -- as violations of the write set's own purpose. The
+closure-artifact directory ordinary writable space -- as violations of the
+write set's own purpose. This includes an overlapping declaration where a
+`protected_roots` pattern also names the path: `allowed_roots` wins in the
+enforcement path, so the protected half adds no boundary and an exact-path
+grant still refuses the canonical file. The
 last one is the M4-pilot prerequisite (chainlink #131): closure profiles
 and degradation records are protected pipeline artifacts, so allowing that
 path would silently make a hand-written profile undetectable and leave no
@@ -2423,11 +2426,14 @@ declaration is what lets `draft`, the human `approve` checkpoint,
 `write-set-check`, and an exact-path grant enforce the same boundary. A
 descriptor that instead allows the path (or declares neither root) is refused
 by `draft`/`approve` before staging with the remediation, and
-`write-set-check` reports the allowed declaration as a violation. An
-exact-path grant cannot cover the canonical profile path until the user-owned
-descriptor is corrected; do not hand-write the profile or promote it from an
-unprotected path. `init` installs this protected declaration in both the
-greenfield and port templates.
+`write-set-check` reports the allowed declaration as a violation. A path named
+by both roots is still unprotected: `allowed_roots` wins in the enforcement
+path, so an overlapping `protected_roots` entry does not make the canonical
+file grant-eligible, and an allowed/protected overlap is rejected when the
+descriptor loads. An exact-path grant cannot cover the canonical profile path
+until the user-owned descriptor is corrected; do not hand-write the profile or
+promote it from an unprotected path. `init` installs this protected
+declaration in both the greenfield and port templates.
 
 Profile-first:
 

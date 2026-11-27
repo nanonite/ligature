@@ -5406,6 +5406,84 @@ class CmdApproveClosureIntegrationTest(unittest.TestCase):
         self.assertEqual(rc, 0, "a workspace with only a staged draft declares no closure artifacts")
 
 
+class ClosureArtifactAllowedOverlapTest(unittest.TestCase):
+    """chainlink #131 review: `allowed_roots` wins over `protected_roots`
+    everywhere the write set is enforced. A descriptor that names the
+    canonical closure path under both roots therefore does not protect it:
+    `write-set-check` treats the file as ordinary writable space and
+    `authorize-write` refuses an exact-path grant. `draft`/`approve` must
+    follow the same precedence instead of accepting the target merely
+    because a protected pattern also matches it.
+
+    The descriptor loader rejects an overlapping allowed/protected pair
+    before these commands normally run, so the command tests patch the
+    loader to isolate the guard: if that earlier check ever moves or is
+    bypassed, the guard itself must remain correct.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+        (self.workspace / "specs" / "_closure").mkdir(parents=True)
+        self.descriptor_path = self.workspace / "project-descriptor.json"
+        self.descriptor = dict(VALID_DESCRIPTOR)
+        self.descriptor["write_set"] = {
+            "allowed_roots": ["specs/_closure/**"],
+            "protected_roots": ["specs/_closure/**"],
+        }
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_with_guard_bypass(self, *args):
+        error = io.StringIO()
+        with mock.patch.object(
+            pipeline, "load_project_descriptor", return_value=self.descriptor
+        ), redirect_stderr(error):
+            code = pipeline.main(
+                [
+                    "--workspace", str(self.workspace),
+                    "--descriptor", str(self.descriptor_path),
+                    *args,
+                ]
+            )
+        return code, error.getvalue()
+
+    def test_guard_refuses_allowed_coverage_even_when_protected_also_covers(self):
+        target = self.workspace / "specs" / "_closure" / "scheduler-core.json"
+        with self.assertRaises(pipeline.PipelineError) as raised:
+            pipeline._require_closure_artifact_protected(
+                target, self.workspace, self.descriptor
+            )
+        message = str(raised.exception)
+        self.assertIn("allowed_roots wins", message)
+        self.assertIn("'specs/_closure/**'", message)
+        self.assertIn("No grant can cover this path", message)
+
+    def test_draft_refuses_an_allowed_protected_overlap(self):
+        target = self.workspace / "specs" / "_closure" / "scheduler-core.json"
+        code, error = self._run_with_guard_bypass(
+            "draft", "3", "closure-profile-drafting", str(target),
+            "--var", "cluster=scheduler-core",
+            "--var", 'work_packages=["WP-SCHED-001"]',
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("allowed_roots wins", error)
+        self.assertFalse(pipeline.draft_path_for(target).exists())
+
+    def test_approve_refuses_an_allowed_protected_overlap(self):
+        target = self.workspace / "specs" / "_closure" / "scheduler-core.json"
+        draft = target.with_suffix(".json.draft")
+        draft.write_text(json.dumps({"schema_version": "1.0", "cluster": "scheduler-core"}))
+        code, error = self._run_with_guard_bypass(
+            "approve", str(target), "--reviewer", "alice"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("allowed_roots wins", error)
+        self.assertFalse(target.exists())
+        self.assertTrue(draft.exists())
+
+
 class TargetContainmentTest(unittest.TestCase):
     """Review finding (round 2, medium severity): draft/approve accepted
     args.target verbatim, with no check it belonged to the workspace or

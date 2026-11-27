@@ -34,6 +34,7 @@
     ],
     "protected_roots": [
       "crates/*/specs/**",
+      "specs/_closure/**",
       "ci/manifest/**",
       "scripts/**",
       "docs/*-schema.json",

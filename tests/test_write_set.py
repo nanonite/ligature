@@ -25,6 +25,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -738,6 +739,82 @@ class VacuousWriteSetTest(WriteSetFixture):
         self.assertEqual(code, 1)
         self.assertEqual(doc["write_set"]["state"], "violations")
         self.assertTrue(any("protected_roots" in v["reason"] for v in doc["write_set"]["violations"]))
+
+    def test_allowed_closure_artifacts_are_a_declaration_violation(self):
+        """chainlink #131: closure profiles and degradation records are
+        protected pipeline artifacts. A descriptor that makes their canonical
+        directory ordinary writable space cannot be called clean -- an exact
+        path grant cannot cover it, and a hand-written profile would be
+        indistinguishable from a sanctioned one."""
+        self.init_workspace()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["allowed_roots"].append("specs/_closure/**")
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["write_set"]["state"], "violations")
+        self.assertTrue(
+            any(
+                "specs/_closure/<cluster>.json" in v["reason"]
+                and "protected pipeline artifacts" in v["reason"]
+                for v in doc["write_set"]["violations"]
+            ),
+            doc["write_set"]["violations"],
+        )
+
+    def test_allowed_closure_artifacts_are_a_violation_even_when_also_protected(self):
+        """chainlink #131 review: `allowed_roots` wins over `protected_roots`
+        in the enforcement path. An overlapping protected declaration must
+        not silence the declaration finding, because the path is still
+        ordinary writable space and an exact-path grant still refuses it.
+
+        The descriptor loader rejects overlapping allowed/protected patterns
+        before `write-set-check` normally runs (pinned by
+        `test_descriptor_allowed_protected_glob_overlap_is_rejected_early`),
+        so this exercises `check_write_set` directly to keep the declaration
+        check itself honest for every caller.
+        """
+        self.init_workspace()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["allowed_roots"].append("specs/_closure/**")
+        descriptor["write_set"]["protected_roots"].append("specs/_closure/**")
+        report = write_set.check_write_set(
+            self.workspace, descriptor, self.descriptor_path
+        )
+        self.assertEqual(report.state, "violations")
+        declaration_reasons = [
+            violation.reason
+            for violation in report.violations
+            if "specs/_closure/<cluster>.json" in violation.reason
+        ]
+        self.assertEqual(len(declaration_reasons), 1, report.violations)
+        reason = declaration_reasons[0]
+        self.assertIn("allowed_roots wins", reason)
+        self.assertIn("'specs/_closure/**'", reason)
+        self.assertIn("protected pipeline artifacts", reason)
+
+    def test_write_set_check_reports_an_allowed_protected_overlap(self):
+        """The command-level half of the overlap regression: if the earlier
+        descriptor-overlap rejection is bypassed, `write-set-check` still
+        reports the allowed declaration as a violation instead of treating
+        the protected entry as a boundary."""
+        self.init_workspace()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["allowed_roots"].append("specs/_closure/**")
+        descriptor["write_set"]["protected_roots"].append("specs/_closure/**")
+        with mock.patch.object(
+            pipeline, "load_project_descriptor", return_value=descriptor
+        ):
+            code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(doc["write_set"]["state"], "violations")
+        self.assertTrue(
+            any(
+                "allowed_roots wins" in violation["reason"]
+                for violation in doc["write_set"]["violations"]
+            ),
+            doc["write_set"]["violations"],
+        )
 
     def test_empty_protected_roots_also_unaccounts_previously_protected_files(self):
         """With protected_roots emptied, the pilot's own protected files are

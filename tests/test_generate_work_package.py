@@ -155,6 +155,10 @@ class IntegratedWorkspace:
         descriptor = json.loads(self.descriptor_path.read_text())
         descriptor["write_set"]["allowed_roots"].append("scripts/**")
         descriptor["write_set"]["protected_roots"].append("ci/manifest/**")
+        # chainlink #131: the canonical workspace-level closure artifacts are
+        # protected, so the sanctioned draft -> approve route can create the
+        # profile this fixture uses.
+        descriptor["write_set"]["protected_roots"].append("specs/_closure/**")
         self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
 
         for path in (root / "ci/manifest").glob("WP-SCHED-001.*"):
@@ -213,7 +217,23 @@ class IntegratedWorkspace:
             root / "docs/reliance-policy.md",
         )
         self.plan_path = root.parent / "wp-plan.json"
-        request = make_request(issue="chainlink:123", depends_on=())
+        # A real plan preserves every protected root its descriptor
+        # declares, plus the gate-adjacent renderer paths G13 pins; the
+        # fixture adds ci/manifest and the closure directory on top of the
+        # shipped example.
+        plan_protected = tuple(
+            dict.fromkeys(
+                (
+                    *make_request().protected_write_set,
+                    *descriptor["write_set"]["protected_roots"],
+                )
+            )
+        )
+        request = make_request(
+            issue="chainlink:123",
+            depends_on=(),
+            protected_write_set=plan_protected,
+        )
         self.plan_path.write_text(json.dumps(dataclasses.asdict(request), indent=2) + "\n")
 
         subprocess.run(["git", "init", "-q"], cwd=root, check=True)
@@ -1618,6 +1638,56 @@ def test_real_generation_passes_validator_and_is_consumed_by_project_gates(
     assert write_report["write_set"]["state"] == "clean"
     assert write_report["write_set"]["grants"]["ignored"] == 1
     assert not write_report["write_set"]["violations"]
+
+
+def test_profile_first_bootstrap_drafts_approves_then_generates(
+    integrated_workspace, monkeypatch
+):
+    """chainlink #131: the sanctioned profile-first order must be usable from
+    an empty closure directory. Membership comes from the approved Stage 7
+    plan id, the human approve checkpoint promotes the draft, and Stage 7
+    then consumes the approved profile without a circular missing-source
+    failure. G14 confirms the final profile/manifest membership match."""
+    project = integrated_workspace
+    profile_path = project.root / "specs/_closure/scheduling.json"
+    profile_path.unlink()
+    profile = json.loads(
+        (ROOT / "tests/fixtures/closure/stale/specs/_closure/scheduler-core.json").read_text()
+    )
+    profile["cluster"] = "scheduling"
+    profile["work_packages"] = ["WP-SCHED-001"]
+    profile.pop("review", None)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(profile)))
+    draft_code, draft_out, draft_err = project.run(
+        "draft",
+        "3",
+        "closure-profile-drafting",
+        str(profile_path),
+        "--var",
+        "cluster=scheduling",
+        "--var",
+        'work_packages=["WP-SCHED-001"]',
+        "--var",
+        "prior_artifact=(none)",
+        "--var",
+        "finding=(none)",
+    )
+    assert draft_code == 0, draft_err + draft_out
+    staged = profile_path.with_suffix(".json.draft")
+    assert staged.is_file()
+    approve_code, approve_out, approve_err = project.run(
+        "approve", str(profile_path), "--reviewer", "alice"
+    )
+    assert approve_code == 0, approve_err + approve_out
+    assert profile_path.is_file()
+    assert not staged.exists()
+    code, output, error = project.generate()
+    assert code == 0, error + output
+    assert project.manifest.is_file()
+    manifest = json.loads(project.manifest.read_text())
+    assert manifest["work_package"] == "WP-SCHED-001"
+    _g14_code, g14_out, g14_err = project.run("gate", "g14")
+    assert "do not match manifests tied to promotion" not in g14_out + g14_err
 
 
 @pytest.mark.parametrize(

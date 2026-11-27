@@ -174,6 +174,17 @@ protected location the pipeline owns -- as a blocking `protected-write`
 violation. Write only through this draft → `approve`
 path; if a finding implies writing anywhere else, surface it instead of
 writing.
+The descriptor prerequisite is explicit: `specs/_closure/**` must appear
+in `write_set.protected_roots`. If the descriptor instead lists it under
+`allowed_roots` (or omits it), the path is not a protected artifact and
+`draft`/`approve` refuse before staging, naming the remediation;
+`write-set-check` reports the allowed declaration as a violation. This
+includes a descriptor that lists the path under both roots: `allowed_roots`
+wins in the enforcement path, so the protected entry adds no boundary and
+an exact-path grant still refuses the profile. An
+exact-path grant cannot cover the profile until the human corrects the
+user-owned descriptor. Surface that prerequisite instead of hand-writing
+the profile or asking for a bypass.
 
 The one exception is a **sanctioned** protected write: one the issue in
 progress is authorized to make. It is authorized by a recorded,

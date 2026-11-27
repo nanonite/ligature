@@ -23,7 +23,7 @@
       "minItems": 1,
       "uniqueItems": true,
       "items": { "type": "string", "minLength": 1 },
-      "description": "The work-package manifests whose definition_of_done makes up this cluster (ci/manifest/<id>.json). An addition to plan.md §4's worked example, which names a cluster without saying what is in it: G14's transitive closure has to start somewhere, and deriving cluster membership by guesswork is exactly the kind of implicit scoping the rest of this pipeline refuses. The closure itself is NOT limited to these -- a required guarantee provided by a work package outside the cluster is followed and checked like any other, which is the whole point of a transitive closure."
+      "description": "The work packages that make up this cluster: either the generated manifests' definition_of_done (ci/manifest/<id>.json, manifest-first) or, when the profile is drafted before those manifests exist, the approved Stage 7 plan ids supplied as provisional membership (profile-first). Approval fixes the declaration; G14 then recomputes it from the actually generated manifests and refuses a missing, extra, or cross-promotion package. An addition to plan.md §4's worked example, which names a cluster without saying what is in it: G14's transitive closure has to start somewhere, and deriving cluster membership by guesswork is exactly the kind of implicit scoping the rest of this pipeline refuses. The closure itself is NOT limited to these -- a required guarantee provided by a work package outside the cluster is followed and checked like any other, which is the whole point of a transitive closure."
     },
     "scope": {
       "type": "object",

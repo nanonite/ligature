@@ -124,6 +124,32 @@ class FreshInitTest(InstallFixture):
         self.assertEqual(paths["project-descriptor.json"]["ownership"], "user")
         self.assertIsNotNone(paths[SKILL_REL]["authority_hash"])
 
+    def test_init_declares_the_canonical_closure_directory_protected(self):
+        """chainlink #131: a fresh root must already satisfy the Stage 3/7
+        prerequisite that closure profiles and degradation records are
+        protected artifacts. Both shipped templates declare
+        specs/_closure/** in protected_roots and never in allowed_roots, so
+        draft, approve, write-set-check and an exact-path grant agree about
+        the canonical path from initialization onward."""
+        for mode in ("greenfield", "port"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = pipeline.main(
+                        [
+                            "--workspace", str(workspace),
+                            "init", "--mode", mode, "--name", f"my{mode}",
+                        ]
+                    )
+                self.assertEqual(code, 0, err.getvalue() + out.getvalue())
+                descriptor = json.loads(
+                    (workspace / "project-descriptor.json").read_text()
+                )
+                write_set = descriptor["write_set"]
+                self.assertIn("specs/_closure/**", write_set["protected_roots"])
+                self.assertNotIn("specs/_closure/**", write_set["allowed_roots"])
+
     def test_init_installs_every_registered_draft_template(self):
         """chainlink #105: the prompt list `init` copies was a hand-kept
         tuple here, a second answer to "which templates exist", and it had

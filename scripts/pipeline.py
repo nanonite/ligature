@@ -2150,6 +2150,7 @@ def cmd_draft(args: argparse.Namespace) -> int:
     # protected tree remain available through this reviewed pipeline route;
     # other protected writes belong to commands with an explicit grant
     # consumer, and grants cannot authorize arbitrary draft destinations.
+    _require_closure_artifact_protected(args.target, args.workspace, descriptor)
     _require_draft_destination_write_scope(args.target, args.workspace, descriptor)
     validate_fn = _select_draft_validate_fn(args.target, args.workspace, descriptor)
     template_path = PROMPTS / template.filename
@@ -2242,6 +2243,146 @@ def cmd_draft(args: argparse.Namespace) -> int:
     print(f"staged draft: {draft_path}")
     print("OK: generated draft passed its immediate checks")
     return 0
+
+
+def _require_closure_artifact_protected(
+    target: Path, workspace: Path, descriptor: dict
+) -> None:
+    """Require the canonical ``specs/_closure/`` artifacts to be protected.
+
+    A closure profile or degradation record is a protected pipeline artifact:
+    the only sanctioned way to create one is ``draft`` followed by the human
+    ``approve`` checkpoint, and ``write-set-check`` / ``authorize-write`` can
+    only enforce that boundary when a ``write_set.protected_roots`` pattern
+    covers its canonical path. If the descriptor instead makes the path
+    writable through ``allowed_roots`` (or declares no root at all), drafting
+    or approving would imply the profile is protected while any agent could
+    hand-write it -- the prerequisite reported from the M4 pilot (chainlink
+    #131, follow-up to upstream #134).
+
+    ``allowed_roots`` wins over ``protected_roots`` everywhere else in the
+    write-set implementation (``write-set-check`` and ``authorize-write``),
+    so a path covered by both is still ordinary writable space. This guard
+    follows the same precedence: it refuses allowed coverage even when a
+    protected pattern also names the path, rather than trusting protection
+    the rest of the system does not enforce. (The descriptor loader rejects
+    an overlapping declaration first in normal CLI use; this keeps the guard
+    correct for any caller that supplies an already-loaded descriptor.)
+
+    Refuse before prompt rendering/staging so the operator learns the
+    prerequisite from the command that would otherwise create the artifact,
+    and name the only sanctioned remediation.
+    """
+    closure_dir = _closure_dir_for(workspace)
+    try:
+        target.resolve().relative_to(closure_dir)
+    except (OSError, ValueError):
+        return
+    try:
+        rel = target.resolve().relative_to(workspace.resolve()).as_posix()
+    except (OSError, ValueError) as exc:
+        raise PipelineError(
+            f"closure artifact target {target} cannot be resolved inside workspace {workspace} -- refusing"
+        ) from exc
+    write_set_data = descriptor.get("write_set")
+    write_set_data = write_set_data if isinstance(write_set_data, dict) else {}
+    allowed_roots = [
+        pattern for pattern in (write_set_data.get("allowed_roots") or [])
+        if isinstance(pattern, str)
+    ]
+    protected_roots = [
+        pattern for pattern in (write_set_data.get("protected_roots") or [])
+        if isinstance(pattern, str)
+    ]
+    allowed_covering = [
+        pattern
+        for pattern in allowed_roots
+        if write_set._pattern_covers_path(pattern, rel)
+    ]
+    protected_covering = [
+        pattern
+        for pattern in protected_roots
+        if write_set._pattern_covers_path(pattern, rel)
+    ]
+
+    protection_action = next_action.make_next_action(
+        kind="human-decision",
+        description=(
+            "Declare the canonical closure-artifact directory protected before "
+            "drafting or approving a closure profile."
+        ),
+        missing=(
+            "a write_set.protected_roots pattern covering "
+            "specs/_closure/<cluster>.json with no write_set.allowed_roots "
+            "pattern covering it"
+        ),
+        supplied_by="human",
+        prerequisite=[
+            next_action.make_prerequisite(
+                missing=(
+                    "the user-owned project descriptor's write_set declares "
+                    "specs/_closure/** as protected and not allowed"
+                ),
+                supplied_by="human",
+            ),
+            next_action.make_prerequisite(
+                missing="the agent-drafted closure profile",
+                supplied_by="agent",
+                command=(
+                    "ligature draft 3 closure-profile-drafting <target> "
+                    "--var cluster=<cluster> --var 'work_packages=[<approved plan ids>]'"
+                ),
+            ),
+            next_action.make_prerequisite(
+                missing="human approval of the drafted closure profile",
+                supplied_by="human",
+                command="ligature approve <target> --reviewer <human>",
+            ),
+        ],
+    )
+
+    if allowed_covering:
+        allowed_list = ", ".join(repr(pattern) for pattern in allowed_covering)
+        protected_clause = (
+            " and write_set.protected_roots also covers it ("
+            + ", ".join(repr(pattern) for pattern in protected_covering)
+            + "), but allowed_roots wins in write-set-check and authorize-write, "
+            "so the path remains ordinary writable space"
+            if protected_covering
+            else ""
+        )
+        raise PipelineError(
+            f"{rel!r} is the canonical workspace-level closure artifact path, but the "
+            f"project descriptor's write_set.allowed_roots covers it ({allowed_list})"
+            f"{protected_clause}. Closure profiles and degradation records are protected "
+            "artifacts, so draft, approve, write-set-check and an issue-scoped exact-path "
+            "grant can only enforce the same boundary when the canonical path is protected "
+            "and not also allowed. Before Stage 3/7, remove every write_set.allowed_roots "
+            "pattern covering \"specs/_closure/**\" and keep \"specs/_closure/**\" in "
+            "write_set.protected_roots in the user-owned project descriptor; then rerun "
+            "`ligature draft 3 closure-profile-drafting <target> --var cluster=<cluster> "
+            "--var 'work_packages=[<approved plan ids>]'` and `ligature approve <target> "
+            "--reviewer <human>`. No grant can cover this path while allowed_roots also "
+            "names it, and the profile must not be promoted or hand-written.",
+            next_action=protection_action,
+        )
+    if protected_covering:
+        return
+    raise PipelineError(
+        f"{rel!r} is the canonical workspace-level closure artifact path, but the "
+        "project descriptor declares no write_set.protected_roots pattern covering it. "
+        "Closure profiles and degradation records are protected "
+        "artifacts, so draft, approve, write-set-check and an issue-scoped exact-path "
+        "grant can only enforce the same boundary when the canonical path is protected. "
+        "Before Stage 3/7, add \"specs/_closure/**\" to write_set.protected_roots in "
+        "the user-owned project descriptor and remove any overlapping allowed_roots "
+        "entry (for example \"specs/_closure/**\"); then rerun `ligature draft 3 "
+        "closure-profile-drafting <target> --var cluster=<cluster> --var "
+        "'work_packages=[<approved plan ids>]'` and `ligature approve <target> "
+        "--reviewer <human>`. No grant can cover this path until the descriptor "
+        "declares it protected, and the profile must not be promoted or hand-written.",
+        next_action=protection_action,
+    )
 
 
 def _require_draft_destination_write_scope(
@@ -2974,6 +3115,7 @@ def _workspace_review_log(workspace: Path) -> Path:
 def cmd_approve(args: argparse.Namespace) -> int:
     descriptor = load_project_descriptor(args.descriptor, args.workspace)
     _require_target_in_workspace(args.target, args.workspace, descriptor)
+    _require_closure_artifact_protected(args.target, args.workspace, descriptor)
     validate_fn = _select_validate_fn(args.target, args.workspace, descriptor)
 
     draft_path = draft_path_for(args.target)

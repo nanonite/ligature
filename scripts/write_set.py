@@ -1062,6 +1062,55 @@ def check_write_set(
                 kind=CLASS_DECLARATION,
             )
         )
+    # chainlink #131 (follow-up to upstream #134): closure profiles and
+    # degradation records are protected pipeline artifacts whose only
+    # sanctioned creators are `draft` and the human `approve` checkpoint.
+    # A descriptor that lists their canonical workspace-level directory
+    # under allowed_roots makes them ordinary writable files while still
+    # letting the rest of the workflow look normal -- and `authorize-write`
+    # can never cover a path the descriptor has already allowed. This holds
+    # even when protected_roots also names the path: allowed_roots wins in
+    # the enforcement path, so an overlap is not protection. Report the
+    # declaration itself, so the verdict does not say the write set is clean
+    # when a hand-written profile would be undetectable.
+    closure_probe = "specs/_closure/cluster.json"
+    allowed_closure = [
+        pattern for pattern in allowed_roots if _pattern_covers_path(pattern, closure_probe)
+    ]
+    if allowed_closure:
+        protected_closure = [
+            pattern for pattern in protected_roots if _pattern_covers_path(pattern, closure_probe)
+        ]
+        reason = (
+            "write_set.allowed_roots makes the canonical closure-artifact path "
+            "specs/_closure/<cluster>.json writable as an ordinary file "
+            f"({', '.join(repr(pattern) for pattern in allowed_closure)})"
+        )
+        if protected_closure:
+            # allowed_roots wins in the enforcement path, so an overlapping
+            # protected declaration adds no boundary: the path is still
+            # ordinary writable space and authorize-write still refuses it.
+            reason += (
+                "; write_set.protected_roots also covers it ("
+                + ", ".join(repr(pattern) for pattern in protected_closure)
+                + "), but allowed_roots wins in write-set-check and authorize-write, "
+                "so the protected declaration is not enforceable and an exact-path grant "
+                "cannot cover it"
+            )
+        reason += (
+            "; closure profiles and degradation records are protected pipeline artifacts; "
+            "remove every allowed_roots pattern covering \"specs/_closure/**\" and declare "
+            "\"specs/_closure/**\" in protected_roots instead so draft, approve, "
+            "write-set-check, and an exact-path grant enforce the same boundary "
+            "(chainlink #131)"
+        )
+        violations.append(
+            WriteSetViolation(
+                path=_rel_to_workspace(descriptor_path, workspace),
+                reason=reason,
+                kind=CLASS_DECLARATION,
+            )
+        )
 
     managed = _managed_paths(workspace)
     user_owned = _user_owned_paths(workspace, descriptor, descriptor_path)

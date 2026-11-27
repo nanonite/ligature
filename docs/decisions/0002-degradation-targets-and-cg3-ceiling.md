@@ -57,6 +57,21 @@ Two different semantics were conflated:
 5. Human review and the hash-pinned ruling are unchanged. Any correction to a
    record changes its bytes, so it must be re-reviewed and re-ruled.
 
+## Amendment (chainlink #254)
+
+Decision 2's "stricter cluster-scoped set" needed to apply to boundaries and
+bridges, not only obligations. The gate now derives their eligibility from the
+cluster's actual cross-references over its required-guarantee closure and
+`depends_on`-reached scope: a `bridge:` target must be named by an in-scope
+work package's `required_preconditions_to_establish[]`, and a `boundary:`
+target must be that bridge's `boundary_id` or an in-scope manifest's
+`trusted_assumptions[].assumption_ref.boundary_id`. A valid artifact owned only
+by a sibling cluster is therefore refused, as is an id two crates both declare
+(ambiguous, so it cannot identify one artifact). Legitimate local and
+dependency-reached targets, including legacy bare ids that resolve uniquely,
+still release. `validate-closure` remains the structural workspace-wide check;
+only the release gate computes the closure and can decide association.
+
 ## Compatibility and migration
 
 - Every previously valid **real** target keeps working: bare boundary and

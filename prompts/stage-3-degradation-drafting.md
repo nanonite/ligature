@@ -94,12 +94,18 @@ those blocking with a record present (plan.md §4).
 At least one **located target**, in canonical `kind:id` form. Exactly
 three kinds are supported:
 
-- `boundary:<boundary_id>` — a real boundary contract from the cluster's
-  own `specs/_boundaries/` artifacts;
-- `bridge:<bridge_id>` — a real bridge specification from the cluster's
-  own `specs/_bridges/` artifacts; and
+- `boundary:<boundary_id>` — a real boundary contract that this cluster
+  reaches: the `boundary_id` of an in-scope bridge, or a boundary named by
+  an in-scope manifest's `trusted_assumptions[].assumption_ref`;
+- `bridge:<bridge_id>` — a real bridge specification named by an in-scope
+  work package's `required_preconditions_to_establish[]`; and
 - `obligation:<obligation_id>` — an obligation declared by a work package
   in the cluster's own closure scope.
+
+"in scope" is the required-guarantee closure plus the manifests its
+`depends_on` edges reach. A real boundary or bridge that belongs only to a
+sibling cluster is **not** a located target here, however valid the
+artifact is; an id two crates both declare is ambiguous and is refused too.
 
 The obligation form is the sound representation of a **cluster-local**
 shortfall that has no boundary or bridge artifact at all. That is the
@@ -122,8 +128,9 @@ a bridge" from "this is an obligation with a similar name".
 This array stays non-empty by construction: a degradation with no located
 target is an unfalsifiable claim about the whole cluster, which is
 exactly what plan.md §4 refuses. Never invent an edge id to fill it: an
-unknown id, a typo, or an id belonging to another cluster is refused by
-`validate-closure` and `gate-g14`, not silently accepted.
+unknown id or typo is refused by `validate-closure`, and `gate-g14` refuses
+a valid artifact that is not associated with this cluster (including one
+belonging only to a sibling cluster). Neither silently accepts it.
 
 ### 3. `ceiling` — the strongest permitted claim
 

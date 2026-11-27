@@ -206,11 +206,33 @@ def _kind_label(kind: str) -> str:
     }[kind]
 
 
+def _out_of_scope_message(
+    raw: str,
+    kind: str,
+    target_id: str,
+    scope_label: str | None,
+) -> str:
+    scope = scope_label or "this cluster"
+    return (
+        f"affected_edges entry {raw!r} names a real {_kind_label(kind)} in this workspace, "
+        f"but it is not part of the closure or dependency-reached scope of {scope} -- a "
+        "sibling cluster's target cannot locate this cluster's shortfall, and the "
+        "association is not transitive through an id alone. Reach it from an in-scope "
+        "work package (required_preconditions_to_establish[] for a bridge, "
+        "trusted_assumptions[] or that bridge's own boundary_id for a boundary) and "
+        "re-review the record, or target a real in-scope artifact"
+    )
+
+
 def resolve_affected_edges(
     raw_edges: object,
     index: TargetIndex,
     *,
     allow_legacy_bare: bool = True,
+    workspace_index: TargetIndex | None = None,
+    scope_label: str | None = None,
+    association_gaps: dict[str, str] | None = None,
+    ambiguous_targets: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], list[str]]:
     """Resolve every entry in ``raw_edges`` against ``index``.
 
@@ -219,7 +241,17 @@ def resolve_affected_edges(
     entry is not a real located target; callers must refuse the record
     (or, for gate-g14, refuse to act on it) rather than release on it.
     The findings name the entry and the exact correction, never a vague
-    "invalid edge"."""
+    "invalid edge".
+
+    ``workspace_index`` is optional and only used for diagnostics: when
+    a target is real workspace-wide but absent from the (possibly
+    cluster-scoped) ``index``, the finding can say that it belongs to a
+    sibling scope instead of claiming the artifact does not exist.
+    ``association_gaps`` maps a ``kind:id`` identity to why an in-scope
+    work package's own cross-reference does not resolve to a valid
+    artifact; ``ambiguous_targets`` maps one to why the id cannot be
+    tied to exactly one artifact.  Neither invents a target or an edge.
+    """
     if not isinstance(raw_edges, list):
         return {}, [
             (
@@ -231,6 +263,8 @@ def resolve_affected_edges(
     resolved: dict[str, str] = {}
     findings: list[str] = []
     seen: dict[str, str] = {}
+    gaps = association_gaps or {}
+    ambiguous = ambiguous_targets or {}
     for raw in raw_edges:
         parsed = parse_target(raw)
         if parsed.problem is not None:
@@ -238,6 +272,12 @@ def resolve_affected_edges(
             continue
 
         if parsed.kind is not None:
+            identity = f"{parsed.kind}:{parsed.target_id}"
+            if identity in ambiguous:
+                findings.append(
+                    f"affected_edges entry {raw!r} is ambiguous -- {ambiguous[identity]}"
+                )
+                continue
             if parsed.target_id not in index.ids_for(parsed.kind):
                 other_kinds = index.kinds_for_id(parsed.target_id)
                 if other_kinds:
@@ -247,14 +287,36 @@ def resolve_affected_edges(
                         f"{' or '.join(_kind_label(kind) for kind in other_kinds)}, not "
                         f"{_kind_label(parsed.kind)} -- write {alternatives!r} instead"
                     )
-                else:
+                elif identity in gaps:
                     findings.append(
-                        f"affected_edges entry {raw!r} does not resolve to any real "
-                        f"{parsed.kind} target in this workspace -- a degradation must "
-                        "locate its shortfall in a real artifact, never an invented id"
+                        f"affected_edges entry {raw!r} cannot locate a target: {gaps[identity]}"
                     )
+                else:
+                    workspace_kinds = (
+                        workspace_index.kinds_for_id(parsed.target_id)
+                        if workspace_index is not None
+                        else ()
+                    )
+                    if parsed.kind in workspace_kinds:
+                        findings.append(
+                            _out_of_scope_message(raw, parsed.kind, parsed.target_id, scope_label)
+                        )
+                    elif workspace_kinds:
+                        alternatives = ", ".join(
+                            f"{kind}:{parsed.target_id}" for kind in workspace_kinds
+                        )
+                        findings.append(
+                            f"affected_edges entry {raw!r} names "
+                            f"{' or '.join(_kind_label(kind) for kind in workspace_kinds)}, not "
+                            f"{_kind_label(parsed.kind)} -- write {alternatives!r} instead"
+                        )
+                    else:
+                        findings.append(
+                            f"affected_edges entry {raw!r} does not resolve to any real "
+                            f"{parsed.kind} target in this workspace -- a degradation must "
+                            "locate its shortfall in a real artifact, never an invented id"
+                        )
                 continue
-            identity = f"{parsed.kind}:{parsed.target_id}"
             kind = parsed.kind
         else:
             if not allow_legacy_bare:
@@ -265,11 +327,51 @@ def resolve_affected_edges(
                 continue
             matches = index.kinds_for_id(parsed.target_id)
             if not matches:
-                findings.append(
-                    f"affected_edges entry {raw!r} does not name a real boundary, bridge or "
-                    "obligation in this workspace -- a degradation must locate its shortfall in "
-                    "a real artifact, never an invented id"
+                identity_gap = next(
+                    (gaps[f"{kind}:{parsed.target_id}"] for kind in TARGET_KINDS
+                     if f"{kind}:{parsed.target_id}" in gaps),
+                    None,
                 )
+                if identity_gap is not None:
+                    findings.append(
+                        f"affected_edges entry {raw!r} cannot locate a target: {identity_gap}"
+                    )
+                    continue
+                identity_ambiguous = next(
+                    (ambiguous[f"{kind}:{parsed.target_id}"] for kind in TARGET_KINDS
+                     if f"{kind}:{parsed.target_id}" in ambiguous),
+                    None,
+                )
+                if identity_ambiguous is not None:
+                    findings.append(
+                        f"affected_edges entry {raw!r} is ambiguous -- {identity_ambiguous}"
+                    )
+                    continue
+                workspace_matches = (
+                    workspace_index.kinds_for_id(parsed.target_id)
+                    if workspace_index is not None
+                    else ()
+                )
+                if len(workspace_matches) == 1:
+                    findings.append(
+                        _out_of_scope_message(
+                            raw, workspace_matches[0], parsed.target_id, scope_label
+                        )
+                    )
+                elif len(workspace_matches) > 1:
+                    alternatives = ", ".join(
+                        f"{kind}:{parsed.target_id}" for kind in workspace_matches
+                    )
+                    findings.append(
+                        f"affected_edges entry {raw!r} is ambiguous -- it names more than one "
+                        f"real target kind in this workspace; write one of {alternatives!r}"
+                    )
+                else:
+                    findings.append(
+                        f"affected_edges entry {raw!r} does not name a real boundary, bridge or "
+                        "obligation in this workspace -- a degradation must locate its shortfall "
+                        "in a real artifact, never an invented id"
+                    )
                 continue
             if len(matches) > 1:
                 alternatives = ", ".join(f"{kind}:{parsed.target_id}" for kind in matches)
@@ -280,6 +382,11 @@ def resolve_affected_edges(
                 continue
             kind = matches[0]
             identity = f"{kind}:{parsed.target_id}"
+            if identity in ambiguous:
+                findings.append(
+                    f"affected_edges entry {raw!r} is ambiguous -- {ambiguous[identity]}"
+                )
+                continue
 
         if identity in seen:
             findings.append(

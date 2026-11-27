@@ -166,6 +166,7 @@ from bridge_harness import (
 from degradation_targets import (  # noqa: E402
     CG3_CONDITION,
     TargetIndex,
+    discover_boundary_identity_collisions,
     discover_target_index,
     resolve_affected_edges,
 )
@@ -3516,23 +3517,39 @@ def _scoped_target_eligibility(
     eligible while a sibling cluster's does not. A reference that points
     at no valid artifact, or an id declared by more than one crate, is
     recorded as a gap/ambiguity and fails closed at resolution time."""
-    contracts = _boundary_contracts_for(workspace, descriptor)
-    valid_boundary_ids = frozenset(contracts)
-    duplicate_ids, crates_by_id = _boundary_identity_collisions(workspace, descriptor)
-
     ambiguous: dict[str, str] = {}
-    for boundary_id in sorted(duplicate_ids):
-        ambiguous[f"boundary:{boundary_id}"] = (
-            f"boundary {boundary_id!r} has more than one candidate contract in one "
-            "canonical _boundaries/ directory, so a degradation cannot identify which "
-            "artifact it means"
-        )
-    for boundary_id, crates in sorted(crates_by_id.items()):
-        if len(crates) > 1:
+    if descriptor is not None:
+        contracts = _boundary_contracts_for(workspace, descriptor)
+        valid_boundary_ids = frozenset(contracts)
+        duplicate_ids, crates_by_id = _boundary_identity_collisions(workspace, descriptor)
+        for boundary_id in sorted(duplicate_ids):
             ambiguous[f"boundary:{boundary_id}"] = (
-                f"boundary {boundary_id!r} is declared by valid contracts in more than one "
-                f"crate ({', '.join(sorted(crates))}); boundary_id is not unique here, so a "
-                "degradation cannot associate the target with exactly one artifact"
+                f"boundary {boundary_id!r} has more than one candidate contract in one "
+                "canonical _boundaries/ directory, so a degradation cannot identify which "
+                "artifact it means"
+            )
+        for boundary_id, crates in sorted(crates_by_id.items()):
+            if len(crates) > 1:
+                ambiguous[f"boundary:{boundary_id}"] = (
+                    f"boundary {boundary_id!r} is declared by valid contracts in more than one "
+                    f"crate ({', '.join(sorted(crates))}); boundary_id is not unique here, so a "
+                    "degradation cannot associate the target with exactly one artifact"
+                )
+    else:
+        # No descriptor means no per-crate validated lookup, but that is
+        # not a licence to fall back to every artifact in the workspace:
+        # the cluster-scoped association below is what stops a sibling
+        # target releasing this cluster. The structural index supplies
+        # existence, and duplicate canonical files still fail closed.
+        structural_index = discover_target_index(workspace)
+        valid_boundary_ids = structural_index.boundary_ids
+        duplicate_ids = set()
+        crates_by_id: dict[str, set[str]] = {}
+        for boundary_id, paths in discover_boundary_identity_collisions(workspace).items():
+            ambiguous[f"boundary:{boundary_id}"] = (
+                f"boundary {boundary_id!r} is declared by more than one canonical boundary "
+                f"contract ({', '.join(paths)}); boundary_id does not identify exactly one "
+                "artifact, so a degradation cannot associate the target"
             )
 
     eligible_boundaries: set[str] = set()
@@ -3615,9 +3632,25 @@ def _scoped_target_eligibility(
                     "workspace",
                 )
 
+    if descriptor is not None:
+        workspace_boundary_ids = frozenset(
+            set(contracts) | duplicate_ids | set(crates_by_id)
+        )
+        workspace_bridge_ids = frozenset(bridges)
+    else:
+        structural_index = discover_target_index(workspace)
+        workspace_boundary_ids = frozenset(
+            set(structural_index.boundary_ids) | duplicate_ids
+        )
+        # The caller's validated bridge map is the resolvable set; the
+        # structural scan is only for diagnostics ("real but invalid"
+        # rather than "does not exist").
+        workspace_bridge_ids = frozenset(
+            set(structural_index.bridge_ids) | set(bridges)
+        )
     workspace_index = TargetIndex(
-        boundary_ids=frozenset(set(contracts) | duplicate_ids | set(crates_by_id)),
-        bridge_ids=frozenset(bridges),
+        boundary_ids=workspace_boundary_ids,
+        bridge_ids=workspace_bridge_ids,
         obligation_ids=_declared_obligation_ids(manifests),
     )
     index = TargetIndex(
@@ -3653,8 +3686,11 @@ def check_degradation_targets(
     cluster's closure and dependency-reached scope by an established
     cross-reference. A valid boundary or bridge that belongs only to a
     sibling cluster is not a located target here, however real it is;
-    obligations are likewise limited to manifests in scope. That is the
-    representation a cluster-local CG3 gap with no boundary or bridge
+    obligations are likewise limited to manifests in scope. Without a
+    descriptor the structural index only establishes that an artifact
+    exists: the same association rules still decide eligibility, so a
+    sibling target is refused on that path too (chainlink #255). That is
+    the representation a cluster-local CG3 gap with no boundary or bridge
     uses instead of an invented edge.
 
     The findings are untagged. A target defect is not a closure
@@ -3664,25 +3700,18 @@ def check_degradation_targets(
     if record is None:
         return []
 
-    if descriptor is not None:
-        eligibility = _scoped_target_eligibility(
-            workspace, scope, manifests, bridges, descriptor
-        )
-        index = eligibility.index
-        workspace_index = eligibility.workspace_index
-        gaps = eligibility.gaps
-        ambiguous = eligibility.ambiguous
-    else:
-        # No descriptor: there is no validated boundary/bridge lookup to
-        # associate artifacts with this closure. Keep the structural
-        # workspace index rather than silently accepting any string or
-        # rejecting every boundary; obligations are still cluster-scoped.
-        index = discover_target_index(
-            workspace, work_packages=set(scope.work_packages)
-        )
-        workspace_index = discover_target_index(workspace)
-        gaps = {}
-        ambiguous = {}
+    # The scoping rule is the same with or without a descriptor. A
+    # descriptor supplies the validated per-crate boundary/bridge lookup;
+    # without one, the structural index supplies existence and the same
+    # manifest/cluster cross-references still decide association, so a
+    # sibling-only target is refused either way.
+    eligibility = _scoped_target_eligibility(
+        workspace, scope, manifests, bridges, descriptor
+    )
+    index = eligibility.index
+    workspace_index = eligibility.workspace_index
+    gaps = eligibility.gaps
+    ambiguous = eligibility.ambiguous
 
     _, problems = resolve_affected_edges(
         record.get("affected_edges"),

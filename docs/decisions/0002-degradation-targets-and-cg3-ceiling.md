@@ -70,7 +70,10 @@ by a sibling cluster is therefore refused, as is an id two crates both declare
 (ambiguous, so it cannot identify one artifact). Legitimate local and
 dependency-reached targets, including legacy bare ids that resolve uniquely,
 still release. `validate-closure` remains the structural workspace-wide check;
-only the release gate computes the closure and can decide association.
+only the release gate computes the closure and can decide association. The
+same association rule applies when G14 is invoked without a project descriptor:
+the structural index may establish that a real artifact exists, but it never
+makes a sibling-only target eligible (chainlink #255).
 
 ## Compatibility and migration
 

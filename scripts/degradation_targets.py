@@ -149,6 +149,38 @@ def _canonical_ids(workspace: Path, directory_name: str, id_field: str) -> froze
     return frozenset(found)
 
 
+def discover_boundary_identity_collisions(workspace: Path) -> dict[str, tuple[str, ...]]:
+    """Boundary ids declared by more than one canonical contract.
+
+    The structural counterpart of gate-g14's per-crate collision check: it
+    is used when no descriptor (and therefore no per-crate boundary
+    lookup) is available. Two canonical files whose ``boundary_id`` is
+    their own stem still identify a single id, so a record naming it
+    cannot say which artifact it means and must fail closed rather than
+    let the gate pick one. Values are workspace-relative paths, sorted,
+    for the diagnostic.
+    """
+    locations: dict[str, set[str]] = {}
+    if not workspace.is_dir():
+        return {}
+    for path in workspace.glob("**/_boundaries/*.json"):
+        if path.name.endswith(".draft") or not path.is_file():
+            continue
+        data = _load_json(path)
+        if data is None or data.get("boundary_id") != path.stem:
+            continue
+        try:
+            location = path.relative_to(workspace).as_posix()
+        except ValueError:
+            location = path.as_posix()
+        locations.setdefault(path.stem, set()).add(location)
+    return {
+        boundary_id: tuple(sorted(paths))
+        for boundary_id, paths in sorted(locations.items())
+        if len(paths) > 1
+    }
+
+
 def _manifest_obligation_ids(workspace: Path, work_packages: set[str] | None = None) -> frozenset[str]:
     """Obligation ids declared by work-package manifests.
 

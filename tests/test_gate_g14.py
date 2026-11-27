@@ -1233,6 +1233,118 @@ class DegradationTargetTest(GateTestCase):
         self.assertNotIn("released under an accepted degradation record", printed)
         self.assertIn(self.SIBLING_BRIDGE_ID, printed)
 
+    def test_a_sibling_target_cannot_ratify_this_cluster_without_a_descriptor(self):
+        """The descriptor-less fallback is still cluster-scoped.
+
+        Before #255 it fell back to a workspace-wide structural index, so
+        a real sibling boundary or bridge resolved and could release this
+        cluster whenever the gate was called without a descriptor. The
+        structural index may establish that an artifact exists; only the
+        cluster's own cross-references may make it eligible.
+        """
+        self.add_sibling_edge_artifacts()
+        manifests, _ = load_manifests(self.ws.root)
+        providers, _ = build_provider_index(manifests)
+        closure = compute_closure(["WP-A"], manifests, providers)
+        bridges, _ = load_bridges(self.ws.root, self.ws.descriptor)
+
+        for target in (
+            f"boundary:{self.SIBLING_BOUNDARY_ID}",
+            f"bridge:{self.SIBLING_BRIDGE_ID}",
+        ):
+            record = valid_degradation()
+            record["affected_edges"] = [target]
+            findings = check_degradation_targets(
+                self.ws.root, "scheduler-core", record, closure, manifests,
+                bridges, None,
+            )
+            self.assertTrue(
+                any(
+                    target in str(finding)
+                    and "not part of the closure or dependency-reached scope" in str(finding)
+                    for finding in findings
+                ),
+                [str(finding) for finding in findings],
+            )
+
+        local = valid_degradation()
+        local["affected_edges"] = [
+            f"boundary:{self.LOCAL_BOUNDARY_ID}",
+            f"bridge:{self.LOCAL_BRIDGE_ID}",
+        ]
+        self.assertEqual(
+            check_degradation_targets(
+                self.ws.root, "scheduler-core", local, closure, manifests,
+                bridges, None,
+            ),
+            [],
+        )
+
+    def test_a_same_crate_sibling_boundary_and_bridge_are_not_in_scope(self):
+        """A sibling is defined by the closure, not by the crate it lives in.
+
+        Two clusters can share a crate (chainlink #213 already established
+        that for C_static). A boundary and bridge required only by the
+        sibling work package are therefore still out of this cluster's
+        scope even though both artifacts live under the same crate.
+        """
+        self.ws.add_same_crate_sibling_cluster()
+        boundary_id = "other_run__to__sibling_pop"
+        bridge_id = "BR-SAME-CRATE-001"
+        self.ws.write(
+            f"crates/scheduler/specs/_boundaries/{boundary_id}.json",
+            {
+                "schema_version": "1.0",
+                "boundary_id": boundary_id,
+                "caller": {"concept": "Other", "method": "run"},
+                "callee": {"concept": "Sibling", "method": "pop"},
+                "callee_guarantees": ["Sibling.C001"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.write(
+            f"crates/scheduler/specs/_bridges/{bridge_id}.json",
+            bridge_spec(
+                bridge_id=bridge_id,
+                protocol_class="pairwise",
+                boundary_id=boundary_id,
+                callee_requirement="Sibling.C001",
+                caller="Other",
+            ),
+        )
+        self.ws.patch(
+            "ci/manifest/WP-OTHER-SAME.json",
+            lambda data: data["definition_of_done"][
+                "required_preconditions_to_establish"
+            ].append({
+                "bridge_id": bridge_id,
+                "required_assurance": required_assurance(
+                    ("callee-precondition-established",)
+                ),
+                "callsite_requirement": "all-discovered-resolved",
+            }),
+        )
+
+        manifests, _ = load_manifests(self.ws.root)
+        providers, _ = build_provider_index(manifests)
+        closure = compute_closure(["WP-A"], manifests, providers)
+        bridges, _ = load_bridges(self.ws.root, self.ws.descriptor)
+        for target in (f"boundary:{boundary_id}", f"bridge:{bridge_id}"):
+            record = valid_degradation()
+            record["affected_edges"] = [target]
+            findings = check_degradation_targets(
+                self.ws.root, "scheduler-core", record, closure, manifests,
+                bridges, self.ws.descriptor,
+            )
+            self.assertTrue(
+                any(
+                    target in str(finding)
+                    and "not part of the closure or dependency-reached scope" in str(finding)
+                    for finding in findings
+                ),
+                [str(finding) for finding in findings],
+            )
+
     def test_local_boundary_and_bridge_targets_still_release(self):
         """The scoping must not reject legitimate in-cluster targets:
         the local bridge is required by WP-A, and its boundary is the

@@ -56,6 +56,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import adjudicator  # noqa: E402
 import next_action  # noqa: E402
 import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
@@ -1958,6 +1959,42 @@ def _run_schema() -> dict:
     return json.loads(resources.resource_path("docs", "verifier-run-schema.json").read_text())
 
 
+PRODUCER_PROVENANCE_FILENAME = "producer-provenance.json"
+
+
+def _producer_provenance() -> dict | None:
+    """Run-linked identity of the build producing this record, or None.
+
+    Only a packaged build that verifies its own archive says which build
+    actually ran (scripts/adjudicator.py). A source checkout is unattested by
+    construction (`verified: "unknown"`), and a packaged build whose running
+    bytes do not match its embedded manifest must not donate its identity to
+    the record either: both publish no provenance output.
+
+    The record binds this document as an ordinary v1.0 ``outputs`` entry, so
+    no schema change is needed and no caller supplies a provenance file.
+    """
+    try:
+        info = adjudicator.current_identity()
+    except Exception:  # noqa: BLE001 -- identity is optional run metadata
+        return None
+    if not adjudicator.identity_ok(info):
+        return None
+    provenance = {
+        "schema": "ligature-producer-provenance/1.0",
+        "product_name": info.get("product_name"),
+        "product_version": info.get("version"),
+        "content_hash": info.get("content_hash"),
+    }
+    if info.get("source_commit") is not None:
+        provenance["source_commit"] = info["source_commit"]
+    if info.get("source_dirty") is not None:
+        provenance["source_dirty"] = info["source_dirty"]
+        if info["source_dirty"] is True and info.get("working_tree_diff_hash") is not None:
+            provenance["working_tree_diff_hash"] = info["working_tree_diff_hash"]
+    return provenance
+
+
 def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
     files: list[dict] = []
     if not proof_dir.is_dir():
@@ -2476,6 +2513,19 @@ def execute_verifier_run(
     else:
         status = "completed"
     outputs = _output_files(run.run_root, run.proof_dir)
+    provenance = _producer_provenance()
+    if provenance is not None:
+        provenance_path = run.run_root / PRODUCER_PROVENANCE_FILENAME
+        write_atomically(
+            provenance_path,
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n",
+        )
+        outputs.append(
+            {
+                "path": PRODUCER_PROVENANCE_FILENAME,
+                "sha256": _sha256_file(provenance_path),
+            }
+        )
     process = {
         "exit_code": exit_code,
         "timed_out": timed_out,

@@ -551,6 +551,7 @@ from validate_work_package import load_validator as load_work_package_validator 
 from validate_work_package import validate_file as validate_work_package_file  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
 import verifier_run  # noqa: E402
+import verifier_run_export  # noqa: E402
 from select_pilot_cluster import exit_code_for as _pilot_exit_code_for  # noqa: E402
 from select_pilot_cluster import render_report as _render_pilot_report  # noqa: E402
 from select_pilot_cluster import select_pilot  # noqa: E402
@@ -3357,6 +3358,57 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
     return 0 if record["status"] == "completed" else 1
 
 
+def cmd_export_verifier_run(args: argparse.Namespace) -> int:
+    """Export one published verifier run as a read-only version record (#256)."""
+    workspace = _require_workspace_root_exists(args.workspace)
+    try:
+        document = verifier_run_export.export_run(workspace, args.run)
+    except verifier_run_export.ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.out is None:
+        print(json.dumps(document, indent=2, sort_keys=True))
+        return 0
+    out = args.out if args.out.is_absolute() else workspace / args.out
+    try:
+        verifier_run_export.write_export(workspace, args.run, out, document)
+    except verifier_run_export.ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(_rel(out, workspace))
+    return 0
+
+
+def cmd_check_verifier_run(args: argparse.Namespace) -> int:
+    """Recompute one verifier run's evidence against a retained export (#256)."""
+    workspace = _require_workspace_root_exists(args.workspace)
+    expected = None
+    try:
+        if args.expected is not None:
+            expected_path = (
+                args.expected if args.expected.is_absolute() else workspace / args.expected
+            )
+            try:
+                expected = json.loads(expected_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise verifier_run_export.ExportError(
+                    f"{expected_path} is not readable JSON: {exc}"
+                ) from exc
+            if not isinstance(expected, dict):
+                raise verifier_run_export.ExportError(
+                    f"{expected_path} is not a JSON object"
+                )
+        report = verifier_run_export.check_run(workspace, args.run, expected)
+    except verifier_run_export.ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(verifier_run_export.render_check(report))
+    return 0 if report["overall"] == verifier_run_export.MATCH else 1
+
+
 def cmd_record_assurance(args: argparse.Namespace) -> int:
     """`ligature record-assurance <work-package> --proof ...` or
     `--verus-json ... --verus-function ...` / `--kani-crate ... --kani-harness ...`
@@ -4778,6 +4830,46 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="machine-readable output",
     )
     run_verifier_p.set_defaults(func=cmd_run_verifier)
+
+    export_verifier_run_p = sub.add_parser(
+        "export-verifier-run",
+        help=(
+            "Export one published verifier run as a read-only version record "
+            "scoped to this workspace (chainlink #256)"
+        ),
+    )
+    export_verifier_run_p.add_argument(
+        "--run", type=Path, required=True,
+        help="a published run.json or its run directory",
+    )
+    export_verifier_run_p.add_argument(
+        "--out", type=Path, default=None,
+        help="write the export here (default: print it); keep it outside the workspace when retaining it",
+    )
+    export_verifier_run_p.set_defaults(func=cmd_export_verifier_run)
+
+    check_verifier_run_p = sub.add_parser(
+        "check-verifier-run",
+        help=(
+            "Recompute a verifier run's recorded evidence and compare it with "
+            "a retained export; executes no verifier (chainlink #256)"
+        ),
+    )
+    check_verifier_run_p.add_argument(
+        "--run", type=Path, required=True,
+        help="a published run.json or its run directory",
+    )
+    check_verifier_run_p.add_argument(
+        "--expected", type=Path, default=None,
+        help=(
+            "a previously retained export; without it the raw run.json digest "
+            "is only a baseline for a later comparison"
+        ),
+    )
+    check_verifier_run_p.add_argument(
+        "--json", action="store_true", help="machine-readable evidence report",
+    )
+    check_verifier_run_p.set_defaults(func=cmd_check_verifier_run)
 
     validate_callsites_p = sub.add_parser(
         "validate-callsites",

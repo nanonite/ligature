@@ -220,6 +220,16 @@
       "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; a Verus run forwards `-- --output-json` and captures the crate document to `proof/verus.json` as a hashed output, while `validate-work-package`/`doctor` report a manifest function that no descriptor crate directory resolves; `--check` revalidates a published record, including the Verus result, without executing (plan.md \u00a78.6, chainlink #219/#222)."
     },
     {
+      "name": "export-verifier-run",
+      "func": "cmd_export_verifier_run",
+      "stable_mapping": "generator; read-only export of one schema-valid native verifier-run record as a version record scoped to the selected workspace, preserving the recorded run_root spelling and native schema version/revision and carrying the raw run.json digest, native configuration digest, lockfile, input references with resolution bases, cache listing metadata, verifier/toolchain, and producer metadata only from the run's own digest-matching producer-provenance.json output (chainlink #256)."
+    },
+    {
+      "name": "check-verifier-run",
+      "func": "cmd_check_verifier_run",
+      "stable_mapping": "validator; read-only evidence check of one native verifier-run record against a retained export, recomputing the raw record digest, native configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and the cache names-and-sizes listing; mismatch and unavailable stay distinct, an incomplete check is never a match, and the command confers no verifier or release-policy approval (chainlink #256)."
+    },
+    {
       "name": "validate",
       "func": "cmd_validate",
       "stable_mapping": "validate boundary"
@@ -939,7 +949,13 @@
       "path": "scripts/verifier_run.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219)."
+      "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219). A verified packaged build also publishes `producer-provenance.json` and binds it in `outputs` (chainlink #256)."
+    },
+    {
+      "path": "scripts/verifier_run_export.py",
+      "role": "generator",
+      "disposition": "runtime-required",
+      "summary": "chainlink #256: read-only version-record export and evidence check for one published verifier run. Export preserves the native schema version/revision, exact run.json digest, recorded run_root spelling, artifact identity scoped to the workspace, native configuration digest and input references with resolution bases, lockfile, cache listing metadata and producer metadata only from the run's own digest-matching producer-provenance.json. Check recomputes the raw record digest, configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and cache names-and-sizes listing, distinguishing match, mismatch and unavailable without approving current verifier or release policy."
     },
     {
       "path": "scripts/verus_binary.py",
@@ -994,6 +1010,10 @@
     },
     {
       "path": "docs/verifier-run-schema.json",
+      "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/verifier-run-export-schema.json",
       "disposition": "runtime-required"
     },
     {
@@ -1628,6 +1648,11 @@
       "path": "tests/test_release_diff.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_verifier_run_export.py",
+      "kind": "regression",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1792,16 +1817,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 126,
+      "runtime-required": 128,
       "excluded": 2,
-      "documentation": 16,
+      "documentation": 17,
       "installed-template": 4,
-      "test-only": 95,
+      "test-only": 96,
       "vendored-runtime": 1
     },
-    "total_entries": 244,
-    "test_count": 79,
-    "registered_cli_command_count": 58
+    "total_entries": 248,
+    "test_count": 80,
+    "registered_cli_command_count": 60
   },
   "documentation_and_templates": [
     {
@@ -1858,6 +1883,11 @@
       "path": "docs/release-process.md",
       "disposition": "documentation",
       "summary": "chainlink #227: release checklist, cross-release behavior diff gate, corpus/allowlist format, and the breaking-change policy (exit-code and severity-escalation changes require a Changed (behavior) changelog heading, migration guidance, decision record, and cross-release diff)."
+    },
+    {
+      "path": "docs/verifier-run-export.md",
+      "disposition": "documentation",
+      "summary": "chainlink #256: the read-only verifier-run version-record pilot -- export shape and artifact identity, run-linked producer provenance and its match/mismatch/unavailable states, evidence-check rules (raw record bytes, native configuration digest, raw-byte inputs/outputs, cache names-and-sizes), and the explicit boundary that export and checking confer no verifier or release-policy approval."
     }
   ]
 }

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import verifier_run  # noqa: E402
+import verifier_run_export  # noqa: E402
 import verus_binary  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
@@ -569,6 +570,98 @@ class ResolutionTest(VerifierRunFixture):
             self.assertEqual(
                 verifier_run.validate_verifier_run(self.root, run.record_path), []
             )
+
+    def test_a_verified_build_publishes_run_linked_producer_provenance(self):
+        identity = {
+            "kind": "zipapp",
+            "product_name": "ligature",
+            "version": "1.6.7",
+            "verified": "true",
+            "interpreter_ok": True,
+            "content_hash": "sha256:" + "a" * 64,
+            "source_commit": "cafebabe",
+            "source_dirty": True,
+            "working_tree_diff_hash": "sha256:" + "b" * 64,
+            "verifier_matrix_error": None,
+            "matrix_evidence_errors": [],
+        }
+        with patch(
+            "verifier_run.adjudicator.current_identity", return_value=identity
+        ):
+            run = self.resolve("creusot", run_id="run-producer-provenance")
+            record = verifier_run.execute_verifier_run(self.fake_run(run))
+        path = run.run_root / verifier_run.PRODUCER_PROVENANCE_FILENAME
+        self.assertTrue(path.is_file())
+        payload = json.loads(path.read_text())
+        self.assertEqual(payload["product_version"], "1.6.7")
+        self.assertEqual(payload["content_hash"], identity["content_hash"])
+        self.assertEqual(payload["source_commit"], "cafebabe")
+        self.assertIs(payload["source_dirty"], True)
+        self.assertEqual(
+            payload["working_tree_diff_hash"], identity["working_tree_diff_hash"]
+        )
+        entries = {output["path"]: output["sha256"] for output in record["outputs"]}
+        self.assertEqual(
+            entries[verifier_run.PRODUCER_PROVENANCE_FILENAME],
+            verifier_run._sha256_file(path),
+        )
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+        exported = verifier_run_export.export_run(self.root, run.run_root)
+        self.assertEqual(exported["producer_version"], "1.6.7")
+        self.assertEqual(exported["producer"]["status"], "match")
+        report = verifier_run_export.check_run(self.root, run.run_root, exported)
+        self.assertEqual(report["overall"], "match")
+
+    def test_an_unattested_build_publishes_no_producer_provenance(self):
+        for identity in (
+            {
+                "kind": "source-checkout",
+                "product_name": "ligature",
+                "version": "1.6.7",
+                "verified": "unknown",
+                "interpreter_ok": True,
+                "content_hash": None,
+                "source_commit": None,
+                "source_dirty": None,
+                "working_tree_diff_hash": None,
+                "verifier_matrix_error": None,
+                "matrix_evidence_errors": [],
+            },
+            {
+                "kind": "zipapp",
+                "product_name": "ligature",
+                "version": "1.6.7",
+                "verified": "false",
+                "interpreter_ok": True,
+                "content_hash": "sha256:" + "c" * 64,
+                "source_commit": "cafebabe",
+                "source_dirty": False,
+                "working_tree_diff_hash": None,
+                "verifier_matrix_error": None,
+                "matrix_evidence_errors": [],
+            },
+        ):
+            with self.subTest(verified=identity["verified"]):
+                with patch(
+                    "verifier_run.adjudicator.current_identity",
+                    return_value=identity,
+                ):
+                    run = self.resolve(
+                        "creusot", run_id=f"run-unattested-{identity['verified']}"
+                    )
+                    record = verifier_run.execute_verifier_run(self.fake_run(run))
+                self.assertFalse(
+                    (run.run_root / verifier_run.PRODUCER_PROVENANCE_FILENAME).exists()
+                )
+                self.assertNotIn(
+                    verifier_run.PRODUCER_PROVENANCE_FILENAME,
+                    {output["path"] for output in record["outputs"]},
+                )
+                exported = verifier_run_export.export_run(self.root, run.run_root)
+                self.assertIsNone(exported["producer_version"])
+                self.assertEqual(exported["producer"]["status"], "unavailable")
 
     def test_kani_refuses_a_non_default_feature_set_it_cannot_pass(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(

@@ -4844,7 +4844,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_verifier_run_p.add_argument(
         "--out", type=Path, default=None,
-        help="write the export here (default: print it); keep it outside the workspace when retaining it",
+        help=(
+            "write the export to this new file (default: print it); the "
+            "destination must not exist or name recorded evidence or cache contents"
+        ),
     )
     export_verifier_run_p.set_defaults(func=cmd_export_verifier_run)
 

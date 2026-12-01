@@ -333,6 +333,54 @@ class WriteAtomicallyUnitTest(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(self.destination.stat().st_mode), 0o640)
 
 
+class WriteAtomicallyExclusiveUnitTest(unittest.TestCase):
+    """`atomic_write.write_atomically_exclusive` creates a new file only."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.destination = Path(self._tmp.name) / "out.json"
+
+    def test_creates_a_new_file_and_its_parent_directories(self):
+        nested = Path(self._tmp.name) / "a" / "b" / "out.json"
+        atomic_write.write_atomically_exclusive(nested, "export\n")
+        self.assertEqual(nested.read_text(), "export\n")
+
+    def test_refuses_an_existing_file_and_preserves_its_bytes(self):
+        self.destination.write_text("original\n")
+        with self.assertRaises(FileExistsError):
+            atomic_write.write_atomically_exclusive(self.destination, "replacement\n")
+        self.assertEqual(self.destination.read_text(), "original\n")
+        self.assertEqual(list(self.destination.parent.glob("*.tmp")), [])
+
+    def test_refuses_a_symlink_and_preserves_its_target(self):
+        target = Path(self._tmp.name) / "target.json"
+        target.write_text("original\n")
+        self.destination.symlink_to(target)
+        with self.assertRaises(FileExistsError):
+            atomic_write.write_atomically_exclusive(self.destination, "replacement\n")
+        self.assertTrue(self.destination.is_symlink())
+        self.assertEqual(target.read_text(), "original\n")
+        self.assertEqual(list(self.destination.parent.glob("*.tmp")), [])
+
+    def test_a_failure_leaves_no_temp_file_and_no_destination(self):
+        with patch("atomic_write.os.fsync", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                atomic_write.write_atomically_exclusive(self.destination, "content")
+        self.assertEqual(list(self.destination.parent.glob("*.tmp")), [])
+        self.assertFalse(self.destination.exists())
+
+    def test_a_new_file_gets_the_umask_derived_mode(self):
+        saved = os.umask(0o077)
+        try:
+            atomic_write.write_atomically_exclusive(self.destination, "x")
+        finally:
+            os.umask(saved)
+        self.assertEqual(
+            stat.S_IMODE(self.destination.stat().st_mode), 0o666 & ~0o077
+        )
+
+
 class FailureWritesNothingTest(GenerationTestCase):
     """The load-bearing property: every failure mode leaves the workspace
     exactly as it was, never a partial or degraded artifact."""

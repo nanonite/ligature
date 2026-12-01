@@ -40,6 +40,56 @@ def _umask_default_mode() -> int:
     return 0o666 & ~umask
 
 
+def write_atomically_exclusive(destination: Path, content: str) -> None:
+    """Create `destination` with `content`, failing if it already exists.
+
+    `write_atomically` deliberately replaces an existing destination. Some
+    callers (the verifier-run export, chainlink #257) must instead prove they
+    are creating a *new* file: a destination that already exists -- evidence,
+    an unrelated file, even a dangling symlink -- is a refusal, never a
+    replacement. Checking `destination.exists()` before calling
+    `write_atomically` would leave a check-then-replace race; this function
+    closes it at the filesystem operation itself.
+
+    Content is written to a same-directory temporary file, flushed and
+    fsynced, then hard-linked to `destination`. `os.link` fails with
+    `FileExistsError` atomically when `destination` already exists and never
+    follows a final-component symlink, so a concurrent creation cannot be
+    clobbered and a crash before the link leaves the destination untouched.
+    The temporary name is removed afterwards; only the complete destination
+    remains. A genuinely new destination gets the same umask-derived mode as
+    `write_atomically` (a pre-existing destination has no mode to preserve,
+    because none may exist).
+    """
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=destination.parent, prefix=f".{destination.name}.", suffix=".tmp"
+    )
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        # Set the mode on the temp file before publishing it. Unlike the
+        # replacing writer there is no existing mode to preserve, and doing
+        # it before the link keeps a chmod failure from leaving a published
+        # destination behind.
+        os.chmod(tmp_name, _umask_default_mode())
+        os.link(tmp_name, destination)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    try:
+        os.unlink(tmp_name)
+    except OSError:
+        # The destination is already complete and correct; a leftover hidden
+        # temp name must not turn a successful create into a reported failure.
+        pass
+
+
 def write_atomically(destination: Path, content: str) -> None:
     """Write `content` to `destination` such that any failure partway
     through -- disk full, process killed, an interrupted syscall -- leaves

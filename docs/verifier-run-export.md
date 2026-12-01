@@ -30,8 +30,37 @@ python3 scripts/verifier_run_export.py check \
 `--run` accepts either a `run.json` or its run directory. `export` prints the
 artifact JSON when `--out` is omitted. `check --json` prints the evidence
 report. Exit codes are `0` for a complete match, `1` for a mismatch or an
-incomplete check, and `2` for usage or an unreadable/invalid record or export.
-The export shape is pinned by `docs/verifier-run-export-schema.json`.
+incomplete check, and `2` for usage, an unreadable/invalid record or export, or
+a refused output destination. The export shape is pinned by
+`docs/verifier-run-export-schema.json`.
+
+## Safe export destination
+
+`export --out` creates a **new** file only. The export is read-only with
+respect to the selected run, so its destination fails closed when it is:
+
+- the `run.json` record, any recorded `input_hashes` path, the configuration
+  lockfile, any recorded output (including `producer-provenance.json`) or the
+  recorded configuration file, even when that path is currently missing;
+- inside the run's Cargo cache directory;
+- an existing file, directory or symlink of any kind, so an unrelated file is
+  never clobbered.
+
+Comparison uses resolved real paths, so `..`/`.` aliases, symlinks (including
+a symlinked parent directory) and absolute custom output roots cannot disguise
+an evidence path. A destination that is, lies inside, or would block a recorded
+evidence path (for example by creating a file where a missing recorded input
+needs a directory) is refused as well. Writer errors report the destination and
+the protected evidence it matched; a destination already present reports that a
+new path is required.
+
+Creation is an atomic exclusive link: the document is written and fsynced to a
+same-directory temporary file, then published only if the destination still
+does not exist. `write_atomically`'s replace step is deliberately not used
+here, so a destination appearing after the pre-check is refused rather than
+replaced, and a failure leaves no partial export and no change to the record or
+its evidence. To retain an export, give it a new path (normally outside the
+workspace, as in the example above).
 
 ## Export
 

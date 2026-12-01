@@ -10,6 +10,8 @@ run-linked producer provenance vs. an exporter's own build identity.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -649,6 +651,22 @@ class ReadOnlyTest(RunRecordFixture):
 
 
 class CliTest(RunRecordFixture):
+    def export_code(self, out: Path) -> tuple[int, str]:
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            code = verifier_run_export.main(
+                [
+                    "export",
+                    "--workspace",
+                    str(self.workspace),
+                    "--run",
+                    str(self.run_dir),
+                    "--out",
+                    str(out),
+                ]
+            )
+        return code, stderr.getvalue()
+
     def test_export_writes_outside_the_workspace_and_check_exits_zero(self):
         self.add_producer()
         expected = Path(self._tmp.name) / "expected.json"
@@ -694,6 +712,207 @@ class CliTest(RunRecordFixture):
         )
         self.assertEqual(code, 2)
         self.assertEqual((self.run_dir / "run.json").read_bytes(), before)
+
+    def test_export_refuses_every_recorded_evidence_file(self):
+        self.add_producer()
+        evidence = {
+            "recorded input": self.workspace / "src/input.txt",
+            "configuration lockfile": self.workspace / "Cargo.lock",
+            "recorded output": self.run_dir / "proof/proof.json",
+            "producer provenance": (
+                self.run_dir / verifier_run_export.PRODUCER_PROVENANCE_FILENAME
+            ),
+            "Cargo cache directory": (
+                self.cache_root / "registry/index/seed.txt"
+            ),
+        }
+        for label, path in evidence.items():
+            with self.subTest(label=label):
+                before = path.read_bytes()
+                code, stderr = self.export_code(path)
+                self.assertEqual(code, 2)
+                self.assertIn(label, stderr)
+                self.assertEqual(path.read_bytes(), before)
+
+    def test_export_refuses_missing_recorded_input_and_output_paths(self):
+        missing_input = "src/missing-input.txt"
+        missing_output = "proof/missing-output.json"
+        hashes = dict(self.record["input_hashes"])
+        hashes[missing_input] = "sha256:" + "1" * 64
+        hashes["nested/new/missing.txt"] = "sha256:" + "4" * 64
+        self.make_record(
+            input_hashes=hashes,
+            outputs=[
+                {
+                    "path": missing_output,
+                    "sha256": "sha256:" + "2" * 64,
+                }
+            ],
+        )
+        for label, path in (
+            ("recorded input", self.workspace / missing_input),
+            ("recorded output", self.run_dir / missing_output),
+            (
+                "recorded input directory prefix",
+                self.workspace / missing_input / "export.json",
+            ),
+            (
+                "recorded input ancestor",
+                self.workspace / "nested",
+            ),
+        ):
+            with self.subTest(label=label):
+                code, stderr = self.export_code(path)
+                self.assertEqual(code, 2)
+                self.assertIn(
+                    "recorded input" if label.startswith("recorded input") else label,
+                    stderr,
+                )
+                self.assertFalse((self.workspace / missing_input).exists())
+                self.assertFalse((self.run_dir / missing_output).exists())
+                self.assertFalse((self.workspace / "nested").exists())
+
+    def test_export_resolves_aliases_and_symlinks_to_recorded_evidence(self):
+        self.make_record(
+            input_hashes={
+                **self.record["input_hashes"],
+                "src/missing-input.txt": "sha256:" + "3" * 64,
+            }
+        )
+        alias = self.workspace / "src/../src/input.txt"
+        link = Path(self._tmp.name) / "input-link.txt"
+        link.symlink_to(self.workspace / "src/input.txt")
+        linked_dir = Path(self._tmp.name) / "src-link"
+        linked_dir.symlink_to(self.workspace / "src")
+        missing_via_link = linked_dir / "missing-input.txt"
+
+        for label, path in (
+            ("dot-dot alias", alias),
+            ("file symlink", link),
+            ("symlinked parent for a missing input", missing_via_link),
+        ):
+            with self.subTest(label=label):
+                code, stderr = self.export_code(path)
+                self.assertEqual(code, 2)
+                self.assertIn("recorded input", stderr)
+                self.assertEqual(
+                    (self.workspace / "src/input.txt").read_text(),
+                    "matching input\n",
+                )
+                self.assertFalse((self.workspace / "src/missing-input.txt").exists())
+
+    def test_export_refuses_evidence_under_an_absolute_custom_root(self):
+        custom_run = Path(self._tmp.name) / "custom-runs" / "run-custom"
+        self.make_record(run_root_text=str(custom_run), run_dir=custom_run)
+        external_input = Path(self._tmp.name) / "external-input.txt"
+        external_input.write_text("external evidence\n")
+        hashes = dict(self.record["input_hashes"])
+        hashes[str(external_input)] = _sha(external_input)
+        self.make_record(
+            run_root_text=str(custom_run),
+            run_dir=custom_run,
+            input_hashes=hashes,
+        )
+        document = verifier_run_export.export_run(self.workspace, custom_run)
+        self.assertEqual(document["run_root"], str(custom_run))
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            for label, path in (
+                ("custom-root output", custom_run / "proof/proof.json"),
+                ("absolute external input", external_input),
+            ):
+                with self.subTest(label=label):
+                    before = path.read_bytes()
+                    code = verifier_run_export.main(
+                        [
+                            "export",
+                            "--workspace",
+                            str(self.workspace),
+                            "--run",
+                            str(custom_run),
+                            "--out",
+                            str(path),
+                        ]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_safe_export_creates_a_new_file_and_never_replaces_it(self):
+        self.add_producer()
+        before = {
+            path.relative_to(self.workspace).as_posix(): path.read_bytes()
+            for path in sorted(self.workspace.rglob("*"))
+            if path.is_file()
+        }
+        destination = self.workspace / "exports/run-1.export.json"
+        code, stderr = self.export_code(destination)
+        self.assertEqual(code, 0, stderr)
+        document = verifier_run_export.export_run(self.workspace, self.run_dir)
+        self.assertEqual(
+            json.loads(destination.read_text(encoding="utf-8")),
+            document,
+        )
+        self.assertEqual(
+            before,
+            {
+                path.relative_to(self.workspace).as_posix(): path.read_bytes()
+                for path in sorted(self.workspace.rglob("*"))
+                if path.is_file() and path != destination
+            },
+        )
+
+        original = destination.read_bytes()
+        code, stderr = self.export_code(destination)
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite existing file", stderr)
+        self.assertEqual(destination.read_bytes(), original)
+
+    def test_a_racing_destination_is_refused_by_the_exclusive_create(self):
+        destination = Path(self._tmp.name) / "race.json"
+        destination.write_text("unrelated bytes\n")
+        with patch("verifier_run_export.os.path.lexists", return_value=False):
+            code, stderr = self.export_code(destination)
+        self.assertEqual(code, 2)
+        self.assertIn("refusing to overwrite existing file", stderr)
+        self.assertEqual(destination.read_text(), "unrelated bytes\n")
+
+    def test_the_ligature_cli_applies_the_same_output_policy(self):
+        import pipeline
+
+        before = (self.workspace / "src/input.txt").read_bytes()
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code = pipeline.main(
+                [
+                    "--workspace",
+                    str(self.workspace),
+                    "export-verifier-run",
+                    "--run",
+                    str(self.run_dir),
+                    "--out",
+                    str(self.workspace / "src/input.txt"),
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("recorded input", stderr.getvalue())
+        self.assertEqual((self.workspace / "src/input.txt").read_bytes(), before)
+
+        destination = Path(self._tmp.name) / "pipeline-export.json"
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = pipeline.main(
+                [
+                    "--workspace",
+                    str(self.workspace),
+                    "export-verifier-run",
+                    "--run",
+                    str(self.run_dir),
+                    "--out",
+                    str(destination),
+                ]
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(destination.read_text(encoding="utf-8"))["run_id"], "run-1"
+        )
 
     def test_check_exits_one_for_a_mismatch_and_two_for_an_invalid_export(self):
         _document, path = self.export_file()

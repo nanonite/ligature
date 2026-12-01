@@ -20,47 +20,31 @@ native format has no revision field, so the export says `"revision": null`.
 ```sh
 python3 scripts/verifier_run_export.py export \
   --workspace . --run ci/results/verifier-runs/WP-DEMO/creusot/run-1 \
-  --out /path/outside/the/workspace/run-1.export.json
+  > /path/you/choose/run-1.export.json
 
 python3 scripts/verifier_run_export.py check \
   --workspace . --run ci/results/verifier-runs/WP-DEMO/creusot/run-1 \
-  --expected /path/outside/the/workspace/run-1.export.json
+  --expected /path/you/choose/run-1.export.json
 ```
 
-`--run` accepts either a `run.json` or its run directory. `export` prints the
-artifact JSON when `--out` is omitted. `check --json` prints the evidence
-report. Exit codes are `0` for a complete match, `1` for a mismatch or an
-incomplete check, and `2` for usage, an unreadable/invalid record or export, or
-a refused output destination. The export shape is pinned by
+`--run` accepts either a `run.json` or its run directory. `export` always prints
+the artifact JSON to stdout. `--out` is refused with an actionable message;
+use shell redirection if you want to retain the document. Shell redirection is
+performed before Ligature starts and may overwrite or create any path, so
+choosing a safe destination is the caller's responsibility. `check --json`
+prints the evidence report. Exit codes are `0` for a complete match, `1` for a
+mismatch or an incomplete check, and `2` for usage or an unreadable/invalid
+record or export. The export shape is pinned by
 `docs/verifier-run-export-schema.json`.
 
-## Safe export destination
+These commands were introduced after the 1.6.7 bundle. Source-checkout users
+of the earlier `--out` pilot must remove that option and retain stdout themselves.
 
-`export --out` creates a **new** file only. The export is read-only with
-respect to the selected run, so its destination fails closed when it is:
-
-- the `run.json` record, any recorded `input_hashes` path, the configuration
-  lockfile, any recorded output (including `producer-provenance.json`) or the
-  recorded configuration file, even when that path is currently missing;
-- inside the run's Cargo cache directory;
-- an existing file, directory or symlink of any kind, so an unrelated file is
-  never clobbered.
-
-Comparison uses resolved real paths, so `..`/`.` aliases, symlinks (including
-a symlinked parent directory) and absolute custom output roots cannot disguise
-an evidence path. A destination that is, lies inside, or would block a recorded
-evidence path (for example by creating a file where a missing recorded input
-needs a directory) is refused as well. Writer errors report the destination and
-the protected evidence it matched; a destination already present reports that a
-new path is required.
-
-Creation is an atomic exclusive link: the document is written and fsynced to a
-same-directory temporary file, then published only if the destination still
-does not exist. `write_atomically`'s replace step is deliberately not used
-here, so a destination appearing after the pre-check is refused rather than
-replaced, and a failure leaves no partial export and no change to the record or
-its evidence. To retain an export, give it a new path (normally outside the
-workspace, as in the example above).
+The exporter writes nothing to disk: it cannot validate, protect, create, rename
+or replace a redirected destination. Avoid redirecting to the run record,
+recorded input/output paths, lockfile, producer provenance, configuration, or
+Cargo cache. The `check --expected` option remains available for comparing a
+retained export on a later invocation.
 
 ## Export
 

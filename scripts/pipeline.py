@@ -3360,22 +3360,16 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
 
 def cmd_export_verifier_run(args: argparse.Namespace) -> int:
     """Export one published verifier run as a read-only version record (#256)."""
+    if args.out is not None:
+        print(verifier_run_export.OUT_UNSUPPORTED_MESSAGE, file=sys.stderr)
+        return 2
     workspace = _require_workspace_root_exists(args.workspace)
     try:
         document = verifier_run_export.export_run(workspace, args.run)
     except verifier_run_export.ExportError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
-    if args.out is None:
-        print(json.dumps(document, indent=2, sort_keys=True))
-        return 0
-    out = args.out if args.out.is_absolute() else workspace / args.out
-    try:
-        verifier_run_export.write_export(workspace, args.run, out, document)
-    except verifier_run_export.ExportError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    print(_rel(out, workspace))
+    print(json.dumps(document, indent=2, sort_keys=True))
     return 0
 
 
@@ -4844,10 +4838,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     export_verifier_run_p.add_argument(
         "--out", type=Path, default=None,
-        help=(
-            "write the export to this new file (default: print it); the "
-            "destination must not exist or name recorded evidence or cache contents"
-        ),
+        help="unsupported; export JSON to stdout and redirect it yourself if needed",
     )
     export_verifier_run_p.set_defaults(func=cmd_export_verifier_run)
 

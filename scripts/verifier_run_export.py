@@ -36,18 +36,14 @@ Deliberate limits:
   -- never ``match``. Mismatch and unavailable stay distinct.
 
 Both commands are read-only with respect to the selected record and evidence.
-``write_export`` creates a new destination only: it refuses the record, every
-recorded input/lockfile/output/configuration/producer-provenance path (present
-or missing), anything inside the Cargo cache, and any existing file, then
-publishes through an atomic exclusive link so a racing creation cannot be
-replaced.
+The ``export`` command writes its JSON document to stdout only. It never opens
+or creates a destination path; retaining the output is the caller's choice.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -55,7 +51,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import resources  # noqa: E402
 import verifier_run  # noqa: E402
-from atomic_write import write_atomically_exclusive  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
 EXPORT_SCHEMA = "ligature-verifier-run-export/1.0"
@@ -69,6 +64,14 @@ MATCH = "match"
 MISMATCH = "mismatch"
 UNAVAILABLE = "unavailable"
 BASELINE = "baseline"
+
+
+OUT_UNSUPPORTED_MESSAGE = (
+    "--out is no longer supported; export JSON to stdout only. To retain it, "
+    "remove --out and redirect stdout to a new path yourself. Shell redirection "
+    "runs before Ligature and may overwrite or create any path; destination "
+    "safety is your responsibility."
+)
 
 
 class ExportError(Exception):
@@ -420,172 +423,6 @@ def export_run(workspace: Path, run: Path) -> dict:
     return export
 
 
-def _resolved_for_comparison(path: Path) -> Path:
-    """One canonical spelling for an evidence/output comparison.
-
-    ``resolve(strict=False)`` normalizes ``.``/``..`` and follows every
-    symlink that already exists, while still resolving a path whose final
-    component is missing. That is what makes a missing recorded input or
-    output, a symlinked parent directory and an ordinary ``..`` alias all
-    compare equal to the evidence they name. A symlink loop is unreadable
-    input: fail closed rather than guess.
-    """
-    try:
-        return path.resolve(strict=False)
-    except (OSError, RuntimeError) as exc:
-        raise ExportError(f"{path} cannot be resolved safely: {exc}") from exc
-
-
-def _evidence_targets(
-    workspace: Path, record_path: Path, record: dict
-) -> tuple[list[tuple[str, Path]], list[tuple[str, Path]]]:
-    """Every file and directory subtree an export must never write over.
-
-    Paths come from the record, not from the filesystem, so a recorded input
-    or output that is currently missing is protected exactly like a present
-    one. Each reference keeps the same resolution bases the evidence check
-    uses: inputs and the lockfile resolve under the workspace and then the run
-    directory, outputs and producer provenance resolve under the run
-    directory, and an absolute reference is used verbatim (a custom output
-    root outside the workspace is ordinary evidence).
-    """
-    run_dir = record_path.parent
-    files: list[tuple[str, Path]] = [("run record", record_path)]
-    subtrees: list[tuple[str, Path]] = []
-
-    def add_file(label: str, recorded: object, bases: tuple[Path, ...]) -> None:
-        if not isinstance(recorded, str) or not recorded:
-            return
-        candidate = Path(recorded)
-        if candidate.is_absolute():
-            files.append((label, candidate))
-            return
-        for base in bases:
-            files.append((label, base / candidate))
-
-    configuration = record.get("configuration") or {}
-    lockfile = configuration.get("lockfile") or {}
-    add_file(
-        "configuration lockfile",
-        lockfile.get("path"),
-        (workspace, run_dir),
-    )
-    add_file(
-        "configuration file",
-        configuration.get("config_file"),
-        (workspace, run_dir),
-    )
-    for recorded in sorted(record.get("input_hashes") or {}):
-        add_file("recorded input", recorded, (workspace, run_dir))
-    add_file(
-        "producer provenance",
-        PRODUCER_PROVENANCE_FILENAME,
-        (run_dir,),
-    )
-    for item in record.get("outputs") or []:
-        if isinstance(item, dict):
-            add_file("recorded output", item.get("path"), (run_dir,))
-
-    cache = record.get("cache")
-    if isinstance(cache, dict):
-        recorded = cache.get("path")
-        if isinstance(recorded, str) and recorded:
-            candidate = Path(recorded)
-            subtrees.append(
-                (
-                    "Cargo cache directory",
-                    candidate if candidate.is_absolute() else workspace / candidate,
-                )
-            )
-    return files, subtrees
-
-
-def _refuse_protected_destination(
-    workspace: Path, record_path: Path, record: dict, destination: Path
-) -> None:
-    """Fail closed before any write reaches recorded evidence (#257).
-
-    Protection is decided on resolved real paths, so ``..``/``.`` aliases,
-    symlinks to a recorded file and symlinked parent directories cannot
-    disguise the destination. Missing recorded paths are compared the same
-    way, so a path the record names but the filesystem does not currently
-    contain is still off limits.
-    """
-    resolved_destination = _resolved_for_comparison(destination)
-    files, subtrees = _evidence_targets(workspace, record_path, record)
-    for label, candidate in files:
-        resolved_candidate = _resolved_for_comparison(candidate)
-        if (
-            resolved_destination == resolved_candidate
-            or resolved_candidate in resolved_destination.parents
-            or resolved_destination in resolved_candidate.parents
-        ):
-            raise ExportError(
-                f"refusing to write the export to {destination}: it is, is "
-                f"inside, or would block this run's {label} ({candidate}); "
-                "choose a new file outside the recorded evidence"
-            )
-    for label, candidate in subtrees:
-        resolved_candidate = _resolved_for_comparison(candidate)
-        if (
-            resolved_destination == resolved_candidate
-            or resolved_candidate in resolved_destination.parents
-            or resolved_destination in resolved_candidate.parents
-        ):
-            raise ExportError(
-                f"refusing to write the export to {destination}: it is, is "
-                f"inside, or would block this run's {label} ({candidate}); "
-                "choose a new file outside the recorded evidence"
-            )
-
-
-def write_export(workspace: Path, run: Path, out: Path, document: dict) -> Path:
-    """Create one new export file without ever touching recorded evidence.
-
-    The export is read-only with respect to the selected run, so its output
-    is a *new* file under a fail-closed policy (#257):
-
-    * the destination must not be the run record, a recorded input, the
-      lockfile, a recorded output, the run-linked producer provenance or the
-      recorded configuration file -- including when that file is currently
-      missing;
-    * it must not be inside the run's Cargo cache directory;
-    * it must not already exist, whether as a regular file, directory or
-      symlink, which also protects unrelated files from being clobbered.
-
-    Evidence checks use resolved real paths (aliases, ``..``, symlinks and
-    custom absolute roots all compare correctly), and creation itself uses an
-    atomic exclusive link, so a destination that appears after the check is
-    still refused rather than replaced. Any failure leaves the record and its
-    evidence byte-for-byte untouched and writes no partial export.
-    """
-    workspace = workspace.resolve()
-    record_path = _run_record_path(workspace, run)
-    _raw, record = _load_native_record(record_path)
-    _validate_native(record, record_path)
-    _refuse_protected_destination(workspace, record_path, record, out)
-    if os.path.lexists(out):
-        raise ExportError(
-            f"refusing to overwrite existing file {out}; choose a new export "
-            "destination"
-        )
-    try:
-        write_atomically_exclusive(
-            out, json.dumps(document, indent=2, sort_keys=True) + "\n"
-        )
-    except FileExistsError as exc:
-        # The destination appeared after the pre-check (or is a dangling
-        # symlink the pre-check could not see): the exclusive link refused it.
-        raise ExportError(
-            f"refusing to overwrite existing file {out}; choose a new export "
-            "destination"
-        ) from exc
-    except OSError as exc:
-        raise ExportError(f"cannot write the export to {out}: {exc}") from exc
-    return out
-
-
-
 def _check(
     check: str,
     outcome: str,
@@ -918,7 +755,10 @@ def main(argv: list[str]) -> int:
     )
     export_parser.add_argument("--workspace", type=Path, default=Path("."))
     export_parser.add_argument("--run", type=Path, required=True)
-    export_parser.add_argument("--out", type=Path, default=None)
+    export_parser.add_argument(
+        "--out", type=Path, default=None,
+        help="unsupported; export JSON to stdout and redirect it yourself if needed",
+    )
 
     check_parser = sub.add_parser(
         "check", help="recompute one run's evidence and compare with an export"
@@ -931,17 +771,11 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "export":
-            document = export_run(args.workspace, args.run)
-            if args.out is None:
-                print(json.dumps(document, indent=2, sort_keys=True))
-                return 0
-            out = args.out if args.out.is_absolute() else args.workspace / args.out
-            try:
-                write_export(args.workspace, args.run, out, document)
-            except ExportError as exc:
-                print(f"error: {exc}", file=sys.stderr)
+            if args.out is not None:
+                print(OUT_UNSUPPORTED_MESSAGE, file=sys.stderr)
                 return 2
-            print(out)
+            document = export_run(args.workspace, args.run)
+            print(json.dumps(document, indent=2, sort_keys=True))
             return 0
         expected = None
         if args.expected is not None:

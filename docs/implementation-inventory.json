@@ -222,7 +222,7 @@
     {
       "name": "export-verifier-run",
       "func": "cmd_export_verifier_run",
-      "stable_mapping": "generator; read-only export of one schema-valid native verifier-run record as a version record scoped to the selected workspace, preserving the recorded run_root spelling and native schema version/revision and carrying the raw run.json digest, native configuration digest, lockfile, input references with resolution bases, cache listing metadata, verifier/toolchain, and producer metadata only from the run's own digest-matching producer-provenance.json output (chainlink #256)."
+      "stable_mapping": "generator; read-only export of one schema-valid native verifier-run record as a version record scoped to the selected workspace, written to stdout only. Preserves the native schema version/revision, run_root, raw run.json digest, configuration digest, lockfile, input references, cache metadata and run-linked producer provenance. --out is refused (#258); callers may redirect stdout and own destination safety."
     },
     {
       "name": "check-verifier-run",
@@ -955,7 +955,7 @@
       "path": "scripts/verifier_run_export.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #256: read-only version-record export and evidence check for one published verifier run. Export preserves the native schema version/revision, exact run.json digest, recorded run_root spelling, artifact identity scoped to the workspace, native configuration digest and input references with resolution bases, lockfile, cache listing metadata and producer metadata only from the run's own digest-matching producer-provenance.json. Check recomputes the raw record digest, configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and cache names-and-sizes listing, distinguishing match, mismatch and unavailable without approving current verifier or release policy."
+      "summary": "chainlink #256/#258: stdout-only version-record export and evidence check for one published verifier run. Export preserves the native schema version/revision, exact run.json digest, recorded run_root spelling, artifact identity scoped to the workspace, native configuration digest, input references, lockfile, cache metadata and run-linked producer metadata. The CLI refuses --out and never writes a destination; stdout redirection is controlled by the caller. Check recomputes the raw record digest, configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and cache names-and-sizes listing, distinguishing match, mismatch and unavailable without approving current verifier or release policy."
     },
     {
       "path": "scripts/verus_binary.py",

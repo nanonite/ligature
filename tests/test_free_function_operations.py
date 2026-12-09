@@ -82,6 +82,17 @@ class FreeFunctionConceptSpecTest(unittest.TestCase):
         spec["queries"][0]["rust_sig"] = "fn mask(self, crc: u32) -> u32"
         self.assertTrue(findings(spec))
 
+    def test_a_typed_self_by_value_query_is_still_refused(self):
+        for sig in ("fn mask(self: Self) -> u32", "fn mask(self: Box<Self>, crc: u32) -> u32"):
+            spec = codec_spec()
+            spec["queries"][0]["rust_sig"] = sig
+            self.assertTrue(findings(spec), sig)
+
+    def test_a_binding_that_merely_starts_with_self_is_still_a_free_function(self):
+        spec = codec_spec()
+        spec["queries"][0]["rust_sig"] = "fn mask(self_crc: u32) -> u32"
+        self.assertEqual(findings(spec), [])
+
     def test_existing_self_receiver_queries_are_unchanged(self):
         spec = codec_spec()
         spec["queries"][0]["rust_sig"] = "fn mask(&self, crc: u32) -> u32"

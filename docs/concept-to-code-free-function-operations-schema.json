@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/concept-to-code-free-function-operations-schema.json",
+  "title": "concept-to-code free-function operations, proposed (chainlink #259)",
+  "description": "The patch requested upstream by docs/concept-to-code-modifications.md gap #8, tracked as chainlink #259 and mirrored from port workspace #280. It makes a module free function a first-class concept operation without changing any existing &self semantics: (1) a pure query may be receiverless, so `fn mask(crc: u32) -> u32` is a query instead of being forced into commands; (2) `queries` may be empty or omitted from the struct/trait conditional, so a command-only concept is expressible; (3) at least one query or command is still required, so a concept cannot declare no operations at all. This file is NOT consumed as the live schema -- vendor/concept-to-code is a read-only submodule pin and scripts/validate_concept_spec.py applies these exact fields in memory, the same posture gaps #5/#6/#7 established. It exists so the proposed shape is testable and cannot silently drift from the code applying it. Reproduced on 1.6.7: a free-function query failed G1a with \"does not match '^fn\\\\s+...\\\\s*\\\\(&self[),]'\", and a spec omitting queries failed the struct/trait conditional at allOf/0/then/required.",
+  "query_rust_sig": {
+    "type": "string",
+    "pattern": "^fn\\s+[A-Za-z_][A-Za-z0-9_]*\\s*\\((?:&self[),]|\\)|[A-Za-z_][A-Za-z0-9_]*\\s*:)",
+    "description": "Rust method or receiverless free-function signature. Queries must be pure observations: an `&self` method or a free function whose first parameter is an ordinary named binding. `&mut self` remains rejected by construction (a mutable receiver is a command), and `self` by value is rejected. The `&self` alternative is byte-for-byte the vendored precondition, so every query valid today stays valid."
+  },
+  "queries": {
+    "minItems": 0,
+    "description": "May be empty when the concept is command-only. The struct/trait conditional no longer requires the field, so `queries: []` and an omitted `queries` are both accepted; a concept that also omits commands is still refused by at_least_one_operation."
+  },
+  "struct_trait_required": [
+    "commands",
+    "constraints",
+    "adversary_table"
+  ],
+  "at_least_one_operation": [
+    {
+      "required": [
+        "queries"
+      ],
+      "properties": {
+        "queries": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "commands"
+      ],
+      "properties": {
+        "commands": {
+          "minItems": 1
+        }
+      }
+    }
+  ]
+}

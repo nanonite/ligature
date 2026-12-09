@@ -113,15 +113,26 @@ same verifier.
 
 ### 3. `queries` and `commands`
 
-- `queries` — constructors and observational behaviors. Each query's
-  `rust_sig` must take `&self` and return a value; `pure` is `true` by
-  construction (Step B rejects mutable query signatures).
+- `queries` — pure observations. A query's `rust_sig` is either an
+  `&self` method (`fn value(&self) -> u32`) or an explicitly receiverless
+  free function (`fn mask(crc: u32) -> u32`). Both are pure: `pure` is
+  `true` by construction. A free-function query's first parameter is an
+  ordinary named argument (`crc: u32`), never `&self`/`&mut self`; a
+  mutable receiver remains a command, not a query (chainlink #259).
 - `commands` — state-changing behaviors and constructors. Each command's
-  `rust_sig` takes `&mut self` or is an associated function.
+  `rust_sig` takes `&mut self` or is an associated/free function, e.g.
+  `fn put_fixed32(out: &mut Vec<u8>, value: u32)` (the caller owns the
+  buffer; the concept owns the encoding).
+- A concept may be **command-only** when it has no meaningful receiver
+  observation: emit `"queries": []` (or omit `queries`) and at least one
+  command. A concept must still declare at least one query or command —
+  an operation-free spec is refused. Existing `&self` concepts are
+  unchanged; do not rewrite them as free functions.
 
 A query has no name field of its own — concept-to-code embeds the name in
 `rust_sig` (plan.md §2's "de facto id"). The function name embedded in
-`rust_sig` is how witness specs reference a query.
+`rust_sig` is how witness specs reference a query, whether the query is an
+`&self` method or a free function.
 
 ### 4. `constraints` — invariants, preconditions, postconditions
 
@@ -168,14 +179,16 @@ Each entry names the depended-on concept's crate and concept, plus a
 exactly. `additionalProperties`: false throughout (including nested
 objects); do not add fields it doesn't declare, however useful they seem.
 
-The `witness_required` field on queries, the `id` field on constraints, and
-the `review` block are this pipeline's own extensions (chainlink #33, #40
-and #105), recorded at `docs/concept-to-code-witness-required-schema.json`,
-`docs/concept-to-code-constraint-id-schema.json` and
-`docs/concept-to-code-modifications.md` gap #7. They are accepted as
-optional by this pipeline's drafting and discovery tooling (`review` is
-required only in the approved form); the vendored schema itself does not
-yet include them.
+The `witness_required` field on queries, the `id` field on constraints,
+the `review` block, and the receiverless-query/command-only forms are this
+pipeline's own extensions (chainlink #33, #40, #105 and #259), recorded at
+`docs/concept-to-code-witness-required-schema.json`,
+`docs/concept-to-code-constraint-id-schema.json`,
+`docs/concept-to-code-modifications.md` gap #7, and
+`docs/concept-to-code-free-function-operations-schema.json`. They are
+accepted as optional by this pipeline's drafting and discovery tooling
+(`review` is required only in the approved form); the vendored schema
+itself does not yet include them.
 
 When an existing spec lacks IDs, revise it through this template: run
 `ligature draft 3 concept-to-code <crate>/specs/<concept_snake_case>.json`,

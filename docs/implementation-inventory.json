@@ -1157,6 +1157,10 @@
       "path": "docs/scope-reduction-schema.json",
       "disposition": "runtime-required",
       "summary": "chainlink #232/#238: strict schema for one ci/results/scope_reductions.jsonl entry -- reduce/restore action, region, reason, capability_gap, evidence path+sha256, verifier, tool_version, reviewer, timestamp, restore target, and the prev_entry_hash/entry_hash chain."
+    },
+    {
+      "path": "docs/concept-to-code-free-function-operations-schema.json",
+      "disposition": "runtime-required"
     }
   ],
   "schema_examples": [
@@ -1653,6 +1657,11 @@
       "path": "tests/test_verifier_run_export.py",
       "kind": "regression",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_free_function_operations.py",
+      "kind": "schema",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1735,6 +1744,11 @@
       "path": "tests/fixtures/release_diff",
       "disposition": "test-only",
       "note": "chainlink #227 cross-release gate fixtures: two fake release binaries (v1.5.2 and v1.6.0), canned check --json responses, a synthetic alpha pilot, a corpus example using root_env only, and an allowlist example. No real pilot path is committed."
+    },
+    {
+      "path": "tests/fixtures/free_function_operations",
+      "disposition": "test-only",
+      "note": "Free-function concept-operation fixture (chainlink #259): receiverless pure query, caller-buffer command, same-basename wrong-target control, and two crates sharing one source file through #[path] for the deferred extractor gap."
     }
   ],
   "vendored_runtime_assets": [
@@ -1817,15 +1831,15 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 128,
+      "runtime-required": 129,
       "excluded": 2,
       "documentation": 17,
       "installed-template": 4,
-      "test-only": 96,
+      "test-only": 98,
       "vendored-runtime": 1
     },
-    "total_entries": 248,
-    "test_count": 80,
+    "total_entries": 251,
+    "test_count": 81,
     "registered_cli_command_count": 60
   },
   "documentation_and_templates": [

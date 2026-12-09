@@ -271,3 +271,50 @@ check (#82) answering a question about a shape the artifact does not
 carry. Because there is no upstream `$def` for a top-level property to
 drift from, the drift guard here is that read: a change to this
 pipeline's review-block shape reaches the concept spec too, or not at all.
+
+### 8. Free-function operations: receiverless queries and command-only concepts — decided: extend the schema
+
+Found by the LevelDB mixed-verifier port (port workspace #280, chainlink
+#259): the shared codec/CRC helpers are module free functions, not
+`&self` methods. Two independent parts of the vendored schema made that
+shape inexpressible, and both were reproduced on the 1.6.7 bundle:
+
+1. **No receiverless pure query.** `$defs.query.properties.rust_sig` is
+   `^fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(&self[),]`, so a pure scalar observer
+   such as `fn mask(crc: u32) -> u32` was refused with **G1a/error** and
+   could only be written as a command — even though a command says
+   "state change" and `mask` has neither a receiver nor state.
+2. **No command-only concept.** The struct/trait conditional
+   (`allOf/0/then`) requires `queries`, and `queries` has `minItems: 1`.
+   A concept made only of free functions therefore had to invent a
+   meaningless `&self` query; omitting `queries` failed at
+   **allOf/0/then/required**, and `"queries": []` failed at `minItems`.
+
+**Decided: apply three tightly-scoped extensions in memory**, recorded
+field-for-field in `docs/concept-to-code-free-function-operations-schema.json`
+and applied by `scripts/validate_concept_spec.load_extended_concept_spec_schema()`:
+
+- `query.rust_sig` accepts a receiverless pure function beside the
+  existing `&self` form. The `&self` alternative is unchanged, and
+  `&mut self` remains rejected: a mutable receiver is a command, not an
+  observation. `self` by value is also rejected.
+- `queries` may be empty or omitted from the struct/trait conditional, so
+  a command-only concept is expressible.
+- A struct/trait concept must still declare at least one query **or**
+  command. This keeps "no receiver observation" from silently becoming
+  "no operations", which would make an empty spec look purposeful.
+
+Query references already match by the function name embedded in
+`rust_sig`, so witnesses and G18 resolve a free-function query with no
+further change; the acceptance tests pin that. Command-only concepts are
+also inert to `emit_stubs.py`, which iterates the query array and uses
+`.get()` throughout.
+
+Tracked as chainlink issue #259. **Implementation status:** not applied
+upstream; `vendor/concept-to-code` remains an unmodified read-only pin.
+The extractor half — binding module free-function calls (including
+distinct owners sharing a source file via `#[path]`) to
+`CS-...` callsites — is **deferred** to a separate change; the issue
+allows extraction to land separately, and `extract_c_static`'s existing
+honesty counters continue to report those calls as unattributed rather
+than inventing a concept identity.

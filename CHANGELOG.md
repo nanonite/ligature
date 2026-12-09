@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- #259: free-function helpers are now expressible as first-class concept operations without changing existing `&self` semantics. A pure query may be receiverless (`fn mask(crc: u32) -> u32`) as well as an `&self` method; `&mut self` and `self` by value remain refused as queries. A struct/trait concept may be command-only by omitting `queries` or declaring `"queries": []`, while a concept with no query and no command is still refused. Witness query resolution and G18's `witness_required` discovery already match by the function name embedded in `rust_sig`, so free-function queries resolve with no separate reference format. The extensions are applied in memory by `scripts/validate_concept_spec.py` and recorded in `docs/concept-to-code-free-function-operations-schema.json`; the vendored `concept-to-code` submodule is untouched. Extractor support for binding module free-function calls (including owners sharing a file via `#[path]`) to `CS-...` callsites is deferred to a separate change; the existing honesty counters still report those calls as unattributed/out of scope rather than inventing an identity. Acceptance fixture and gap reproduction: `tests/fixtures/free_function_operations/`, `tests/test_free_function_operations.py`.
+
 ## [1.6.8] - 2026-12-01
 
 ### Added

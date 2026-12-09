@@ -1882,15 +1882,17 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             "record_assurance.subprocess.run", side_effect=self.fake_kani()
         ):
             outcome = self.record()
-        self.assertIn(self.OBLIGATION, outcome.scope_warnings)
-        record = self.report()["obligation_records"][0]["record"]
-        self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
-        manifests, closure, reports, findings = self.gate_view()
-        self.assertEqual(findings, [])
-        self.assertEqual(gate_g14.check_record_certificates(self.root, closure, reports, manifests), [])
-        blocked = gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports)
-        self.assertEqual(len(blocked), 1)
-        self.assertIn("minimum_scope['input_domain']", blocked[0].reason)
+            self.assertIn(self.OBLIGATION, outcome.scope_warnings)
+            record = self.report()["obligation_records"][0]["record"]
+            self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
+            manifests, closure, reports, findings = self.gate_view()
+            self.assertEqual(findings, [])
+            self.assertEqual(
+                gate_g14.check_record_certificates(self.root, closure, reports, manifests), []
+            )
+            blocked = gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports)
+            self.assertEqual(len(blocked), 1)
+            self.assertIn("minimum_scope['input_domain']", blocked[0].reason)
 
     def test_installed_kani_067_produces_a_g14_consumable_record(self):
         cargo = shutil.which("cargo")

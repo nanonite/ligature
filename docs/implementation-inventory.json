@@ -557,7 +557,7 @@
       "path": "scripts/extract_c_static.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor."
+      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor, including source-identity binding of module free-function calls to concept operations across #[path] owners (chainlink #260)."
     },
     {
       "path": "scripts/gate_g14.py",
@@ -1748,7 +1748,7 @@
     {
       "path": "tests/fixtures/free_function_operations",
       "disposition": "test-only",
-      "note": "Free-function concept-operation fixture (chainlink #259): receiverless pure query, caller-buffer command, same-basename wrong-target control, and two crates sharing one source file through #[path] for the deferred extractor gap."
+      "note": "Free-function concept-operation fixture (chainlink #259/#260): receiverless pure query, caller-buffer command, same-basename wrong-target control, direct and imported calls, and two crates sharing one source file through #[path] with their own owner bindings."
     }
   ],
   "vendored_runtime_assets": [

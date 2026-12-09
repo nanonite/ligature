@@ -145,7 +145,7 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]*$" },
-          "description": "The concept universe this report is scoped to: every type with an impl block in the scanned sources. C is a relation between local concept methods, so a call whose callee cannot be any of these is out of the graph's domain (counted in out_of_scope_call_sites), not an unresolved edge -- tiering `HashMap::new()` as a medium-risk unresolved call site would bury the real dispatch risk in noise. Recorded here so the scoping decision is auditable rather than implicit."
+          "description": "The concept universe this report is scoped to: every type with an impl block in the scanned sources, plus every concept whose receiverless free-function operation has a matching module-scope function in this owner's source. C is a relation between local concept methods, so a call whose callee cannot be any of these is out of the graph's domain (counted in out_of_scope_call_sites), not an unresolved edge -- tiering `HashMap::new()` as a medium-risk unresolved call site would bury the real dispatch risk in noise. Recorded here so the scoping decision is auditable rather than implicit."
         },
         "unattributed_call_sites": {
           "type": "integer",
@@ -155,7 +155,7 @@
         "out_of_scope_call_sites": {
           "type": "integer",
           "minimum": 0,
-          "description": "Call sites inside a scanned method whose callee cannot be any local concept method (see local_concepts) -- calls into std, other crates, or free functions. Out of C's domain by construction, not unresolved edges."
+          "description": "Call sites inside a scanned method whose callee cannot be any local concept operation (see local_concepts) -- calls into std, other crates, or a free function that does not resolve to this owner's declared operation. Out of C's domain by construction, not unresolved edges."
         },
         "macro_invocations": {
           "type": "integer",

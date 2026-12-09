@@ -314,7 +314,19 @@ Tracked as chainlink issue #259. **Implementation status:** not applied
 upstream; `vendor/concept-to-code` remains an unmodified read-only pin.
 The extractor half — binding module free-function calls (including
 distinct owners sharing a source file via `#[path]`) to
-`CS-...` callsites — is **deferred** to a separate change; the issue
-allows extraction to land separately, and `extract_c_static`'s existing
-honesty counters continue to report those calls as unattributed rather
-than inventing a concept identity.
+`CS-...` callsites — now lands in `extract-c-static` 0.4.0 (chainlink #260).
+A direct `module::function(...)` or an imported `function(...)` resolves to
+the free function's own source identity (module path plus owning crate), and
+it binds to the receiverless concept operation whose `rust_sig` names it.
+The nearest crate-owned `specs/` directory supplies the operation, so two
+verifier crates that compile the same shared file bind their own operations
+(e.g. LevelDB's `StorageCodec` in the Verus owner and `Codec` in the Kani
+owner) rather than collapsing into one concept. Files reached through
+`#[path]` join that owner's `source_binding`, so the shared source is part of
+both identities. A same-basename function in a nested module (the fixture's
+`wrong_target::mask`) has a different module identity and is counted
+out-of-scope, never bound. The callee stays `general`: the extractor binds
+the call edge by source identity but does not lift a provider's bounded
+evidence or assumptions across the boundary, so a consumer input longer than
+the provider's bounded domain remains open for R1/G16 rather than being
+discharged here.

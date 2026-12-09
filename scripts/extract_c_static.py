@@ -25,19 +25,22 @@ The reporting rule that follows from that is plan.md §9's own: **"all
 discovered call sites resolved"**, never "all call sites resolved" -- see
 scripts/gate_r1_g16.py, which owns the reporting side.
 
-Scoping: C is a relation between *local concept methods*, so the concept
-universe is every type with an `impl` block in the scanned sources
-(recorded in attribution_scope.local_concepts). A call that cannot reach
-any of those -- `HashMap::new()`, a free function, another crate's API --
-is out of C's domain and is counted in out_of_scope_call_sites, not
-tiered as an unresolved edge. Tiering every std call `medium` would bury
-the real dispatch risk in noise, which is the same paralysis plan.md §9.1
-rejects a blanket `unresolved > 0 -> block` for.
+Scoping: C is a relation between *local concept operations*, so the concept
+universe is every type with an `impl` block in the scanned sources plus every
+concept whose receiverless free-function operation resolves to a module-scope
+function in this owner's source (chainlink #260). A call that cannot reach any
+of those -- `HashMap::new()`, an undeclared free function, another crate's API
+-- is out of C's domain and is counted in out_of_scope_call_sites, not tiered
+as an unresolved edge. Tiering every std call `medium` would bury the real
+dispatch risk in noise, which is the same paralysis plan.md §9.1 rejects a
+blanket `unresolved > 0 -> block` for.
 
 Classification (plan.md §9's three classes, exactly):
 
   definite-direct-call    `Type::m(..)` / `Self::m(..)` / `self.m(..)`
-                          where the concept is local and owns `m`.
+                          where the concept is local and owns `m`; also a
+                          direct or imported call to a declared module
+                          free-function operation.
   possible-dispatch       `expr.m(..)` where `m` is a local concept
                           method name but the receiver's type is unknown.
                           The method name is recorded; a concept is NOT
@@ -45,7 +48,8 @@ Classification (plan.md §9's three classes, exactly):
   unresolved-indirect-call `f(..)` / `expr(..)` where the callee cannot be
                           named at all -- a bare binding is
                           indistinguishable from a fn pointer or closure
-                          without name resolution.
+                          without name resolution, unless a `use` or module
+                          identity resolves it to a declared operation.
 
 Risk tiers: the extractor only ever emits `medium` with
 `risk_tier_source: extractor-default`. It has no basis for critical/high,
@@ -70,13 +74,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.3.0"
+EXTRACTOR_VERSION = "0.4.0"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -84,6 +89,7 @@ SUPPORTED_CALL_FORMS = [
     "associated-path-call",
     "self-method-call",
     "inherent-method-call-by-name",
+    "module-free-function-call",
 ]
 UNSUPPORTED_CALL_FORMS = [
     "macro-expanded-call",
@@ -421,6 +427,542 @@ def _find_body(tokens: list[Token], start: int, end: int) -> int:
         elif text == "{" and paren == 0 and bracket == 0 and angle == 0:
             return k
     return -1
+
+
+# --------------------------------------------------------------------------
+# Module free functions and their concept operations (chainlink #260)
+# --------------------------------------------------------------------------
+
+# A `#[path = "..."]` attribute is a string literal, so the normal token
+# stream has it blanked. Module discovery therefore reads the raw source for
+# this one attribute; every other decision still comes from the lexer.
+_PATH_ATTRIBUTE_RE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
+_SIG_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+@dataclass(frozen=True)
+class FreeFunction:
+    """A module-level Rust function, with the source identity that keeps two
+    owners of the same file apart: its own module path and the owner's file."""
+
+    name: str
+    module: tuple[str, ...]
+    path: Path
+    inline_depth: int
+
+
+@dataclass(frozen=True)
+class ConceptOperation:
+    concept: str
+    method: str
+    spec_path: Path
+
+
+@dataclass
+class SourceLayout:
+    sources: list[Path]
+    modules_by_path: dict[Path, tuple[str, ...]]
+    free_functions: list[FreeFunction]
+    uses_by_module: dict[tuple[str, ...], dict[str, tuple[str, ...]]]
+
+
+def _source_sort_key(path: Path, crate_root: Path) -> str:
+    return Path(os.path.relpath(path, crate_root)).as_posix()
+
+
+def _module_from_relative(path: Path, crate_root: Path) -> tuple[str, ...]:
+    try:
+        relative = path.relative_to(crate_root)
+    except ValueError:
+        return (path.stem,)
+    parts = list(relative.parts)
+    if not parts:
+        return ()
+    leaf = parts[-1]
+    if leaf in ("lib.rs", "main.rs", "mod.rs"):
+        parts = parts[:-1]
+    else:
+        parts[-1] = leaf.removesuffix(".rs")
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    return tuple(part for part in parts if part not in ("", "."))
+
+
+def _discover_source_files(crate_root: Path) -> list[Path]:
+    """Every `.rs` file the crate root reaches directly, plus every file
+    reached through a `#[path]` module declaration (chainlink #260).
+
+    A `#[path]` source is commonly outside the crate directory -- the LevelDB
+    fixture compiles one shared codec file into two verifier crates. It is
+    part of each owner's source identity, so it participates in the source
+    binding and in the module tree even though the crate-root glob cannot see
+    it.
+    """
+    if not crate_root.is_dir():
+        raise ExtractionError(f"crate root does not exist or is not a directory: {crate_root}")
+    discovered: set[Path] = set()
+    pending = sorted(p.resolve() for p in crate_root.glob("**/*.rs") if p.is_file())
+    discovered.update(pending)
+    while pending:
+        path = pending.pop()
+        try:
+            raw = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for match in _PATH_ATTRIBUTE_RE.finditer(raw):
+            candidate = (path.parent / match.group(1)).resolve()
+            if candidate.is_file() and candidate not in discovered:
+                discovered.add(candidate)
+                pending.append(candidate)
+    return sorted(discovered, key=lambda p: _source_sort_key(p, crate_root))
+
+
+def _path_attribute_before(raw: str, position: int) -> str | None:
+    found = None
+    for match in _PATH_ATTRIBUTE_RE.finditer(raw, 0, position):
+        between = raw[match.end():position]
+        if any(char in between for char in ";{}"):
+            continue
+        found = match.group(1)
+    return found
+
+
+def _child_module_file(
+    path: Path, name: str, raw: str, mod_token_start: int
+) -> Path | None:
+    declared = _path_attribute_before(raw, mod_token_start)
+    if declared is not None:
+        candidate = (path.parent / declared).resolve()
+        return candidate if candidate.is_file() else None
+    base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+    for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
+        resolved = candidate.resolve()
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _parse_use_tree(text: str) -> dict[str, tuple[str, ...]]:
+    """`use a::b::{c, d as e, *};` -> alias -> path. Deliberately the same
+    small grammar scripts/scope_analysis.py uses; a `use` this cannot read
+    contributes no binding rather than a guessed one."""
+    text = re.sub(r"\s*::\s*", "::", text.strip())
+    if not text:
+        return {}
+    if text.endswith("::*"):
+        return {"*": tuple(text[:-3].split("::"))}
+    if "{" in text:
+        before, inside = text.split("{", 1)
+        inside = inside.rsplit("}", 1)[0]
+        base = tuple(segment for segment in before.split("::") if segment)
+        result: dict[str, tuple[str, ...]] = {}
+        parts: list[str] = []
+        depth = 0
+        current: list[str] = []
+        for char in inside:
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+            if char == "," and depth == 0:
+                parts.append("".join(current))
+                current = []
+            else:
+                current.append(char)
+        if current:
+            parts.append("".join(current))
+        for part in parts:
+            for alias, path in _parse_use_tree(part).items():
+                result[alias] = base + path
+        return result
+    alias_match = re.search(r"\s+as\s+", text)
+    if alias_match:
+        path = text[:alias_match.start()]
+        alias = text[alias_match.end():]
+        return {alias.strip(): tuple(path.strip().split("::"))}
+    segments = tuple(segment for segment in text.split("::") if segment)
+    return {segments[-1]: segments} if segments else {}
+
+
+def _walk_module_scope(
+    tokens: list[Token],
+    start: int,
+    end: int,
+    module: tuple[str, ...],
+    path: Path,
+    raw: str,
+    inline_depth: int,
+    reachable: bool,
+    free_functions: list[FreeFunction],
+    uses_by_module: dict[tuple[str, ...], dict[str, tuple[str, ...]]],
+    children: list[tuple[Path, tuple[str, ...]]],
+) -> None:
+    uses = uses_by_module.setdefault(module, {})
+    i = start
+    while i < end:
+        text = tokens[i].text
+        if text == "mod" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            following = tokens[i + 2].text if i + 2 < end else ""
+            if following == "{":
+                close = _matching_brace(tokens, i + 2)
+                _walk_module_scope(
+                    tokens, i + 3, close, module + (name,), path, raw,
+                    inline_depth + 1, reachable, free_functions, uses_by_module,
+                    children,
+                )
+                i = close + 1
+                continue
+            if following == ";" and reachable:
+                child = _child_module_file(path, name, raw, tokens[i].start)
+                if child is not None:
+                    children.append((child, module + (name,)))
+                i += 3
+                continue
+            i += 1
+            continue
+
+        if text == "impl":
+            _name, brace = _impl_type(tokens, i)
+            if brace != -1:
+                i = _matching_brace(tokens, brace) + 1
+                continue
+            i += 1
+            continue
+
+        if text == "trait":
+            j = i + 1
+            angle = 0
+            while j < end:
+                if tokens[j].text == "<":
+                    angle += 1
+                elif tokens[j].text == ">":
+                    angle -= 1
+                elif tokens[j].text == "{" and angle == 0:
+                    j = _matching_brace(tokens, j)
+                    break
+                elif tokens[j].text == ";" and angle == 0:
+                    break
+                j += 1
+            i = j + 1
+            continue
+
+        if text == "fn" and i + 1 < end and tokens[i + 1].kind == "ident":
+            name = tokens[i + 1].text
+            body = _find_body(tokens, i + 2, end)
+            if body != -1:
+                close = _matching_brace(tokens, body)
+                if reachable and METHOD_RE.match(name):
+                    free_functions.append(FreeFunction(name, module, path, inline_depth))
+                i = close + 1
+                continue
+            i += 1
+            continue
+
+        if text == "use":
+            j = i + 1
+            statement: list[Token] = []
+            depth = 0
+            while j < end:
+                if tokens[j].text == "{":
+                    depth += 1
+                elif tokens[j].text == "}":
+                    depth -= 1
+                elif tokens[j].text == ";" and depth == 0:
+                    break
+                statement.append(tokens[j])
+                j += 1
+            rendered = " ".join(token.text for token in statement)
+            for alias, target in _parse_use_tree(rendered).items():
+                if alias == "*":
+                    uses.setdefault("*", target)
+                else:
+                    uses[alias] = target
+            i = j + 1
+            continue
+
+        if text in {"struct", "enum", "union", "type", "const", "static"}:
+            j = i + 1
+            while j < end:
+                if tokens[j].text == "{":
+                    j = _matching_brace(tokens, j) + 1
+                    break
+                if tokens[j].text == ";":
+                    j += 1
+                    break
+                j += 1
+            i = j
+            continue
+
+        i += 1
+
+
+def _source_layout(crate_root: Path) -> SourceLayout:
+    sources = _discover_source_files(crate_root)
+    modules_by_path: dict[Path, tuple[str, ...]] = {}
+    free_functions: list[FreeFunction] = []
+    uses_by_module: dict[tuple[str, ...], dict[str, tuple[str, ...]]] = {}
+    reachable: set[Path] = set()
+
+    roots = [
+        candidate
+        for candidate in (
+            crate_root / "src" / "lib.rs",
+            crate_root / "src" / "main.rs",
+            crate_root / "lib.rs",
+            crate_root / "main.rs",
+        )
+        if candidate.is_file()
+    ]
+    queue: list[tuple[Path, tuple[str, ...]]] = []
+    for root in roots:
+        resolved = root.resolve()
+        modules_by_path.setdefault(resolved, ())
+        queue.append((resolved, ()))
+
+    while queue:
+        path, module = queue.pop(0)
+        if path in reachable:
+            continue
+        reachable.add(path)
+        modules_by_path[path] = module
+        try:
+            raw = path.read_text()
+        except (OSError, UnicodeDecodeError):
+            continue
+        tokens = tokenize(strip_noncode(raw))
+        children: list[tuple[Path, tuple[str, ...]]] = []
+        _walk_module_scope(
+            tokens, 0, len(tokens), module, path, raw, 0, True,
+            free_functions, uses_by_module, children,
+        )
+        for child, child_module in children:
+            if child not in modules_by_path:
+                modules_by_path[child] = child_module
+                queue.append((child, child_module))
+
+    for path in sources:
+        modules_by_path.setdefault(path, _module_from_relative(path, crate_root))
+
+    sources = sorted(set(sources) | reachable, key=lambda p: _source_sort_key(p, crate_root))
+    return SourceLayout(sources, modules_by_path, free_functions, uses_by_module)
+
+
+def _free_function_index(free_functions: list[FreeFunction]) -> dict[tuple[tuple[str, ...], str], list[FreeFunction]]:
+    index: dict[tuple[tuple[str, ...], str], list[FreeFunction]] = {}
+    for function in free_functions:
+        index.setdefault((function.module, function.name), []).append(function)
+    return index
+
+
+def _free_path_lookup(
+    index: dict[tuple[tuple[str, ...], str], list[FreeFunction]],
+    path: tuple[str, ...],
+) -> list[FreeFunction]:
+    if not path:
+        return []
+    return index.get((path[:-1], path[-1]), [])
+
+
+def _resolve_free_function(
+    index: dict[tuple[tuple[str, ...], str], list[FreeFunction]],
+    uses: dict[str, tuple[str, ...]],
+    module: tuple[str, ...],
+    path: tuple[str, ...],
+) -> list[FreeFunction]:
+    """Resolve a call path or a bare imported name to its local free
+    function(s). `#[path]` owners keep their own module tree, so the same
+    text in two crates never resolves across owners."""
+    if not path:
+        return []
+    if len(path) == 1:
+        name = path[0]
+        if name in uses:
+            return _resolve_free_function(index, {}, module, uses[name])
+        wildcard = uses.get("*")
+        if wildcard:
+            resolved = _resolve_free_function(index, {}, module, (*wildcard, name))
+            if resolved:
+                return resolved
+        same_module = _free_path_lookup(index, (*module, name))
+        if same_module:
+            return same_module
+        return _free_path_lookup(index, path)
+    if path[0] == "crate":
+        return _free_path_lookup(index, path[1:])
+    if path[0] == "self":
+        return _free_path_lookup(index, (*module, *path[1:]))
+    if path[0] == "super":
+        base = list(module)
+        index_at = 0
+        while index_at < len(path) and path[index_at] == "super":
+            base = base[:-1]
+            index_at += 1
+        return _free_path_lookup(index, (*base, *path[index_at:]))
+    relative = _free_path_lookup(index, (*module, *path))
+    if relative:
+        return relative
+    return _free_path_lookup(index, path)
+
+
+def _path_segments(tokens: list[Token], head: int) -> tuple[str, ...]:
+    segments = [tokens[head].text]
+    index = head
+    while index >= 2 and tokens[index - 1].text == "::" and tokens[index - 2].kind == "ident":
+        segments.insert(0, tokens[index - 2].text)
+        index -= 2
+    return tuple(segments)
+
+
+def _signature_has_receiver(rust_sig: str) -> bool:
+    match = re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\((.*)", rust_sig)
+    if not match:
+        return True
+    params = match.group(1).lstrip()
+    if re.match(r"&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s*)?(?:mut\s+)?self\b", params):
+        return True
+    return bool(re.match(r"(?:mut\s+)?self\b", params))
+
+
+def _concept_spec_files(directory: Path) -> list[tuple[Path, dict]]:
+    if not directory.is_dir():
+        return []
+    found: list[tuple[Path, dict]] = []
+    for path in sorted(directory.glob("*.json")):
+        if path.name.startswith("_"):
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("concept"), str):
+            continue
+        if not isinstance(data.get("queries"), list) and not isinstance(data.get("commands"), list):
+            continue
+        found.append((path, data))
+    return found
+
+
+def _recursive_concept_spec_files(directory: Path) -> list[tuple[Path, dict]]:
+    if not directory.is_dir():
+        return []
+    found: list[tuple[Path, dict]] = []
+    for path in sorted(directory.rglob("*.json")):
+        relative = path.relative_to(directory)
+        if any(part.startswith("_") for part in relative.parts):
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(data, dict) or not isinstance(data.get("concept"), str):
+            continue
+        if not isinstance(data.get("queries"), list) and not isinstance(data.get("commands"), list):
+            continue
+        found.append((path, data))
+    return found
+
+
+def _is_under_specs_dir(path: Path, owner: Path) -> bool:
+    try:
+        path.relative_to(owner / "specs")
+    except ValueError:
+        return False
+    return True
+
+
+def _concept_operations(
+    crate_root: Path, workspace: Path, specs_search_root: Path | None
+) -> list[ConceptOperation]:
+    """Concept operations owned by the crate being extracted.
+
+    The nearest crate-local `specs/` directory wins, so `leveldb-verus` binds
+    its own `StorageCodec` operations rather than the sibling Kani `Codec`
+    declarations for the same shared source. Only when no crate-local specs
+    exist do we fall back to the declared search root. Receiver-taking
+    signatures are skipped: they are methods, not module free functions.
+    """
+    crate_root = crate_root.resolve()
+    stop = workspace.resolve()
+    specs: list[tuple[Path, dict]] = []
+    directory = crate_root
+    while True:
+        specs = _concept_spec_files(directory / "specs")
+        if specs:
+            break
+        if directory == stop or directory.parent == directory:
+            specs = []
+            break
+        directory = directory.parent
+    if not specs and specs_search_root is not None:
+        search_root = specs_search_root.resolve()
+        candidates = _recursive_concept_spec_files(search_root)
+        owners = [crate_root, *crate_root.parents]
+        specs = [
+            (path, data)
+            for path, data in candidates
+            if path.parent == search_root
+            or any(_is_under_specs_dir(path, owner) for owner in owners)
+        ]
+    if not specs:
+        specs = _concept_spec_files(stop / "specs")
+
+    operations: list[ConceptOperation] = []
+    seen: set[tuple[str, str]] = set()
+    for path, data in specs:
+        concept = data.get("concept")
+        if not isinstance(concept, str) or not CONCEPT_RE.match(concept):
+            continue
+        for section in ("queries", "commands"):
+            entries = data.get(section)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict) or not isinstance(entry.get("rust_sig"), str):
+                    continue
+                match = _SIG_NAME_RE.search(entry["rust_sig"])
+                if not match:
+                    continue
+                method = match.group(1)
+                if not METHOD_RE.match(method) or _signature_has_receiver(entry["rust_sig"]):
+                    continue
+                key = (concept, method)
+                if key in seen:
+                    continue
+                seen.add(key)
+                operations.append(ConceptOperation(concept, method, path))
+    return operations
+
+
+def _operations_by_name(
+    operations: list[ConceptOperation],
+) -> dict[str, tuple[ConceptOperation, ...]]:
+    grouped: dict[str, list[ConceptOperation]] = {}
+    for operation in operations:
+        grouped.setdefault(operation.method, []).append(operation)
+    return {name: tuple(items) for name, items in grouped.items()}
+
+
+def _operation_for_free_function(
+    function: FreeFunction,
+    operations: dict[str, tuple[ConceptOperation, ...]],
+    ambiguous_names: set[str] | None = None,
+) -> ConceptOperation | None:
+    """A free function binds to a concept operation only when it is declared
+    at module scope in its own file, exactly one concept names it, and it is
+    the only module-scope source function with that name in this owner. A
+    nested `mod wrong_target` function (inline or a child file module) has a
+    different source identity and is not folded into the outer module's
+    operation. Two concepts or two source functions claiming one name are
+    ambiguous, so neither is chosen."""
+    if function.inline_depth != 0:
+        return None
+    if ambiguous_names and function.name in ambiguous_names:
+        return None
+    candidates = {operation.concept: operation for operation in operations.get(function.name, ())}
+    if len(candidates) != 1:
+        return None
+    return next(iter(candidates.values()))
 
 
 # --------------------------------------------------------------------------
@@ -837,12 +1379,21 @@ def classify_span(
     rel_path: str,
     counters: Counters,
     attributes: list[tuple[int, int]] | None = None,
+    free_index: dict[tuple[tuple[str, ...], str], list[FreeFunction]] | None = None,
+    free_uses: dict[str, tuple[str, ...]] | None = None,
+    free_module: tuple[str, ...] = (),
+    operations: dict[str, tuple[ConceptOperation, ...]] | None = None,
+    ambiguous_free_names: set[str] | None = None,
 ) -> list[RawCallsite]:
     syntax_hash = method_syntax_hash(tokens, span)
     results: list[RawCallsite] = []
     own_methods = facts.methods_by_concept.get(span.concept, set())
     bindings = _local_bindings(tokens, span)
     attributes = attributes or []
+    free_index = free_index or {}
+    free_uses = free_uses or {}
+    operations = operations or {}
+    ambiguous_free_names = ambiguous_free_names or set()
 
     def emit(call_class: str, callee_concept, callee_method, token: Token, expression: str) -> None:
         results.append(
@@ -858,6 +1409,12 @@ def classify_span(
                 syntax_hash=syntax_hash,
             )
         )
+
+    def free_operation(path: tuple[str, ...]) -> ConceptOperation | None:
+        matches = _resolve_free_function(free_index, free_uses, free_module, path)
+        if len(matches) != 1:
+            return None
+        return _operation_for_free_function(matches[0], operations, ambiguous_free_names)
 
     for i in range(span.start, span.end + 1):
         if tokens[i].text != "(" or _in_ranges(i, attributes):
@@ -885,6 +1442,11 @@ def classify_span(
             continue
 
         if prev == "::":
+            path = _path_segments(tokens, j)
+            operation = free_operation(path)
+            if operation is not None:
+                emit("definite-direct-call", operation.concept, operation.method, head, expression)
+                continue
             owner = tokens[j - 2] if j >= 2 else None
             if owner is None or owner.kind != "ident":
                 counters.out_of_scope += 1
@@ -930,16 +1492,23 @@ def classify_span(
         # bare `name(...)`. A call on a parameter or `let` binding is a
         # call through a VALUE -- fn pointer, closure, boxed trait object
         # -- which no amount of syntax can resolve, and is precisely
-        # CG2's territory. A name that is also a local concept method is
-        # ambiguous for the same reason. Anything else is an ordinary
-        # free-function call: resolved, but not an edge between concept
-        # methods, so out of C's domain rather than unresolved.
-        if METHOD_RE.match(name) and (
-            name in bindings or name in facts.all_methods or name in facts.declared_names
-        ):
+        # CG2's territory. An explicitly imported (`use`) or same-module
+        # free function is a real operation of this owner and wins over a
+        # merely same-named method, because a method is not reachable as a
+        # bare call. A remaining name that is also a local concept method is
+        # ambiguous for the old reason; anything else is out of C's domain.
+        if METHOD_RE.match(name) and name in bindings:
             emit("unresolved-indirect-call", None, None, head, expression)
         else:
-            counters.out_of_scope += 1
+            operation = free_operation((name,))
+            if operation is not None:
+                emit("definite-direct-call", operation.concept, operation.method, head, expression)
+            elif METHOD_RE.match(name) and (
+                name in facts.all_methods or name in facts.declared_names
+            ):
+                emit("unresolved-indirect-call", None, None, head, expression)
+            else:
+                counters.out_of_scope += 1
 
     return results
 
@@ -955,7 +1524,7 @@ def _callsite_id(concept: str, method: str, index: int) -> str:
 def rust_sources(crate_root: Path) -> list[Path]:
     if not crate_root.is_dir():
         raise ExtractionError(f"crate root does not exist or is not a directory: {crate_root}")
-    return sorted(p for p in crate_root.glob("**/*.rs") if p.is_file())
+    return _discover_source_files(crate_root)
 
 
 def compute_source_binding(
@@ -967,18 +1536,22 @@ def compute_source_binding(
     """Bind an observation to its exact Rust source snapshot and config.
 
     Source paths are relative to the crate root so the binding is stable
-    across workspace copies. File names and content hashes both participate;
+    across workspace copies. A `#[path]` module outside the crate root is
+    recorded with its `..` path, because that shared file IS part of what
+    this owner compiled -- omitting it would let two verifier owners collapse
+    into one source identity. File names and content hashes both participate;
     so do the extractor identity and target/features/cfg.
     """
     listed_sources = rust_sources(crate_root) if sources is None else sources
     file_records = []
     for path in listed_sources:
         try:
-            relative = path.relative_to(crate_root).as_posix()
+            relative = Path(os.path.relpath(path, crate_root)).as_posix()
             content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
         except (OSError, ValueError) as exc:
             raise ExtractionError(f"cannot bind source file {path}: {exc}") from exc
         file_records.append({"path": relative, "sha256": content_hash})
+    file_records.sort(key=lambda record: record["path"])
 
     normalized_scope = {
         "target": config_scope["target"],
@@ -1006,8 +1579,10 @@ def extract_crate(
     crate_dir: str,
     config_scope: dict,
     previous: dict | None = None,
+    specs_search_root: Path | None = None,
 ) -> dict:
-    sources = rust_sources(crate_root)
+    layout = _source_layout(crate_root)
+    sources = layout.sources
     parsed: list[tuple[Path, list[Token], list[MethodSpan]]] = []
     facts = CrateFacts()
     counters = Counters()
@@ -1024,14 +1599,43 @@ def extract_crate(
         facts.add_declared(declared)
         parsed.append((path, tokens, spans))
 
+    operations = _concept_operations(crate_root, workspace, specs_search_root)
+    operations_by_name = _operations_by_name(operations)
+    free_index = _free_function_index(layout.free_functions)
+    module_scope_names: dict[str, int] = {}
+    for function in layout.free_functions:
+        if function.inline_depth == 0:
+            module_scope_names[function.name] = module_scope_names.get(function.name, 0) + 1
+    ambiguous_free_names = {
+        name for name, count in module_scope_names.items() if count > 1
+    }
+    bound_concepts = {
+        operation.concept
+        for function in layout.free_functions
+        for operation in [
+            _operation_for_free_function(function, operations_by_name, ambiguous_free_names)
+        ]
+        if operation is not None
+    }
+
     raw: list[RawCallsite] = []
     for path, tokens, spans in parsed:
         rel = _relative(path, workspace)
         attributes = attribute_ranges(tokens)
+        module = layout.modules_by_path.get(path.resolve(), ())
         counters.macros += count_macro_invocations(tokens, attributes)
         counters.unattributed += _count_unattributed_calls(tokens, _covered_ranges(spans), attributes)
         for span in spans:
-            raw.extend(classify_span(tokens, span, facts, rel, counters, attributes))
+            raw.extend(
+                classify_span(
+                    tokens, span, facts, rel, counters, attributes,
+                    free_index=free_index,
+                    free_uses=layout.uses_by_module.get(module, {}),
+                    free_module=module,
+                    operations=operations_by_name,
+                    ambiguous_free_names=ambiguous_free_names,
+                )
+            )
 
     callsites = _to_records(raw, previous, callee_shape_index_from_parsed(parsed))
     return {
@@ -1050,7 +1654,7 @@ def extract_crate(
         "config_scope": config_scope,
         "attribution_scope": {
             "scanned_item_kinds": list(SCANNED_ITEM_KINDS),
-            "local_concepts": sorted(facts.concepts),
+            "local_concepts": sorted(facts.concepts | bound_concepts),
             "unattributed_call_sites": counters.unattributed,
             "out_of_scope_call_sites": counters.out_of_scope,
             "macro_invocations": counters.macros,
@@ -1195,6 +1799,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--feature", action="append", default=[], help="Enabled cargo feature, repeatable")
     parser.add_argument("--cfg", action="append", default=[], help="Enabled cfg predicate, repeatable")
     parser.add_argument(
+        "--specs-search-root", type=Path, default=None,
+        help="Root containing this crate's concept specs; default discovers the nearest specs/ "
+             "directory owned by the crate",
+    )
+    parser.add_argument(
         "--previous", type=Path, default=None,
         help="An earlier report whose human-set risk tiers should be carried over by callsite_id",
     )
@@ -1217,7 +1826,8 @@ def main(argv: list[str]) -> int:
 
     try:
         report = extract_crate(
-            args.crate_root, args.workspace, args.report_id, args.crate_dir, config_scope, previous
+            args.crate_root, args.workspace, args.report_id, args.crate_dir, config_scope, previous,
+            specs_search_root=args.specs_search_root,
         )
     except ExtractionError as e:
         print(f"error: {e}", file=sys.stderr)

@@ -1602,7 +1602,8 @@ def cmd_extract_c_static(args: argparse.Namespace) -> int:
                 previous = None
         try:
             report = extract_c_static_crate(
-                crate_root, workspace, report_id, crate["crate_dir"], config_scope, previous
+                crate_root, workspace, report_id, crate["crate_dir"], config_scope, previous,
+                specs_search_root=workspace / crate["specs_search_root"],
             )
         except ExtractionError as e:
             raise PipelineError(str(e))

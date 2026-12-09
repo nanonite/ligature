@@ -5,12 +5,9 @@ Two halves are pinned here:
   * the schema extensions that make a module free function a first-class
     concept operation -- a receiverless pure query, a command-only concept,
     and witness/G18 references to a free-function query; and
-  * the extractor's known remaining blind spot for calls *to* and *inside*
-    free functions, including two owners sharing one source file through a
-    ``#[path]`` module. That half is deliberately deferred (the issue allows
-    extraction to land separately); the test records the exact current
-    behaviour so the follow-up has a reproducible fixture rather than a
-    prose report.
+  * the extractor binding calls to module free functions to their owning
+    concept operation, including two owners sharing one source file through
+    a ``#[path]`` module and the same-basename wrong-target control.
 """
 import json
 import shutil
@@ -22,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from extract_c_static import extract_crate  # noqa: E402
+from extract_c_static import extract_crate, rust_sources  # noqa: E402
 from gate_g18 import discover_declared_features  # noqa: E402
 from validate_concept_spec import (  # noqa: E402
     load_draft_validator,
@@ -121,7 +118,15 @@ class FreeFunctionQueryReferenceTest(unittest.TestCase):
 
 
 class FreeFunctionExtractionGapTest(unittest.TestCase):
-    """Gap 3 reproduction: module free-function calls have no CS- ids yet."""
+    """Gap 3 is closed: module free-function calls bind to concept operations.
+
+    Both a direct `module::function` call and a bare call imported with
+    `use` resolve to the owning concept operation. The two crates share one
+    `#[path]` source file, so each report must carry its own source binding
+    and its own caller identity rather than collapsing the owners together.
+    The same-basename `wrong_target::mask` is a different source item and
+    must never bind to `Codec.mask`.
+    """
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -141,48 +146,172 @@ class FreeFunctionExtractionGapTest(unittest.TestCase):
             config_scope=CONFIG_SCOPE,
         )
 
-    def test_calls_to_shared_free_functions_have_no_callsite_ids(self):
+    def test_calls_to_shared_free_functions_bind_to_the_concept_operation(self):
         for crate in ("crate_a", "crate_b"):
             with self.subTest(crate=crate):
                 report = self._extract(crate)
-                self.assertEqual(report["callsites"], [])
-                self.assertEqual(report["attribution_scope"]["unattributed_call_sites"], 0)
-                # Every free-function call in the fixture is still counted
-                # as out of C's method-to-method domain, not invented as an
-                # edge.
-                self.assertGreaterEqual(
-                    report["attribution_scope"]["out_of_scope_call_sites"], 3
+                self.assertEqual(
+                    [site["callee"] for site in report["callsites"]],
+                    [
+                        {"concept": "Codec", "method": "mask"},
+                        {"concept": "Codec", "method": "put_fixed32"},
+                        {"concept": "Codec", "method": "put_fixed32"},
+                    ],
+                )
+                self.assertEqual(report["callsite_coverage"]["discovered"], 3)
+                self.assertEqual(report["callsite_coverage"]["resolved"], 3)
+                self.assertEqual(report["callsite_coverage"]["unresolved"], 0)
+                self.assertIn("Codec", report["attribution_scope"]["local_concepts"])
+                # Only the wrong-target call remains outside C's domain.
+                self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+                for site in report["callsites"]:
+                    # Binding the edge never lifts provider evidence across
+                    # the boundary: the longer consumer input stays open.
+                    self.assertEqual(site["callee_shape"], "general")
+                    self.assertNotIn("callee_shape_evidence", site)
+
+    def test_imported_use_calls_bind_without_a_qualifying_module_path(self):
+        for crate, concept in (("crate_a", "Aead"), ("crate_b", "Block")):
+            with self.subTest(crate=crate):
+                report = self._extract(crate)
+                imported = [
+                    site for site in report["callsites"]
+                    if site["source"]["symbol"] == f"{concept}::write_"
+                    + ("tag" if crate == "crate_a" else "crc")
+                    + "_imported"
+                ]
+                self.assertEqual(len(imported), 1)
+                self.assertEqual(
+                    imported[0]["callee"], {"concept": "Codec", "method": "put_fixed32"}
                 )
 
-    def test_two_owners_sharing_one_path_source_do_not_collapse_identities(self):
-        # The extractor hashes only files inside the crate root today, so
-        # the shared #[path] source is not part of either report's binding.
-        for crate in ("crate_a", "crate_b"):
-            with self.subTest(crate=crate):
-                report = self._extract(crate)
-                self.assertEqual(report["source_binding"]["file_count"], 1)
-                paths = {
-                    site["source"]["path"]
-                    for site in report["callsites"]
-                }
-                self.assertNotIn(
-                    "fixture/shared/src/coding.rs",
-                    paths,
-                    "a shared free-function body cannot be a caller until extraction indexes it",
+    def test_two_owners_sharing_one_path_source_keep_their_own_identity(self):
+        reports = {crate: self._extract(crate) for crate in ("crate_a", "crate_b")}
+        for crate, report in reports.items():
+            # The shared #[path] source is part of this owner's binding even
+            # though it lives outside the crate directory.
+            self.assertEqual(report["source_binding"]["file_count"], 2)
+            self.assertTrue(
+                any(
+                    path.name == "coding.rs"
+                    for path in rust_sources(self.fixture / crate)
                 )
+            )
+        self.assertNotEqual(
+            reports["crate_a"]["source_binding"]["digest"],
+            reports["crate_b"]["source_binding"]["digest"],
+        )
+        self.assertTrue(
+            all(site["callsite_id"].startswith("CS-AEAD-") for site in reports["crate_a"]["callsites"])
+        )
+        self.assertTrue(
+            all(site["callsite_id"].startswith("CS-BLOCK-") for site in reports["crate_b"]["callsites"])
+        )
 
     def test_the_same_basename_wrong_target_is_not_bound(self):
         wrong_callers = {"Aead::wrong_target_tag", "Block::wrong_target_crc"}
         for crate in ("crate_a", "crate_b"):
             with self.subTest(crate=crate):
                 report = self._extract(crate)
+                self.assertFalse(
+                    any(site["source"]["symbol"] in wrong_callers for site in report["callsites"])
+                )
                 for site in report["callsites"]:
-                    # Future-proof control: once extraction starts binding
-                    # free functions, a legitimate `Codec.mask` edge may
-                    # appear, but it must never originate from the
-                    # same-basename wrong-target call.
                     if site.get("callee") == {"concept": "Codec", "method": "mask"}:
                         self.assertNotIn(site["source"]["symbol"], wrong_callers)
+
+
+class FreeFunctionOwnerIdentityTest(unittest.TestCase):
+    """The shared file is one source, but each compiling owner binds its own
+    concept operations rather than a sibling owner's declarations."""
+
+    def _workspace(self, root: Path) -> None:
+        shared = root / "shared"
+        (shared / "src").mkdir(parents=True)
+        (shared / "src" / "coding.rs").write_text(
+            "pub fn mask(crc: u32) -> u32 { crc }\n"
+        )
+        for crate, concept, struct in (
+            ("crate_a", "Alpha", "A"),
+            ("crate_b", "Beta", "B"),
+        ):
+            (root / crate / "src").mkdir(parents=True)
+            (root / crate / "src" / "lib.rs").write_text(
+                '#[path = "../../shared/src/coding.rs"]\n'
+                "mod coding;\n"
+                f"pub struct {struct};\n"
+                f"impl {struct} {{ pub fn f(&self) -> u32 {{ coding::mask(1) }} }}\n"
+            )
+            (root / crate / "specs").mkdir()
+            (root / crate / "specs" / f"{concept.lower()}.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "concept": concept,
+                        "kind": "struct",
+                        "cluster": crate,
+                        "english_description": "owner-local free operation",
+                        "verifier": "kani",
+                        "queries": [
+                            {
+                                "english": "mask",
+                                "rust_sig": "fn mask(crc: u32) -> u32",
+                                "pure": True,
+                                "witness_required": False,
+                            }
+                        ],
+                    }
+                )
+            )
+
+    def test_each_owner_binds_its_own_operation_for_the_same_shared_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            self._workspace(workspace)
+            reports = {}
+            for crate, concept in (("crate_a", "Alpha"), ("crate_b", "Beta")):
+                reports[crate] = extract_crate(
+                    workspace / crate,
+                    workspace,
+                    report_id=crate,
+                    crate_dir=crate,
+                    config_scope=CONFIG_SCOPE,
+                )
+                self.assertEqual(
+                    reports[crate]["callsites"][0]["callee"],
+                    {"concept": concept, "method": "mask"},
+                )
+                self.assertEqual(reports[crate]["source_binding"]["file_count"], 2)
+            self.assertNotEqual(
+                reports["crate_a"]["source_binding"]["digest"],
+                reports["crate_b"]["source_binding"]["digest"],
+            )
+
+    def test_an_import_alias_and_a_qualified_call_both_resolve(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            self._workspace(workspace)
+            source = workspace / "crate_a" / "src" / "lib.rs"
+            source.write_text(
+                "use crate::coding::mask as m;\n"
+                '#[path = "../../shared/src/coding.rs"]\n'
+                "mod coding;\n"
+                "pub struct A;\n"
+                "impl A {\n"
+                "    pub fn aliased(&self) -> u32 { m(1) }\n"
+                "    pub fn globbed(&self) -> u32 { coding::mask(1) }\n"
+                "}\n"
+            )
+            report = extract_crate(
+                workspace / "crate_a", workspace, "crate_a", "crate_a", CONFIG_SCOPE
+            )
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [
+                    {"concept": "Alpha", "method": "mask"},
+                    {"concept": "Alpha", "method": "mask"},
+                ],
+            )
 
 
 if __name__ == "__main__":

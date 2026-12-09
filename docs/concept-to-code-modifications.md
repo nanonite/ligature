@@ -341,11 +341,17 @@ unimported crate-root function, while `<Self as Trait>::mask(..)` and
 glob imports are all kept and `use a::{b, *}` is understood; generic
 signatures (`fn mask<T: Copy>(x: T) -> T`, including a closure return arrow
 such as `Fn(u32) -> u32`) name their operation like any other, and a
-signature the extractor cannot parse emits a diagnostic and is skipped
-rather than being mistaken for a receiver. An explicit search root that
-reaches several `specs/` levels keeps only the nearest one, while two
-concepts at that one level naming the same function stay ambiguous and
-unbound. A `mod x;` inside an inline module resolves under that inline
+signature the extractor cannot parse is skipped rather than being mistaken
+for a receiver, is warned about on stderr, and is recorded in the report as
+`attribution_scope.skipped_concept_operations` (chainlink #261). An explicit
+search root that reaches several `specs/` levels lets a nearer declaration
+of a function shadow a farther one, but keeps an operation declared only at
+a farther level, while two concepts at one level naming the same function
+stay ambiguous and unbound. The workspace bound applies to `#[path]`
+targets only, so a symlinked crate keeps its ordinary `mod x;` children, and
+the source set is exactly what the module walk reaches (a `#[path]` in an
+unreachable file adds nothing). A `#[path]` on a `mod x;` inside an inline
+module resolves under that module's directory. A `mod x;` inside an inline module resolves under that inline
 module's directory (`dir/inline/x.rs`). The callee stays `general`: the
 extractor binds the call edge by source identity but does not lift a
 provider's bounded evidence or assumptions across the boundary, so a

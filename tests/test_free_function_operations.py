@@ -874,5 +874,118 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
             )
 
 
+class FreeFunctionReworkRoundThreeTest(unittest.TestCase):
+    """The round-three review findings on 02ba41e (chainlink #261): the
+    workspace bound is a `#[path]` rule only, specs shadow per operation,
+    a skipped operation is recorded in the report, source discovery is the
+    module walk, and an inline-module `#[path]` resolves under its module."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+
+    CALLER = "pub struct A;\nimpl A { pub fn f(&self) -> u32 { %s } }\n"
+
+    def test_a_symlinked_crate_keeps_its_ordinary_child_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real" / "crate"
+            workspace = root / "ws"
+            workspace.mkdir()
+            self._write(
+                real / "src" / "lib.rs",
+                "pub mod coding;\n" + self.CALLER % "coding::mask(1)",
+            )
+            self._write(real / "src" / "coding.rs", "pub fn mask(crc: u32) -> u32 { crc }\n")
+            (workspace / "crate").symlink_to(real, target_is_directory=True)
+            self._spec(real / "specs" / "codec.json", "Codec")
+
+            report = self._extract(workspace / "crate", workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+    def test_a_farther_specs_level_keeps_operations_the_nearer_level_lacks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub fn crc(x: u32) -> u32 { x }\n"
+                + self.CALLER % "mask(1) + crc(2)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+            self._spec(workspace / "specs" / "checksum.json", "Checksum", "fn crc(x: u32) -> u32")
+            self._spec(workspace / "specs" / "wide.json", "Wide")
+
+            report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(
+                sorted((s["callee"]["concept"], s["callee"]["method"]) for s in report["callsites"]),
+                [("Checksum", "crc"), ("Codec", "mask")],
+            )
+
+    def test_a_skipped_operation_is_recorded_in_the_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n" + self.CALLER % "mask(1)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec", "fn mask<T: Copy -> u32")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                report = self._extract(crate, workspace)
+            self.assertEqual(report["attribution_scope"]["skipped_concept_operations"], ["Codec.mask"])
+
+            self._spec(crate / "specs" / "codec.json", "Codec")
+            clean = self._extract(crate, workspace)
+            self.assertNotIn("skipped_concept_operations", clean["attribution_scope"])
+
+    def test_a_path_in_an_unreachable_file_adds_nothing_to_the_source_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.CALLER % "1")
+            self._write(
+                crate / "src" / "old.rs",
+                '#[path = "../../shared/x.rs"]\nmod x;\n',
+            )
+            self._write(workspace / "shared" / "x.rs", "pub fn mask(crc: u32) -> u32 { crc }\n")
+
+            sources = {p.name for p in rust_sources(crate, workspace)}
+            report = self._extract(crate, workspace)
+
+            self.assertNotIn("x.rs", sources)
+            self.assertEqual(sources, {"lib.rs", "old.rs"})
+            self.assertEqual(report["callsites"], [])
+
+    def test_an_inline_module_path_attribute_resolves_under_the_inline_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                'pub mod outer { #[path = "x.rs"] pub mod x; }\n'
+                + self.CALLER % "outer::x::mask(1)",
+            )
+            self._write(
+                crate / "src" / "outer" / "x.rs", "pub fn mask(crc: u32) -> u32 { crc }\n"
+            )
+            self._write(crate / "src" / "x.rs", "pub fn other() {}\n")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [s["callee"] for s in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

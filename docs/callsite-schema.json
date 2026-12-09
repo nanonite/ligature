@@ -161,6 +161,12 @@
           "type": "integer",
           "minimum": 0,
           "description": "Macro invocations encountered. A macro can expand to calls that are not present in the source token stream at all; this count makes that blind spot visible."
+        },
+        "skipped_concept_operations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]*\\.[A-Za-z_][A-Za-z0-9_]*$" },
+          "description": "Concept operations (Concept.method) whose rust_sig the extractor could not parse and therefore did not bind (chainlink #261). Absent when none were skipped; present so a skipped operation is visible in the artifact instead of only on stderr."
         }
       }
     },

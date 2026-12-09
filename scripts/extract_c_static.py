@@ -512,14 +512,17 @@ def _within_workspace(candidate: Path, workspace_root: Path | None) -> bool:
 
 
 def _path_module_target(
-    source: Path, declared: str, workspace_root: Path | None
+    source: Path,
+    declared: str,
+    workspace_root: Path | None,
+    base_dir: Path | None = None,
 ) -> Path | None:
     """Resolve one `#[path = "..."]` value against its declaring file.
 
     Both the module walk and source discovery call this, so a target that
     is outside the workspace is refused in exactly one place and cannot
     enter one view of the source tree while the other ignores it."""
-    candidate = (source.parent / declared).resolve()
+    candidate = ((base_dir if base_dir is not None else source.parent) / declared).resolve()
     if not _within_workspace(candidate, workspace_root):
         return None
     return candidate
@@ -547,49 +550,28 @@ def _path_attribute_before(
 
 
 def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> list[Path]:
-    """Every `.rs` file the crate root reaches directly, plus every file
-    reached through a `#[path]` module declaration (chainlink #260).
+    """The crate's source set: one view shared by extraction and G1b.
 
-    A `#[path]` source is commonly outside the crate directory -- the LevelDB
-    fixture compiles one shared codec file into two verifier crates. It is
-    part of each owner's source identity, so it participates in the source
-    binding and in the module tree even though the crate-root glob cannot see
-    it. When a workspace is supplied, a `#[path]` target outside it is not
-    followed: a source that is not part of the project cannot be part of the
-    owner's binding.
+    It is exactly the layout's sources (`_source_layout`), so the source
+    binding hashes the files the module walk reaches and nothing else: a
+    `#[path]` in a file the walk never reaches cannot add a file (#261).
+    """
+    return _source_layout(crate_root, workspace).sources
 
-    The attribute is read from the raw text because its value is a string
-    literal, but a match only counts where the comment/string-stripped copy
-    still has the `#` and the attribute is actually followed by `mod NAME;`
-    (with any visibility), so a commented-out or quoted example cannot pull
-    a file into the tree.
+
+def _glob_source_files(crate_root: Path) -> list[Path]:
+    """Every `.rs` file under the crate root (chainlink #260).
+
+    A `#[path]` source outside the crate directory is added by the module
+    walk in `_source_layout`, not here.
     """
     crate_root = crate_root.resolve()
     if not crate_root.is_dir():
         raise ExtractionError(f"crate root does not exist or is not a directory: {crate_root}")
-    workspace_root = workspace.resolve() if workspace is not None else None
-    discovered: set[Path] = set()
-    pending = sorted(p.resolve() for p in crate_root.glob("**/*.rs") if p.is_file())
-    discovered.update(pending)
-    while pending:
-        path = pending.pop()
-        try:
-            raw = path.read_text()
-        except (OSError, UnicodeDecodeError):
-            continue
-        stripped = strip_noncode(raw)
-        for match in _PATH_ATTRIBUTE_RE.finditer(raw):
-            if match.start() >= len(stripped) or stripped[match.start()] != "#":
-                continue
-            if not _PATH_FOLLOWED_BY_MOD_RE.match(stripped, match.end()):
-                continue
-            candidate = _path_module_target(path, match.group(1), workspace_root)
-            if candidate is None:
-                continue
-            if candidate.is_file() and candidate not in discovered:
-                discovered.add(candidate)
-                pending.append(candidate)
-    return sorted(discovered, key=lambda p: _source_sort_key(p, crate_root))
+    return sorted(
+        {p.resolve() for p in crate_root.glob("**/*.rs") if p.is_file()},
+        key=lambda p: _source_sort_key(p, crate_root),
+    )
 
 
 def _child_module_file(
@@ -601,15 +583,22 @@ def _child_module_file(
     inline_path: tuple[str, ...] = (),
     workspace_root: Path | None = None,
 ) -> Path | None:
-    declared = _path_attribute_before(raw, stripped, mod_token_start)
-    if declared is not None:
-        candidate = _path_module_target(path, declared, workspace_root)
-        return candidate if candidate is not None and candidate.is_file() else None
     base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
     base = base.joinpath(*inline_path)
+    declared = _path_attribute_before(raw, stripped, mod_token_start)
+    if declared is not None:
+        # rustc resolves a #[path] relative to the declaring file's directory
+        # at the top level, but under the inline module's directory when the
+        # `mod x;` sits inside an inline module (chainlink #261).
+        candidate = _path_module_target(
+            path, declared, workspace_root, base if inline_path else None
+        )
+        return candidate if candidate is not None and candidate.is_file() else None
+    # An ordinary `mod x;` is the crate's own source: the workspace bound is a
+    # `#[path]` rule only, so a symlinked crate keeps its children (#261).
     for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
         resolved = candidate.resolve()
-        if _within_workspace(resolved, workspace_root) and resolved.is_file():
+        if resolved.is_file():
             return resolved
     return None
 
@@ -794,7 +783,7 @@ def _walk_module_scope(
 def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLayout:
     crate_root = crate_root.resolve()
     workspace_root = workspace.resolve() if workspace is not None else None
-    sources = _discover_source_files(crate_root, workspace)
+    sources = _glob_source_files(crate_root)
     modules_by_path: dict[Path, tuple[str, ...]] = {}
     free_functions: list[FreeFunction] = []
     uses_by_module: dict[tuple[str, ...], ModuleUses] = {}
@@ -836,8 +825,6 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
             module_ranges.setdefault(path, []),
         )
         for child, child_module in children:
-            if not _within_workspace(child, workspace_root):
-                continue
             if child not in modules_by_path:
                 modules_by_path[child] = child_module
                 queue.append((child, child_module))
@@ -1045,39 +1032,34 @@ def _specs_level(path: Path, search_root: Path) -> Path:
     return path.parent
 
 
-def _nearest_specs_level(
+def _score_specs_levels(
     candidates: list[tuple[Path, dict]], crate_root: Path, search_root: Path
-) -> list[tuple[Path, dict]]:
-    """Keep only the candidate specs from the `specs/` level nearest the
-    crate being extracted.
+) -> list[tuple[int, Path, dict]]:
+    """Score each candidate spec by how near its `specs/` level is to the
+    crate being extracted (longer shared path = nearer).
 
     An explicit search root can contain both `crate/specs/codec.json` and a
-    workspace-level `specs/codec.json`. Loading both makes one operation look
-    ambiguous to `_operation_for_free_function`, so a narrower crate-local
-    declaration would silently stop binding. Rust's module lookup is
-    nearest-first; the spec lookup follows the same rule. Two genuinely
-    different concepts at the one kept level still reach the ambiguity
-    check and stay unbound."""
-    if not candidates:
-        return []
-    levels: dict[Path, int] = {}
-    for path, _data in candidates:
+    workspace-level `specs/codec.json`. Shadowing is applied per operation in
+    `_concept_operations`: a nearer declaration of a function wins over a
+    farther one, but an operation declared only at a farther level is kept
+    (chainlink #261)."""
+    scored: list[tuple[int, Path, dict]] = []
+    for path, data in candidates:
         level = _specs_level(path, search_root).resolve()
         try:
             common = Path(os.path.commonpath((str(level), str(crate_root))))
-            levels[level] = len(common.parts)
+            score = len(common.parts)
         except ValueError:
-            levels[level] = -1
-    nearest = max(levels.values())
-    return [
-        (path, data)
-        for path, data in candidates
-        if levels[_specs_level(path, search_root).resolve()] == nearest
-    ]
+            score = -1
+        scored.append((score, path, data))
+    return scored
 
 
 def _concept_operations(
-    crate_root: Path, workspace: Path, specs_search_root: Path | None
+    crate_root: Path,
+    workspace: Path,
+    specs_search_root: Path | None,
+    skipped: list[str] | None = None,
 ) -> list[ConceptOperation]:
     """Concept operations owned by the crate being extracted.
 
@@ -1105,9 +1087,12 @@ def _concept_operations(
         ]
 
     specs: list[tuple[Path, dict]] = []
+    scores: dict[Path, int] = {}
     if specs_search_root is not None:
         root = specs_search_root.resolve()
-        specs = _nearest_specs_level(owned_specs(root), crate_root, root)
+        scored = _score_specs_levels(owned_specs(root), crate_root, root)
+        specs = [(path, data) for _score, path, data in scored]
+        scores = {path: score for score, path, _data in scored}
     if not specs:
         directory = crate_root
         while True:
@@ -1122,6 +1107,7 @@ def _concept_operations(
         specs = _concept_spec_files(stop / "specs")
 
     operations: list[ConceptOperation] = []
+    operation_scores: list[int] = []
     seen: set[tuple[str, str]] = set()
     for path, data in specs:
         concept = data.get("concept")
@@ -1141,6 +1127,8 @@ def _concept_operations(
                 if not METHOD_RE.match(method):
                     continue
                 if _signature_params(entry["rust_sig"]) is None:
+                    if skipped is not None:
+                        skipped.append(f"{concept}.{method}")
                     warnings.warn(
                         f"concept operation {concept}.{method} in {path} has an "
                         f"unparseable rust_sig {entry['rust_sig']!r}; skipping it",
@@ -1155,7 +1143,15 @@ def _concept_operations(
                     continue
                 seen.add(key)
                 operations.append(ConceptOperation(concept, method, path))
-    return operations
+                operation_scores.append(scores.get(path, 0))
+    nearest: dict[str, int] = {}
+    for operation, score in zip(operations, operation_scores):
+        nearest[operation.method] = max(nearest.get(operation.method, score), score)
+    return [
+        operation
+        for operation, score in zip(operations, operation_scores)
+        if score == nearest[operation.method]
+    ]
 
 
 def _operations_by_name(
@@ -1831,7 +1827,10 @@ def extract_crate(
         facts.add_declared(declared)
         parsed.append((path, tokens, spans))
 
-    operations = _concept_operations(crate_root, workspace, specs_search_root)
+    skipped_operations: list[str] = []
+    operations = _concept_operations(
+        crate_root, workspace, specs_search_root, skipped_operations
+    )
     operations_by_name = _operations_by_name(operations)
     free_index = _free_function_index(layout.free_functions)
     bound_concepts = {
@@ -1884,6 +1883,11 @@ def extract_crate(
             "unattributed_call_sites": counters.unattributed,
             "out_of_scope_call_sites": counters.out_of_scope,
             "macro_invocations": counters.macros,
+            **(
+                {"skipped_concept_operations": sorted(set(skipped_operations))}
+                if skipped_operations
+                else {}
+            ),
         },
         "callsites": callsites,
         "callsite_coverage": coverage_counts(callsites),

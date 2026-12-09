@@ -77,11 +77,12 @@ import json
 import os
 import re
 import sys
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.0"
+EXTRACTOR_VERSION = "0.4.1"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -439,7 +440,8 @@ def _find_body(tokens: list[Token], start: int, end: int) -> int:
 _PATH_ATTRIBUTE_RE = re.compile(r'#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]')
 _SIG_NAME_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
 _PATH_FOLLOWED_BY_MOD_RE = re.compile(
-    r"\s*(?:#\s*\[[^\]]*\]\s*)*mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;"
+    r"\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?"
+    r"mod\s+[A-Za-z_][A-Za-z0-9_]*\s*;"
 )
 
 
@@ -503,6 +505,47 @@ def _module_from_relative(path: Path, crate_root: Path) -> tuple[str, ...]:
     return tuple(part for part in parts if part not in ("", "."))
 
 
+def _within_workspace(candidate: Path, workspace_root: Path | None) -> bool:
+    if workspace_root is None:
+        return True
+    return candidate == workspace_root or workspace_root in candidate.parents
+
+
+def _path_module_target(
+    source: Path, declared: str, workspace_root: Path | None
+) -> Path | None:
+    """Resolve one `#[path = "..."]` value against its declaring file.
+
+    Both the module walk and source discovery call this, so a target that
+    is outside the workspace is refused in exactly one place and cannot
+    enter one view of the source tree while the other ignores it."""
+    candidate = (source.parent / declared).resolve()
+    if not _within_workspace(candidate, workspace_root):
+        return None
+    return candidate
+
+
+def _path_attribute_before(
+    raw: str, stripped: str, position: int
+) -> str | None:
+    """The `#[path = "..."]` value that governs the item at `position`.
+
+    `raw` carries the string literal; `stripped` is the same length with
+    comments and literals blanked. A match counts only when its `#` survives
+    stripping, so a commented-out attribute cannot steer the module walk
+    even though the regex reads the raw text. A `;` or brace between the
+    attribute and the item means it belongs to an earlier item."""
+    found = None
+    for match in _PATH_ATTRIBUTE_RE.finditer(raw, 0, position):
+        if match.start() >= len(stripped) or stripped[match.start()] != "#":
+            continue
+        between = stripped[match.end():position]
+        if any(char in between for char in ";{}"):
+            continue
+        found = match.group(1)
+    return found
+
+
 def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> list[Path]:
     """Every `.rs` file the crate root reaches directly, plus every file
     reached through a `#[path]` module declaration (chainlink #260).
@@ -517,8 +560,9 @@ def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> l
 
     The attribute is read from the raw text because its value is a string
     literal, but a match only counts where the comment/string-stripped copy
-    still has the `#` and the attribute is actually followed by `mod NAME;`,
-    so a commented-out or quoted example cannot pull a file into the tree.
+    still has the `#` and the attribute is actually followed by `mod NAME;`
+    (with any visibility), so a commented-out or quoted example cannot pull
+    a file into the tree.
     """
     crate_root = crate_root.resolve()
     if not crate_root.is_dir():
@@ -539,10 +583,8 @@ def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> l
                 continue
             if not _PATH_FOLLOWED_BY_MOD_RE.match(stripped, match.end()):
                 continue
-            candidate = (path.parent / match.group(1)).resolve()
-            if workspace_root is not None and (
-                candidate != workspace_root and workspace_root not in candidate.parents
-            ):
+            candidate = _path_module_target(path, match.group(1), workspace_root)
+            if candidate is None:
                 continue
             if candidate.is_file() and candidate not in discovered:
                 discovered.add(candidate)
@@ -550,32 +592,24 @@ def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> l
     return sorted(discovered, key=lambda p: _source_sort_key(p, crate_root))
 
 
-def _path_attribute_before(raw: str, position: int) -> str | None:
-    found = None
-    for match in _PATH_ATTRIBUTE_RE.finditer(raw, 0, position):
-        between = raw[match.end():position]
-        if any(char in between for char in ";{}"):
-            continue
-        found = match.group(1)
-    return found
-
-
 def _child_module_file(
     path: Path,
     name: str,
     raw: str,
+    stripped: str,
     mod_token_start: int,
     inline_path: tuple[str, ...] = (),
+    workspace_root: Path | None = None,
 ) -> Path | None:
-    declared = _path_attribute_before(raw, mod_token_start)
+    declared = _path_attribute_before(raw, stripped, mod_token_start)
     if declared is not None:
-        candidate = (path.parent / declared).resolve()
-        return candidate if candidate.is_file() else None
+        candidate = _path_module_target(path, declared, workspace_root)
+        return candidate if candidate is not None and candidate.is_file() else None
     base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
     base = base.joinpath(*inline_path)
     for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
         resolved = candidate.resolve()
-        if resolved.is_file():
+        if _within_workspace(resolved, workspace_root) and resolved.is_file():
             return resolved
     return None
 
@@ -642,9 +676,11 @@ def _walk_module_scope(
     module: tuple[str, ...],
     path: Path,
     raw: str,
+    stripped: str,
     inline_depth: int,
     inline_path: tuple[str, ...],
     reachable: bool,
+    workspace_root: Path | None,
     free_functions: list[FreeFunction],
     uses_by_module: dict[tuple[str, ...], ModuleUses],
     children: list[tuple[Path, tuple[str, ...]]],
@@ -661,15 +697,17 @@ def _walk_module_scope(
             if following == "{":
                 close = _matching_brace(tokens, i + 2)
                 _walk_module_scope(
-                    tokens, i + 3, close, module + (name,), path, raw,
+                    tokens, i + 3, close, module + (name,), path, raw, stripped,
                     inline_depth + 1, inline_path + (name,), reachable,
-                    free_functions, uses_by_module, children, module_ranges,
+                    workspace_root, free_functions, uses_by_module, children,
+                    module_ranges,
                 )
                 i = close + 1
                 continue
             if following == ";" and reachable:
                 child = _child_module_file(
-                    path, name, raw, tokens[i].start, inline_path
+                    path, name, raw, stripped, tokens[i].start, inline_path,
+                    workspace_root,
                 )
                 if child is not None:
                     children.append((child, module + (name,)))
@@ -755,6 +793,7 @@ def _walk_module_scope(
 
 def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLayout:
     crate_root = crate_root.resolve()
+    workspace_root = workspace.resolve() if workspace is not None else None
     sources = _discover_source_files(crate_root, workspace)
     modules_by_path: dict[Path, tuple[str, ...]] = {}
     free_functions: list[FreeFunction] = []
@@ -788,14 +827,17 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
             raw = path.read_text()
         except (OSError, UnicodeDecodeError):
             continue
-        tokens = tokenize(strip_noncode(raw))
+        stripped = strip_noncode(raw)
+        tokens = tokenize(stripped)
         children: list[tuple[Path, tuple[str, ...]]] = []
         _walk_module_scope(
-            tokens, 0, len(tokens), module, path, raw, 0, (), True,
-            free_functions, uses_by_module, children,
+            tokens, 0, len(tokens), module, path, raw, stripped, 0, (), True,
+            workspace_root, free_functions, uses_by_module, children,
             module_ranges.setdefault(path, []),
         )
         for child, child_module in children:
+            if not _within_workspace(child, workspace_root):
+                continue
             if child not in modules_by_path:
                 modules_by_path[child] = child_module
                 queue.append((child, child_module))
@@ -890,7 +932,12 @@ def _path_segments(tokens: list[Token], head: int) -> tuple[str, ...]:
 def _signature_params(rust_sig: str) -> str | None:
     """The text after the parameter list's `(`, skipping an optional generic
     parameter list (`fn mask<T: Copy>(x: T)`). A signature without a readable
-    `fn name...(` returns None."""
+    `fn name...(` returns None.
+
+    Inside the generic list, a `>` that is part of a closure return arrow
+    (`Fn(u32) -> u32`), a fat arrow (`=>`) or a comparison (`>=`) does not
+    close an angle bracket. Counting it would leave the scan past the real
+    parameter list and make a valid free function look like a method."""
     match = re.search(r"\bfn\s+[A-Za-z_][A-Za-z0-9_]*", rust_sig)
     if not match:
         return None
@@ -905,6 +952,11 @@ def _signature_params(rust_sig: str) -> str | None:
             if char == "<":
                 depth += 1
             elif char == ">":
+                previous = rust_sig[i - 1] if i else ""
+                following = rust_sig[i + 1] if i + 1 < n else ""
+                if previous == "-" or previous == "=" or following == "=":
+                    i += 1
+                    continue
                 depth -= 1
                 if depth == 0:
                     i += 1
@@ -918,9 +970,14 @@ def _signature_params(rust_sig: str) -> str | None:
 
 
 def _signature_has_receiver(rust_sig: str) -> bool:
+    """Whether a parsed query signature takes a receiver.
+
+    An unparseable signature is NOT silently treated as a receiver: the
+    caller reports a diagnostic and skips it, because guessing would either
+    hide a free-function operation or bind a method as one."""
     params = _signature_params(rust_sig)
     if params is None:
-        return True
+        return False
     params = params.lstrip()
     if re.match(r"&\s*(?:'[A-Za-z_][A-Za-z0-9_]*\s*)?(?:mut\s+)?self\b", params):
         return True
@@ -974,6 +1031,51 @@ def _is_under_specs_dir(path: Path, owner: Path) -> bool:
     return True
 
 
+def _specs_level(path: Path, search_root: Path) -> Path:
+    """The `specs/` directory a concept file belongs to inside an explicit
+    search root. A file directly in the root uses the root itself; otherwise
+    the nearest `specs` ancestor up to (but not past) the root."""
+    if path.parent == search_root:
+        return search_root
+    for parent in path.parents:
+        if parent == search_root:
+            break
+        if parent.name == "specs":
+            return parent
+    return path.parent
+
+
+def _nearest_specs_level(
+    candidates: list[tuple[Path, dict]], crate_root: Path, search_root: Path
+) -> list[tuple[Path, dict]]:
+    """Keep only the candidate specs from the `specs/` level nearest the
+    crate being extracted.
+
+    An explicit search root can contain both `crate/specs/codec.json` and a
+    workspace-level `specs/codec.json`. Loading both makes one operation look
+    ambiguous to `_operation_for_free_function`, so a narrower crate-local
+    declaration would silently stop binding. Rust's module lookup is
+    nearest-first; the spec lookup follows the same rule. Two genuinely
+    different concepts at the one kept level still reach the ambiguity
+    check and stay unbound."""
+    if not candidates:
+        return []
+    levels: dict[Path, int] = {}
+    for path, _data in candidates:
+        level = _specs_level(path, search_root).resolve()
+        try:
+            common = Path(os.path.commonpath((str(level), str(crate_root))))
+            levels[level] = len(common.parts)
+        except ValueError:
+            levels[level] = -1
+    nearest = max(levels.values())
+    return [
+        (path, data)
+        for path, data in candidates
+        if levels[_specs_level(path, search_root).resolve()] == nearest
+    ]
+
+
 def _concept_operations(
     crate_root: Path, workspace: Path, specs_search_root: Path | None
 ) -> list[ConceptOperation]:
@@ -982,13 +1084,13 @@ def _concept_operations(
     An explicit `specs_search_root` wins over the default upward walk, so a
     narrower root cannot be shadowed by a broader ancestor `specs/`. Within
     that root, concepts must still belong to this crate (a spec directly in
-    the root, or one under this crate's own `specs/` tree). Only without an
-    explicit root does the nearest crate-local `specs/` directory win, so
-    `leveldb-verus` binds its own `StorageCodec` operations rather than the
-    sibling Kani `Codec` declarations for the same shared source.
+    the root, or one under this crate's own `specs/` tree), and when the root
+    reaches several `specs/` levels only the nearest one is used. Only
+    without an explicit root does the nearest crate-local `specs/` directory
+    win, so `leveldb-verus` binds its own `StorageCodec` operations rather
+    than the sibling Kani `Codec` declarations for the same shared source.
     Receiver-taking signatures are skipped: they are methods, not module free
-    functions.
-    """
+    functions."""
     crate_root = crate_root.resolve()
     stop = workspace.resolve()
 
@@ -1004,7 +1106,8 @@ def _concept_operations(
 
     specs: list[tuple[Path, dict]] = []
     if specs_search_root is not None:
-        specs = owned_specs(specs_search_root.resolve())
+        root = specs_search_root.resolve()
+        specs = _nearest_specs_level(owned_specs(root), crate_root, root)
     if not specs:
         directory = crate_root
         while True:
@@ -1035,7 +1138,17 @@ def _concept_operations(
                 if not match:
                     continue
                 method = match.group(1)
-                if not METHOD_RE.match(method) or _signature_has_receiver(entry["rust_sig"]):
+                if not METHOD_RE.match(method):
+                    continue
+                if _signature_params(entry["rust_sig"]) is None:
+                    warnings.warn(
+                        f"concept operation {concept}.{method} in {path} has an "
+                        f"unparseable rust_sig {entry['rust_sig']!r}; skipping it",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+                    continue
+                if _signature_has_receiver(entry["rust_sig"]):
                     continue
                 key = (concept, method)
                 if key in seen:

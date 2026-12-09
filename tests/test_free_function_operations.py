@@ -14,12 +14,18 @@ import shutil
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from extract_c_static import compute_source_binding, extract_crate, rust_sources  # noqa: E402
+from extract_c_static import (  # noqa: E402
+    EXTRACTOR_VERSION,
+    compute_source_binding,
+    extract_crate,
+    rust_sources,
+)
 from gate_g18 import discover_declared_features  # noqa: E402
 from validate_callsites import check_source_binding  # noqa: E402
 from validate_concept_spec import (  # noqa: E402
@@ -634,6 +640,238 @@ class FreeFunctionReworkRegressionTest(unittest.TestCase):
             sources = rust_sources(crate, workspace)
 
             self.assertEqual([path.name for path in sources], ["lib.rs"])
+
+
+class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
+    """The round-two review findings on 2e4e0bb: one shared implementation
+    for `#[path]` modules across extraction and G1b, the visibility and
+    comment/workspace holes that implementation closes, closure-arrow
+    generics, nearest-level explicit specs search, and the 0.4.1 bump."""
+
+    def _spec(
+        self,
+        path: Path,
+        concept: str,
+        rust_sig: str = "fn mask(crc: u32) -> u32",
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "concept": concept,
+                    "kind": "struct",
+                    "cluster": "regression",
+                    "english_description": "A free-function operation.",
+                    "verifier": "kani",
+                    "queries": [
+                        {
+                            "english": "mask",
+                            "rust_sig": rust_sig,
+                            "pure": True,
+                            "witness_required": False,
+                        }
+                    ],
+                }
+            )
+        )
+
+    def _write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def _extract(self, crate: Path, workspace: Path, **kwargs) -> dict:
+        return extract_crate(
+            crate,
+            workspace,
+            report_id=crate.name,
+            crate_dir=crate.relative_to(workspace).as_posix(),
+            config_scope=CONFIG_SCOPE,
+            **kwargs,
+        )
+
+    def test_public_and_restricted_path_modules_are_followed_by_extraction_and_g1b(self):
+        for visibility in ("pub", "pub(crate)"):
+            with self.subTest(visibility=visibility), tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                self._write(
+                    workspace / "shared" / "coding.rs",
+                    "pub fn mask(crc: u32) -> u32 { crc }\n",
+                )
+                crate = workspace / "crate"
+                self._write(
+                    crate / "src" / "lib.rs",
+                    '#[path = "../../shared/coding.rs"]\n'
+                    f"{visibility} mod coding;\n"
+                    "pub struct A;\n"
+                    "impl A { pub fn f(&self) -> u32 { coding::mask(1) } }\n",
+                )
+                self._spec(crate / "specs" / "codec.json", "Codec")
+
+                report = self._extract(crate, workspace)
+
+                self.assertEqual(
+                    [site["callee"] for site in report["callsites"]],
+                    [{"concept": "Codec", "method": "mask"}],
+                )
+                self.assertIn(
+                    "coding.rs", [path.name for path in rust_sources(crate, workspace)]
+                )
+                self.assertEqual(report["source_binding"]["file_count"], 2)
+                self.assertEqual(
+                    check_source_binding(workspace / "report.json", report, workspace),
+                    [],
+                )
+
+    def test_a_commented_path_attribute_and_an_outside_target_do_not_reach_the_module_walk(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workspace = base / "workspace"
+            crate = workspace / "crate"
+            self._write(
+                workspace / "shared.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(
+                base / "outside.rs",
+                "pub fn outside_op(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(
+                crate / "src" / "lib.rs",
+                "// #[path = \"../../../workspace/shared.rs\"]\n"
+                "mod local;\n"
+                "#[path = \"../../../outside.rs\"]\n"
+                "mod outside;\n"
+                "pub struct A;\n"
+                "impl A {\n"
+                "    pub fn local_call(&self) -> u32 { local::local_op(1) }\n"
+                "    pub fn outside_call(&self) -> u32 { outside::outside_op(1) }\n"
+                "}\n",
+            )
+            self._write(
+                crate / "src" / "local.rs",
+                "pub fn local_op(crc: u32) -> u32 { crc }\n",
+            )
+            self._spec(crate / "specs" / "local.json", "Local", "fn local_op(crc: u32) -> u32")
+            self._spec(crate / "specs" / "outside.json", "Outside", "fn outside_op(crc: u32) -> u32")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Local", "method": "local_op"}],
+            )
+            self.assertIn("local.rs", [path.name for path in rust_sources(crate, workspace)])
+            self.assertNotIn(
+                "outside.rs", [path.name for path in rust_sources(crate, workspace)]
+            )
+            self.assertNotIn(
+                "shared.rs", [path.name for path in rust_sources(crate, workspace)]
+            )
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+            self.assertEqual(
+                check_source_binding(workspace / "report.json", report, workspace),
+                [],
+            )
+
+    def test_a_closure_return_arrow_in_a_generic_bound_still_binds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            signature = "fn apply<F: Fn(u32) -> u32>(f: F, x: u32) -> u32"
+            self._write(
+                crate / "src" / "lib.rs",
+                f"pub {signature} {{ x }}\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { apply(|x| x, 1) } }\n",
+            )
+            self._spec(crate / "specs" / "apply.json", "Apply", signature)
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Apply", "method": "apply"}],
+            )
+
+    def test_an_unparseable_signature_reports_a_diagnostic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { mask(1) } }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec", "fn mask<T: Copy -> u32")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                report = self._extract(crate, workspace)
+
+            self.assertTrue(
+                any("unparseable rust_sig" in str(found.message) for found in caught),
+                [str(found.message) for found in caught],
+            )
+            self.assertEqual(report["callsites"], [])
+
+    def test_the_nearest_specs_level_wins_under_an_explicit_root(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { mask(1) } }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "CrateCodec")
+            self._spec(workspace / "specs" / "codec.json", "WorkspaceCodec")
+
+            report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "CrateCodec", "method": "mask"}],
+            )
+
+    def test_two_concepts_at_the_same_specs_level_stay_ambiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { mask(1) } }\n",
+            )
+            self._spec(workspace / "specs" / "alpha.json", "Alpha")
+            self._spec(workspace / "specs" / "beta.json", "Beta")
+
+            report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+
+    def test_a_report_from_extractor_0_4_0_is_rejected_as_stale(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
+            )
+            report = self._extract(crate, workspace)
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.1")
+            report["coverage_scope"]["extractor_version"] = "0.4.0"
+
+            found = check_source_binding(workspace / "report.json", report, workspace)
+
+            self.assertTrue(
+                any("different or unknown extractor version" in str(finding) for finding in found),
+                [str(finding) for finding in found],
+            )
 
 
 if __name__ == "__main__":

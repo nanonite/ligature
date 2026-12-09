@@ -557,7 +557,7 @@
       "path": "scripts/extract_c_static.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor, including source-identity binding of module free-function calls to concept operations across #[path] owners (chainlink #260)."
+      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor, including source-identity binding of module free-function calls to concept operations across #[path] owners (chainlink #260): explicit specs-search-root precedence, innermost-inline-module resolution, all glob imports and use-braces, generic signatures, inline-module child files, workspace-bounded #[path] discovery, and symlink-stable source binding."
     },
     {
       "path": "scripts/gate_g14.py",

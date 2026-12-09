@@ -19,8 +19,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from extract_c_static import extract_crate, rust_sources  # noqa: E402
+from extract_c_static import compute_source_binding, extract_crate, rust_sources  # noqa: E402
 from gate_g18 import discover_declared_features  # noqa: E402
+from validate_callsites import check_source_binding  # noqa: E402
 from validate_concept_spec import (  # noqa: E402
     load_draft_validator,
     validate_draft_data,
@@ -312,6 +313,327 @@ class FreeFunctionOwnerIdentityTest(unittest.TestCase):
                     {"concept": "Alpha", "method": "mask"},
                 ],
             )
+
+
+class FreeFunctionReworkRegressionTest(unittest.TestCase):
+    """The nine review findings on 83c4b20, each pinned to the smallest
+    source shape that used to mis-bind, drop the edge, or report a stale
+    source binding."""
+
+    def _spec(
+        self,
+        path: Path,
+        concept: str,
+        rust_sig: str = "fn mask(crc: u32) -> u32",
+    ) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "concept": concept,
+                    "kind": "struct",
+                    "cluster": "regression",
+                    "english_description": "A free-function operation.",
+                    "verifier": "kani",
+                    "queries": [
+                        {
+                            "english": "mask",
+                            "rust_sig": rust_sig,
+                            "pure": True,
+                            "witness_required": False,
+                        }
+                    ],
+                }
+            )
+        )
+
+    def _write(self, path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def _extract(self, crate: Path, workspace: Path, **kwargs) -> dict:
+        return extract_crate(
+            crate,
+            workspace,
+            report_id=crate.name,
+            crate_dir=crate.relative_to(workspace).as_posix(),
+            config_scope=CONFIG_SCOPE,
+            **kwargs,
+        )
+
+    def test_explicit_specs_search_root_wins_over_an_ancestor_specs_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            shared = workspace / "shared" / "src" / "coding.rs"
+            self._write(shared, "pub fn mask(crc: u32) -> u32 { crc }\n")
+            crate = workspace / "crate_a"
+            self._write(
+                crate / "src" / "lib.rs",
+                '#[path = "../../shared/src/coding.rs"]\n'
+                "mod coding;\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { coding::mask(1) } }\n",
+            )
+            self._spec(workspace / "specs" / "alpha.json", "Alpha")
+            self._spec(workspace / "specs" / "beta.json", "Beta")
+            self._spec(workspace / "config" / "specs" / "alpha.json", "Alpha")
+
+            report = self._extract(
+                crate, workspace, specs_search_root=workspace / "config" / "specs"
+            )
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Alpha", "method": "mask"}],
+            )
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 0)
+
+    def test_a_same_named_function_in_another_module_does_not_unbind_the_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub mod util;\n"
+                "pub struct A;\n"
+                "impl A { pub fn root_call(&self) -> u32 { mask(1) } }\n",
+            )
+            self._write(
+                crate / "src" / "util.rs",
+                "pub fn mask(crc: u32) -> u32 { crc + 1 }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+            self.assertEqual(report["callsite_coverage"]["resolved"], 1)
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 0)
+
+    def test_qualified_calls_through_angle_brackets_are_not_free_function_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub trait Codec {}\n"
+                "pub struct A;\n"
+                "impl A {\n"
+                "    pub fn qualified(&self, x: u32) -> u32 { <Self as Codec>::mask(x) }\n"
+                "    pub fn turbofish(&self, x: u32) -> u32 { A::<u32>::mask(x) }\n"
+                "}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 2)
+
+    def test_a_local_helper_shadows_a_glob_imported_root_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub struct A;\n"
+                "impl A { pub fn root_call(&self) -> u32 { mask(1) } }\n"
+                "mod tests {\n"
+                "    use super::*;\n"
+                "    pub struct T;\n"
+                "    fn mask(crc: u32) -> u32 { crc + 1 }\n"
+                "    impl T { pub fn local_call(&self) -> u32 { mask(1) } }\n"
+                "}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [(site["source"]["symbol"], site["callee"]) for site in report["callsites"]],
+                [("A::root_call", {"concept": "Codec", "method": "mask"})],
+            )
+
+    def test_a_nested_module_cannot_reach_an_unimported_root_function(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n"
+                "pub struct A;\n"
+                "impl A { pub fn root_call(&self) -> u32 { mask(1) } }\n"
+                "mod inner {\n"
+                "    pub struct I;\n"
+                "    impl I { pub fn nested_call(&self) -> u32 { mask(1) } }\n"
+                "}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["source"]["symbol"] for site in report["callsites"]],
+                ["A::root_call"],
+            )
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+
+    def test_a_symlinked_crate_extracts_and_validates_with_one_source_binding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            real = workspace / "real" / "crate"
+            self._write(
+                real / "src" / "lib.rs",
+                "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
+            )
+            link = workspace / "link"
+            link.symlink_to(real, target_is_directory=True)
+
+            report = extract_crate(
+                link, workspace, "link", "real/crate", CONFIG_SCOPE
+            )
+            expected = compute_source_binding(
+                real, "real/crate", CONFIG_SCOPE, workspace=workspace
+            )
+
+            self.assertEqual(report["source_binding"], expected)
+            self.assertEqual(
+                check_source_binding(workspace / "report.json", report, workspace), []
+            )
+            self.assertIn("A", report["attribution_scope"]["local_concepts"])
+
+    def test_glob_imports_keep_every_base_and_star_inside_braces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "mod one;\n"
+                "mod two;\n"
+                "use crate::two::*;\n"
+                "use crate::one::{helper, *};\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { mask(1) } }\n",
+            )
+            self._write(
+                crate / "src" / "one.rs",
+                "pub fn helper() {}\npub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(crate / "src" / "two.rs", "pub fn other() {}\n")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+    def test_a_generic_free_function_signature_still_names_the_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask<T: Copy>(x: T) -> T { x }\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { mask(1) } }\n",
+            )
+            self._spec(
+                crate / "specs" / "codec.json",
+                "Codec",
+                rust_sig="fn mask<T: Copy>(x: T) -> T",
+            )
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+    def test_a_module_child_of_an_inline_module_resolves_under_its_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub mod outer {\n    pub mod inner;\n}\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { outer::inner::mask(1) } }\n",
+            )
+            self._write(
+                crate / "src" / "outer" / "inner.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+            self.assertTrue(
+                any(
+                    path.name == "inner.rs"
+                    for path in rust_sources(crate, workspace)
+                )
+            )
+
+    def test_commented_or_quoted_path_attributes_and_outside_targets_are_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workspace = base / "workspace"
+            crate = workspace / "crate"
+            (base / "outside.rs").write_text("pub fn mask(crc: u32) -> u32 { crc }\n")
+            self._write(
+                workspace / "evil.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(
+                crate / "src" / "lib.rs",
+                "// #[path = \"../../evil.rs\"]\n"
+                "// mod evil;\n"
+                "/* #[path = \"../../outside.rs\"] mod outside; */\n"
+                "const S: &str = \"#[path = \\\"../../evil.rs\\\"] mod evil;\";\n"
+                "#[path = \"../../outside.rs\"]\n"
+                "mod outside;\n"
+                "pub struct A;\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            sources = rust_sources(crate, workspace)
+
+            self.assertEqual([path.name for path in sources], ["lib.rs"])
+            self.assertNotIn(base / "outside.rs", [path for path in sources])
+
+    def test_a_path_attribute_must_be_followed_by_a_mod_item(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                workspace / "decoy.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(
+                crate / "src" / "lib.rs",
+                "#[path = \"../../decoy.rs\"]\n"
+                "pub fn unrelated() {}\n"
+                "pub struct A;\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            sources = rust_sources(crate, workspace)
+
+            self.assertEqual([path.name for path in sources], ["lib.rs"])
 
 
 if __name__ == "__main__":

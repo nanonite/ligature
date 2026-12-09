@@ -318,15 +318,36 @@ distinct owners sharing a source file via `#[path]`) to
 A direct `module::function(...)` or an imported `function(...)` resolves to
 the free function's own source identity (module path plus owning crate), and
 it binds to the receiverless concept operation whose `rust_sig` names it.
-The nearest crate-owned `specs/` directory supplies the operation, so two
+An explicit `specs_search_root` (the descriptor's `crates[].specs_search_root`
+/ `--specs-search-root`) wins over the default upward walk, so a broad
+ancestor `specs/` cannot shadow the narrower root the operator named; without
+one, the nearest crate-owned `specs/` directory supplies the operation. Two
 verifier crates that compile the same shared file bind their own operations
 (e.g. LevelDB's `StorageCodec` in the Verus owner and `Codec` in the Kani
 owner) rather than collapsing into one concept. Files reached through
 `#[path]` join that owner's `source_binding`, so the shared source is part of
-both identities. A same-basename function in a nested module (the fixture's
-`wrong_target::mask`) has a different module identity and is counted
-out-of-scope, never bound. The callee stays `general`: the extractor binds
-the call edge by source identity but does not lift a provider's bounded
-evidence or assumptions across the boundary, so a consumer input longer than
-the provider's bounded domain remains open for R1/G16 rather than being
-discharged here.
+both identities; only a `#[path]` that is really code (not a comment or
+string) and is followed by `mod NAME;` is followed, and a target outside the
+workspace is refused. A same-basename function in a nested module (the
+fixture's `wrong_target::mask`) has a different module identity and is
+counted out-of-scope, never bound. Resolution uses the call site's innermost
+inline module too: a bare name follows Rust's order (the module's own item,
+then an explicit `use`, then every glob import) and never falls back to an
+unimported crate-root function, while `<Self as Trait>::mask(..)` and
+`Bar::<T>::mask(..)` are not treated as plain identifier paths. Multiple
+glob imports are all kept and `use a::{b, *}` is understood; generic
+signatures (`fn mask<T: Copy>(x: T) -> T`) name their operation like any
+other. A `mod x;` inside an inline module resolves under that inline module's
+directory (`dir/inline/x.rs`). The callee stays `general`: the extractor
+binds the call edge by source identity but does not lift a provider's
+bounded evidence or assumptions across the boundary, so a consumer input
+longer than the provider's bounded domain remains open for R1/G16 rather than
+being discharged here.
+
+**Known limits (chainlink #260 rework):** a `use` declared *inside a function
+body* is not scanned; it therefore contributes no binding (the bare call
+stays out-of-scope rather than being guessed). A concept operation is
+identified by its `rust_sig` name; if two module-scope functions of the same
+name exist in different modules, only a call that resolves to one of them by
+module path binds, and the extractor does not invent which one the concept
+"owns" beyond that resolution.

@@ -385,7 +385,9 @@ def check_source_binding(path: Path, data: dict, workspace: Path | None) -> list
     if crate_root != root and root not in crate_root.parents:
         return [Finding("G1b", path, f"C_static crate_dir {crate_dir!r} resolves outside the workspace")]
     try:
-        current = compute_source_binding(crate_root, crate_dir, data["config_scope"])
+        current = compute_source_binding(
+            crate_root, crate_dir, data["config_scope"], workspace=root
+        )
     except (ExtractionError, OSError, KeyError, TypeError) as exc:
         return [Finding(
             "G1b", path,

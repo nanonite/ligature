@@ -82,7 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.6"
+EXTRACTOR_VERSION = "0.4.7"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -493,8 +493,6 @@ class SourceLayout:
     free_functions: list[FreeFunction]
     # target root -> module path -> imports in scope
     uses_by_module: dict[Path, dict[tuple[str, ...], ModuleUses]]
-    # Every target, in discovery order.
-    targets: list[Path]
     # file -> one placement per target whose module tree reaches it. A file
     # declared as a module by both `lib.rs` and `main.rs` is walked once per
     # target, so each target indexes and resolves its own copy (#265).
@@ -835,7 +833,6 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     free_functions: list[FreeFunction] = []
     uses_by_target: dict[Path, dict[tuple[str, ...], ModuleUses]] = {}
     placements: dict[Path, list[Placement]] = {}
-    targets: list[Path] = []
 
     roots = [
         candidate
@@ -867,7 +864,6 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     if roots:
         for root in roots:
             resolved = root.resolve()
-            targets.append(resolved)
             queue.append((resolved, (), True, resolved))
     else:
         # No entry point: every `lib.rs`/`main.rs` is its own target and each
@@ -877,9 +873,17 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
         # outside every entry directory cannot collide with files under one
         # (#263, #265).
         fallback = _fallback_targets(sources, crate_root)
-        targets.extend(target for target, _base in fallback)
         entry_targets = {target for target, _base in fallback}
         for source in sources:
+            if _separate_crate_source(source, crate_root):
+                continue
+            # A `mod.rs` directly in an entry directory cannot name a module
+            # (nothing can declare it), so it is an orphan: leave it unreached
+            # rather than letting it become the root module (#267).
+            if source.name == "mod.rs" and any(
+                source.parent == base for _target, base in fallback
+            ):
+                continue
             is_entry = source.name in ("lib.rs", "main.rs", "mod.rs")
             if source in entry_targets:
                 # An entry file is its own target and nobody else's file.
@@ -898,12 +902,12 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
                     tied = [o for o in owners if len(o[1].parts) == deepest]
                 else:
                     tied = [(crate_root, crate_root)]
-                    if crate_root not in targets:
-                        targets.append(crate_root)
             for target, base in tied:
+                # Only a real entry target is the root module; a stray `mod.rs`
+                # in the base directory is an ordinary module (#267).
                 module = (
                     ()
-                    if is_entry and source.parent == base
+                    if source in entry_targets
                     else _module_from_relative(source, base)
                 )
                 queue.append((source, module, is_entry, target))
@@ -937,7 +941,7 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     reachable = set(placements)
     sources = sorted(set(sources) | reachable, key=lambda p: _source_sort_key(p, crate_root))
     return SourceLayout(
-        sources, free_functions, uses_by_target, targets, placements
+        sources, free_functions, uses_by_target, placements
     )
 
 
@@ -2027,22 +2031,19 @@ def extract_crate(
     }
 
     raw: list[RawCallsite] = []
+    unreached: list[str] = []
     for path, tokens, spans in parsed:
         rel = _relative(path, workspace)
         attributes = attribute_ranges(tokens)
         resolved = path.resolve()
-        placed = layout.placements.get(resolved)
+        placed = layout.placements.get(resolved, [])
         if not placed:
-            # A file no module tree reaches (an `include!`, a `cfg_attr`
-            # path, ...) still resolves against the nearest target's index so
-            # its calls are not silently dropped (#265).
-            root = crate_root.resolve()
-            owner = _nearest_target(layout.targets, resolved, root)
-            placed = [
-                Placement(
-                    owner, _module_from_relative(resolved, _target_dir(owner)), []
-                )
-            ] if owner is not None else []
+            # No target's module walk reaches this file (an `include!`, a
+            # `cfg_attr` path, an orphan, or a separate crate such as
+            # tests/). Resolving its free-function calls would mean guessing
+            # an owner, so they stay unresolved and the file is reported
+            # instead (#267).
+            unreached.append(rel)
         counters.macros += count_macro_invocations(tokens, attributes)
         counters.unattributed += _count_unattributed_calls(tokens, _covered_ranges(spans), attributes)
         for span in spans:
@@ -2094,6 +2095,7 @@ def extract_crate(
                 if skipped_operations
                 else {}
             ),
+            **({"unreached_sources": sorted(set(unreached))} if unreached else {}),
         },
         "callsites": callsites,
         "callsite_coverage": coverage_counts(callsites),
@@ -2120,34 +2122,17 @@ def _covered_ranges(spans: list[MethodSpan]) -> list[tuple[int, int]]:
     return [(s.start, s.end) for s in spans]
 
 
-def _target_dir(target: Path) -> Path:
-    """The directory a target's modules are relative to: the target file's
-    directory, or the crate root for the synthetic no-entry-point target."""
-    return target if target.is_dir() else target.parent
-
-
-def _nearest_target(targets: list[Path], path: Path, crate_root: Path) -> Path | None:
-    """The target whose directory most closely contains `path`, or None.
-
-    Integration tests, examples, benches and build scripts are their own
-    crates, not part of any library target's module tree, so they stay
-    unresolved rather than binding against the lib (#266)."""
+def _separate_crate_source(path: Path, crate_root: Path) -> bool:
+    """Integration tests, examples, benches and the crate-root build script
+    are each their own crate in rustc, not part of any library target's
+    module tree, so no target owns them (chainlink #267)."""
     try:
         top = path.relative_to(crate_root).parts[:1]
     except ValueError:
-        top = ()
-    if (top and top[0] in ("tests", "examples", "benches")) or (
+        return False
+    return bool(top and top[0] in ("tests", "examples", "benches")) or (
         path.name == "build.rs" and path.parent == crate_root
-    ):
-        return None
-    containing = [
-        target
-        for target in targets
-        if _target_dir(target) == path.parent or _target_dir(target) in path.parents
-    ]
-    if not containing:
-        return None
-    return max(containing, key=lambda target: len(_target_dir(target).parts))
+    )
 
 
 def _module_at(

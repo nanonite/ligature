@@ -167,6 +167,12 @@
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]*\\.[A-Za-z_][A-Za-z0-9_]*$" },
           "description": "Concept operations (Concept.method) whose rust_sig the extractor could not parse and therefore did not bind (chainlink #261). Only the nearest surviving declaration of a name is listed, once, even if it shadows a farther receiverless function (chainlink #264). Absent when none were skipped; present so a skipped operation is visible in the artifact instead of only on stderr."
+        },
+        "unreached_sources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Workspace-relative Rust files no target's module walk reaches (an include!, a cfg_attr path, an orphan, or a separate crate such as tests/, examples/, benches/ or build.rs). Their free-function calls are never bound to concept operations; listing them makes that gap visible instead of silent (chainlink #267). Absent when every source file is reached."
         }
       }
     },

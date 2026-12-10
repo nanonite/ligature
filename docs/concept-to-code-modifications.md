@@ -382,14 +382,16 @@ relative to its shallowest `lib.rs`/`main.rs`. A source file declared as a modul
 several targets (`lib.rs` and `main.rs` both declaring `mod util;`, or a bin and
 its sibling file) is walked once per target, so each target indexes and
 resolves its own copy and a call binds if any target's tree resolves it. A
-file no target reaches (`include!`, a `cfg_attr` path) resolves against the
-nearest target's index instead of being dropped. A crate with no entry point
+file no target reaches (`include!`, a `cfg_attr` path, an orphan) is not
+resolved at all: its free-function calls stay unbound and the file is listed in
+`attribution_scope.unreached_sources` (chainlink #267), because binding it
+would mean guessing an owner. A crate with no entry point
 splits into one target per `lib.rs`/`main.rs`, each owning the files under
 its directory. `attribution_scope.local_concepts` stays crate-wide: a concept
-whose operation function exists in any target counts as local. A file no
-target reaches resolves relative to the nearest target's directory, and
-`tests/`, `examples/`, `benches/` and `build.rs` stay unresolved because they
-are separate crates. `lib.rs` and `main.rs` in one fallback directory are two
+whose operation function exists in any target counts as local. `tests/`,
+`examples/`, `benches/` and the crate-root `build.rs` are separate crates, so
+they are unreached in both the standard and the no-entry-point layouts, as is
+a stray `mod.rs` directly in an entry directory. `lib.rs` and `main.rs` in one fallback directory are two
 targets that each walk the directory's other files. Same-score spec ties
 resolve deterministically (bindable, then parseable, then the smaller spec
 path). **Known limits (chainlink #266):** ambiguity is judged per target, so

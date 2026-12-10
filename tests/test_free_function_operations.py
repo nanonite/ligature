@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from extract_c_static import (  # noqa: E402
+    _concept_operations,
     EXTRACTOR_VERSION,
     callee_shape_index,
     compute_source_binding,
@@ -864,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.6")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.7")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1411,7 +1412,7 @@ class FreeFunctionSharedFileTargetTest(unittest.TestCase):
 
             self.assertEqual(self._methods(report), [("Codec", "mask")])
 
-    def test_a_file_no_target_reaches_still_resolves_crate_paths(self):
+    def test_an_unreached_file_is_reported_not_resolved(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             crate = workspace / "crate"
@@ -1421,7 +1422,22 @@ class FreeFunctionSharedFileTargetTest(unittest.TestCase):
 
             report = self._extract(crate, workspace)
 
-            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"], ["crate/src/extra.rs"]
+            )
+
+    def test_unreached_sources_is_absent_when_every_file_is_reached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", "pub mod util;\n")
+            self._write(crate / "src" / "util.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertNotIn("unreached_sources", report["attribution_scope"])
 
     def test_a_second_entry_file_in_the_fallback_is_its_own_target(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1469,23 +1485,22 @@ class FreeFunctionRoundSevenTest(unittest.TestCase):
 
             self.assertEqual(self._methods(report), [("Codec", "mask")])
 
-    def test_an_unreached_file_resolves_relative_to_its_target_directory(self):
+    def test_a_single_file_bin_does_not_claim_sibling_directories(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             crate = workspace / "crate"
-            self._write(
-                crate / "src" / "bin" / "foo" / "main.rs",
-                self.MASK + "fn main() {}\n",
-            )
-            self._write(
-                crate / "src" / "bin" / "foo" / "util.rs",
-                self.CALLER % "super::mask(1)",
-            )
+            self._write(crate / "src" / "lib.rs", self.MASK)
+            self._write(crate / "src" / "bin" / "foo.rs", "fn mask(x: u32) -> u32 { x }\nfn main() {}\n")
+            self._write(crate / "src" / "bin" / "bar" / "util.rs", self.CALLER % "crate::mask(1)")
             self._spec(crate / "specs" / "codec.json", "Codec")
 
             report = self._extract(crate, workspace)
 
-            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/src/bin/bar/util.rs"],
+            )
 
     def test_integration_tests_and_examples_are_not_resolved_against_the_lib(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1499,6 +1514,73 @@ class FreeFunctionRoundSevenTest(unittest.TestCase):
             report = self._extract(crate, workspace)
 
             self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/examples/e.rs", "crate/tests/t.rs"],
+            )
+
+    def test_a_no_entry_crate_leaves_tests_and_build_rs_unreached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "core" / "lib.rs",
+                "pub mod codec;\n" + self.CALLER % "codec::mask(1)",
+            )
+            self._write(crate / "core" / "codec.rs", self.MASK)
+            self._write(crate / "tests" / "t.rs", self.CALLER % "crate::mask(1)")
+            self._write(crate / "build.rs", "fn main() {}\n")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/build.rs", "crate/tests/t.rs"],
+            )
+
+    def test_a_stray_mod_rs_in_a_fallback_base_is_not_the_root_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._write(crate / "core" / "mod.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"], ["crate/core/mod.rs"]
+            )
+
+    def test_equal_specs_tie_break_on_spec_path(self):
+        winners = []
+        for first, second in (("a.json", "b.json"), ("b.json", "a.json")):
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                crate = workspace / "crate"
+                self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+                # Same score, both bindable and parseable: only the path differs.
+                self._spec(crate / "specs" / first, "Codec", "fn mask(crc: u32) -> u32")
+                self._spec(crate / "specs" / second, "Codec", "fn mask(crc: u32) -> u32")
+                operations = _concept_operations(crate, workspace, None)
+                winners.append([Path(o.spec_path).name for o in operations])
+        self.assertEqual(winners, [["a.json"], ["a.json"]])
+
+    def test_a_parseable_spec_beats_an_unparseable_one_at_equal_score(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._spec(crate / "specs" / "a.json", "Codec", "fn mask<T: Copy -> u32")
+            self._spec(crate / "specs" / "b.json", "Codec", "fn mask(&self, crc: u32) -> u32")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                report = self._extract(crate, workspace)
+            self.assertEqual(caught, [])
+            self.assertNotIn("skipped_concept_operations", report["attribution_scope"])
 
     def test_the_spec_tie_break_does_not_depend_on_file_order(self):
         reports = []

@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from extract_c_static import (  # noqa: E402
     EXTRACTOR_VERSION,
+    callee_shape_index,
     compute_source_binding,
     extract_crate,
     rust_sources,
@@ -854,7 +855,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
             self.assertEqual(report["callsites"], [])
             self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
 
-    def test_a_report_from_extractor_0_4_0_is_rejected_as_stale(self):
+    def test_a_report_from_extractor_0_4_1_is_rejected_as_stale(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             crate = workspace / "crate"
@@ -863,8 +864,8 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.1")
-            report["coverage_scope"]["extractor_version"] = "0.4.0"
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.2")
+            report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
 
@@ -983,6 +984,153 @@ class FreeFunctionReworkRoundThreeTest(unittest.TestCase):
 
             self.assertEqual(
                 [s["callee"] for s in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+
+class FreeFunctionReworkRoundFourTest(unittest.TestCase):
+    """The round-four review findings on a09a037 (chainlink #262): score
+    specs before de-duplicating, shadow by every declaration of a name,
+    walk bin and custom-root sources, thread the workspace through G1b, and
+    resolve a `#[path]` module's own children as a mod-rs file."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+
+    CALLER = "pub struct A;\nimpl A { pub fn f(&self) -> u32 { %s } }\n"
+
+    def test_a_farther_duplicate_spec_cannot_shadow_a_nearer_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "zcrate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n" + self.CALLER % "mask(1)",
+            )
+            # The far duplicates sort before the nearer crate spec, so a
+            # de-dupe that runs before scoring would keep the far Codec and
+            # then let it tie with Checksum.
+            self._spec(crate / "specs" / "codec.json", "Codec")
+            self._spec(workspace / "specs" / "codec.json", "Codec")
+            self._spec(workspace / "specs" / "checksum.json", "Checksum")
+
+            report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+    def test_a_nearer_method_declaration_shadows_a_farther_free_function(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n" + self.CALLER % "mask(1)",
+            )
+            # The nearest declaration of `mask` is a method, so the farther
+            # receiverless Wide.mask must not bind the free call.
+            self._spec(crate / "specs" / "codec.json", "Codec", "fn mask(&self, crc: u32) -> u32")
+            self._spec(workspace / "specs" / "wide.json", "Wide")
+
+            report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+
+    def test_a_bin_only_crate_follows_its_path_modules_into_sources_and_g1b(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "bin" / "tool.rs",
+                '#[path = "../../../shared/codec.rs"]\n'
+                "pub mod codec;\n"
+                + self.CALLER % "codec::mask(1)",
+            )
+            self._write(
+                workspace / "shared" / "codec.rs",
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            sources = {path.resolve() for path in rust_sources(crate, workspace)}
+            report = self._extract(crate, workspace)
+
+            self.assertIn((workspace / "shared" / "codec.rs").resolve(), sources)
+            self.assertEqual(report["source_binding"]["file_count"], 2)
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+            self.assertEqual(
+                check_source_binding(workspace / "report.json", report, workspace),
+                [],
+            )
+
+    def test_an_outside_workspace_path_is_excluded_from_extraction_and_g1b(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            workspace = base / "workspace"
+            crate = workspace / "crate"
+            self._write(
+                base / "outside.rs",
+                "pub struct Outside;\n"
+                "impl Outside { pub fn mask(&self) -> u32 { 1 } }\n",
+            )
+            self._write(
+                crate / "src" / "lib.rs",
+                '#[path = "../../../outside.rs"]\n'
+                "pub mod outside;\n"
+                "pub struct A;\n"
+                "impl A { pub fn f(&self) -> u32 { 1 } }\n",
+            )
+
+            sources = {path.resolve() for path in rust_sources(crate, workspace)}
+            report = self._extract(crate, workspace)
+            index = callee_shape_index(crate, workspace)
+
+            self.assertNotIn((base / "outside.rs").resolve(), sources)
+            self.assertNotIn("Outside", report["attribution_scope"]["local_concepts"])
+            self.assertNotIn(("Outside", "mask"), index)
+
+    def test_a_path_module_file_resolves_its_children_beside_itself(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                '#[path = "../../shared/codec.rs"]\n'
+                "pub mod codec;\n"
+                + self.CALLER % "codec::mask(1)",
+            )
+            self._write(
+                workspace / "shared" / "codec.rs",
+                "pub mod inner;\n"
+                "pub fn mask(crc: u32) -> u32 { crc }\n",
+            )
+            self._write(
+                workspace / "shared" / "inner.rs",
+                "pub fn helper(x: u32) -> u32 { x }\n",
+            )
+            # The non-mod-rs child location must not win.
+            self._write(
+                workspace / "shared" / "codec" / "inner.rs",
+                "pub fn wrong(x: u32) -> u32 { x }\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            sources = {path.resolve() for path in rust_sources(crate, workspace)}
+            report = self._extract(crate, workspace)
+
+            self.assertIn((workspace / "shared" / "inner.rs").resolve(), sources)
+            self.assertNotIn(
+                (workspace / "shared" / "codec" / "inner.rs").resolve(), sources
+            )
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
                 [{"concept": "Codec", "method": "mask"}],
             )
 

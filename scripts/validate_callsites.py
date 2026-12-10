@@ -181,7 +181,7 @@ def shape_index_resolver(workspace: Path) -> ShapeIndexFor:
     def resolve(crate_dir: str) -> dict[tuple[str, str], CalleeShape] | None:
         if crate_dir not in cache:
             try:
-                cache[crate_dir] = callee_shape_index(workspace / crate_dir)
+                cache[crate_dir] = callee_shape_index(workspace / crate_dir, workspace)
             except (ExtractionError, OSError):
                 cache[crate_dir] = None
         return cache[crate_dir]

@@ -314,7 +314,9 @@ Tracked as chainlink issue #259. **Implementation status:** not applied
 upstream; `vendor/concept-to-code` remains an unmodified read-only pin.
 The extractor half — binding module free-function calls (including
 distinct owners sharing a source file via `#[path]`) to
-`CS-...` callsites — now lands in `extract-c-static` 0.4.1 (chainlink #260).
+`CS-...` callsites — now lands in `extract-c-static` 0.4.1 (chainlink #260),
+with the round-four source-set and shadowing fixes in 0.4.2 (chainlink
+#262).
 A direct `module::function(...)` or an imported `function(...)` resolves to
 the free function's own source identity (module path plus owning crate), and
 it binds to the receiverless concept operation whose `rust_sig` names it.
@@ -343,16 +345,24 @@ signatures (`fn mask<T: Copy>(x: T) -> T`, including a closure return arrow
 such as `Fn(u32) -> u32`) name their operation like any other, and a
 signature the extractor cannot parse is skipped rather than being mistaken
 for a receiver, is warned about on stderr, and is recorded in the report as
-`attribution_scope.skipped_concept_operations` (chainlink #261). An explicit
-search root that reaches several `specs/` levels lets a nearer declaration
-of a function shadow a farther one, but keeps an operation declared only at
-a farther level, while two concepts at one level naming the same function
-stay ambiguous and unbound. The workspace bound applies to `#[path]`
-targets only, so a symlinked crate keeps its ordinary `mod x;` children, and
-the source set is exactly what the module walk reaches (a `#[path]` in an
-unreachable file adds nothing). A `#[path]` on a `mod x;` inside an inline
-module resolves under that module's directory. A `mod x;` inside an inline module resolves under that inline
-module's directory (`dir/inline/x.rs`). The callee stays `general`: the
+`attribution_scope.skipped_concept_operations` (chainlink #261, #262). An
+explicit search root that reaches several `specs/` levels shadows per method
+name: the nearest declaration of a name wins even when it is a method or has
+an unparseable signature, so a farther receiverless function cannot bind
+underneath it. Duplicate `(concept, method)` declarations are resolved by
+score before de-duplication, and an operation declared only at a farther
+level is still kept; two concepts at one level naming the same function stay
+ambiguous and unbound. The workspace bound applies to `#[path]` targets only,
+so a symlinked crate keeps its ordinary `mod x;` children. The source set
+always includes every `.rs` file under the crate directory; a file outside
+it joins only when the module walk follows a `#[path]` to it (a `#[path]` in
+an unreachable file adds nothing, and G1b's shape index applies the same
+workspace bound). `src/bin/*.rs` and `src/bin/*/main.rs` are entry points, so
+a bin-only crate still walks its modules, and when no entry point exists the
+globbed sources are walked. A file reached through `#[path]` is a mod-rs
+root: its own `mod x;` resolves beside it (`shared/inner.rs`), while a
+`#[path]` on a `mod x;` inside an inline module resolves under that module's
+directory (`dir/inline/x.rs`). The callee stays `general`: the
 extractor binds the call edge by source identity but does not lift a
 provider's bounded evidence or assumptions across the boundary, so a
 consumer input longer than the provider's bounded domain remains open for

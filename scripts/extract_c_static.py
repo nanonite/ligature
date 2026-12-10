@@ -82,7 +82,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.1"
+EXTRACTOR_VERSION = "0.4.2"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -552,9 +552,11 @@ def _path_attribute_before(
 def _discover_source_files(crate_root: Path, workspace: Path | None = None) -> list[Path]:
     """The crate's source set: one view shared by extraction and G1b.
 
-    It is exactly the layout's sources (`_source_layout`), so the source
-    binding hashes the files the module walk reaches and nothing else: a
-    `#[path]` in a file the walk never reaches cannot add a file (#261).
+    Every `.rs` file under the crate directory is always included. Files
+    outside that directory join only when the module walk follows a
+    `#[path]` to them, so a `#[path]` in a file the walk never reaches cannot
+    add a file (#261), while a source the walk does reach stays in the
+    binding (#262).
     """
     return _source_layout(crate_root, workspace).sources
 
@@ -582,8 +584,12 @@ def _child_module_file(
     mod_token_start: int,
     inline_path: tuple[str, ...] = (),
     workspace_root: Path | None = None,
-) -> Path | None:
-    base = path.parent if path.name in ("lib.rs", "main.rs", "mod.rs") else path.with_suffix("")
+    mod_rs: bool = False,
+) -> tuple[Path, bool] | None:
+    if mod_rs:
+        base = path.parent
+    else:
+        base = path.with_suffix("")
     base = base.joinpath(*inline_path)
     declared = _path_attribute_before(raw, stripped, mod_token_start)
     if declared is not None:
@@ -593,13 +599,19 @@ def _child_module_file(
         candidate = _path_module_target(
             path, declared, workspace_root, base if inline_path else None
         )
-        return candidate if candidate is not None and candidate.is_file() else None
+        if candidate is not None and candidate.is_file():
+            # A file loaded through #[path] is a module root of its own:
+            # rustc resolves its child modules beside it (`shared/inner.rs`,
+            # not `shared/codec/inner.rs`), so its own `mod x;` must see the
+            # same layout (chainlink #262).
+            return candidate, True
+        return None
     # An ordinary `mod x;` is the crate's own source: the workspace bound is a
     # `#[path]` rule only, so a symlinked crate keeps its children (#261).
     for candidate in (base / f"{name}.rs", base / name / "mod.rs"):
         resolved = candidate.resolve()
         if resolved.is_file():
-            return resolved
+            return resolved, resolved.name == "mod.rs"
     return None
 
 
@@ -672,8 +684,9 @@ def _walk_module_scope(
     workspace_root: Path | None,
     free_functions: list[FreeFunction],
     uses_by_module: dict[tuple[str, ...], ModuleUses],
-    children: list[tuple[Path, tuple[str, ...]]],
+    children: list[tuple[Path, tuple[str, ...], bool]],
     module_ranges: list[tuple[int, int, tuple[str, ...]]],
+    mod_rs: bool,
 ) -> None:
     uses = uses_by_module.setdefault(module, ModuleUses())
     module_ranges.append((start, end, module))
@@ -689,17 +702,17 @@ def _walk_module_scope(
                     tokens, i + 3, close, module + (name,), path, raw, stripped,
                     inline_depth + 1, inline_path + (name,), reachable,
                     workspace_root, free_functions, uses_by_module, children,
-                    module_ranges,
+                    module_ranges, mod_rs,
                 )
                 i = close + 1
                 continue
             if following == ";" and reachable:
                 child = _child_module_file(
                     path, name, raw, stripped, tokens[i].start, inline_path,
-                    workspace_root,
+                    workspace_root, mod_rs,
                 )
                 if child is not None:
-                    children.append((child, module + (name,)))
+                    children.append((child[0], module + (name,), child[1]))
                 i += 3
                 continue
             i += 1
@@ -800,14 +813,31 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
         )
         if candidate.is_file()
     ]
-    queue: list[tuple[Path, tuple[str, ...]]] = []
+    # `src/bin/*.rs` and `src/bin/*/main.rs` are entry points too. A crate
+    # with only bin targets has no lib/main root, so without these its
+    # `#[path]` modules would never be walked (#262).
+    bin_dir = crate_root / "src" / "bin"
+    if bin_dir.is_dir():
+        roots.extend(
+            sorted(
+                path
+                for path in [*bin_dir.glob("*.rs"), *bin_dir.glob("*/main.rs")]
+                if path.is_file()
+            )
+        )
+    if not roots:
+        # No entry point was found (for example a crate whose library lives
+        # at a custom `[lib] path`). Fall back to the globbed sources so
+        # their `#[path]` modules still join the source set (#262).
+        roots = list(sources)
+    queue: list[tuple[Path, tuple[str, ...], bool]] = []
     for root in roots:
         resolved = root.resolve()
         modules_by_path.setdefault(resolved, ())
-        queue.append((resolved, ()))
+        queue.append((resolved, (), True))
 
     while queue:
-        path, module = queue.pop(0)
+        path, module, mod_rs = queue.pop(0)
         if path in reachable:
             continue
         reachable.add(path)
@@ -818,16 +848,16 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
             continue
         stripped = strip_noncode(raw)
         tokens = tokenize(stripped)
-        children: list[tuple[Path, tuple[str, ...]]] = []
+        children: list[tuple[Path, tuple[str, ...], bool]] = []
         _walk_module_scope(
             tokens, 0, len(tokens), module, path, raw, stripped, 0, (), True,
             workspace_root, free_functions, uses_by_module, children,
-            module_ranges.setdefault(path, []),
+            module_ranges.setdefault(path, []), mod_rs,
         )
-        for child, child_module in children:
+        for child, child_module, child_mod_rs in children:
             if child not in modules_by_path:
                 modules_by_path[child] = child_module
-                queue.append((child, child_module))
+                queue.append((child, child_module, child_mod_rs))
 
     for path in sources:
         modules_by_path.setdefault(path, _module_from_relative(path, crate_root))
@@ -1066,13 +1096,20 @@ def _concept_operations(
     An explicit `specs_search_root` wins over the default upward walk, so a
     narrower root cannot be shadowed by a broader ancestor `specs/`. Within
     that root, concepts must still belong to this crate (a spec directly in
-    the root, or one under this crate's own `specs/` tree), and when the root
-    reaches several `specs/` levels only the nearest one is used. Only
-    without an explicit root does the nearest crate-local `specs/` directory
-    win, so `leveldb-verus` binds its own `StorageCodec` operations rather
-    than the sibling Kani `Codec` declarations for the same shared source.
-    Receiver-taking signatures are skipped: they are methods, not module free
-    functions."""
+    the root, or one under this crate's own `specs/` tree). Only without an
+    explicit root does the nearest crate-local `specs/` directory win, so
+    `leveldb-verus` binds its own `StorageCodec` operations rather than the
+    sibling Kani `Codec` declarations for the same shared source.
+
+    Shadowing is per method name over *all* declarations, including ones
+    that cannot bind: the nearest declaration of a name wins even when it is
+    an `&self` method or has an unparseable signature, and only then are
+    non-bindable declarations dropped. That keeps a farther receiverless
+    function from binding when the nearest declaration of its name is a
+    method (#262). Duplicate `(concept, method)` declarations are resolved
+    by score first, so a farther file that happens to sort earlier cannot
+    displace the nearer one. Receiver-taking signatures are skipped: they
+    are methods, not module free functions."""
     crate_root = crate_root.resolve()
     stop = workspace.resolve()
 
@@ -1106,10 +1143,12 @@ def _concept_operations(
     if not specs:
         specs = _concept_spec_files(stop / "specs")
 
-    operations: list[ConceptOperation] = []
-    operation_scores: list[int] = []
-    seen: set[tuple[str, str]] = set()
+    # (concept, method) -> (score, operation, bindable). The highest-scored
+    # declaration of each (concept, method) is the one that may bind, so a
+    # farther duplicate cannot win just because it sorts first.
+    declarations: dict[tuple[str, str], tuple[int, ConceptOperation, bool]] = {}
     for path, data in specs:
+        score = scores.get(path, 0)
         concept = data.get("concept")
         if not isinstance(concept, str) or not CONCEPT_RE.match(concept):
             continue
@@ -1126,7 +1165,8 @@ def _concept_operations(
                 method = match.group(1)
                 if not METHOD_RE.match(method):
                     continue
-                if _signature_params(entry["rust_sig"]) is None:
+                unparseable = _signature_params(entry["rust_sig"]) is None
+                if unparseable:
                     if skipped is not None:
                         skipped.append(f"{concept}.{method}")
                     warnings.warn(
@@ -1135,22 +1175,24 @@ def _concept_operations(
                         RuntimeWarning,
                         stacklevel=2,
                     )
-                    continue
-                if _signature_has_receiver(entry["rust_sig"]):
-                    continue
+                bindable = not unparseable and not _signature_has_receiver(entry["rust_sig"])
                 key = (concept, method)
-                if key in seen:
-                    continue
-                seen.add(key)
-                operations.append(ConceptOperation(concept, method, path))
-                operation_scores.append(scores.get(path, 0))
+                existing = declarations.get(key)
+                if existing is None or score > existing[0]:
+                    declarations[key] = (
+                        score,
+                        ConceptOperation(concept, method, path),
+                        bindable,
+                    )
+
+    # Shadow over every declaration of a method name, not just bindable ones.
     nearest: dict[str, int] = {}
-    for operation, score in zip(operations, operation_scores):
+    for score, operation, _bindable in declarations.values():
         nearest[operation.method] = max(nearest.get(operation.method, score), score)
     return [
         operation
-        for operation, score in zip(operations, operation_scores)
-        if score == nearest[operation.method]
+        for score, operation, bindable in declarations.values()
+        if bindable and score == nearest[operation.method]
     ]
 
 
@@ -1410,15 +1452,19 @@ def callee_shape_index_from_parsed(
     return index
 
 
-def callee_shape_index(crate_root: Path) -> dict[tuple[str, str], CalleeShape]:
+def callee_shape_index(
+    crate_root: Path, workspace: Path | None = None
+) -> dict[tuple[str, str], CalleeShape]:
     """The same index built from a crate directory, for a consumer that
     holds only paths (validate_callsites re-deriving a recorded shape
     against the source it was computed from). Raises ExtractionError when
     the crate cannot be read, which is what lets a caller treat an
     unreadable crate as "no claim can be verified" rather than "no claim
-    exists"."""
+    exists". `workspace` bounds `#[path]` targets exactly as extraction
+    does, so a shared source outside the workspace cannot appear in one view
+    and be refused by the other (#262)."""
     parsed: list[tuple[Path, list[Token], list[MethodSpan]]] = []
-    for path in rust_sources(crate_root):
+    for path in rust_sources(crate_root, workspace):
         try:
             text = path.read_text()
         except UnicodeDecodeError as e:

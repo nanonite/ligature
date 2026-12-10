@@ -865,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.8")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.9")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1657,23 +1657,47 @@ class FreeFunctionRoundNineTest(unittest.TestCase):
                 ["crate/legacy/mod.rs", "crate/mod.rs"],
             )
 
-    def test_lib_and_main_in_one_fallback_directory_are_two_targets(self):
+    def test_a_custom_cargo_lib_path_is_an_entry(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)
             crate = workspace / "crate"
             self._write(
-                crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)"
+                crate / "Cargo.toml",
+                '[package]\nname = "c"\n[lib]\npath = "src/mylib.rs"\n',
             )
+            self._write(crate / "src" / "mylib.rs", "mod codec;\n")
             self._write(
-                crate / "core" / "main.rs",
-                self.MASK + self.CALLER % "mask(1)" + "fn main() {}\n",
+                crate / "src" / "codec.rs", self.MASK + self.CALLER % "mask(1)"
             )
             self._spec(crate / "specs" / "codec.json", "Codec")
 
             report = self._extract(crate, workspace)
 
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertNotIn("unreached_sources", report["attribution_scope"])
+
+    def test_entry_named_files_in_separate_crate_dirs_are_not_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", self.MASK)
+            for name in ("examples", "tests", "benches"):
+                self._write(
+                    crate / name / "demo" / "main.rs",
+                    self.MASK + self.CALLER % "mask(1)",
+                )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
             self.assertEqual(
-                self._methods(report), [("Codec", "mask"), ("Codec", "mask")]
+                report["attribution_scope"]["unreached_sources"],
+                [
+                    "crate/benches/demo/main.rs",
+                    "crate/examples/demo/main.rs",
+                    "crate/tests/demo/main.rs",
+                ],
             )
 
     def test_a_crate_with_no_entry_file_has_no_targets(self):

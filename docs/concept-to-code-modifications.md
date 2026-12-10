@@ -377,8 +377,9 @@ R1/G16 rather than being discharged here.
 Free functions resolve inside the caller's own crate target (chainlink
 #263): the lib and each `src/bin` entry point are separate targets with
 separate module trees and imports, as in rustc. A crate with no standard
-entry point (for example a custom `[lib]` path) uses every `lib.rs`/`main.rs`
-the crate glob finds as its own target with the root module, exactly as the
+entry point uses the `[lib]`/`[[bin]]` paths in `Cargo.toml` and every
+`lib.rs`/`main.rs` the crate glob finds outside `tests/`, `examples/` and
+`benches/` as its own target with the root module (chainlink #269), exactly as the
 standard-roots path does; the `mod` walk places every other file, so
 `core/codec.rs` declared by `core/lib.rs` is module `codec`. A source file
 declared as a module by several targets (`lib.rs` and `main.rs` both declaring
@@ -389,7 +390,7 @@ orphan, a stray `mod.rs`, or a separate crate such as `tests/`, `examples/`,
 `benches/` or the crate-root `build.rs`) is not resolved at all: its
 free-function calls stay unbound and the file is listed in
 `attribution_scope.unreached_sources` (chainlink #267/#268), because binding
-it would mean guessing an owner. A crate with no `lib.rs`/`main.rs` at all has
+it would mean guessing an owner. A crate with no such entry at all has
 no targets, so all of its files are unreached. `attribution_scope.local_concepts`
 stays crate-wide: a concept whose operation function exists in any target
 counts as local. `lib.rs` and `main.rs` in one fallback directory are two

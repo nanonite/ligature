@@ -77,12 +77,13 @@ import json
 import os
 import re
 import sys
+import tomllib
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.8"
+EXTRACTOR_VERSION = "0.4.9"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -791,6 +792,38 @@ def _walk_module_scope(
         i += 1
 
 
+def _separate_crate_source(path: Path, crate_root: Path) -> bool:
+    """`tests/`, `examples/`, `benches/` and the crate-root build script are
+    each their own crate in rustc, never a library target's entry (#269)."""
+    try:
+        top = path.relative_to(crate_root).parts[:1]
+    except ValueError:
+        return False
+    return bool(top and top[0] in ("tests", "examples", "benches")) or (
+        path.name == "build.rs" and path.parent == crate_root
+    )
+
+
+def _cargo_entry_paths(crate_root: Path) -> list[Path]:
+    """`[lib] path` and `[[bin]] path` files from Cargo.toml that exist inside
+    the crate root (#269)."""
+    try:
+        data = tomllib.loads((crate_root / "Cargo.toml").read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return []
+    tables = [data["lib"]] if isinstance(data.get("lib"), dict) else []
+    if isinstance(data.get("bin"), list):
+        tables += [t for t in data["bin"] if isinstance(t, dict)]
+    found: list[Path] = []
+    for table in tables:
+        value = table.get("path")
+        if isinstance(value, str):
+            candidate = (crate_root / value).resolve()
+            if candidate.is_file() and candidate.is_relative_to(crate_root):
+                found.append(candidate)
+    return found
+
+
 def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLayout:
     crate_root = crate_root.resolve()
     workspace_root = workspace.resolve() if workspace is not None else None
@@ -831,20 +864,23 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
             resolved = root.resolve()
             queue.append((resolved, (), True, resolved))
     else:
-        # No standard entry point (for example a custom `[lib]` path): every
-        # `lib.rs`/`main.rs` the crate glob finds is its own target with the
-        # root module, exactly as the standard-roots path does. Nothing else
-        # is queued, so the `mod` walk alone places the remaining files. An
-        # orphan, a stray `mod.rs` or a separate crate such as `tests/` that
-        # no declaration reaches is therefore unreached for free (#268). A
-        # crate with no `lib.rs`/`main.rs` at all has no targets, so every
-        # file is unreached and reported.
-        for entry in sorted(
-            (path for path in sources if path.name in ("lib.rs", "main.rs")),
-            key=lambda path: _source_sort_key(path, crate_root),
-        ):
-            resolved = entry.resolve()
-            queue.append((resolved, (), True, resolved))
+        # No standard entry point. Entries are the `[lib]`/`[[bin]]` paths
+        # Cargo.toml declares plus any `lib.rs`/`main.rs` the crate glob finds
+        # outside `tests/`, `examples/` and `benches/` (each a separate crate).
+        # Each is its own target with the root module. Nothing else is queued,
+        # so the `mod` walk alone places the remaining files; an orphan or a
+        # stray `mod.rs` is unreached. A crate with no entry at all has no
+        # targets, so every file is reported in `unreached_sources` (#268,
+        # #269).
+        entries = {
+            path.resolve()
+            for path in sources
+            if path.name in ("lib.rs", "main.rs")
+            and not _separate_crate_source(path, crate_root)
+        }
+        entries.update(_cargo_entry_paths(crate_root))
+        for entry in sorted(entries, key=lambda path: _source_sort_key(path, crate_root)):
+            queue.append((entry, (), True, entry))
 
     visited: set[tuple[Path, Path]] = set()
     while queue:

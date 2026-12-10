@@ -864,7 +864,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.3")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.4")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1133,6 +1133,151 @@ class FreeFunctionReworkRoundFourTest(unittest.TestCase):
                 [site["callee"] for site in report["callsites"]],
                 [{"concept": "Codec", "method": "mask"}],
             )
+
+
+class FreeFunctionReworkRoundFiveTest(unittest.TestCase):
+    """The round-five review findings on 4351212 (chainlink #264): a score
+    tie between duplicate declarations prefers the bindable one, and the
+    unparseable-signature diagnostics describe only the declaration that
+    survives de-duplication and shadowing."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+
+    CALLER = "pub struct A;\nimpl A { pub fn f(&self) -> u32 { %s } }\n"
+    MASK = "pub fn mask(crc: u32) -> u32 { crc }\n"
+
+    def _command_spec(self, path: Path, concept: str, rust_sig: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "concept": concept,
+                    "kind": "struct",
+                    "cluster": "regression",
+                    "english_description": "A command operation.",
+                    "verifier": "kani",
+                    "commands": [
+                        {
+                            "english": "mask",
+                            "rust_sig": rust_sig,
+                            "witness_required": False,
+                        }
+                    ],
+                }
+            )
+        )
+
+    def test_a_score_tie_prefers_the_bindable_declaration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            # The command sorts first and ties on score, so a first-wins
+            # de-dupe would keep the `&self` declaration and drop the query.
+            self._command_spec(
+                crate / "specs" / "a_command.json",
+                "Codec",
+                "fn mask(&self, crc: u32) -> u32",
+            )
+            self._spec(crate / "specs" / "b_query.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+            self.assertNotIn(
+                "skipped_concept_operations", report["attribution_scope"]
+            )
+
+    def test_a_farther_unparseable_duplicate_is_not_reported_as_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+            # The farther, unparseable copy loses to the nearer one, so it
+            # must not warn or appear in skipped_concept_operations.
+            self._spec(
+                workspace / "specs" / "codec.json",
+                "Codec",
+                "fn mask<T: Copy -> u32",
+            )
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertFalse(
+                any("unparseable rust_sig" in str(found.message) for found in caught),
+                [str(found.message) for found in caught],
+            )
+            self.assertNotIn(
+                "skipped_concept_operations", report["attribution_scope"]
+            )
+            self.assertEqual(
+                [site["callee"] for site in report["callsites"]],
+                [{"concept": "Codec", "method": "mask"}],
+            )
+
+    def test_a_nearer_unparseable_signature_shadows_a_farther_receiverless_function(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            # The nearest declaration of `mask` cannot parse, so the farther
+            # receiverless Wide.mask must not bind; the surviving unparseable
+            # declaration is still reported once as skipped.
+            self._spec(
+                crate / "specs" / "codec.json",
+                "Codec",
+                "fn mask<T: Copy -> u32",
+            )
+            self._spec(workspace / "specs" / "wide.json", "Wide")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                report = self._extract(crate, workspace, specs_search_root=workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(report["attribution_scope"]["out_of_scope_call_sites"], 1)
+            self.assertEqual(
+                report["attribution_scope"]["skipped_concept_operations"],
+                ["Codec.mask"],
+            )
+            messages = [
+                str(found.message)
+                for found in caught
+                if "unparseable rust_sig" in str(found.message)
+            ]
+            self.assertEqual(len(messages), 1, messages)
+
+    def test_a_duplicate_unparseable_declaration_is_reported_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.CALLER % "1")
+            self._spec(crate / "specs" / "a_codec.json", "Codec", "fn mask<T: Copy -> u32")
+            self._spec(crate / "specs" / "b_codec.json", "Codec", "fn mask<T: Copy -> u32")
+
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                report["attribution_scope"]["skipped_concept_operations"],
+                ["Codec.mask"],
+            )
+            messages = [
+                str(found.message)
+                for found in caught
+                if "unparseable rust_sig" in str(found.message)
+            ]
+            self.assertEqual(len(messages), 1, messages)
 
 
 class FreeFunctionTargetNamespaceTest(unittest.TestCase):

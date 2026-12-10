@@ -82,7 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.3"
+EXTRACTOR_VERSION = "0.4.4"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -1118,6 +1118,21 @@ def _score_specs_levels(
     return scored
 
 
+@dataclass(frozen=True)
+class _OperationDeclaration:
+    """One `(concept, method)` candidate before de-duplication and shadowing.
+
+    `bindable` is whether the declaration can bind a free function: its
+    signature parses and has no receiver. The signature text is kept so the
+    surviving declaration can report an unparseable one after the fact."""
+
+    score: int
+    operation: ConceptOperation
+    bindable: bool
+    unparseable: bool
+    rust_sig: str
+
+
 def _concept_operations(
     crate_root: Path,
     workspace: Path,
@@ -1141,8 +1156,12 @@ def _concept_operations(
     function from binding when the nearest declaration of its name is a
     method (#262). Duplicate `(concept, method)` declarations are resolved
     by score first, so a farther file that happens to sort earlier cannot
-    displace the nearer one. Receiver-taking signatures are skipped: they
-    are methods, not module free functions."""
+    displace the nearer one, and a score tie prefers a bindable declaration
+    over an `&self` or unparseable one (#264). Receiver-taking signatures
+    are skipped: they are methods, not module free functions. Diagnostics
+    are emitted only for the nearest declaration of each name, so a
+    duplicate that lost to a nearer declaration is not reported as skipped
+    and one declaration produces one entry (#264)."""
     crate_root = crate_root.resolve()
     stop = workspace.resolve()
 
@@ -1176,10 +1195,13 @@ def _concept_operations(
     if not specs:
         specs = _concept_spec_files(stop / "specs")
 
-    # (concept, method) -> (score, operation, bindable). The highest-scored
-    # declaration of each (concept, method) is the one that may bind, so a
-    # farther duplicate cannot win just because it sorts first.
-    declarations: dict[tuple[str, str], tuple[int, ConceptOperation, bool]] = {}
+    # (concept, method) -> candidate declaration. The highest-scored
+    # declaration of each pair is the one that may bind, so a farther
+    # duplicate cannot win just because it sorts first. On a score tie a
+    # bindable declaration beats a non-bindable one, so a command-style
+    # `&self` declaration can no longer block the receiverless query for the
+    # same concept.
+    declarations: dict[tuple[str, str], _OperationDeclaration] = {}
     for path, data in specs:
         score = scores.get(path, 0)
         concept = data.get("concept")
@@ -1192,41 +1214,58 @@ def _concept_operations(
             for entry in entries:
                 if not isinstance(entry, dict) or not isinstance(entry.get("rust_sig"), str):
                     continue
-                match = _SIG_NAME_RE.search(entry["rust_sig"])
+                rust_sig = entry["rust_sig"]
+                match = _SIG_NAME_RE.search(rust_sig)
                 if not match:
                     continue
                 method = match.group(1)
                 if not METHOD_RE.match(method):
                     continue
-                unparseable = _signature_params(entry["rust_sig"]) is None
-                if unparseable:
-                    if skipped is not None:
-                        skipped.append(f"{concept}.{method}")
-                    warnings.warn(
-                        f"concept operation {concept}.{method} in {path} has an "
-                        f"unparseable rust_sig {entry['rust_sig']!r}; skipping it",
-                        RuntimeWarning,
-                        stacklevel=2,
-                    )
-                bindable = not unparseable and not _signature_has_receiver(entry["rust_sig"])
+                unparseable = _signature_params(rust_sig) is None
+                bindable = not unparseable and not _signature_has_receiver(rust_sig)
                 key = (concept, method)
                 existing = declarations.get(key)
-                if existing is None or score > existing[0]:
-                    declarations[key] = (
+                if (
+                    existing is None
+                    or score > existing.score
+                    or (score == existing.score and bindable and not existing.bindable)
+                ):
+                    declarations[key] = _OperationDeclaration(
                         score,
                         ConceptOperation(concept, method, path),
                         bindable,
+                        unparseable,
+                        rust_sig,
                     )
 
     # Shadow over every declaration of a method name, not just bindable ones.
     nearest: dict[str, int] = {}
-    for score, operation, _bindable in declarations.values():
-        nearest[operation.method] = max(nearest.get(operation.method, score), score)
-    return [
-        operation
-        for score, operation, bindable in declarations.values()
-        if bindable and score == nearest[operation.method]
-    ]
+    for declaration in declarations.values():
+        method = declaration.operation.method
+        nearest[method] = max(nearest.get(method, declaration.score), declaration.score)
+
+    # Diagnostics describe only the declaration that survives de-duplication
+    # and shadowing -- the nearest declaration of each method name. A farther
+    # duplicate a nearer one displaced is not reported, and one surviving
+    # declaration yields at most one warning and one skipped entry.
+    surviving: list[ConceptOperation] = []
+    for declaration in declarations.values():
+        operation = declaration.operation
+        if declaration.score != nearest[operation.method]:
+            continue
+        if declaration.unparseable:
+            if skipped is not None:
+                skipped.append(f"{operation.concept}.{operation.method}")
+            warnings.warn(
+                f"concept operation {operation.concept}.{operation.method} in "
+                f"{operation.spec_path} has an unparseable rust_sig "
+                f"{declaration.rust_sig!r}; skipping it",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if declaration.bindable:
+            surviving.append(operation)
+    return surviving
 
 
 def _operations_by_name(

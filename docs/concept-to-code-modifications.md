@@ -350,9 +350,15 @@ explicit search root that reaches several `specs/` levels shadows per method
 name: the nearest declaration of a name wins even when it is a method or has
 an unparseable signature, so a farther receiverless function cannot bind
 underneath it. Duplicate `(concept, method)` declarations are resolved by
-score before de-duplication, and an operation declared only at a farther
-level is still kept; two concepts at one level naming the same function stay
-ambiguous and unbound. The workspace bound applies to `#[path]` targets only,
+score before de-duplication, and a score tie prefers the bindable
+declaration over an `&self` or unparseable one, so a command-style method
+cannot block the receiverless query for the same concept; an operation
+declared only at a farther level is still kept. The unparseable-signature
+warning and `skipped_concept_operations` entry describe only the nearest
+declaration of a name, so a duplicate displaced by a nearer declaration is
+not reported and one declaration produces one entry (chainlink #264). Two
+concepts at one level naming the same function stay ambiguous and unbound.
+The workspace bound applies to `#[path]` targets only,
 so a symlinked crate keeps its ordinary `mod x;` children. The source set
 always includes every `.rs` file under the crate directory; a file outside
 it joins only when the module walk follows a `#[path]` to it (a `#[path]` in

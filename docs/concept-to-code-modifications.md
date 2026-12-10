@@ -378,8 +378,15 @@ Free functions resolve inside the caller's own crate target (chainlink
 #263): the lib and each `src/bin` entry point are separate targets with
 separate module trees and imports, as in rustc, and a crate with no entry
 point is one synthetic target whose module paths come from file location
-relative to its shallowest `lib.rs`/`main.rs`. A source file shared by two
-targets through `#[path]` is attributed to the first target that reaches it.
+relative to its shallowest `lib.rs`/`main.rs`. A source file declared as a module by
+several targets (`lib.rs` and `main.rs` both declaring `mod util;`, or a bin and
+its sibling file) is walked once per target, so each target indexes and
+resolves its own copy and a call binds if any target's tree resolves it. A
+file no target reaches (`include!`, a `cfg_attr` path) resolves against the
+nearest target's index instead of being dropped. A crate with no entry point
+splits into one target per `lib.rs`/`main.rs`, each owning the files under
+its directory. `attribution_scope.local_concepts` stays crate-wide: a concept
+whose operation function exists in any target counts as local.
 
 **Known limits (chainlink #260 rework):** a `use` declared *inside a function
 body* is not scanned; it therefore contributes no binding (the bare call

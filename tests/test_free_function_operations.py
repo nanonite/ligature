@@ -864,7 +864,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.4")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.5")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1360,6 +1360,80 @@ class FreeFunctionTargetNamespaceTest(unittest.TestCase):
             )
             self._write(crate / "src" / "x.rs", "pub mod child;\n")
             self._write(crate / "src" / "x" / "child.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+
+class FreeFunctionSharedFileTargetTest(unittest.TestCase):
+    """chainlink #265: a file shared by several targets is walked once per
+    target, a file no target reaches still resolves, and a no-entry-point
+    crate splits per entry file."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+    _methods = FreeFunctionTargetNamespaceTest._methods
+
+    MASK = FreeFunctionTargetNamespaceTest.MASK
+    CALLER = FreeFunctionTargetNamespaceTest.CALLER
+
+    def test_a_module_shared_by_lib_and_main_binds_in_both_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", "pub mod util;\n")
+            self._write(
+                crate / "src" / "main.rs",
+                "mod util;\n" + self.CALLER % "util::mask(1)" + "fn main() {}\n",
+            )
+            self._write(crate / "src" / "util.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_module_shared_by_a_bin_and_its_sibling_file_binds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "bin" / "foo.rs",
+                "mod util;\n" + self.CALLER % "util::mask(1)" + "fn main() {}\n",
+            )
+            self._write(crate / "src" / "bin" / "util.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_file_no_target_reaches_still_resolves_crate_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK)
+            self._write(crate / "src" / "extra.rs", self.CALLER % "crate::mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_second_entry_file_in_the_fallback_is_its_own_target(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "core" / "lib.rs",
+                "pub mod codec;\n" + self.CALLER % "codec::mask(1)",
+            )
+            self._write(crate / "core" / "codec.rs", self.MASK)
+            self._write(crate / "tools" / "gen" / "main.rs", "fn main() {}\n")
+            self._write(crate / "tools" / "gen" / "codec.rs", self.MASK)
             self._spec(crate / "specs" / "codec.json", "Codec")
 
             report = self._extract(crate, workspace)

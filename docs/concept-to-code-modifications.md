@@ -368,6 +368,13 @@ provider's bounded evidence or assumptions across the boundary, so a
 consumer input longer than the provider's bounded domain remains open for
 R1/G16 rather than being discharged here.
 
+Free functions resolve inside the caller's own crate target (chainlink
+#263): the lib and each `src/bin` entry point are separate targets with
+separate module trees and imports, as in rustc, and a crate with no entry
+point is one synthetic target whose module paths come from file location
+relative to its shallowest `lib.rs`/`main.rs`. A source file shared by two
+targets through `#[path]` is attributed to the first target that reaches it.
+
 **Known limits (chainlink #260 rework):** a `use` declared *inside a function
 body* is not scanned; it therefore contributes no binding (the bare call
 stays out-of-scope rather than being guessed). A concept operation is

@@ -864,7 +864,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.2")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.3")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1133,6 +1133,93 @@ class FreeFunctionReworkRoundFourTest(unittest.TestCase):
                 [site["callee"] for site in report["callsites"]],
                 [{"concept": "Codec", "method": "mask"}],
             )
+
+
+class FreeFunctionTargetNamespaceTest(unittest.TestCase):
+    """chainlink #263: free functions resolve inside the caller's own crate
+    target (lib, each bin, or the synthetic no-entry-point target), never
+    across them."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+
+    MASK = "pub fn mask(crc: u32) -> u32 { crc }\n"
+    CALLER = "pub struct A;\nimpl A { pub fn f(&self) -> u32 { %s } }\n"
+
+    def _methods(self, report):
+        return [(s["callee"]["concept"], s["callee"]["method"]) for s in report["callsites"]]
+
+    def test_a_private_bin_helper_does_not_unbind_the_lib_operation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._write(crate / "src" / "bin" / "tool.rs", "fn mask(x: u32) -> u32 { x }\nfn main() {}\n")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_bin_call_never_resolves_to_an_unimported_lib_function(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK)
+            self._write(
+                crate / "src" / "bin" / "tool.rs",
+                "pub struct B;\nimpl B { pub fn g(&self) -> u32 { mask(1) } }\nfn main() {}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+
+    def test_two_bins_defining_the_same_helper_each_bind_their_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            for name in ("a", "b"):
+                self._write(
+                    crate / "src" / "bin" / f"{name}.rs",
+                    self.MASK + self.CALLER % "mask(1)" + "fn main() {}\n",
+                )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask"), ("Codec", "mask")])
+
+    def test_a_custom_lib_path_keeps_submodule_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", "pub mod codec;\n" + self.CALLER % "codec::mask(1)")
+            self._write(crate / "core" / "codec.rs", self.MASK)
+            self._write(crate / "core" / "other.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_non_mod_rs_file_resolves_children_under_its_own_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "lib.rs",
+                "pub mod x;\n" + self.CALLER % "x::child::mask(1)",
+            )
+            self._write(crate / "src" / "x.rs", "pub mod child;\n")
+            self._write(crate / "src" / "x" / "child.rs", self.MASK)
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
 
 
 if __name__ == "__main__":

@@ -78,11 +78,11 @@ import os
 import re
 import sys
 import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.2"
+EXTRACTOR_VERSION = "0.4.3"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -454,6 +454,10 @@ class FreeFunction:
     module: tuple[str, ...]
     path: Path
     inline_depth: int
+    # The crate target (lib, a bin, ...) whose module tree this function
+    # belongs to. Rust compiles each target as its own crate, so names never
+    # resolve across targets (chainlink #263).
+    target: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -479,8 +483,12 @@ class SourceLayout:
     sources: list[Path]
     modules_by_path: dict[Path, tuple[str, ...]]
     free_functions: list[FreeFunction]
-    uses_by_module: dict[tuple[str, ...], ModuleUses]
+    # target root -> module path -> imports in scope
+    uses_by_module: dict[Path, dict[tuple[str, ...], ModuleUses]]
     module_ranges: dict[Path, list[tuple[int, int, tuple[str, ...]]]]
+    # file -> the target whose module tree reaches it (the first, in root
+    # order, when several targets share one `#[path]` source)
+    target_by_path: dict[Path, Path] = field(default_factory=dict)
 
 
 def _source_sort_key(path: Path, crate_root: Path) -> str:
@@ -799,7 +807,8 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     sources = _glob_source_files(crate_root)
     modules_by_path: dict[Path, tuple[str, ...]] = {}
     free_functions: list[FreeFunction] = []
-    uses_by_module: dict[tuple[str, ...], ModuleUses] = {}
+    uses_by_target: dict[Path, dict[tuple[str, ...], ModuleUses]] = {}
+    target_by_path: dict[Path, Path] = {}
     module_ranges: dict[Path, list[tuple[int, int, tuple[str, ...]]]] = {}
     reachable: set[Path] = set()
 
@@ -825,23 +834,44 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
                 if path.is_file()
             )
         )
-    if not roots:
-        # No entry point was found (for example a crate whose library lives
-        # at a custom `[lib] path`). Fall back to the globbed sources so
-        # their `#[path]` modules still join the source set (#262).
-        roots = list(sources)
-    queue: list[tuple[Path, tuple[str, ...], bool]] = []
-    for root in roots:
-        resolved = root.resolve()
-        modules_by_path.setdefault(resolved, ())
-        queue.append((resolved, (), True))
+
+    # Each entry-point root is its own target: rustc compiles a lib and every
+    # bin as separate crates, so their module trees and names never mix
+    # (chainlink #263). `queue` items are (path, module, mod_rs, target).
+    queue: list[tuple[Path, tuple[str, ...], bool, Path]] = []
+    if roots:
+        for root in roots:
+            resolved = root.resolve()
+            modules_by_path.setdefault(resolved, ())
+            queue.append((resolved, (), True, resolved))
+    else:
+        # No entry point was found (for example a crate whose library lives at
+        # a custom `[lib] path`). The globbed sources form ONE synthetic
+        # target; each file's module comes from its location relative to the
+        # shallowest lib.rs/main.rs (else the crate root), so `core/codec.rs`
+        # is module `codec` and two files defining `mask` do not collide at
+        # the crate root (#263).
+        entries = sorted(
+            (p for p in sources if p.name in ("lib.rs", "main.rs")),
+            key=lambda p: (len(p.parts), str(p)),
+        )
+        base = entries[0].parent if entries else crate_root
+        for source in sources:
+            module = _module_from_relative(source, base)
+            if source.name in ("lib.rs", "main.rs", "mod.rs") and source.parent == base:
+                module = ()
+            modules_by_path.setdefault(source, module)
+            queue.append(
+                (source, module, source.name in ("lib.rs", "main.rs", "mod.rs"), crate_root)
+            )
 
     while queue:
-        path, module, mod_rs = queue.pop(0)
+        path, module, mod_rs, target = queue.pop(0)
         if path in reachable:
             continue
         reachable.add(path)
         modules_by_path[path] = module
+        target_by_path[path] = target
         try:
             raw = path.read_text()
         except (OSError, UnicodeDecodeError):
@@ -849,22 +879,25 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
         stripped = strip_noncode(raw)
         tokens = tokenize(stripped)
         children: list[tuple[Path, tuple[str, ...], bool]] = []
+        found: list[FreeFunction] = []
         _walk_module_scope(
             tokens, 0, len(tokens), module, path, raw, stripped, 0, (), True,
-            workspace_root, free_functions, uses_by_module, children,
+            workspace_root, found, uses_by_target.setdefault(target, {}), children,
             module_ranges.setdefault(path, []), mod_rs,
         )
+        free_functions.extend(replace(function, target=target) for function in found)
         for child, child_module, child_mod_rs in children:
             if child not in modules_by_path:
                 modules_by_path[child] = child_module
-                queue.append((child, child_module, child_mod_rs))
+                queue.append((child, child_module, child_mod_rs, target))
 
     for path in sources:
         modules_by_path.setdefault(path, _module_from_relative(path, crate_root))
 
     sources = sorted(set(sources) | reachable, key=lambda p: _source_sort_key(p, crate_root))
     return SourceLayout(
-        sources, modules_by_path, free_functions, uses_by_module, module_ranges
+        sources, modules_by_path, free_functions, uses_by_target, module_ranges,
+        target_by_path,
     )
 
 
@@ -1878,7 +1911,12 @@ def extract_crate(
         crate_root, workspace, specs_search_root, skipped_operations
     )
     operations_by_name = _operations_by_name(operations)
-    free_index = _free_function_index(layout.free_functions)
+    free_indexes = {
+        target: _free_function_index(
+            [f for f in layout.free_functions if f.target == target]
+        )
+        for target in {f.target for f in layout.free_functions}
+    }
     bound_concepts = {
         operation.concept
         for function in layout.free_functions
@@ -1891,6 +1929,7 @@ def extract_crate(
         rel = _relative(path, workspace)
         attributes = attribute_ranges(tokens)
         file_module = layout.modules_by_path.get(path.resolve(), ())
+        target = layout.target_by_path.get(path.resolve())
         ranges = layout.module_ranges.get(path.resolve(), [])
         counters.macros += count_macro_invocations(tokens, attributes)
         counters.unattributed += _count_unattributed_calls(tokens, _covered_ranges(spans), attributes)
@@ -1899,8 +1938,8 @@ def extract_crate(
             raw.extend(
                 classify_span(
                     tokens, span, facts, rel, counters, attributes,
-                    free_index=free_index,
-                    free_uses=layout.uses_by_module.get(module, ModuleUses()),
+                    free_index=free_indexes.get(target, {}),
+                    free_uses=layout.uses_by_module.get(target, {}).get(module, ModuleUses()),
                     free_module=module,
                     operations=operations_by_name,
                 )

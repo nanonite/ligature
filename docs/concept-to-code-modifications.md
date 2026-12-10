@@ -386,7 +386,17 @@ file no target reaches (`include!`, a `cfg_attr` path) resolves against the
 nearest target's index instead of being dropped. A crate with no entry point
 splits into one target per `lib.rs`/`main.rs`, each owning the files under
 its directory. `attribution_scope.local_concepts` stays crate-wide: a concept
-whose operation function exists in any target counts as local.
+whose operation function exists in any target counts as local. A file no
+target reaches resolves relative to the nearest target's directory, and
+`tests/`, `examples/`, `benches/` and `build.rs` stay unresolved because they
+are separate crates. `lib.rs` and `main.rs` in one fallback directory are two
+targets that each walk the directory's other files. Same-score spec ties
+resolve deterministically (bindable, then parseable, then the smaller spec
+path). **Known limits (chainlink #266):** ambiguity is judged per target, so
+a call ambiguous in one target of a shared file can still bind through
+another; and an unparseable declaration shadowed by a nearer declaration of
+the same method name on a *different* concept is not listed in
+`skipped_concept_operations`.
 
 **Known limits (chainlink #260 rework):** a `use` declared *inside a function
 body* is not scanned; it therefore contributes no binding (the bare call

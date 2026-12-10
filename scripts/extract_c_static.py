@@ -82,7 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.5"
+EXTRACTOR_VERSION = "0.4.6"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -499,8 +499,6 @@ class SourceLayout:
     # declared as a module by both `lib.rs` and `main.rs` is walked once per
     # target, so each target indexes and resolves its own copy (#265).
     placements: dict[Path, list[Placement]]
-    # Fallback module identity for a file no target reaches.
-    default_modules: dict[Path, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _source_sort_key(path: Path, crate_root: Path) -> str:
@@ -880,25 +878,35 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
         # (#263, #265).
         fallback = _fallback_targets(sources, crate_root)
         targets.extend(target for target, _base in fallback)
+        entry_targets = {target for target, _base in fallback}
         for source in sources:
-            owners = [
-                (target, base)
-                for target, base in fallback
-                if base == source.parent or base in source.parents
-            ]
-            if owners:
-                target, base = max(owners, key=lambda item: len(item[1].parts))
-            else:
-                target, base = crate_root, crate_root
-                if crate_root not in targets:
-                    targets.append(crate_root)
             is_entry = source.name in ("lib.rs", "main.rs", "mod.rs")
-            module = (
-                ()
-                if is_entry and source.parent == base
-                else _module_from_relative(source, base)
-            )
-            queue.append((source, module, is_entry, target))
+            if source in entry_targets:
+                # An entry file is its own target and nobody else's file.
+                tied = [(source, source.parent)]
+            else:
+                owners = [
+                    (target, base)
+                    for target, base in fallback
+                    if base == source.parent or base in source.parents
+                ]
+                if owners:
+                    # Every owner tied at the deepest directory walks the
+                    # file: `lib.rs` and `main.rs` in one directory are two
+                    # targets that each see the file (#266).
+                    deepest = max(len(base.parts) for _target, base in owners)
+                    tied = [o for o in owners if len(o[1].parts) == deepest]
+                else:
+                    tied = [(crate_root, crate_root)]
+                    if crate_root not in targets:
+                        targets.append(crate_root)
+            for target, base in tied:
+                module = (
+                    ()
+                    if is_entry and source.parent == base
+                    else _module_from_relative(source, base)
+                )
+                queue.append((source, module, is_entry, target))
 
     visited: set[tuple[Path, Path]] = set()
     while queue:
@@ -927,12 +935,9 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
                 queue.append((child, child_module, child_mod_rs, target))
 
     reachable = set(placements)
-    default_modules = {
-        path: _module_from_relative(path, crate_root) for path in sources
-    }
     sources = sorted(set(sources) | reachable, key=lambda p: _source_sort_key(p, crate_root))
     return SourceLayout(
-        sources, free_functions, uses_by_target, targets, placements, default_modules
+        sources, free_functions, uses_by_target, targets, placements
     )
 
 
@@ -1260,10 +1265,8 @@ def _concept_operations(
                 bindable = not unparseable and not _signature_has_receiver(rust_sig)
                 key = (concept, method)
                 existing = declarations.get(key)
-                if (
-                    existing is None
-                    or score > existing.score
-                    or (score == existing.score and bindable and not existing.bindable)
+                if existing is None or _declaration_wins(
+                    (score, bindable, not unparseable, path), existing
                 ):
                     declarations[key] = _OperationDeclaration(
                         score,
@@ -1301,6 +1304,21 @@ def _concept_operations(
         if declaration.bindable:
             surviving.append(operation)
     return surviving
+
+
+def _declaration_wins(candidate: tuple, existing: "_OperationDeclaration") -> bool:
+    """Whether `candidate` (score, bindable, parseable, spec path) displaces
+    `existing`: nearer first, then bindable, then parseable, and finally the
+    smaller spec path so the choice never depends on file order (#266)."""
+    score, bindable, parseable, path = candidate
+    current = (
+        existing.score,
+        existing.bindable,
+        not existing.unparseable,
+    )
+    if (score, bindable, parseable) != current:
+        return (score, bindable, parseable) > current
+    return str(path) < str(existing.operation.spec_path)
 
 
 def _operations_by_name(
@@ -2018,10 +2036,11 @@ def extract_crate(
             # A file no module tree reaches (an `include!`, a `cfg_attr`
             # path, ...) still resolves against the nearest target's index so
             # its calls are not silently dropped (#265).
-            owner = _nearest_target(layout.targets, resolved)
+            root = crate_root.resolve()
+            owner = _nearest_target(layout.targets, resolved, root)
             placed = [
                 Placement(
-                    owner, layout.default_modules.get(resolved, ()), []
+                    owner, _module_from_relative(resolved, _target_dir(owner)), []
                 )
             ] if owner is not None else []
         counters.macros += count_macro_invocations(tokens, attributes)
@@ -2101,15 +2120,34 @@ def _covered_ranges(spans: list[MethodSpan]) -> list[tuple[int, int]]:
     return [(s.start, s.end) for s in spans]
 
 
-def _nearest_target(targets: list[Path], path: Path) -> Path | None:
-    """The target whose root directory most closely contains `path`, else the
-    first target."""
+def _target_dir(target: Path) -> Path:
+    """The directory a target's modules are relative to: the target file's
+    directory, or the crate root for the synthetic no-entry-point target."""
+    return target if target.is_dir() else target.parent
+
+
+def _nearest_target(targets: list[Path], path: Path, crate_root: Path) -> Path | None:
+    """The target whose directory most closely contains `path`, or None.
+
+    Integration tests, examples, benches and build scripts are their own
+    crates, not part of any library target's module tree, so they stay
+    unresolved rather than binding against the lib (#266)."""
+    try:
+        top = path.relative_to(crate_root).parts[:1]
+    except ValueError:
+        top = ()
+    if (top and top[0] in ("tests", "examples", "benches")) or (
+        path.name == "build.rs" and path.parent == crate_root
+    ):
+        return None
     containing = [
-        target for target in targets if target.parent == path.parent or target.parent in path.parents
+        target
+        for target in targets
+        if _target_dir(target) == path.parent or _target_dir(target) in path.parents
     ]
-    if containing:
-        return max(containing, key=lambda target: len(target.parent.parts))
-    return targets[0] if targets else None
+    if not containing:
+        return None
+    return max(containing, key=lambda target: len(_target_dir(target).parts))
 
 
 def _module_at(

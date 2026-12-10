@@ -864,7 +864,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.5")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.6")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1439,6 +1439,86 @@ class FreeFunctionSharedFileTargetTest(unittest.TestCase):
             report = self._extract(crate, workspace)
 
             self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+
+class FreeFunctionRoundSevenTest(unittest.TestCase):
+    """chainlink #266: same-directory fallback entries, target-relative
+    modules for unreached files, no resolution for tests/examples, and a
+    deterministic spec tie-break."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+    _methods = FreeFunctionTargetNamespaceTest._methods
+
+    MASK = FreeFunctionTargetNamespaceTest.MASK
+    CALLER = FreeFunctionTargetNamespaceTest.CALLER
+
+    def test_lib_and_main_in_one_fallback_directory_are_separate_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", self.MASK)
+            self._write(
+                crate / "core" / "main.rs",
+                "fn mask(x: u32) -> u32 { x }\n" + self.CALLER % "mask(1)" + "fn main() {}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_an_unreached_file_resolves_relative_to_its_target_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "src" / "bin" / "foo" / "main.rs",
+                self.MASK + "fn main() {}\n",
+            )
+            self._write(
+                crate / "src" / "bin" / "foo" / "util.rs",
+                self.CALLER % "super::mask(1)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_integration_tests_and_examples_are_not_resolved_against_the_lib(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "src" / "lib.rs", self.MASK)
+            self._write(crate / "tests" / "t.rs", self.CALLER % "crate::mask(1)")
+            self._write(crate / "examples" / "e.rs", self.CALLER % "crate::mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+
+    def test_the_spec_tie_break_does_not_depend_on_file_order(self):
+        reports = []
+        for first, second in (("a.json", "b.json"), ("b.json", "a.json")):
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                crate = workspace / "crate"
+                self._write(crate / "src" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+                self._spec(crate / "specs" / first, "Codec", "fn mask<T: Copy -> u32")
+                self._spec(crate / "specs" / second, "Codec", "fn mask(&self, crc: u32) -> u32")
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore")
+                    report = self._extract(crate, workspace)
+                reports.append(
+                    (
+                        self._methods(report),
+                        report["attribution_scope"].get("skipped_concept_operations"),
+                    )
+                )
+        self.assertEqual(reports[0], reports[1])
 
 
 if __name__ == "__main__":

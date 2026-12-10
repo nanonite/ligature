@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from extract_c_static import (  # noqa: E402
-    _concept_operations,
     EXTRACTOR_VERSION,
+    _concept_operations,
     callee_shape_index,
     compute_source_binding,
     extract_crate,
@@ -865,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.7")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.8")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1601,6 +1601,131 @@ class FreeFunctionRoundSevenTest(unittest.TestCase):
                     )
                 )
         self.assertEqual(reports[0], reports[1])
+
+
+class FreeFunctionRoundNineTest(unittest.TestCase):
+    """chainlink #268: the no-entry-point fallback queues only entry files and
+    lets the module walk place everything else, so an orphan and a stray
+    `mod.rs` are unreached instead of being guessed into a target."""
+
+    _spec = FreeFunctionReworkRoundTwoTest._spec
+    _write = FreeFunctionReworkRoundTwoTest._write
+    _extract = FreeFunctionReworkRoundTwoTest._extract
+    _methods = FreeFunctionTargetNamespaceTest._methods
+
+    MASK = FreeFunctionTargetNamespaceTest.MASK
+    CALLER = FreeFunctionTargetNamespaceTest.CALLER
+
+    def test_an_orphan_under_a_custom_lib_path_is_unbound_and_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", "pub mod codec;\n")
+            self._write(crate / "core" / "codec.rs", self.MASK)
+            # No `mod orphan;` declares this file, so no target walks it.
+            self._write(
+                crate / "core" / "orphan.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/core/orphan.rs"],
+            )
+
+    def test_a_stray_mod_rs_outside_entry_directories_is_unreached(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", self.MASK)
+            # Neither `mod.rs` is declared by the entry file, and neither
+            # directory holds an entry file of its own.
+            self._write(crate / "mod.rs", self.MASK + self.CALLER % "mask(1)")
+            self._write(
+                crate / "legacy" / "mod.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/legacy/mod.rs", "crate/mod.rs"],
+            )
+
+    def test_lib_and_main_in_one_fallback_directory_are_two_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._write(
+                crate / "core" / "main.rs",
+                self.MASK + self.CALLER % "mask(1)" + "fn main() {}\n",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(
+                self._methods(report), [("Codec", "mask"), ("Codec", "mask")]
+            )
+
+    def test_a_crate_with_no_entry_file_has_no_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            # No lib.rs/main.rs anywhere: there is no target to walk anything.
+            self._write(crate / "core" / "alpha.rs", self.MASK + self.CALLER % "mask(1)")
+            self._write(crate / "core" / "beta.rs", self.MASK + self.CALLER % "mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                ["crate/core/alpha.rs", "crate/core/beta.rs"],
+            )
+
+    def test_an_unreached_source_outside_the_workspace_matches_a_callsite_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "workspace"
+            workspace.mkdir()
+            crate = Path(tmp) / "checkout" / "crate"
+            self._write(
+                crate / "core" / "lib.rs",
+                "pub mod codec;\n" + self.CALLER % "codec::mask(1)",
+            )
+            self._write(crate / "core" / "codec.rs", self.MASK)
+            self._write(
+                crate / "core" / "orphan.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = extract_crate(
+                crate,
+                workspace,
+                report_id="crate",
+                crate_dir="crate",
+                config_scope=CONFIG_SCOPE,
+            )
+
+            # `_relative` returns an absolute path outside the workspace; the
+            # unreached list uses the same form as callsite paths.
+            self.assertEqual(
+                report["callsites"][0]["source"]["path"],
+                str((crate / "core" / "lib.rs").resolve()),
+            )
+            self.assertEqual(
+                report["attribution_scope"]["unreached_sources"],
+                [str((crate / "core" / "orphan.rs").resolve())],
+            )
 
 
 if __name__ == "__main__":

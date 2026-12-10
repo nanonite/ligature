@@ -82,7 +82,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.7"
+EXTRACTOR_VERSION = "0.4.8"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -503,24 +503,6 @@ def _source_sort_key(path: Path, crate_root: Path) -> str:
     return Path(os.path.relpath(path, crate_root)).as_posix()
 
 
-def _module_from_relative(path: Path, crate_root: Path) -> tuple[str, ...]:
-    try:
-        relative = path.relative_to(crate_root)
-    except ValueError:
-        return (path.stem,)
-    parts = list(relative.parts)
-    if not parts:
-        return ()
-    leaf = parts[-1]
-    if leaf in ("lib.rs", "main.rs", "mod.rs"):
-        parts = parts[:-1]
-    else:
-        parts[-1] = leaf.removesuffix(".rs")
-    if parts and parts[0] == "src":
-        parts = parts[1:]
-    return tuple(part for part in parts if part not in ("", "."))
-
-
 def _within_workspace(candidate: Path, workspace_root: Path | None) -> bool:
     if workspace_root is None:
         return True
@@ -809,23 +791,6 @@ def _walk_module_scope(
         i += 1
 
 
-def _fallback_targets(
-    sources: list[Path], crate_root: Path
-) -> list[tuple[Path, Path]]:
-    """(target root, base directory) pairs for a crate with no standard entry
-    point (for example a custom `[lib] path`).
-
-    Each `lib.rs`/`main.rs` among the globbed sources is its own target whose
-    base is its directory; a file belongs to the deepest such directory that
-    contains it, and files outside every one fall to a synthetic target at the
-    crate root (#265)."""
-    entries = sorted(
-        (p for p in sources if p.name in ("lib.rs", "main.rs")),
-        key=lambda p: (len(p.parts), str(p)),
-    )
-    return [(entry, entry.parent) for entry in entries] or [(crate_root, crate_root)]
-
-
 def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLayout:
     crate_root = crate_root.resolve()
     workspace_root = workspace.resolve() if workspace is not None else None
@@ -866,51 +831,20 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
             resolved = root.resolve()
             queue.append((resolved, (), True, resolved))
     else:
-        # No entry point: every `lib.rs`/`main.rs` is its own target and each
-        # other file joins the target of the deepest entry directory that
-        # contains it, with its module derived from its location relative to
-        # that directory, so `core/codec.rs` is module `codec` and files
-        # outside every entry directory cannot collide with files under one
-        # (#263, #265).
-        fallback = _fallback_targets(sources, crate_root)
-        entry_targets = {target for target, _base in fallback}
-        for source in sources:
-            if _separate_crate_source(source, crate_root):
-                continue
-            # A `mod.rs` directly in an entry directory cannot name a module
-            # (nothing can declare it), so it is an orphan: leave it unreached
-            # rather than letting it become the root module (#267).
-            if source.name == "mod.rs" and any(
-                source.parent == base for _target, base in fallback
-            ):
-                continue
-            is_entry = source.name in ("lib.rs", "main.rs", "mod.rs")
-            if source in entry_targets:
-                # An entry file is its own target and nobody else's file.
-                tied = [(source, source.parent)]
-            else:
-                owners = [
-                    (target, base)
-                    for target, base in fallback
-                    if base == source.parent or base in source.parents
-                ]
-                if owners:
-                    # Every owner tied at the deepest directory walks the
-                    # file: `lib.rs` and `main.rs` in one directory are two
-                    # targets that each see the file (#266).
-                    deepest = max(len(base.parts) for _target, base in owners)
-                    tied = [o for o in owners if len(o[1].parts) == deepest]
-                else:
-                    tied = [(crate_root, crate_root)]
-            for target, base in tied:
-                # Only a real entry target is the root module; a stray `mod.rs`
-                # in the base directory is an ordinary module (#267).
-                module = (
-                    ()
-                    if source in entry_targets
-                    else _module_from_relative(source, base)
-                )
-                queue.append((source, module, is_entry, target))
+        # No standard entry point (for example a custom `[lib]` path): every
+        # `lib.rs`/`main.rs` the crate glob finds is its own target with the
+        # root module, exactly as the standard-roots path does. Nothing else
+        # is queued, so the `mod` walk alone places the remaining files. An
+        # orphan, a stray `mod.rs` or a separate crate such as `tests/` that
+        # no declaration reaches is therefore unreached for free (#268). A
+        # crate with no `lib.rs`/`main.rs` at all has no targets, so every
+        # file is unreached and reported.
+        for entry in sorted(
+            (path for path in sources if path.name in ("lib.rs", "main.rs")),
+            key=lambda path: _source_sort_key(path, crate_root),
+        ):
+            resolved = entry.resolve()
+            queue.append((resolved, (), True, resolved))
 
     visited: set[tuple[Path, Path]] = set()
     while queue:
@@ -2120,19 +2054,6 @@ def _relative(path: Path, workspace: Path) -> str:
 
 def _covered_ranges(spans: list[MethodSpan]) -> list[tuple[int, int]]:
     return [(s.start, s.end) for s in spans]
-
-
-def _separate_crate_source(path: Path, crate_root: Path) -> bool:
-    """Integration tests, examples, benches and the crate-root build script
-    are each their own crate in rustc, not part of any library target's
-    module tree, so no target owns them (chainlink #267)."""
-    try:
-        top = path.relative_to(crate_root).parts[:1]
-    except ValueError:
-        return False
-    return bool(top and top[0] in ("tests", "examples", "benches")) or (
-        path.name == "build.rs" and path.parent == crate_root
-    )
 
 
 def _module_at(

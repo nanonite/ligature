@@ -62,7 +62,7 @@ class SupportedTableTest(unittest.TestCase):
     def test_table_is_the_matrix_tested_selectable_versions(self):
         table = verifier_pins.supported_version_table()
         self.assertEqual(table["creusot"], ["0.12.0-dev"])
-        self.assertEqual(table["kani"], ["0.67.0"])
+        self.assertEqual(table["kani"], ["0.68.0"])
         self.assertEqual(table["verus"], ["0.2026.05.24.ecee80a"])
         # The 0.14 declared shell is explicitly unverified and not supported.
         self.assertNotIn("0.14.0-dev", table["creusot"])
@@ -140,7 +140,7 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(observation.state, verifier_pins.ABSENT)
         self.assertTrue(observation.enforced)
         self.assertEqual(observation.code, "verifier-version-unsupported")
-        self.assertIn("0.67.0", observation.message)
+        self.assertIn("0.68.0", observation.message)
 
     def test_unsupported_version_is_a_finding(self):
         executable = _script(self.workspace / "cargo-kani", "cargo-kani 9.9.9")
@@ -152,15 +152,41 @@ class ObservationTest(unittest.TestCase):
         self.assertIn("never downgrades", observation.message)
 
     def test_exact_supported_version_is_accepted(self):
-        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.67.0")
+        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.68.0")
         observation = verifier_pins.observe(
             "kani", self.workspace, self.descriptor(executable)
         )
         self.assertTrue(observation.ok)
-        self.assertEqual(observation.observed_version, "0.67.0")
+        self.assertEqual(observation.observed_version, "0.68.0")
+
+    def test_real_kani_release_banner_is_normalized(self):
+        for output, expected in (
+            ("Kani Rust Verifier 0.68.0 (cargo plugin)", "0.68.0"),
+            (
+                "Kani Rust Verifier 0.68.0 (kani-0.68.0) (cargo plugin)\n"
+                "using rustc 1.100.0-nightly (8925ea358 2026-08-20)\n"
+                "CBMC 6.11.0",
+                "0.68.0",
+            ),
+            ("cargo-kani 0.68.0", "0.68.0"),
+            ("kani 0.68.0", "0.68.0"),
+        ):
+            with self.subTest(output=output.splitlines()[0]):
+                self.assertEqual(
+                    verifier_pins.normalize_version("kani", output), expected
+                )
+        executable = _script(
+            self.workspace / "cargo-kani",
+            "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0",
+        )
+        observation = verifier_pins.observe(
+            "kani", self.workspace, self.descriptor(executable)
+        )
+        self.assertTrue(observation.ok)
+        self.assertEqual(observation.observed_version, "0.68.0")
 
     def test_declared_binary_hash_mismatch_is_a_finding(self):
-        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.67.0")
+        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.68.0")
         matrix = copy.deepcopy(verifier_matrix.load_matrix())
         kani = next(entry for entry in matrix["entries"] if entry["verifier"] == "kani")
         kani["binary_sha256"] = "sha256:" + "0" * 64

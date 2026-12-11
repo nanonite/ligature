@@ -116,7 +116,10 @@ _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*
 #: ``cargo creusot version``); it does not implement ``--version`` at all, so
 #: probing that flag proves nothing about the installed identity.
 _CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
-_KANI_VERSION_LINE_RE = re.compile(r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$")
+_KANI_VERSION_LINE_RE = re.compile(
+    r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$"
+    r"|^(?:Kani Rust Verifier)\s+(\S+)(?:\s+\([^)]*\))*\s*$"
+)
 _CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain\s+(\S+)\s*$")
 
 
@@ -1198,7 +1201,7 @@ def _verifier_identity(profile: str, entry: dict[str, Any], workspace: Path) -> 
             + (f": {detail[-600:]!r}" if detail else " (no output)"),
             [f"verify the selected {profile} toolchain reports its version with `{label}`"],
         )
-    observed = match.group(1)
+    observed = match.group(1) or match.group(2)
     expected = str(entry.get("toolchain", {}).get("primary", {}).get("version", ""))
     if observed != expected:
         raise CrateProfileError(

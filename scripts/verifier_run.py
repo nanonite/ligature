@@ -18,9 +18,10 @@ Cargo happens to discover in the current directory:
   documented cleanup after the proof does not invalidate the record. The run
   refuses with a clear error when the source or staged copy is absent or they
   differ; the shared crate directory is never written;
-* cargo-kani 0.67 has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
-  (verified experimentally), so a Kani run whose provenance target is not the
-  Cargo host triple is refused instead of recording a pin that does nothing;
+* the pinned cargo-kani has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
+  (verified against the pinned release), so a Kani run whose provenance target
+  is not the Cargo host triple is refused instead of recording a pin that does
+  nothing;
 * the lockfile, runner executable, Cargo manifests/configuration and source
   files are pinned by SHA-256 in the run's evidence record;
 * every run gets its own build, proof/output, temporary and verifier-config
@@ -350,10 +351,10 @@ def _host_target_triple(
 ) -> str:
     """The target triple of the Cargo executable's own host.
 
-    cargo-kani 0.67 has no ``--target`` and, as an experiment on a scratch
-    crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds for the
-    host triple of the selected Cargo/toolchain. A Kani run whose manifest
-    provenance names a different triple therefore cannot be honoured.
+    The pinned cargo-kani has no ``--target`` and, as an experiment on a
+    scratch crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds
+    for the host triple of the selected Cargo/toolchain. A Kani run whose
+    manifest provenance names a different triple therefore cannot be honoured.
 
     The probe mirrors the real run exactly: it selects ``+toolchain``, starts
     in the crate directory and uses the isolated allowlisted environment, not
@@ -1610,16 +1611,17 @@ def _verifier_command(
         argv.extend(["--", *cargo_flags, *extra_args])
         return argv
     if verifier == "kani":
-        # cargo-kani 0.67 does not accept --target, --locked or feature flags.
-        # A non-default feature set cannot be passed explicitly, so refuse it
-        # instead of silently running a different configuration.
+        # The pinned cargo-kani has no --target or --locked, and run-verifier
+        # deliberately does not forward Kani feature flags. A non-default
+        # feature set is refused instead of silently running a different
+        # configuration.
         unsupported = [feature for feature in features if feature != "default"]
         if unsupported:
             raise VerifierRunError(
                 "features-unsupported",
-                "cargo-kani 0.67 cannot select feature(s) "
+                "run-verifier cannot select Kani feature(s) "
                 f"{', '.join(unsupported)} explicitly; run the package with its "
-                "default feature set or use a Kani version that accepts --features",
+                "default feature set",
             )
         argv.extend([
             "--manifest-path", cargo_manifest,
@@ -1859,10 +1861,10 @@ def resolve_verifier_run(
     passthrough_hashes = _passthrough_binary_hashes(workspace, environment, passthrough)
     if selected == "kani":
         # Probe exactly as the real Kani run will run: the pinned toolchain,
-        # the crate directory and the isolated environment. cargo-kani 0.67 has
-        # no --target flag and does not honour CARGO_BUILD_TARGET (verified
-        # experimentally); the environment pin would silently do nothing, so
-        # refuse instead of recording it.
+        # the crate directory and the isolated environment. The pinned
+        # cargo-kani has no --target flag and does not honour
+        # CARGO_BUILD_TARGET (verified experimentally); the environment pin
+        # would silently do nothing, so refuse instead of recording it.
         host_target = _host_target_triple(
             cargo_argv,
             toolchain,
@@ -1872,7 +1874,7 @@ def resolve_verifier_run(
         if target_triple != host_target:
             raise VerifierRunError(
                 "target-unsupported",
-                "cargo-kani 0.67 cannot build the manifest's provenance target "
+                "cargo-kani cannot build the manifest's provenance target "
                 f"{target_triple!r}: it has no --target option and ignores "
                 f"CARGO_BUILD_TARGET, so it always builds for its host target "
                 f"{host_target!r}. Run Kani on a host-target manifest or use a "

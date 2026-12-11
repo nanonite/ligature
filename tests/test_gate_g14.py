@@ -844,7 +844,7 @@ class Workspace:
             )
         if kani_harnesses:
             with patch(
-                "record_assurance.run_kani_067",
+                "record_assurance.run_kani",
                 side_effect=lambda _crate_root, _manifest, harness: kani_fixture_summary(harness),
             ):
                 return gate_workspace(self.root, self.descriptor)

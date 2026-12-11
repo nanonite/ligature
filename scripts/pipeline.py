@@ -3418,7 +3418,7 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
     The report is machine-assembled (see scripts/record_assurance.py's
     docstring for what is derived from where): Creusot reads each proof
     certificate; Verus reads official `--output-json` with a named function
-    and exact Ligature proof note for each obligation; Kani 0.67 resolves the
+    and exact Ligature proof note for each obligation; Kani 0.68 resolves the
     bare manifest function to one fully qualified identity, reruns that exact
     harness, and G14 repeats the resolution and run against current Rust inputs.
     A package with no provided guarantees can use `--bridges-only`, which
@@ -4674,7 +4674,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="OBLIGATION=HARNESS",
         help=(
             "bind one obligation to its bare manifest-declared kani_... Rust function; repeatable. "
-            "Only cargo-kani 0.67.0 is supported; it has no JSON verdict intake. Ligature resolves "
+            "Only the pinned cargo-kani 0.68.0 is supported; the supported intake uses regular output, not --export-json. Ligature resolves "
             "the name with --only-codegen and manifest features using Kani's "
             "`*.kani-metadata.json` `proof_harnesses[].pretty_name`. Exactly one fully qualified "
             "identity must match; missing and ambiguous "

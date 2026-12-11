@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- #273: support Kani 0.68.0 (CBMC 6.11.0) in the tested verifier matrix. The Kani entry now pins `cargo-kani 0.68.0`, CBMC `6.11.0`, Kissat `4.0.1` and Rust `nightly-2026-08-21` (`rustc 1.100.0-nightly`, `8925ea358`), with fresh positive and deliberately failing negative probe evidence under `docs/verifier-compatibility-evidence/kani-0.68-probe/`. The Kani and Creusot entries keep separate per-entry nightlies; `toolchain plan`/`lock`/`check`, `doctor`, `version --verify`, `run-verifier`, `export-verifier-run` and `check-verifier-run` continue to resolve the matrix entry rather than a shared channel. `record-assurance` now accepts only the pinned Kani 0.68 regular-output verdict and stamps `kani-0.68-run`; records made with the old 0.67 pin are rejected as unsupported or wrong-format rather than silently consumed. The Kani `--version` probe accepts the 0.68 release banner as well as the legacy `cargo-kani`/`kani` line. Product version and bundle are deliberately not bumped.
+
 ## [1.6.9] - 2026-12-10
 
 ### Added

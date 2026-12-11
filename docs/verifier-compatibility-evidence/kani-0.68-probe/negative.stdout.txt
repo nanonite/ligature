@@ -1,0 +1,78 @@
+Kani Rust Verifier 0.68.0 (cargo plugin)
+CBMC 6.11.0
+   Compiling kani_probe_068 v0.1.0 (/home/goya/agent-workspace/ligature-workspace/docs/verifier-compatibility-evidence/kani-0.68-probe)
+warning: use of an unstable feature
+ --> <crate attribute>:1:12
+  |
+1 | #![feature(register_tool)]
+  |            ^^^^^^^^^^^^^
+  |
+  = note: requested on the command line with `--force-warn unstable-features`
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.08s
+Checking harness kani_increment_negative_control...
+CBMC 6.11.0 (cbmc-6.11.0)
+CBMC version 6.11.0 (cbmc-6.11.0) 64-bit x86_64 linux
+Reading GOTO program from file /tmp/kani068-negative/kani/x86_64-unknown-linux-gnu/debug/build/kani_probe_068/720d46f60be0a8dd/out/kani_probe_068-720d46f60be0a8dd__RNvCs7tZowqCnC7Z_14kani_probe_06831kani_increment_negative_control.out
+Generating GOTO Program
+Adding CPROVER library (x86_64)
+Removal of function pointers and virtual functions
+Generic Property Instrumentation
+Running with 16 object bits, 48 offset bits (user-specified)
+Starting Bounded Model Checking
+Runtime Symex: 0.00152652s
+size of program expression: 181 steps
+slicing removed 86 assignments
+Generated 8 VCC(s), 7 remaining after simplification
+Runtime Postprocess Equation: 1.8735e-05s
+Passing problem to propositional reduction
+converting SSA
+Runtime Convert SSA: 0.000243798s
+Running propositional reduction
+Post-processing
+Runtime Post-process: 3.857e-06s
+Solving with CaDiCaL 3.0.0
+257 variables, 698 clauses
+SAT checker: instance is SATISFIABLE
+Runtime Solver: 4.9312e-05s
+Runtime decision procedure: 0.000321873s
+Running propositional reduction
+Solving with CaDiCaL 3.0.0
+258 variables, 699 clauses
+SAT checker: instance is UNSATISFIABLE
+Runtime Solver: 0.000128842s
+Runtime decision procedure: 0.000136577s
+
+RESULTS:
+Check 1: increment.assertion.1
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:2:5 in function increment
+
+Check 2: kani_increment_negative_control.assertion.1
+	 - Status: SUCCESS
+	 - Description: "attempt to subtract with overflow"
+	 - Location: src/lib.rs:15:22 in function kani_increment_negative_control
+
+Check 3: kani_increment_negative_control.assertion.2
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:18:30 in function kani_increment_negative_control
+
+Check 4: kani_increment_negative_control.assertion.3
+	 - Status: FAILURE
+	 - Description: "assertion failed: increment(x) == x + 2"
+	 - Location: src/lib.rs:18:5 in function kani_increment_negative_control
+
+
+SUMMARY:
+ ** 1 of 4 failed
+Failed Checks: assertion failed: increment(x) == x + 2
+ File: "src/lib.rs", line 18, in kani_increment_negative_control
+
+VERIFICATION:- FAILED
+Verification Time: 0.017724376s
+
+Manual Harness Summary:
+Verification failed for - kani_increment_negative_control
+Complete - 0 successfully verified harnesses, 1 failures, 1 total.

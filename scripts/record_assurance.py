@@ -41,9 +41,9 @@ What is derived, from where
     `verus_binary_sha256` when the selected executable resolves, because
     the JSON identifies the build by version/commit but not by binary hash.
     Aggregate verified/error counts alone never establish a guarantee.
-    Kani 0.67 has no JSON verdict export; Ligature runs the manifest's exact
-    Rust harness itself and requires a complete successful Kani 0.67
-    `--output-into-files` per-harness result and complete run summary. Every
+    Kani 0.68 adds `--export-json`, but Ligature's supported intake still runs
+    the manifest's exact Rust harness itself and requires a complete successful
+    `--output-into-files` regular-output per-harness result and run summary. Every
     explicit assertion in the harness must be reachable and successful;
     unrelated unreachable safety checks are retained in the record summary. A
     manifest's bare function name is resolved against Kani's pinned,
@@ -102,7 +102,7 @@ file; Kani uses
   * The Kani harness must exactly equal the manifest's bare `kani_...`
     function name and have one explicit function definition in the
     manifest's allowed Rust write set. Ligature accepts only cargo-kani
-    0.67.0, resolves the name to one unique fully qualified identity from
+    0.68.0, resolves the name to one unique fully qualified identity from
     Kani's compile-only metadata generated with the manifest features, and
     reruns that identity with `--exact`. It reads the fresh text result at
     `result_output_dir/<qualified-harness>` and checks Kani's stdout summary. Kani's
@@ -228,18 +228,21 @@ COMA_SUFFIX = ".coma"
 
 # A verifier is supported only when this module has a reader for its actual
 # result. Creusot uses why3find proof.json; Verus uses official --output-json;
-# Kani 0.67 is rerun by Ligature because that release has no JSON verdict API.
+# Kani 0.68 adds --export-json, but Ligature still reruns the exact harness and
+# consumes the complete regular-output verdict.
 SUPPORTED_HARNESSES = ("creusot", "verus", "kani")
 VERUS_TARGET_PREFIX = "verus-json:"
 KANI_TARGET_PREFIX = "kani-run:"
 EXTERNAL_RESULT_PREFIX = "external-result:"
 VERUS_NOTE_PREFIX = "ligature:"
-KANI_VERSION = "cargo-kani 0.67.0"
+KANI_VERSION = "cargo-kani 0.68.0"
 KANI_TIMEOUT_SECONDS = 900
 
-# Kani 0.67 regular output puts explicit assertions and compiler-inserted
-# safety checks in the same `<qualified-harness>.assertion.<n>` namespace
-# (docs/verifier-compatibility-evidence/kani-0.67-assertion-forms). An
+# Kani regular output puts explicit assertions and compiler-inserted safety
+# checks in the same `<qualified-harness>.assertion.<n>` namespace. The form
+# was captured for 0.67 under
+# docs/verifier-compatibility-evidence/kani-0.67-assertion-forms and rechecked
+# against the 0.68 regular output retained in kani-0.68-probe. An
 # explicit `kani::assert(cond, "msg")` description is the message verbatim;
 # `assert!`/`assert_eq!`/`debug_assert!` report either "assertion failed:
 # <expr>" or the quoted custom message. Compiler safety checks report the
@@ -662,7 +665,7 @@ def parse_kani_harness_specs(specs: list[str]) -> dict[str, str]:
             )
         if not re.fullmatch(r"kani_[A-Za-z0-9_]+", harness):
             raise InvalidRecordInput(
-                f"Kani harness name {harness!r} is unsupported; Kani 0.67 intake "
+                f"Kani harness name {harness!r} is unsupported; Kani 0.68 intake "
                 "accepts exact bare Rust function names beginning `kani_`"
             )
         if obligation in mapping and mapping[obligation] != harness:
@@ -759,47 +762,47 @@ def cargo_target_crate_names(metadata_text: str, crate_root: Path) -> set[str]:
     return names
 
 
-def parse_kani_067_codegen_metadata(
+def parse_kani_codegen_metadata(
     metadata_files: list[tuple[str, str]],
     target_crate_names: set[str],
     manifest_harness: str,
 ) -> str:
-    """Resolve one bare name from Kani 0.67 compiler-generated metadata."""
+    """Resolve one bare name from Kani 0.68 compiler-generated metadata."""
     matches: list[tuple[str, str]] = []
     for metadata_path, metadata_text in metadata_files:
         try:
             metadata = json.loads(metadata_text)
         except json.JSONDecodeError as exc:
             raise InvalidRecordInput(
-                f"Kani 0.67 compiler metadata {metadata_path!r} is malformed JSON: {exc}"
+                f"Kani 0.68 compiler metadata {metadata_path!r} is malformed JSON: {exc}"
             ) from exc
         if not isinstance(metadata, dict) or not isinstance(metadata.get("crate_name"), str):
             raise InvalidRecordInput(
-                f"Kani 0.67 compiler metadata {metadata_path!r} has no crate_name"
+                f"Kani 0.68 compiler metadata {metadata_path!r} has no crate_name"
             )
         if metadata["crate_name"] not in target_crate_names:
             continue
         proof_harnesses = metadata.get("proof_harnesses")
         if not isinstance(proof_harnesses, list):
             raise InvalidRecordInput(
-                f"Kani 0.67 compiler metadata {metadata_path!r} has no proof_harnesses list"
+                f"Kani 0.68 compiler metadata {metadata_path!r} has no proof_harnesses list"
             )
         for proof in proof_harnesses:
             if not isinstance(proof, dict):
                 raise InvalidRecordInput(
-                    f"Kani 0.67 compiler metadata {metadata_path!r} has a malformed proof harness"
+                    f"Kani 0.68 compiler metadata {metadata_path!r} has a malformed proof harness"
                 )
             identity = proof.get("pretty_name")
             if not isinstance(identity, str) or not KANI_HARNESS_ID_RE.fullmatch(identity):
                 raise InvalidRecordInput(
-                    f"Kani 0.67 listed an unsupported harness identity {identity!r}"
+                    f"Kani 0.68 listed an unsupported harness identity {identity!r}"
                 )
             if identity.rsplit("::", 1)[-1] == manifest_harness:
                 matches.append((identity, metadata_path))
 
     if not matches:
         raise InvalidRecordInput(
-            f"Kani 0.67 compiler metadata has no harness named {manifest_harness!r} "
+            f"Kani 0.68 compiler metadata has no harness named {manifest_harness!r} "
             "for the selected package and manifest features"
         )
     if len(matches) > 1:
@@ -947,8 +950,9 @@ def _verus_source_paths(workspace: Path, manifest: dict) -> list[tuple[str, Path
 def rust_source_snapshot(workspace: Path, manifest: dict) -> tuple[str, int, str | None]:
     """Hash Rust files covered by this work package's allowed write set.
 
-    Verus's JSON does not carry a source hash, and Kani 0.67 has no JSON
-    verdict export. Bound tracked source files by the work package's
+    Verus's JSON does not carry a source hash, and Kani's regular-output
+    verdict (or its optional --export-json document) is not the source
+    snapshot. Bound tracked source files by the work package's
     declared write roots so both readers can identify exactly which Rust
     inputs were current when the evidence was checked.
     """
@@ -1589,15 +1593,16 @@ def kani_check_is_compiler_safety(description: str) -> bool:
     return description.startswith(KANI_SAFETY_CHECK_DESCRIPTION_PREFIXES)
 
 
-def parse_kani_067_result(
+def parse_kani_result(
     result_text: str, driver_output: str, returncode: int, harness_identity: str
 ) -> KaniResultSummary:
-    """Recognize only the complete Kani 0.67 regular-output verdict.
+    """Recognize only the complete Kani 0.68 regular-output verdict.
 
-    Kani 0.67 has no JSON verdict interface. We do not ingest the detached
-    CBMC build files or scrape a success-looking line: this parser is paired
-    with Ligature's own exact-harness rerun and requires the complete
-    per-check, aggregate, and manual-harness success summaries. Explicit
+    Kani 0.68 also offers --export-json, but this intake deliberately consumes
+    the regular-output verdict from Ligature's own exact-harness rerun. We do
+    not ingest the detached CBMC build files or scrape a success-looking line:
+    this parser is paired with the rerun and requires the complete per-check,
+    aggregate, and manual-harness success summaries. Explicit
     assertions from the selected harness must succeed and cannot be
     unreachable. Kani reports `kani::assert(cond, "msg")` as
     `<harness>.assertion.<n>` with the message verbatim, and `assert!` as
@@ -1608,28 +1613,28 @@ def parse_kani_067_result(
     properties are unsupported by this intake.
     """
     if not isinstance(result_text, str) or not isinstance(driver_output, str):
-        raise InvalidRecordInput("Kani 0.67 returned non-text output")
+        raise InvalidRecordInput("Kani 0.68 returned non-text output")
     harness_headers = re.findall(r"(?m)^Checking harness (.+)\.\.\.\s*$", driver_output)
     if harness_headers != [harness_identity]:
         raise InvalidRecordInput(
-            "Kani 0.67 output did not identify exactly the requested harness "
+            "Kani 0.68 output did not identify exactly the requested harness "
             f"{harness_identity!r}"
         )
     results_markers = list(re.finditer(r"(?m)^RESULTS:\s*$", result_text))
     if len(results_markers) != 1:
-        raise InvalidRecordInput("Kani 0.67 per-harness result has no unique RESULTS section")
+        raise InvalidRecordInput("Kani 0.68 per-harness result has no unique RESULTS section")
     summary_markers = list(re.finditer(r"(?m)^SUMMARY:\s*$", result_text))
     if len(summary_markers) != 1:
-        raise InvalidRecordInput("Kani 0.67 per-harness result has no unique SUMMARY section")
+        raise InvalidRecordInput("Kani 0.68 per-harness result has no unique SUMMARY section")
     results_start = results_markers[0].end()
     summary_start = summary_markers[0].start()
     if summary_start <= results_start:
-        raise InvalidRecordInput("Kani 0.67 SUMMARY section precedes its RESULTS section")
+        raise InvalidRecordInput("Kani 0.68 SUMMARY section precedes its RESULTS section")
     checks_text = result_text[results_start:summary_start]
     check_headers = list(re.finditer(r"(?m)^Check ([0-9]+): (.+)$", checks_text))
     if not check_headers and checks_text.strip():
         raise InvalidRecordInput(
-            "Kani 0.67 output has no complete per-check status list; incomplete results are refused"
+            "Kani 0.68 output has no complete per-check status list; incomplete results are refused"
         )
     # A real `kani::assume`-only harness arrives as an empty RESULTS section
     # followed by `** 0 of 0 failed`; that is a complete run with zero checks,
@@ -1650,14 +1655,14 @@ def parse_kani_067_result(
         location_values = re.findall(r"(?m)^\s+- Location: (.+?)\s*$", block)
         if len(status_values) != 1 or len(description_values) != 1 or len(location_values) > 1:
             raise InvalidRecordInput(
-                f"Kani 0.67 check {number} has a malformed or incomplete result block"
+                f"Kani 0.68 check {number} has a malformed or incomplete result block"
             )
         quoted_description = description_values[0]
         if len(quoted_description) < 2 or not quoted_description.endswith('"'):
             raise InvalidRecordInput(
-                f"Kani 0.67 check {number} has a malformed Description string"
+                f"Kani 0.68 check {number} has a malformed Description string"
             )
-        # Kani 0.67 wraps descriptions in quotes but does not escape quotes
+        # Kani 0.68 wraps descriptions in quotes but does not escape quotes
         # inside every description (for example, foreign-function diagnostics
         # contain the literal word \"Rust\"). Preserve the text between the
         # outer quotes instead of treating this human-readable field as JSON.
@@ -1676,7 +1681,7 @@ def parse_kani_067_result(
             )
         if check.status not in {"SUCCESS", "UNREACHABLE", "FAILURE", "UNDETERMINED"}:
             raise InvalidRecordInput(
-                f"Kani 0.67 check {number} has an unsupported status {check.status!r}"
+                f"Kani 0.68 check {number} has an unsupported status {check.status!r}"
             )
         if check.status in {"FAILURE", "UNDETERMINED"}:
             raise EvidenceNotEstablished(
@@ -1697,7 +1702,7 @@ def parse_kani_067_result(
 
     check_numbers = [check.number for check in checks]
     if check_numbers != list(range(1, len(checks) + 1)):
-        raise InvalidRecordInput("Kani 0.67 per-check results are not a complete numbered sequence")
+        raise InvalidRecordInput("Kani 0.68 per-check results are not a complete numbered sequence")
     harness_assertion_checks = [
         check
         for check in checks
@@ -1764,9 +1769,9 @@ def parse_kani_067_result(
     if len(summary_matches) != 1 or len(manual_matches) != 1:
         if returncode != 0 or "VERIFICATION:- FAILED" in result_text:
             raise EvidenceNotEstablished(
-                f"Kani 0.67 did not complete harness {harness_identity!r} successfully"
+                f"Kani 0.68 did not complete harness {harness_identity!r} successfully"
             )
-        raise InvalidRecordInput("Kani 0.67 output is missing a complete success summary")
+        raise InvalidRecordInput("Kani 0.68 output is missing a complete success summary")
     summary_match = summary_matches[0]
     manual_match = manual_matches[0]
     summary_failed, summary_total = map(int, summary_match.groups()[:2])
@@ -1774,12 +1779,12 @@ def parse_kani_067_result(
     succeeded_harnesses, failed_harnesses, total_harnesses = map(int, manual_match.groups())
     if summary_total != check_count:
         raise InvalidRecordInput(
-            "Kani 0.67 aggregate check count does not match its per-check results"
+            "Kani 0.68 aggregate check count does not match its per-check results"
         )
     actual_unreachable = sum(check.status == "UNREACHABLE" for check in checks)
     if summary_unreachable != actual_unreachable:
         raise InvalidRecordInput(
-            "Kani 0.67 aggregate unreachable count does not match its per-check results"
+            "Kani 0.68 aggregate unreachable count does not match its per-check results"
         )
     if returncode != 0 or summary_failed != 0 or failed_harnesses != 0 or succeeded_harnesses != 1:
         raise EvidenceNotEstablished(
@@ -1795,14 +1800,14 @@ def parse_kani_067_result(
             raise EvidenceNotEstablished(
                 f"Kani reported harness {harness_identity!r} as failed"
             )
-        raise InvalidRecordInput("Kani 0.67 output has no unique successful verification verdict")
+        raise InvalidRecordInput("Kani 0.68 output has no unique successful verification verdict")
     return KaniResultSummary(
         checks=tuple(checks),
         successful_claim_assertions=successful_claim_assertions,
     )
 
 
-def run_kani_067_codegen_metadata(
+def run_kani_codegen_metadata(
     crate_root: Path,
     toolchain: str,
     features: list[str],
@@ -1867,15 +1872,15 @@ def run_kani_067_codegen_metadata(
             metadata_files.append((metadata_path.relative_to(target_root).as_posix(), metadata_text))
         if not metadata_files:
             raise InvalidRecordInput(
-                "Kani 0.67 compile-only run produced no *.kani-metadata.json harness metadata"
+                "Kani 0.68 compile-only run produced no *.kani-metadata.json harness metadata"
             )
-        return parse_kani_067_codegen_metadata(
+        return parse_kani_codegen_metadata(
             metadata_files, target_crate_names, manifest_harness
         )
 
 
-def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSummary:
-    """Rerun one named harness with the manifest's Cargo config and Kani 0.67."""
+def run_kani(crate_root: Path, manifest: dict, harness: str) -> KaniResultSummary:
+    """Rerun one named harness with the manifest's Cargo config and Kani 0.68."""
     cargo = shutil.which("cargo")
     if cargo is None:
         raise InvalidRecordInput("cargo is unavailable; Ligature cannot rerun Kani safely")
@@ -1904,7 +1909,9 @@ def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSu
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise InvalidRecordInput(f"cannot query the configured Kani version: {exc}") from exc
     version_output = (version_result.stdout or "") + (version_result.stderr or "")
-    if version_result.returncode != 0 or version_output.strip() != KANI_VERSION:
+    expected_version = verifier_pins.normalize_version("kani", KANI_VERSION)
+    observed_version = verifier_pins.normalize_version("kani", version_output)
+    if version_result.returncode != 0 or observed_version != expected_version:
         raise InvalidRecordInput(
             f"Kani intake supports only {KANI_VERSION}; configured toolchain reported "
             f"{version_output.strip()!r}"
@@ -1929,7 +1936,7 @@ def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSu
     if host_match is None or host_match.group(1) != target:
         observed_host = host_match.group(1) if host_match else "unknown"
         raise InvalidRecordInput(
-            f"Kani 0.67 checks the Rust toolchain host, not a separate --target; "
+            f"Kani 0.68 checks the Rust toolchain host, not a separate --target; "
             f"manifest target {target!r} does not match toolchain host {observed_host!r}"
         )
 
@@ -1957,7 +1964,7 @@ def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSu
         )
 
     target_crate_names = cargo_target_crate_names(metadata_result.stdout or "", crate_root)
-    harness_identity = run_kani_067_codegen_metadata(
+    harness_identity = run_kani_codegen_metadata(
         crate_root, toolchain, features, target_crate_names, harness
     )
 
@@ -2002,7 +2009,7 @@ def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSu
                     f"{harness_identity!r} (manifest name {harness!r})"
                 )
             raise InvalidRecordInput(
-                f"Kani 0.67 did not write the expected per-harness result file "
+                f"Kani 0.68 did not write the expected per-harness result file "
                 f"result_output_dir/{harness_identity}"
             )
         try:
@@ -2011,7 +2018,7 @@ def run_kani_067(crate_root: Path, manifest: dict, harness: str) -> KaniResultSu
             raise InvalidRecordInput(
                 f"Kani per-harness result {result_path.name!r} is not readable UTF-8: {exc}"
             ) from exc
-    return parse_kani_067_result(result_text, output, result.returncode, harness_identity)
+    return parse_kani_result(result_text, output, result.returncode, harness_identity)
 
 
 def read_kani_result(
@@ -2025,7 +2032,7 @@ def read_kani_result(
     expected_result_summary: str | None = None,
     revalidate: bool = True,
 ) -> Certificate:
-    """Read a recorded Kani result, optionally rerunning Kani 0.67.
+    """Read a recorded Kani result, optionally rerunning Kani 0.68.
 
     The status surface can request revalidate=False: in that mode the
     current source and harness hashes are checked, and the previously
@@ -2091,7 +2098,7 @@ def read_kani_result(
             relative=kani_target(workspace, crate_root, harness),
             proved=successful,
             goal_count=total,
-            evidence_format="kani-0.67-recorded-run",
+            evidence_format="kani-0.68-recorded-run",
             verifier_version=KANI_VERSION,
             source_hash=source_hash,
             harness_hash=harness_hash,
@@ -2103,7 +2110,7 @@ def read_kani_result(
         file=sys.stderr,
         flush=True,
     )
-    result_summary = run_kani_067(crate_root, manifest, harness)
+    result_summary = run_kani(crate_root, manifest, harness)
     final_source_hash, _mtime, _newest = rust_source_snapshot(workspace, manifest)
     _final_harness_path, final_harness_hash = kani_harness_source(
         workspace, crate_root, manifest, harness
@@ -2133,7 +2140,7 @@ def read_kani_result(
         relative=kani_target(workspace, crate_root, harness),
         proved=result_summary.successful_checks,
         goal_count=len(result_summary.checks),
-        evidence_format="kani-0.67-run",
+        evidence_format="kani-0.68-run",
         verifier_version=KANI_VERSION,
         source_hash=source_hash,
         harness_hash=harness_hash,
@@ -2664,7 +2671,7 @@ def _record_for(
     expected_format = {
         "creusot": "why3find",
         "verus": "verus-json",
-        "kani": "kani-0.67-run",
+        "kani": "kani-0.68-run",
     }[verifier]
     if not certificates or any(certificate.evidence_format != expected_format for certificate in certificates):
         raise InvalidRecordInput(
@@ -3435,13 +3442,13 @@ def record_assurance(
         certificate
         for certificates in certificates_by_obligation.values()
         for certificate in certificates
-        if certificate.evidence_format == "kani-0.67-run"
+        if certificate.evidence_format == "kani-0.68-run"
     ]
     if kani_certificates:
         final_source_hash, _mtime, _newest = rust_source_snapshot(workspace, manifest)
         for obligation_id, certificates in certificates_by_obligation.items():
             for certificate in certificates:
-                if certificate.evidence_format != "kani-0.67-run":
+                if certificate.evidence_format != "kani-0.68-run":
                     continue
                 _crate_spec, harness = parse_kani_target(certificate.relative)
                 _path, final_harness_hash = kani_harness_source(

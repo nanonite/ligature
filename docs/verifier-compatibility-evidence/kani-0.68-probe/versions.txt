@@ -1,0 +1,23 @@
+$ cargo +nightly-2026-08-21 kani --version
+Kani Rust Verifier 0.68.0 (cargo plugin)
+CBMC 6.11.0
+
+$ cargo +nightly-2026-08-21 kani --version --verbose
+Kani Rust Verifier 0.68.0 (kani-0.68.0) (cargo plugin)
+using rustc 1.100.0-nightly (8925ea358 2026-08-20) (commit 8925ea35 2026-08-20) with LLVM 23.1.0
+CBMC 6.11.0
+
+$ rustc +nightly-2026-08-21 -vV
+rustc 1.100.0-nightly (8925ea358 2026-08-20)
+binary: rustc
+commit-hash: 8925ea358a0f265ca61026aadc7ecc506c545cbe
+commit-date: 2026-08-20
+host: x86_64-unknown-linux-gnu
+release: 1.100.0-nightly
+LLVM version: 23.1.0
+
+$ ~/.kani/kani-0.68.0/bin/cbmc --version
+6.11.0 (cbmc-6.11.0)
+
+$ ~/.kani/kani-0.68.0/bin/kissat --version
+4.0.1

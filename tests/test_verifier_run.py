@@ -3037,6 +3037,42 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
             verifier_run.validate_verifier_run(self.root, run.record_path), []
         )
 
+    def test_kani_068_release_banner_is_supported_and_067_is_refused(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        executable = self.install_version_probe(
+            "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0",
+            name="cargo-kani",
+        )
+        self.declare_backend("kani", f"{executable} --version")
+
+        run = self.resolve("kani", run_id="run-kani-version-ok")
+        self.assertIsNone(run.verifier_version_problem)
+        self.assertEqual(run.verifier_version, "0.68.0")
+        record = verifier_run.execute_verifier_run(self.fake_run(run))
+        self.assertEqual(record["verifier_version"], "0.68.0")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        old = self.install_version_probe(
+            "Kani Rust Verifier 0.67.0 (cargo plugin)\nCBMC 6.8.0",
+            name="cargo-kani",
+        )
+        self.declare_backend("kani", f"{old} --version")
+        stale = self.resolve("kani", run_id="run-kani-version-stale")
+        self.assertEqual(
+            stale.verifier_version_problem["code"], "verifier-version-unsupported"
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                stale, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "verifier-version-unsupported")
+        self.assertIn("0.67.0", raised.exception.message)
+        self.assertIn("0.68.0", raised.exception.message)
+
     def test_unsupported_version_refuses_before_executing_and_dry_run_warns(self):
         executable = self.install_version_probe("cargo-creusot 9.9.9")
         self.declare_backend("creusot", f"{executable} creusot version")

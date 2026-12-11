@@ -42,22 +42,31 @@ checked. `project-level` means a declared project source obligation was
 proved/checked and meets the release gates. A successful launch never reads
 as proof coverage.
 
-## 1.5.0 measured entries
+## Measured entries
 
-The matrix published by Ligature 1.5.0 carries the P4 workspace
-measurements made with Ligature 1.4.3. The publishing release carries them
-as evidence; it does not relabel the 1.4.3 artifact.
+The matrix carries the original P4 workspace measurements made with Ligature
+1.4.3 plus a fresh Kani 0.68.0 measurement made on 2026-12-11 with a Ligature
+1.6.9 source checkout. The publishing release carries the older measurements
+as evidence; it does not relabel the 1.4.3 artifact, and the new Kani probe is
+not labelled as an attested release bundle.
 
 | Verifier | Exact pins | Evidence level | Selection |
 |---|---|---|---|
 | Creusot | `cargo-creusot 0.12.0-dev` + `creusot-std 0.12.0-dev`; Rust `nightly-2026-04-21`; Why3/why3find and Alt-Ergo/Z3/cvc4/cvc5 pinned | intake + synthetic (synthetic obligation proved) | selectable, with a content-addressed wrapper/source NAR identity (no portable flake revision was retained for this control) |
 | Verus | `0.2026.05.24.ecee80a`; Rust `1.95.0` | intake + synthetic (`success=true`, `verified=1`, `errors=0`) | selectable, with the pinned nixpkgs input and release-zip hash |
-| Kani | `cargo-kani 0.67.0`; CBMC `6.8.0`; Rust `1.95.0` | intake + synthetic (synthetic harness successful) | selectable for planning; no portable Nix lock is claimed |
+| Kani | `cargo-kani 0.68.0`; CBMC `6.11.0`; Kissat `4.0.1`; Rust `nightly-2026-08-21` (`rustc 1.100.0-nightly`, `8925ea358`) | intake + synthetic (positive harness successful, deliberately failing control reports `VERIFICATION:- FAILED`) | selectable for planning; no portable Nix lock is claimed |
 | Creusot declared shell | `cargo-creusot 0.14.0-dev` with `creusot-std 0.14.0`; Rust `nightly-2026-08-03` | intake only | **not selectable** — exact pair mismatch unresolved |
 
 None of these entries establishes production source proof coverage or
 resolves the 0.14 declared-shell mismatch (epic #2). The 0.14 row exists so
 that the mismatch cannot be mistaken for the tested 0.12 pair.
+
+Kani and Creusot now require different Rust nightlies. The matrix models that
+per entry: `toolchain.rust.toolchain` is selected and rendered by
+`toolchain plan`/`lock`, and `toolchain check` compares the descriptor selection
+against the entry it names. A Kani selection uses `nightly-2026-08-21`; a
+Creusot 0.12 selection keeps `nightly-2026-04-21`. There is no shared
+matrix-wide Rust channel to keep in sync.
 
 ## Exact supported versions are enforced (#245)
 

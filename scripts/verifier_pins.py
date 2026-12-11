@@ -50,7 +50,15 @@ _EXECUTABLE_NAMES = {
 }
 
 _CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
-_KANI_VERSION_RE = re.compile(r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$")
+# Kani's ``--version`` output has two shapes in the wild: the release banner
+# ``Kani Rust Verifier 0.68.0 (cargo plugin)`` (with an optional build id
+# before the plugin tag) and the legacy ``cargo-kani 0.68.0`` / standalone
+# ``kani 0.68.0`` line. The CBMC line that follows the banner is not a Kani
+# version and must not be mistaken for one.
+_KANI_VERSION_RE = re.compile(
+    r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$"
+    r"|^(?:Kani Rust Verifier)\s+(\S+)(?:\s+\([^)]*\))*\s*$"
+)
 _VERSION_TOKEN_RE = re.compile(
     r"^[0-9]+(?:\.[0-9]+){1,4}(?:[-+.][0-9A-Za-z._+-]+)?$"
 )
@@ -281,7 +289,7 @@ def normalize_version(verifier: str, text: object) -> str | None:
     if verifier == "kani":
         match = _KANI_VERSION_RE.search(stripped)
         if match is not None:
-            return match.group(1)
+            return match.group(1) or match.group(2)
     if verifier == "verus":
         # ``verus --version --output-json`` is parsed separately; a plain
         # ``verus 0.2026.05.24.ecee80a`` line is also accepted here.
@@ -465,7 +473,7 @@ def _reported_version(verifier: str, output: str) -> str | None:
     if verifier == "kani":
         match = _KANI_VERSION_RE.search(output)
         if match is not None:
-            return match.group(1)
+            return match.group(1) or match.group(2)
     if verifier == "verus":
         try:
             document = json.loads(output.strip())

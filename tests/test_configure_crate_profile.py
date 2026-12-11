@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import configure_crate_profile  # noqa: E402
 import pipeline  # noqa: E402
+import verifier_pins  # noqa: E402
 from project_descriptor import load_project_descriptor  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
@@ -92,7 +93,7 @@ class CrateProfileFixture:
         return code, out.getvalue(), err.getvalue()
 
     def install_fake_toolchain(self, *, vstd_version=VSTD_VERSION, rust_release="1.88.0", nested_verus_version=False,
-                               kani_version="0.67.0", creusot_version="0.12.0-dev",
+                               kani_version="0.68.0", creusot_version="0.12.0-dev",
                                creusot_toolchain="nightly-2026-04-21"):
         self.bin_dir.mkdir(exist_ok=True)
         cargo = self.bin_dir / "cargo"
@@ -572,7 +573,7 @@ def test_verus_toolchain_repin_is_explicit_and_hash_audited(workspace):
 
 
 CREUSOT_ENTRY = "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux"
-KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
+KANI_ENTRY = "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux"
 
 
 def _profile_schema():
@@ -651,18 +652,18 @@ def test_kani_profile_adds_only_cfg_and_pinned_toolchain(standalone_workspace):
     assert parsed["lints"]["rust"]["unexpected_cfgs"]["check-cfg"] == ["cfg(kani)"]
     assert "creusot-std" not in before
     toolchain = tomllib.loads((fixture.crate / "rust-toolchain.toml").read_text())
-    assert toolchain == {"toolchain": {"channel": "1.95.0"}}
+    assert toolchain == {"toolchain": {"channel": "nightly-2026-08-21"}}
     assert not (fixture.crate / ".cargo/config.toml").exists()
     assert record["profile"] == "cargo-kani"
     assert record["matrix_entry"] == KANI_ENTRY
-    assert record["rust_toolchain"] == "1.95.0"
+    assert record["rust_toolchain"] == "nightly-2026-08-21"
     assert record["validation"]["kani_version"] == "cargo kani --version passed"
     assert record["validation"]["verifier_identity"] == {
         "source": "path",
         "executable": str((fixture.bin_dir / "cargo-kani").resolve()),
         "command": "cargo kani --version",
-        "reported_version": "0.67.0",
-        "matrix_version": "0.67.0",
+        "reported_version": "0.68.0",
+        "matrix_version": "0.68.0",
         "result": "match",
     }
 
@@ -1252,7 +1253,7 @@ def test_kani_profile_refuses_a_mismatched_installed_version_and_rolls_back(stan
     assert code == 2
     error = json.loads(output)["error"]
     assert error["code"] == "verifier-version-mismatch"
-    assert "9.9.9" in error["message"] and "0.67.0" in error["message"]
+    assert "9.9.9" in error["message"] and "0.68.0" in error["message"]
     assert fixture.manifest.read_bytes() == manifest_before
     assert fixture.lock.read_bytes() == lock_before
     assert not (fixture.crate / "rust-toolchain.toml").exists()
@@ -1377,7 +1378,7 @@ def test_verifier_identity_reports_an_unavailable_kani_executable(tmp_path, monk
     monkeypatch.setattr(configure_crate_profile.shutil, "which", lambda name: None)
     entry = {
         "id": "synthetic-kani-entry",
-        "toolchain": {"primary": {"name": "cargo-kani", "version": "0.67.0"}},
+        "toolchain": {"primary": {"name": "cargo-kani", "version": "0.68.0"}},
     }
 
     with pytest.raises(configure_crate_profile.CrateProfileError) as caught:
@@ -1389,7 +1390,7 @@ def test_verifier_identity_reports_an_unavailable_kani_executable(tmp_path, monk
     assert "cannot discover" in str(caught.value)
 
 
-REAL_KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
+REAL_KANI_ENTRY = "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux"
 
 
 class LockWriteObserver:
@@ -1496,7 +1497,7 @@ class RealCargoFixture:
         (self.crate / "src/lib.rs").write_text("pub fn answer() -> u32 { 42 }\n")
         self.bin_dir.mkdir()
         kani = self.bin_dir / "cargo-kani"
-        kani.write_text("#!/usr/bin/env python3\nprint('cargo-kani 0.67.0')\n")
+        kani.write_text("#!/usr/bin/env python3\nprint('cargo-kani 0.68.0')\n")
         kani.chmod(0o755)
         generated = self.run_cargo("generate-lockfile", "--offline")
         assert generated.returncode == 0, generated.stderr
@@ -1558,7 +1559,7 @@ def real_cargo_workspace(tmp_path, monkeypatch):
         "id": REAL_KANI_ENTRY,
         "verifier": "kani",
         "toolchain": {
-            "primary": {"name": "cargo-kani", "version": "0.67.0"},
+            "primary": {"name": "cargo-kani", "version": "0.68.0"},
             "rust": {"toolchain": "stable"},
         },
     }
@@ -1818,14 +1819,14 @@ def _require_real_kani():
     output = _probe_text(result)
     if isinstance(result, Exception) or result.returncode != 0:
         pytest.skip(f"real cargo-kani at {executable} cannot report its version: {output[-400:]!r}")
-    version = _line_version(output, {"cargo-kani", "kani"})
-    if version != "0.67.0":
+    version = verifier_pins.normalize_version("kani", output)
+    if version != "0.68.0":
         pytest.skip(
             f"real cargo-kani at {executable} reports {version!r}, "
-            "not the selected 0.67.0 entry"
+            "not the selected 0.68.0 entry"
         )
-    if not _rustup_has_toolchain("1.95.0"):
-        pytest.skip("rustup does not have the selected 1.95.0 toolchain installed")
+    if not _rustup_has_toolchain("nightly-2026-08-21"):
+        pytest.skip("rustup does not have the selected nightly-2026-08-21 toolchain installed")
     return {
         "executable": Path(executable).resolve(),
         "version": version,
@@ -2065,8 +2066,8 @@ def test_real_verifier_integration_kani_profile_uses_the_installed_plugin(tmp_pa
     assert identity["source"] == "path"
     assert identity["executable"] == str(kani["executable"])
     assert identity["command"] == "cargo kani --version"
-    assert identity["reported_version"] == "0.67.0"
-    assert identity["matrix_version"] == "0.67.0"
+    assert identity["reported_version"] == "0.68.0"
+    assert identity["matrix_version"] == "0.68.0"
     assert identity["result"] == "match"
     assert record["validation"]["kani_version"] == "cargo kani --version passed"
     parsed = tomllib.loads(fixture.manifest.read_text())

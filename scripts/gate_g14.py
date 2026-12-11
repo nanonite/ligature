@@ -1146,7 +1146,7 @@ def check_record_certificates(
                             f"the recorded achievement names proof evidence {target!r}, which "
                             f"does not re-establish {obligation} when re-read: {e}. "
                             "record-assurance re-checks each Creusot proof certificate, Verus "
-                            "per-function JSON result, or Kani 0.67 exact-harness rerun before "
+                            "per-function JSON result, or Kani 0.68 exact-harness rerun before "
                             "recording; G14 applies the same reader and fails closed if that "
                             "evidence changed or no longer binds the named obligation "
                             "(chainlink #92/#129/#132/#140). " + remediation,

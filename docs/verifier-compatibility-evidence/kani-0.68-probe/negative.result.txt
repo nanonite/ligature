@@ -1,0 +1,31 @@
+
+RESULTS:
+Check 1: increment.assertion.1
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:2:5 in function increment
+
+Check 2: kani_increment_negative_control.assertion.1
+	 - Status: SUCCESS
+	 - Description: "attempt to subtract with overflow"
+	 - Location: src/lib.rs:15:22 in function kani_increment_negative_control
+
+Check 3: kani_increment_negative_control.assertion.2
+	 - Status: SUCCESS
+	 - Description: "attempt to add with overflow"
+	 - Location: src/lib.rs:18:30 in function kani_increment_negative_control
+
+Check 4: kani_increment_negative_control.assertion.3
+	 - Status: FAILURE
+	 - Description: "assertion failed: increment(x) == x + 2"
+	 - Location: src/lib.rs:18:5 in function kani_increment_negative_control
+
+
+SUMMARY:
+ ** 1 of 4 failed
+Failed Checks: assertion failed: increment(x) == x + 2
+ File: "src/lib.rs", line 18, in kani_increment_negative_control
+
+VERIFICATION:- FAILED
+Verification Time: 0.017724376s
+

@@ -959,13 +959,13 @@ fn check_dispatch() -> (res: bool)
 
 
 class KaniRecordAssuranceTest(RecordAssuranceTestCase):
-    """#132/#133: resolve and rerun one fresh Kani 0.67 exact harness."""
+    """#132/#133: resolve and rerun one fresh Kani 0.68 exact harness."""
 
     HARNESS = "kani_fixture_property"
     HARNESS_IDENTITY = "kani_fixture_mod::kani_fixture_property"
     FEATURE = "kani_fixture_proof"
     OBLIGATION = "Scheduler.C001"
-    TOOLCHAIN = "1.95.0-x86_64-unknown-linux-gnu"
+    TOOLCHAIN = "nightly-2026-08-21-x86_64-unknown-linux-gnu"
     TARGET = "x86_64-unknown-linux-gnu"
     INPUT_DOMAIN = f"the bounded model encoded by Kani harness {HARNESS}"
 
@@ -1034,7 +1034,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             block = (
                 f"Check {number}: {name}\n"
                 f"\t - Status: {check_status}\n"
-                # Kani 0.67 wraps descriptions in quotes without escaping
+                # Kani 0.68 wraps descriptions in quotes without escaping
                 # quotes inside them (captured in
                 # docs/verifier-compatibility-evidence/kani-0.67-assertion-forms).
                 f'\t - Description: "{description}"\n'
@@ -1073,11 +1073,11 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
 
         def run(command, **kwargs):
             if command[-1] == "--version":
-                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.67.0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.68.0\n", stderr="")
             if command[-1] == "-vV":
                 return SimpleNamespace(
                     returncode=0,
-                    stdout=f"rustc 1.95.0\nhost: {self.TARGET}\n",
+                    stdout=f"rustc 1.100.0-nightly\nhost: {self.TARGET}\n",
                     stderr="",
                 )
             if "metadata" in command:
@@ -1194,7 +1194,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.prepare_status_workspace()
         with patch(
-            "record_assurance.run_kani_067",
+            "record_assurance.run_kani",
             side_effect=AssertionError("default status must not rerun Kani"),
         ), patch(
             "record_assurance.subprocess.run",
@@ -1215,11 +1215,11 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.prepare_status_workspace()
         proof = self.kani_output()
-        summary = record_assurance_module.parse_kani_067_result(
+        summary = record_assurance_module.parse_kani_result(
             proof.result_text, proof.stdout, proof.returncode, self.HARNESS_IDENTITY
         )
         with patch(
-            "record_assurance.run_kani_067", return_value=summary
+            "record_assurance.run_kani", return_value=summary
         ) as rerun:
             code, output, errors = self.run_status("--revalidate")
         self.assertEqual(code, 0, errors)
@@ -1450,8 +1450,12 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertIn("Found 0 check(s)", message)
         self.assertFalse(self.report_exists())
 
-    def test_real_kani_067_assertion_form_fixtures(self):
-        """The captured Kani 0.67 output is the ground truth for acceptance."""
+    def test_captured_kani_regular_output_fixtures(self):
+        """The captured regular output remains the ground truth for the parser.
+
+        These captures were made with Kani 0.67; the 0.68 probe below confirms
+        the same regular-output shape on the new pin.
+        """
         fixture_dir = (
             ROOT
             / "docs"
@@ -1472,7 +1476,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             with self.subTest(harness=harness):
                 result_text = (fixture_dir / f"{harness}.result.txt").read_text()
                 driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
-                summary = record_assurance_module.parse_kani_067_result(
+                summary = record_assurance_module.parse_kani_result(
                     result_text,
                     driver_output,
                     0,
@@ -1493,13 +1497,41 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
                 result_text = (fixture_dir / f"{harness}.result.txt").read_text()
                 driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
                 with self.assertRaises(EvidenceNotEstablished) as caught:
-                    record_assurance_module.parse_kani_067_result(
+                    record_assurance_module.parse_kani_result(
                         result_text,
                         driver_output,
                         0,
                         f"proofs::{harness}",
                     )
                 self.assertIn(expected_message, str(caught.exception))
+
+    def test_captured_kani_068_positive_and_negative_probe(self):
+        fixture_dir = (
+            ROOT
+            / "docs"
+            / "verifier-compatibility-evidence"
+            / "kani-0.68-probe"
+        )
+        positive = record_assurance_module.parse_kani_result(
+            (fixture_dir / "positive.result.txt").read_text(),
+            (fixture_dir / "positive.stdout.txt").read_text(),
+            0,
+            "kani_increment_matches_postcondition_for_all_nonmax_inputs",
+        )
+        self.assertEqual(
+            positive.successful_claim_assertions,
+            (
+                "kani_increment_matches_postcondition_for_all_nonmax_inputs.assertion.2",
+            ),
+        )
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            record_assurance_module.parse_kani_result(
+                (fixture_dir / "negative.result.txt").read_text(),
+                (fixture_dir / "negative.stdout.txt").read_text(),
+                1,
+                "kani_increment_negative_control",
+            )
+        self.assertIn("does not establish the obligation", str(caught.exception))
 
     def test_successful_claim_with_unreachable_safety_checks_records_and_g14_rechecks(self):
         run = self.kani_output(
@@ -1824,7 +1856,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
     def test_only_the_pinned_kani_version_is_accepted(self):
         def run(command, **kwargs):
             if command[-1] == "--version":
-                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.68.0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.67.0\n", stderr="")
             return self.kani_output()
 
         with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
@@ -1832,7 +1864,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         ):
             with self.assertRaises(InvalidRecordInput) as caught:
                 self.record()
-        self.assertIn("supports only cargo-kani 0.67.0", str(caught.exception))
+        self.assertIn("supports only cargo-kani 0.68.0", str(caught.exception))
         self.assertFalse(self.report_exists())
 
     def test_current_harness_change_makes_record_stale_in_g14(self):
@@ -1894,7 +1926,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             self.assertEqual(len(blocked), 1)
             self.assertIn("minimum_scope['input_domain']", blocked[0].reason)
 
-    def test_installed_kani_067_produces_a_g14_consumable_record(self):
+    def test_installed_kani_068_produces_a_g14_consumable_record(self):
         cargo = shutil.which("cargo")
         if cargo is None:
             self.skipTest("Cargo is not installed")
@@ -1905,8 +1937,14 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             timeout=30,
             check=False,
         )
-        if version.returncode != 0 or version.stdout.strip() != "cargo-kani 0.67.0":
-            self.skipTest("cargo-kani 0.67.0 is not installed for the test toolchain")
+        if (
+            version.returncode != 0
+            or record_assurance_module.verifier_pins.normalize_version(
+                "kani", version.stdout + version.stderr
+            )
+            != "0.68.0"
+        ):
+            self.skipTest("cargo-kani 0.68.0 is not installed for the test toolchain")
         with patch(
             "record_assurance.shutil.which",
             side_effect=lambda exe: cargo if exe == "cargo" else RUSTC_EXECUTABLE,
@@ -1930,8 +1968,9 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(caught.exception.code, 0)
         help_text = " ".join(output.getvalue().split())
         help_text = re.sub(r"(\w)-\s+(\w)", r"\1-\2", help_text)
-        self.assertIn("0.67.0 is supported", help_text)
-        self.assertIn("JSON verdict intake", help_text)
+        self.assertIn("0.68.0 is supported", help_text)
+        self.assertIn("regular output", help_text)
+        self.assertIn("--export-json", help_text)
         self.assertIn("--only-codegen", help_text)
         self.assertIn("fully qualified", help_text)
         self.assertIn("broader", help_text)

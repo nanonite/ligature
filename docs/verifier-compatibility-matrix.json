@@ -271,34 +271,56 @@
       },
       "evidence": [
         {
-          "claim": "The synthetic Kani harness reported 0 of 3 checks failed and a successful verification.",
-          "id": "kani-synthetic-probe",
-          "path": "docs/verifier-compatibility-evidence/kani-0.67-probe/probe-result.json",
+          "claim": "The synthetic positive Kani harness reported 0 of 3 checks failed.",
+          "id": "kani-0.68-positive-result-txt",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/positive.result.txt",
           "result_class": "synthetic",
-          "sha256": "sha256:9ed3b72d34faab3cf300770a80f66d43ee9ec6f606120020a9bb36747a6f63a5"
+          "sha256": "sha256:696048613e738e160b4f9b071add1dee3b0538e48d78c2e5ace2423a7193aae5"
         },
         {
-          "claim": "The retained Kani log shows the successful summary for the synthetic harness.",
-          "id": "kani-synthetic-log",
-          "path": "docs/verifier-compatibility-evidence/kani-0.67-probe/kani.log",
+          "claim": "The retained Kani log shows the successful summary and VERIFICATION:- SUCCESSFUL for the positive harness.",
+          "id": "kani-0.68-positive-stdout-txt",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/positive.stdout.txt",
           "result_class": "synthetic",
-          "sha256": "sha256:5fee6f72a87c03bfedecab4ac6a1c76c70053df3c61c6af2d2302a6bbce014a7"
+          "sha256": "sha256:a9123036b67490c6e70539b22c0330cc16a2d2946f61774645c40a5dd2e3a787"
         },
         {
-          "claim": "The pilot record links the Kani measurement to #159/#160/#177 and marks it bounded synthetic evidence.",
-          "id": "kani-pilot-record",
-          "path": "docs/verifier-compatibility-evidence/LIGATURE-VERIFIER-COMPATIBILITY.md",
+          "claim": "The deliberately failing control reported VERIFICATION:- FAILED (1 of 4 checks failed), so the positive result is not a launch-only claim.",
+          "id": "kani-0.68-negative-stdout-txt",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/negative.stdout.txt",
+          "result_class": "synthetic",
+          "sha256": "sha256:6a1f253e8b4f89267f2bb13ef5c1d89284d9131bdccc6cb65091a44d8c7bdd60"
+        },
+        {
+          "claim": "The retained version log identifies cargo-kani 0.68.0, CBMC 6.11.0, Kissat 4.0.1 and rustc 1.100.0-nightly (8925ea358).",
+          "id": "kani-0.68-versions-txt",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/versions.txt",
           "result_class": "intake-only",
-          "sha256": "sha256:323806b989889d33f862ba10b364203595b14b7cbd92422638483331e96cbaca"
+          "sha256": "sha256:012d0283073493c59d4e26c575e406acf4597bb2b1bf5ecab721b4cc0f898444"
+        },
+        {
+          "claim": "Live upstream commands re-verified the tag commit, rust-toolchain.toml nightly and kani-dependencies CBMC/Kissat pins.",
+          "id": "kani-0.68-upstream-pins-txt",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/upstream-pins.txt",
+          "result_class": "intake-only",
+          "sha256": "sha256:16c90d484d93866eae8a69c4d9cd7d399ac59ff175de4d76cbac24a1058175ef"
+        },
+        {
+          "claim": "The probe README records the command shape, regular-output compatibility note and the positive/negative result boundary.",
+          "id": "kani-0.68-readme-md",
+          "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/README.md",
+          "result_class": "intake-only",
+          "sha256": "sha256:051486879d9572e0b7121db8ef7ab8bc1a6bed08c33c42199047b23f1ea71f4d"
         }
       ],
       "exclusions": [
         "Bounded harness evidence only; not deductive coverage or production source proof.",
-        "No portable Nix lock is published for the cargo-kani/CBMC pair in this matrix revision.",
-        "The measurement was made with Ligature 1.4.3, not the publishing release."
+        "No portable Nix lock is published for the cargo-kani/CBMC/Kissat combination in this matrix revision.",
+        "The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.",
+        "The positive probe is a synthetic harness; the negative control demonstrates failure detection, not coverage."
       ],
-      "id": "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux",
-      "notes": "Measured linux/x86_64 control. Selection is offered for planning, but the source identity is a cargo-install identity rather than a Nix lock.",
+      "id": "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux",
+      "notes": "Measured linux/x86_64 control on 2026-12-11. Selection is offered for planning, but the source identity is a cargo-install identity rather than a Nix lock. Kani 0.68.0 uses Rust nightly-2026-08-21, a different nightly from the Creusot 0.12 entry; each entry carries its own rust.toolchain.",
       "platform": {
         "architecture": "x86_64",
         "os": "linux",
@@ -307,35 +329,37 @@
       "selectable": true,
       "source": {
         "kind": "cargo-install",
-        "locator": "kani-verifier 0.67.0",
-        "notes": "The retained pilot installed cargo-kani 0.67.0; this entry does not claim a Nix lock. cargo kani setup supplies the CBMC bundle."
+        "locator": "kani-verifier 0.68.0",
+        "notes": "The retained probe installed cargo-kani 0.68.0; this entry does not claim a Nix lock. cargo kani setup supplies the CBMC 6.11.0 and Kissat 4.0.1 bundle."
       },
-      "source_identity": "sha256:d2c36c2dbace72bdad88ffc8c68ef87745dd719f9875e0f96d57b1aa49402e52",
+      "source_identity": "sha256:76307adad0604b165721103c14393017331d3d732222e5ed34df82d607dbb16b",
       "status": "tested",
       "tested_with_ligature": [
         {
-          "artifact_sha256": "sha256:1a7a50eab31584946d8a7035ac3633130b0dc52d473d2587f3cd26e2800fd4e1",
-          "content_hash": "sha256:bfc93caff9f5cbcfb62b9d12ab4c3761035589e7c9051683e8f2df474a5927bb",
-          "product_version": "1.4.3",
-          "source_commit": "89033eee6f0415e32ec1a2287110a1fb828dd0a8"
+          "product_version": "1.6.9"
         }
       ],
       "toolchain": {
         "primary": {
           "name": "cargo-kani",
-          "version": "0.67.0"
+          "version": "0.68.0"
         },
         "rust": {
-          "commit": "59807616e",
-          "rustc": "1.95.0",
-          "toolchain": "1.95.0"
+          "commit": "8925ea358",
+          "rustc": "1.100.0-nightly",
+          "toolchain": "nightly-2026-08-21"
         },
-        "solvers": [],
+        "solvers": [
+          {
+            "name": "Kissat",
+            "version": "4.0.1"
+          }
+        ],
         "supporting_tools": [
           {
             "name": "CBMC",
             "role": "model-checker",
-            "version": "6.8.0"
+            "version": "6.11.0"
           }
         ]
       },
@@ -447,5 +471,5 @@
     "product_name": "ligature",
     "product_version": "1.6.9"
   },
-  "updated_at": "2026-11-15"
+  "updated_at": "2026-12-11"
 }

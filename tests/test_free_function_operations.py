@@ -865,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.10")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.11")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1750,6 +1750,39 @@ class FreeFunctionRoundNineTest(unittest.TestCase):
             report = self._extract(crate, workspace)
 
             self.assertEqual(report["callsites"], [])
+
+    def test_a_member_in_a_directory_named_examples_is_an_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "crates" / "examples" / "src" / "lib.rs",
+                self.MASK + self.CALLER % "mask(1)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_cargo_bin_also_declared_as_a_lib_module_is_both(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "Cargo.toml",
+                '[[bin]]\nname = "cli"\npath = "src/cli.rs"\n',
+            )
+            self._write(crate / "src" / "lib.rs", "mod cli;\n")
+            self._write(
+                crate / "src" / "cli.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+            self.assertNotIn("unreached_sources", report["attribution_scope"])
 
     def test_a_crate_with_no_entry_file_has_no_targets(self):
         with tempfile.TemporaryDirectory() as tmp:

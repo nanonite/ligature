@@ -83,11 +83,11 @@ from pathlib import Path
 
 try:
     import tomllib
-except ModuleNotFoundError:  # Python 3.10
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.10"
+EXTRACTOR_VERSION = "0.4.11"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -797,23 +797,31 @@ def _walk_module_scope(
 
 
 def _separate_crate_source(path: Path, crate_root: Path) -> bool:
-    """`tests/`, `examples/`, `benches/` and the crate-root build script are
-    each their own crate in rustc, never a library target's entry (#269)."""
+    """`tests/`, `examples/` and `benches/` directly under the crate root, or
+    under a directory that is itself a crate root (holds a `Cargo.toml`,
+    `lib.rs` or `main.rs`), are separate crates in rustc, never a library
+    target's entry. A workspace member that merely lives in a directory
+    named `examples` is not (#269, #271)."""
     try:
-        path.relative_to(crate_root)
+        parts = path.relative_to(crate_root).parts
     except ValueError:
         return False
-    parts = path.relative_to(crate_root).parts
-    return any(part in ("tests", "examples", "benches") for part in parts[:-1]) or (
-        path.name == "build.rs" and path.parent == crate_root
-    )
+    base = crate_root
+    for index, part in enumerate(parts[:-1]):
+        if part in ("tests", "examples", "benches") and (
+            base == crate_root
+            or any((base / name).is_file() for name in ("Cargo.toml", "lib.rs", "main.rs"))
+        ):
+            return True
+        base = base / part
+    return False
 
 
 def _cargo_entry_paths(crate_root: Path) -> list[Path]:
     """`[lib] path` and `[[bin]] path` files from Cargo.toml that exist inside
     the crate root (#269)."""
     try:
-        data = tomllib.loads((crate_root / "Cargo.toml").read_text())
+        data = tomllib.loads((crate_root / "Cargo.toml").read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return []
     tables = [data["lib"]] if isinstance(data.get("lib"), dict) else []
@@ -827,7 +835,7 @@ def _cargo_entry_paths(crate_root: Path) -> list[Path]:
                 candidate = (crate_root / value).resolve()
                 if candidate.is_file() and candidate.is_relative_to(crate_root):
                     found.append(candidate)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RuntimeError):
                 continue
     return found
 
@@ -870,11 +878,12 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     if roots:
         # A Cargo.toml `[lib]`/`[[bin]]` path is an entry beside the standard
         # roots too (#269).
-        resolved_roots = {root.resolve() for root in roots}
-        resolved_roots.update(_cargo_entry_paths(crate_root))
-        for resolved in sorted(
-            resolved_roots, key=lambda path: _source_sort_key(path, crate_root)
-        ):
+        ordered = [root.resolve() for root in roots]
+        ordered += sorted(
+            {p for p in _cargo_entry_paths(crate_root) if p not in ordered},
+            key=lambda path: _source_sort_key(path, crate_root),
+        )
+        for resolved in ordered:
             queue.append((resolved, (), True, resolved))
     else:
         # No standard entry point. Entries are the `[lib]`/`[[bin]]` paths

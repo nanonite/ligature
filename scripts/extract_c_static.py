@@ -77,13 +77,17 @@ import json
 import os
 import re
 import sys
-import tomllib
 import warnings
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
+
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.9"
+EXTRACTOR_VERSION = "0.4.10"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -796,10 +800,11 @@ def _separate_crate_source(path: Path, crate_root: Path) -> bool:
     """`tests/`, `examples/`, `benches/` and the crate-root build script are
     each their own crate in rustc, never a library target's entry (#269)."""
     try:
-        top = path.relative_to(crate_root).parts[:1]
+        path.relative_to(crate_root)
     except ValueError:
         return False
-    return bool(top and top[0] in ("tests", "examples", "benches")) or (
+    parts = path.relative_to(crate_root).parts
+    return any(part in ("tests", "examples", "benches") for part in parts[:-1]) or (
         path.name == "build.rs" and path.parent == crate_root
     )
 
@@ -818,9 +823,12 @@ def _cargo_entry_paths(crate_root: Path) -> list[Path]:
     for table in tables:
         value = table.get("path")
         if isinstance(value, str):
-            candidate = (crate_root / value).resolve()
-            if candidate.is_file() and candidate.is_relative_to(crate_root):
-                found.append(candidate)
+            try:
+                candidate = (crate_root / value).resolve()
+                if candidate.is_file() and candidate.is_relative_to(crate_root):
+                    found.append(candidate)
+            except (OSError, ValueError):
+                continue
     return found
 
 
@@ -860,8 +868,13 @@ def _source_layout(crate_root: Path, workspace: Path | None = None) -> SourceLay
     # (chainlink #263). `queue` items are (path, module, mod_rs, target).
     queue: list[tuple[Path, tuple[str, ...], bool, Path]] = []
     if roots:
-        for root in roots:
-            resolved = root.resolve()
+        # A Cargo.toml `[lib]`/`[[bin]]` path is an entry beside the standard
+        # roots too (#269).
+        resolved_roots = {root.resolve() for root in roots}
+        resolved_roots.update(_cargo_entry_paths(crate_root))
+        for resolved in sorted(
+            resolved_roots, key=lambda path: _source_sort_key(path, crate_root)
+        ):
             queue.append((resolved, (), True, resolved))
     else:
         # No standard entry point. Entries are the `[lib]`/`[[bin]]` paths

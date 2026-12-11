@@ -865,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.9")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.10")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)
@@ -1699,6 +1699,57 @@ class FreeFunctionRoundNineTest(unittest.TestCase):
                     "crate/tests/demo/main.rs",
                 ],
             )
+
+    def test_cargo_paths_add_entries_beside_standard_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(
+                crate / "Cargo.toml",
+                '[package]\nname = "c"\n[lib]\npath = "src/mylib.rs"\n',
+            )
+            self._write(crate / "src" / "main.rs", "fn main() {}\n")
+            self._write(crate / "src" / "mylib.rs", "mod codec;\n")
+            self._write(
+                crate / "src" / "codec.rs", self.MASK + self.CALLER % "mask(1)"
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_bad_cargo_paths_are_ignored(self):
+        for body in (
+            "not toml [[[",
+            '[lib]\npath = "a\\u0000b"\n',
+            '[lib]\npath = "../outside.rs"\n',
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                crate = workspace / "crate"
+                self._write(crate / "Cargo.toml", body)
+                self._write(crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+                self._spec(crate / "specs" / "codec.json", "Codec")
+
+                report = self._extract(crate, workspace)
+
+                self.assertEqual(self._methods(report), [("Codec", "mask")], body)
+
+    def test_nested_separate_crate_dirs_are_not_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "core" / "lib.rs", self.MASK)
+            self._write(
+                crate / "core" / "examples" / "demo" / "main.rs",
+                self.MASK + self.CALLER % "mask(1)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
 
     def test_a_crate_with_no_entry_file_has_no_targets(self):
         with tempfile.TemporaryDirectory() as tmp:

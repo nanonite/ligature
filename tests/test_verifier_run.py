@@ -1,5 +1,6 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -1295,6 +1297,77 @@ class ExecutionTest(VerifierRunFixture):
         )
         self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
         self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
+
+    def _creusot_ok_process(self, command, *, workspace, environment, timeout):
+        generated = workspace / "verif" / "demo_rlib"
+        generated.mkdir(parents=True)
+        (generated / "increment.coma").write_text("coma\n")
+        return 0, "Proved\n", "", False
+
+    def test_creusot_refuses_when_crate_local_output_already_exists(self):
+        run = self.resolve(run_id="run-creusot-preexisting")
+        stale = self.root / "crates/demo/verif/demo_rlib"
+        stale.mkdir(parents=True)
+        (stale / "old.coma").write_text("old\n")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(caught.exception.code, "creusot-output-exists")
+        self.assertTrue((stale / "old.coma").is_file())
+
+    def test_creusot_refuses_an_unmapped_target_kind(self):
+        run = self.resolve(run_id="run-creusot-kind")
+        odd = dataclasses.replace(run, target_kind="proc-macro")
+
+        with self.assertRaises(verifier_run.VerifierRunError) as caught:
+            verifier_run._creusot_generated_paths(odd)
+
+        self.assertEqual(caught.exception.code, "creusot-target-kind-unsupported")
+
+    def test_concurrent_creusot_runs_on_one_crate_are_serialised(self):
+        first = self.fake_run(self.resolve(run_id="run-creusot-lock-a"))
+        second = self.fake_run(self.resolve(run_id="run-creusot-lock-b"))
+        guard = threading.Lock()
+        state = {"active": 0, "overlap": False}
+
+        def fake_process(command, *, workspace, environment, timeout):
+            with guard:
+                state["active"] += 1
+                state["overlap"] = state["overlap"] or state["active"] > 1
+            try:
+                time.sleep(0.2)
+                return self._creusot_ok_process(
+                    command, workspace=workspace, environment=environment, timeout=timeout
+                )
+            finally:
+                with guard:
+                    state["active"] -= 1
+
+        with patch("verifier_run._run_process", side_effect=fake_process):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                records = list(
+                    pool.map(verifier_run.execute_verifier_run, (first, second))
+                )
+
+        self.assertFalse(state["overlap"])
+        self.assertEqual([r["status"] for r in records], ["completed", "completed"])
+        for record in records:
+            self.assertIn(
+                "proof/verif/demo_rlib/increment.coma",
+                [output["path"] for output in record["outputs"]],
+            )
+
+    def test_a_failed_relocation_publishes_a_failed_record(self):
+        run = self.resolve(run_id="run-creusot-move-fails")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process), patch(
+            "verifier_run.shutil.move", side_effect=OSError("cross-device")
+        ):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertNotEqual(record["status"], "completed")
 
     def test_kani_runs_in_the_crate_dir_and_pins_its_cargo_config(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(

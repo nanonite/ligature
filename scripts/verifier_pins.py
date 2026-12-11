@@ -57,8 +57,10 @@ _CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
 # version and must not be mistaken for one.
 _KANI_VERSION_RE = re.compile(
     r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$"
-    r"|^(?:Kani Rust Verifier)\s+(\S+)(?:\s+\([^)]*\))*\s*$"
+    r"|^(?:Kani Rust Verifier)[ \t]+(\S+)(?:[ \t]+\([^)]*\))*[ \t]*$"
 )
+#: Shared with configure-crate so both probes accept the same banner shapes.
+KANI_VERSION_RE = _KANI_VERSION_RE
 _VERSION_TOKEN_RE = re.compile(
     r"^[0-9]+(?:\.[0-9]+){1,4}(?:[-+.][0-9A-Za-z._+-]+)?$"
 )

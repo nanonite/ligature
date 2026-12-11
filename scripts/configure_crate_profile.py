@@ -54,6 +54,7 @@ import resources  # noqa: E402
 import scaffold_crate  # noqa: E402
 import toolchain as toolchain_selection  # noqa: E402
 import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 import write_authorization  # noqa: E402
 from project_descriptor import ProjectDescriptorError, load_project_descriptor  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
@@ -116,10 +117,7 @@ _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*
 #: ``cargo creusot version``); it does not implement ``--version`` at all, so
 #: probing that flag proves nothing about the installed identity.
 _CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
-_KANI_VERSION_LINE_RE = re.compile(
-    r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$"
-    r"|^(?:Kani Rust Verifier)\s+(\S+)(?:\s+\([^)]*\))*\s*$"
-)
+_KANI_VERSION_LINE_RE = verifier_pins.KANI_VERSION_RE
 _CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain\s+(\S+)\s*$")
 
 

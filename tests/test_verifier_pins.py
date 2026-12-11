@@ -159,6 +159,21 @@ class ObservationTest(unittest.TestCase):
         self.assertTrue(observation.ok)
         self.assertEqual(observation.observed_version, "0.68.0")
 
+    def test_a_kani_banner_does_not_match_across_a_newline(self):
+        self.assertIsNone(
+            verifier_pins.normalize_version(
+                "kani", "Kani Rust Verifier\n0.68.0 (cargo plugin)"
+            )
+        )
+
+    def test_configure_crate_shares_the_kani_version_pattern(self):
+        import configure_crate_profile
+
+        self.assertIs(
+            configure_crate_profile._KANI_VERSION_LINE_RE,
+            verifier_pins.KANI_VERSION_RE,
+        )
+
     def test_real_kani_release_banner_is_normalized(self):
         for output, expected in (
             ("Kani Rust Verifier 0.68.0 (cargo plugin)", "0.68.0"),

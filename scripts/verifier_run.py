@@ -17,7 +17,7 @@ Cargo happens to discover in the current directory:
   match it when execution starts, but is not itself pinned, so the pilot's
   documented cleanup after the proof does not invalidate the record. The run
   refuses with a clear error when the source or staged copy is absent or they
-  differ; the shared crate directory is never written;
+  differ; run-verifier never writes the staged or source config;
 * the pinned cargo-kani has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
   (verified against the pinned release), so a Kani run whose provenance target
   is not the Cargo host triple is refused instead of recording a pin that does
@@ -40,6 +40,8 @@ has configure-crate audit events.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -877,28 +879,50 @@ def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
         "cdylib": "cdylib",
         "dylib": "dylib",
     }.get(run.target_kind)
+    if suffix is None:
+        raise VerifierRunError(
+            "creusot-target-kind-unsupported",
+            f"cannot locate cargo-creusot's output for target kind {run.target_kind!r}; "
+            "supported kinds: lib, rlib, bin, staticlib, cdylib, dylib.",
+        )
     crate = run.workspace / run.crate_dir
-    directory = f"{run.target_name.replace('-', '_')}_{suffix}" if suffix else ""
+    directory = f"{run.target_name.replace('-', '_')}_{suffix}"
     return crate / "verif" / directory, crate / "why3find.proofs"
 
 
-def _relocate_creusot_outputs(
-    run: "VerifierRun", *, generated_before: bool, proofs_before: bool
-) -> None:
+@contextlib.contextmanager
+def _creusot_crate_lock(run: "VerifierRun"):
+    """Serialise Creusot runs on one crate: they share crate-local output.
+
+    The lock file lives in the system temp directory, keyed by the crate path,
+    so it never writes into the shared crate. A second run on the same crate
+    waits for the first to finish relocating its artifacts, so concurrent runs
+    still all complete but never see or move each other's output.
+    """
+    crate = (run.workspace / run.crate_dir).resolve()
+    key = hashlib.sha256(str(crate).encode()).hexdigest()[:24]
+    handle = open(Path(tempfile.gettempdir()) / f"ligature-creusot-{key}.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        handle.close()
+
+
+def _relocate_creusot_outputs(run: "VerifierRun") -> None:
     """Move this run's Creusot proof artifacts into ``run.proof_dir``.
 
-    A pre-existing crate-local artifact is never moved: it is not evidence of
-    this run, and overwriting or deleting a user's proof tree would be worse
-    than publishing a record with fewer outputs.
+    The run refuses to start when either crate-local path already exists, so
+    anything found here was produced by this run.
     """
     target, proofs = _creusot_generated_paths(run)
-    if not generated_before and target.is_dir():
+    if target.is_dir():
         destination = run.proof_dir / "verif" / target.name
         if destination.exists():
             shutil.rmtree(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(target), str(destination))
-    if not proofs_before and proofs.is_dir():
+    if proofs.is_dir():
         destination = run.proof_dir / "why3find.proofs"
         if destination.exists():
             shutil.rmtree(destination)
@@ -925,7 +949,7 @@ def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
             "cargo-creusot 0.16 checks for it before it runs why3find, and why3find "
             f"has no config-path flag. Stage it with `cp {source_rel} {staged_rel}` "
             "before the run (the pilot's documented step); run-verifier never writes "
-            "into the shared crate directory.",
+            "the staged config itself.",
             [staged_rel, source_rel],
         )
     if _sha256_file(source) != _sha256_file(staged):
@@ -2433,12 +2457,20 @@ def execute_verifier_run(
     )
     before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
-    creusot_generated_before = False
-    creusot_proofs_before = False
+    creusot_lock = contextlib.ExitStack()
     if run.verifier == "creusot":
         generated, proofs = _creusot_generated_paths(run)
-        creusot_generated_before = generated.exists()
-        creusot_proofs_before = proofs.exists()
+        creusot_lock.enter_context(_creusot_crate_lock(run))
+        for existing in (generated, proofs):
+            if existing.exists():
+                creusot_lock.close()
+                raise VerifierRunError(
+                    "creusot-output-exists",
+                    f"{_display_path(run.workspace, existing)} already exists; "
+                    "cargo-creusot would write into it and the run could not "
+                    "tell its artifacts from the old ones. Move or remove it first.",
+                    [_display_path(run.workspace, existing)],
+                )
     started_at = _now()
     environment = dict(run.environment)
     if runner is subprocess.run:
@@ -2495,11 +2527,13 @@ def execute_verifier_run(
     ended_at = _now()
 
     if run.verifier == "creusot":
-        _relocate_creusot_outputs(
-            run,
-            generated_before=creusot_generated_before,
-            proofs_before=creusot_proofs_before,
-        )
+        try:
+            _relocate_creusot_outputs(run)
+        except OSError as exc:
+            exit_code = None
+            stderr += f"\ncould not relocate Creusot outputs into the run root: {exc}"
+        finally:
+            creusot_lock.close()
 
     # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
     # binary, which prints a JSON document stream on stdout. Capture the crate

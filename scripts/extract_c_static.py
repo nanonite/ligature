@@ -807,7 +807,7 @@ def _separate_crate_source(path: Path, crate_root: Path) -> bool:
     except ValueError:
         return False
     base = crate_root
-    for index, part in enumerate(parts[:-1]):
+    for part in parts[:-1]:
         if part in ("tests", "examples", "benches") and (
             base == crate_root
             or any((base / name).is_file() for name in ("Cargo.toml", "lib.rs", "main.rs"))

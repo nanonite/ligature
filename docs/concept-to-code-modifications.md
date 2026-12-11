@@ -395,7 +395,7 @@ no targets, so all of its files are unreached. `attribution_scope.local_concepts
 stays crate-wide: a concept whose operation function exists in any target
 counts as local. `lib.rs` and `main.rs` in one fallback directory are two
 targets. Same-score spec ties resolve deterministically (bindable, then
-parseable, then the smaller spec path). **Known limits (chainlink #266):**
+parseable, then the smaller spec path). **Known limits (chainlink #266, #272):** a workspace member in a root-level `examples/`, `tests/` or `benches/` directory is treated as a separate crate in the no-entry fallback and stays unreached;
 ambiguity is judged per target, so a call ambiguous in one target of a shared
 file can still bind through another; and an unparseable declaration shadowed
 by a nearer declaration of the same method name on a *different* concept is

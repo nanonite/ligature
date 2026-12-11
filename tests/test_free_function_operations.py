@@ -1784,6 +1784,49 @@ class FreeFunctionRoundNineTest(unittest.TestCase):
             self.assertEqual(self._methods(report), [("Codec", "mask")])
             self.assertNotIn("unreached_sources", report["attribution_scope"])
 
+    def test_separate_crate_dirs_under_a_nested_member_are_not_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            self._write(crate / "member" / "Cargo.toml", "[package]\n")
+            self._write(crate / "member" / "src" / "lib.rs", self.MASK)
+            self._write(
+                crate / "member" / "tests" / "t" / "main.rs",
+                self.MASK + self.CALLER % "mask(1)",
+            )
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(report["callsites"], [])
+
+    def test_a_non_utf8_cargo_toml_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            crate.mkdir()
+            (crate / "Cargo.toml").write_bytes(b"\xff\xfe[lib]\n")
+            self._write(crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
+    def test_a_symlink_loop_cargo_path_is_ignored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            crate = workspace / "crate"
+            crate.mkdir()
+            (crate / "loop").symlink_to(crate / "loop")
+            self._write(crate / "Cargo.toml", '[lib]\npath = "loop/lib.rs"\n')
+            self._write(crate / "core" / "lib.rs", self.MASK + self.CALLER % "mask(1)")
+            self._spec(crate / "specs" / "codec.json", "Codec")
+
+            report = self._extract(crate, workspace)
+
+            self.assertEqual(self._methods(report), [("Codec", "mask")])
+
     def test_a_crate_with_no_entry_file_has_no_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             workspace = Path(tmp)

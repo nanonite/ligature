@@ -540,7 +540,8 @@ platform, Rust toolchain and commit, but not by the SHA-256 of the `verus`
 executable; two builds in the pilot environment shared the version
 `0.2026.05.24.ecee80a` with different executable hashes, and before
 chainlink #242 neither `run-verifier` run records nor `record-assurance`
-carried a binary hash. `record-assurance`
+carried a binary hash. The measured pin is now `0.2026.12.06.d8ac11a`; the
+same-version/different-hash rule below is unchanged. `record-assurance`
 therefore records an optional `verus_binary_sha256` scope entry when it can
 resolve the selected executable (the project descriptor's
 `verifier_backends.verus.command` word named `verus`, otherwise `verus` on

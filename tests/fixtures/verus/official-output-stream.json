@@ -1,10 +1,10 @@
 {
   "verus": {
     "profile": "release",
-    "version": "0.2026.05.24.ecee80a",
+    "version": "0.2026.12.06.d8ac11a",
     "platform": "linux",
-    "toolchain": "1.95.0-x86_64-unknown-linux-gnu",
-    "commit": "ecee80a2139923d503338e6989f79fb690ec7847"
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
   },
   "verification-results": {
     "success": true,
@@ -16,10 +16,10 @@
 {
   "verus": {
     "profile": "release",
-    "version": "0.2026.05.24.ecee80a",
+    "version": "0.2026.12.06.d8ac11a",
     "platform": "linux",
-    "toolchain": "1.95.0-x86_64-unknown-linux-gnu",
-    "commit": "ecee80a2139923d503338e6989f79fb690ec7847"
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
   },
   "verification-results": {
     "success": true,

@@ -284,7 +284,7 @@ def normalize_version(verifier: str, text: object) -> str | None:
             return match.group(1)
     if verifier == "verus":
         # ``verus --version --output-json`` is parsed separately; a plain
-        # ``verus 0.2026.05.24.ecee80a`` line is also accepted here.
+        # ``verus 0.2026.12.06.d8ac11a`` line is also accepted here.
         match = re.search(r"(?m)^(?:verus\s+)?(\S+)\s*$", stripped)
         if match is not None and _VERSION_TOKEN_RE.match(match.group(1)):
             return match.group(1)

@@ -1,0 +1,36 @@
+# Ligature end-to-end run, 2026-12-11
+# Workspace /tmp/ligature-verus-e2e: a real Cargo crate with vstd
+# 0.0.0-2026-12-06-0432, verified by the real cargo-verus release in
+# /tmp/verus-new/verus-x86-linux and driven by verifier_run.
+
+=== Ligature run-verifier: POSITIVE fixture
+recorded verifier version: 0.2026.12.06.d8ac11a
+version problem: None
+command: /home/goya/.cargo/bin/cargo +1.100.1 --config /tmp/ligature-verus-e2e/ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive/config/cargo-config.toml verus verify --manifest-path /tmp/ligature-verus-e2e/crates/demo/Cargo.toml --package demo --target-dir /tmp/ligature-verus-e2e/ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive/target --locked --offline --no-default-features --config build.target="x86_64-unknown-linux-gnu" --lib -- --output-json
+cache: ci/cache/cargo-home/8fefd3b34e2e5c930e6e1ddb5b6916f66c584331ca54a29e1aec4bb8b250031f files: 726
+status: completed
+exit code: 0
+verus_json present: True
+run record: ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive/run.json
+validate: []
+verification-results: {"encountered-error": false, "encountered-vir-error": false, "errors": 0, "is-verifying-entire-crate": true, "success": true, "verified": 1}
+proof notes: {"failed_proof_notes": [], "obligation_proof_notes": ["ligature:Demo.C001"]}
+
+=== Ligature record-assurance: POSITIVE fixture
+recorded obligations: ['Demo.C001']
+report exists: True
+stamp: verifier_version= 0.2026.12.06.d8ac11a
+stamp: verus_version= 0.2026.12.06.d8ac11a
+
+=== Ligature run-verifier: NEGATIVE fixture
+status: failed
+reason: verifier command exited 101
+exit code: 101
+stderr tail: ompiling syn v2.0.119 Compiling synstructure v0.13.2 Compiling verus_state_machines_macros v0.0.0-2026-12-06-0432 Compiling verus_builtin_macros v0.0.0-2026-12-06-0432 Checking demo v0.1.0 (/tmp/ligature-verus-e2e/crates/demo) error: postcondition not satisfied --> src/lib.rs:11:9 | 11 | r == a + b + 1, | ^^^^^^^^^^^^^^ | | | failed this postcondition | note: ligature:Demo.C001 12 | { 13 | a + b | ----- at the end of the function body error: could not compile `demo` (lib) due to 1 previous error
+verification-results: {"encountered-error": true, "encountered-vir-error": false, "errors": 1, "is-verifying-entire-crate": true, "success": false, "verified": 0}
+proof notes: {"failed_proof_notes": ["ligature:Demo.C001"], "obligation_proof_notes": ["ligature:Demo.C001"]}
+validate (failed record): []
+
+=== Ligature record-assurance: NEGATIVE fixture
+refused: EvidenceNotEstablished
+message: ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-negative/proof/verus.json does not report whole-crate Verus success (success=False, errors=1)

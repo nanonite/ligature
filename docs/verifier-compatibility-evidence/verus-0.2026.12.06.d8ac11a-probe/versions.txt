@@ -1,0 +1,56 @@
+# Version capture for the Verus 0.2026.12.06.d8ac11a probe (2026-12-11)
+
+$ /tmp/verus-new/verus-x86-linux/verus --version
+Verus
+  Version: 0.2026.12.06.d8ac11a
+  Profile: release
+  Platform: linux_x86_64
+  Toolchain: 1.100.1-x86_64-unknown-linux-gnu (overridden by environment variable RUSTUP_TOOLCHAIN)
+
+
+$ /tmp/verus-new/verus-x86-linux/verus --version --output-json
+{
+  "verus": {
+    "profile": "release",
+    "version": "0.2026.12.06.d8ac11a",
+    "platform": {
+      "os": "linux",
+      "arch": "x86_64"
+    },
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu (overridden by environment variable RUSTUP_TOOLCHAIN)",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+  }
+}
+
+$ RUSTUP_TOOLCHAIN=1.100.1 rustc --version
+rustc 1.100.1 (20ddd0171 2026-11-25)
+
+$ RUSTUP_TOOLCHAIN=1.100.1 cargo --version
+cargo 1.100.1 (3acc79c0c 2026-11-05)
+
+$ rustup component list --toolchain 1.100.1 --installed
+cargo-x86_64-unknown-linux-gnu
+clippy-x86_64-unknown-linux-gnu
+llvm-tools-x86_64-unknown-linux-gnu
+rust-docs-x86_64-unknown-linux-gnu
+rust-std-x86_64-unknown-linux-gnu
+rustc-x86_64-unknown-linux-gnu
+rustc-dev-x86_64-unknown-linux-gnu
+rustfmt-x86_64-unknown-linux-gnu
+
+$ sha256sum verus-0.2026.12.06.d8ac11a-x86-linux.zip
+48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e  verus-0.2026.12.06.d8ac11a-x86-linux.zip
+
+$ cat verus-x86-linux/version.json
+{
+  "verus": {
+    "profile": "release",
+    "version": "0.2026.12.06.d8ac11a",
+    "platform": {
+      "os": "linux",
+      "arch": "x86_64"
+    },
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu (overridden by environment variable RUSTUP_TOOLCHAIN)",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+  }
+}

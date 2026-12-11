@@ -42,22 +42,29 @@ checked. `project-level` means a declared project source obligation was
 proved/checked and meets the release gates. A successful launch never reads
 as proof coverage.
 
-## 1.5.0 measured entries
+## Measured entries
 
-The matrix published by Ligature 1.5.0 carries the P4 workspace
-measurements made with Ligature 1.4.3. The publishing release carries them
-as evidence; it does not relabel the 1.4.3 artifact.
+The matrix carries the original P4 workspace measurements made with Ligature
+1.4.3 plus a fresh Verus 0.2026.12.06.d8ac11a measurement made on 2026-12-11
+with a Ligature 1.6.9 source checkout. The publishing release carries the
+older measurements as evidence; it does not relabel the 1.4.3 artifact, and
+the new Verus probe is not labelled as an attested release bundle.
 
 | Verifier | Exact pins | Evidence level | Selection |
 |---|---|---|---|
 | Creusot | `cargo-creusot 0.12.0-dev` + `creusot-std 0.12.0-dev`; Rust `nightly-2026-04-21`; Why3/why3find and Alt-Ergo/Z3/cvc4/cvc5 pinned | intake + synthetic (synthetic obligation proved) | selectable, with a content-addressed wrapper/source NAR identity (no portable flake revision was retained for this control) |
-| Verus | `0.2026.05.24.ecee80a`; Rust `1.95.0` | intake + synthetic (`success=true`, `verified=1`, `errors=0`) | selectable, with the pinned nixpkgs input and release-zip hash |
+| Verus | `0.2026.12.06.d8ac11a`; Rust `1.100.1` (`rustc 1.100.1`, `20ddd0171`) | intake + synthetic (positive proof `success=true`, `verified=1`, `errors=0`; deliberately failing control `success=false`, `errors=1`) | selectable, with the pinned nixpkgs input and release-zip hash |
 | Kani | `cargo-kani 0.67.0`; CBMC `6.8.0`; Rust `1.95.0` | intake + synthetic (synthetic harness successful) | selectable for planning; no portable Nix lock is claimed |
 | Creusot declared shell | `cargo-creusot 0.14.0-dev` with `creusot-std 0.14.0`; Rust `nightly-2026-08-03` | intake only | **not selectable** — exact pair mismatch unresolved |
 
 None of these entries establishes production source proof coverage or
 resolves the 0.14 declared-shell mismatch (epic #2). The 0.14 row exists so
 that the mismatch cannot be mistaken for the tested 0.12 pair.
+
+Each entry carries its own Rust toolchain. Verus uses stable `1.100.1`; the
+other rows keep the toolchain recorded in their own entry, so there is no
+shared matrix-wide channel to keep in sync. The Verus stable slot moved from
+`1.95.0` to `1.100.1` with this pin.
 
 ## Exact supported versions are enforced (#245)
 
@@ -77,12 +84,16 @@ is never blocked for lacking `cargo-verus`.
 
 ## Verus remains supported (#222)
 
-Verus is a supported verifier, not an experimental or refused one. A
-`run-verifier` Verus run now forwards `-- --output-json` in the position
-cargo-verus accepts, captures the crate document to `proof/verus.json`, and
-lists it in `run.json` `outputs` by SHA-256, so `record-assurance
---verus-json` consumes a result bound to the run record and `--check`
-re-hashes it. The remaining gaps are named rather than implied:
+Verus is a supported verifier, not an experimental or refused one. The
+`0.2026.12.06.d8ac11a` re-check found the `--output-json` contract Ligature
+uses unchanged: the added `def-path` key is inside function-breakdown
+entries, while `func-details` still carries `obligation_proof_notes` and
+`failed_proof_notes` and `verification-results` still carries `success`,
+`verified` and `errors`. A `run-verifier` Verus run forwards `-- --output-json`
+in the position cargo-verus accepts, captures the crate document to
+`proof/verus.json`, and lists it in `run.json` `outputs` by SHA-256, so
+`record-assurance --verus-json` consumes a result bound to the run record and
+`--check` re-hashes it. The remaining gaps are named rather than implied:
 
 - A manifest written before 1.6.1 may use concept/type names in
   `functions[]` (`ControlBytes::is_empty`) instead of a crate-prefixed Rust

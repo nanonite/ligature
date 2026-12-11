@@ -1,0 +1,3 @@
+    Checking vstd v0.0.0-2026-12-06-0432
+    Checking demo v0.1.0 (/tmp/cvproj/demo)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 29.32s

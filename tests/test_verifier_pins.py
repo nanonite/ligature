@@ -63,7 +63,7 @@ class SupportedTableTest(unittest.TestCase):
         table = verifier_pins.supported_version_table()
         self.assertEqual(table["creusot"], ["0.12.0-dev"])
         self.assertEqual(table["kani"], ["0.67.0"])
-        self.assertEqual(table["verus"], ["0.2026.05.24.ecee80a"])
+        self.assertEqual(table["verus"], ["0.2026.12.06.d8ac11a"])
         # The 0.14 declared shell is explicitly unverified and not supported.
         self.assertNotIn("0.14.0-dev", table["creusot"])
 
@@ -185,10 +185,19 @@ class ObservationTest(unittest.TestCase):
 
     def test_evidence_version_must_match_a_supported_or_pinned_pin(self):
         version, problem = verifier_pins.check_evidence_version(
+            "verus", "0.2026.12.06.d8ac11a", self.workspace, None
+        )
+        self.assertEqual(version, "0.2026.12.06.d8ac11a")
+        self.assertIsNone(problem)
+
+        # The previous pin is unsupported after the stable slot moved; an old
+        # artifact or run record is a finding, never a silent pass.
+        version, problem = verifier_pins.check_evidence_version(
             "verus", "0.2026.05.24.ecee80a", self.workspace, None
         )
-        self.assertEqual(version, "0.2026.05.24.ecee80a")
-        self.assertIsNone(problem)
+        self.assertIsNone(version)
+        self.assertIsNotNone(problem)
+        self.assertEqual(problem.state, verifier_pins.UNSUPPORTED)
 
         version, problem = verifier_pins.check_evidence_version(
             "verus", "0.2026.10.01", self.workspace, None

@@ -218,7 +218,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
     OBLIGATION = "Scheduler.C001"
     # The matrix's tested, selectable Verus pin (chainlink #245): evidence
     # naming any other exact version is refused at record time.
-    VERUS_VERSION = "0.2026.05.24.ecee80a"
+    VERUS_VERSION = "0.2026.12.06.d8ac11a"
 
     def setUp(self):
         super().setUp()
@@ -667,8 +667,8 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             "profile": "release",
             "version": self.VERUS_VERSION,
             "platform": "linux",
-            "toolchain": "1.95.0-x86_64-unknown-linux-gnu",
-            "commit": "ecee80a2139923d503338e6989f79fb690ec7847",
+            "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f",
         }
         self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
         self.record()

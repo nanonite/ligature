@@ -161,25 +161,83 @@
       },
       "evidence": [
         {
-          "claim": "The synthetic Verus obligation returned success=true, verified=1, errors=0.",
-          "id": "verus-synthetic-probe",
-          "path": "docs/verifier-compatibility-evidence/verus-1.95-probe/probe-result.json",
+          "claim": "The real cargo-verus 0.2026.12.06.d8ac11a --output-json crate document reported success=true, verified=1, errors=0 and the ligature:Probe.C001 proof note in obligation_proof_notes.",
+          "id": "verus-0.2026.12.06.d8ac11a-positive-json",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stdout.json",
           "result_class": "synthetic",
-          "sha256": "sha256:5f3c6789216b7c3fa4674edb6211975ee3a75623e5629a827ed4912c90ec757d"
+          "sha256": "sha256:3a98ebe0f620279e7efe1b14923c4fd25abe56dfc12bfb3148cf0e382ff27cab"
         },
         {
-          "claim": "The pilot record links the Verus measurement to #159/#160/#177 and marks it synthetic.",
-          "id": "verus-pilot-record",
-          "path": "docs/verifier-compatibility-evidence/LIGATURE-VERIFIER-COMPATIBILITY.md",
+          "claim": "The deliberately failing control reported success=false, errors=1, and the same proof note in failed_proof_notes, so the positive capture is not a launch-only claim.",
+          "id": "verus-0.2026.12.06.d8ac11a-negative-json",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stdout.json",
+          "result_class": "synthetic",
+          "sha256": "sha256:eed1f6a902423f4f7731ce42a5208b886bba7a77f42d9a8cf27aee37758f6920"
+        },
+        {
+          "claim": "The real compiler output names the failed postcondition and the Ligature proof note for the negative control.",
+          "id": "verus-0.2026.12.06.d8ac11a-negative-stderr",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stderr.txt",
+          "result_class": "synthetic",
+          "sha256": "sha256:0802702f75750a991cdbed30c7ea8b39158ddb55cd7b4cf63ef9852d9a695020"
+        },
+        {
+          "claim": "Exact version capture: Verus 0.2026.12.06.d8ac11a, the 1.100.1 toolchain and required rustup components, the release-zip SHA-256 and the bundled version.json.",
+          "id": "verus-0.2026.12.06.d8ac11a-versions",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/versions.txt",
           "result_class": "intake-only",
-          "sha256": "sha256:323806b989889d33f862ba10b364203595b14b7cbd92422638483331e96cbaca"
+          "sha256": "sha256:3f2666124c222e41521d28166916a9ad6c708518f85fcaaf81e3f2d5a9513c0c"
+        },
+        {
+          "claim": "Live upstream commands re-verified the tag commit, rust-toolchain.toml, release asset digest and the relevant CLI/output commits in the 671-commit range.",
+          "id": "verus-0.2026.12.06.d8ac11a-upstream-pins",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/upstream-pins.txt",
+          "result_class": "intake-only",
+          "sha256": "sha256:fda548b59ff17aedd8efa09e649e9636f4ecf69f5cc13ab63469331265f919a3"
+        },
+        {
+          "claim": "The probe README records the re-verified pins, release-note/CLI review, command shapes and the positive/negative evidence boundary.",
+          "id": "verus-0.2026.12.06.d8ac11a-readme",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/README.md",
+          "result_class": "intake-only",
+          "sha256": "sha256:718b84c7ce9bbb267618373b7978e9ba05f6cb6e9fd00279657ee88ef4bb52ec"
+        },
+        {
+          "claim": "The positive fixture source carries the exact ligature:Probe.C001 proof note used by the direct cargo-verus capture.",
+          "id": "verus-0.2026.12.06.d8ac11a-probe-source",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/probe.rs",
+          "result_class": "synthetic",
+          "sha256": "sha256:5d2e59a602212578724a01874108dadf8ba1b69a153f2cf753634e2e1ae35778"
+        },
+        {
+          "claim": "The positive cargo-verus build completed without a compiler error; the crate JSON document is the success evidence.",
+          "id": "verus-0.2026.12.06.d8ac11a-positive-stderr",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stderr.txt",
+          "result_class": "synthetic",
+          "sha256": "sha256:d26d1152d81a5c0784aa2cefce1d39c8999e4e68ebad1aeef81ea6e23c0bbddc"
+        },
+        {
+          "claim": "Ligature run-verifier ran the positive fixture end to end with the real tool and published a completed, --check-valid record; the negative run failed and record-assurance refused it.",
+          "id": "verus-0.2026.12.06.d8ac11a-ligature-e2e",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-end-to-end.txt",
+          "result_class": "synthetic",
+          "sha256": "sha256:ef8d8470efc2a52b6d00902a791d496c29f8a36cbe20870789c110eff4fd7d2e"
+        },
+        {
+          "claim": "toolchain list/show/plan/lock/check, doctor, version, export-verifier-run and check-verifier-run resolve the new pin, and a run record edited to the old pin is rejected as unsupported.",
+          "id": "verus-0.2026.12.06.d8ac11a-ligature-surfaces",
+          "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-surfaces.txt",
+          "result_class": "intake-only",
+          "sha256": "sha256:87ef5d2c0fc5fb6a9b5d518e3c7dab7bcb78357d4591a83e2c982ac5c6825394"
         }
       ],
       "exclusions": [
         "Synthetic and intake-path evidence only; no production source proof.",
-        "The measurement was made with Ligature 1.4.3, not the publishing release."
+        "The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.",
+        "The stable release has no prose release-notes body; CLI and output changes were reviewed from the tag comparison and source, not from publisher notes.",
+        "The positive probe is a synthetic proof function; the negative control demonstrates failure detection, not coverage."
       ],
-      "id": "verus-0.2026.05.24.ecee80a-rust-1.95.0-x86_64-linux",
+      "id": "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux",
       "nix": {
         "environment": "devShells.x86_64-linux.verus",
         "flake_inputs": {
@@ -225,7 +283,7 @@
         "lock_id": "sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91",
         "manager": "nix"
       },
-      "notes": "Measured linux/x86_64 control. The Nix lock pins nixpkgs; the Verus release zip is pinned by its fixed-output hash.",
+      "notes": "Measured linux/x86_64 control on 2026-12-11 with the real release zip and Rust 1.100.1. The Nix lock pins nixpkgs for the retained pilot shell; the Verus release zip is pinned by its fetchzip fixed-output hash. The direct probe ran with the installed 1.100.1 toolchain, not through Nix.",
       "platform": {
         "architecture": "x86_64",
         "os": "linux",
@@ -234,29 +292,26 @@
       "selectable": true,
       "source": {
         "kind": "release-zip",
-        "locator": "https://github.com/verus-lang/verus/releases/download/release/0.2026.05.24.ecee80a/verus-0.2026.05.24.ecee80a-x86-linux.zip",
-        "notes": "Nix fetchzip fixed-output hash used by the retained pilot shell.",
-        "sha256": "sha256-Gd9tG4zmCnJs0QOepx7Lg/dFYjTvYW3n9EZhpzhY10U="
+        "locator": "https://github.com/verus-lang/verus/releases/download/release/0.2026.12.06.d8ac11a/verus-0.2026.12.06.d8ac11a-x86-linux.zip",
+        "notes": "Nix fetchzip fixed-output hash used by the retained pilot shell for the release zip.",
+        "sha256": "sha256-/0YdeHPX8zSj0FCkulcZcea0ZdRuMZmno0F6wUXgaxc="
       },
-      "source_identity": "sha256:1ae400675b4b141bc393a710f1af8986922f7698ac4add4157e6a2b6b2da4309",
+      "source_identity": "sha256:d683060a55aa490a1b008eebea73423f53be9c30e541e438e0c4647f23f2b1ca",
       "status": "tested",
       "tested_with_ligature": [
         {
-          "artifact_sha256": "sha256:1a7a50eab31584946d8a7035ac3633130b0dc52d473d2587f3cd26e2800fd4e1",
-          "content_hash": "sha256:bfc93caff9f5cbcfb62b9d12ab4c3761035589e7c9051683e8f2df474a5927bb",
-          "product_version": "1.4.3",
-          "source_commit": "89033eee6f0415e32ec1a2287110a1fb828dd0a8"
+          "product_version": "1.6.9"
         }
       ],
       "toolchain": {
         "primary": {
           "name": "verus",
-          "version": "0.2026.05.24.ecee80a"
+          "version": "0.2026.12.06.d8ac11a"
         },
         "rust": {
-          "commit": "59807616e",
-          "rustc": "1.95.0",
-          "toolchain": "1.95.0"
+          "commit": "20ddd0171",
+          "rustc": "1.100.1",
+          "toolchain": "1.100.1"
         },
         "solvers": [],
         "supporting_tools": []
@@ -447,5 +502,5 @@
     "product_name": "ligature",
     "product_version": "1.6.9"
   },
-  "updated_at": "2026-11-15"
+  "updated_at": "2026-12-11"
 }

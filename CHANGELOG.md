@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- #274: support Verus 0.2026.12.06.d8ac11a (stable, 2026-12-07) in the tested verifier matrix. The Verus entry now pins `0.2026.12.06.d8ac11a` (tag `release/0.2026.12.06.d8ac11a`, commit `d8ac11accc6e2977d3f2b528d81cca437b47f18f`), Rust `1.100.1` (`rustc 1.100.1`, `20ddd0171`) with `rustc`, `rust-std`, `cargo`, `rustfmt`, `rustc-dev` and `llvm-tools`, the x86 Linux release zip (`sha256:48b15010...`) and its Nix fetchzip fixed-output hash. Fresh evidence under `docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/` records a real positive proof (`success=true`, `verified=1`, `errors=0`), a deliberately failing negative control (`success=false`, `errors=1`), the live upstream tag/toolchain/asset checks, and the real `run-verifier`/`record-assurance` end-to-end flow. The release has no prose release-notes body; the tag comparison shows the `--output-json` `def-path` addition is inside function-breakdown entries while `func-details` and `verification-results` keep the shape Ligature reads, so no wrapper or parser change was needed. The previous `0.2026.05.24.ecee80a` pin is unsupported: old evidence and run records are rejected as stale rather than silently accepted. `toolchain list|show|plan|lock|check`, `doctor`, `version`, `run-verifier`, `export-verifier-run` and `check-verifier-run` resolve the new pin. Product version and bundle are deliberately not bumped.
+
 ## [1.6.9] - 2026-12-10
 
 ### Added

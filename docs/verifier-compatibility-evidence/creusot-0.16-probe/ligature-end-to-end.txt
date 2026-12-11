@@ -1,0 +1,63 @@
+Creusot 0.16.0 ligature end-to-end verifier transcript
+Recorded 2026-12-11 on linux/x86_64 with the v0.16.0 source build.
+
+The disposable fixture workspace selected the new matrix entry and used
+the Nix wrapper cargo-creusot through a small cargo shim that strips the
+rustup-only +toolchain argument; the wrapper supplies the creusot-std patch.
+
+Positive run command:
+  PATH=/tmp/opencode/creusot-build/result/bin:$PATH \
+    python3 scripts/verifier_run.py \
+      --workspace /tmp/opencode/ligature-e2e \
+      --work-package WP-DEMO --verifier creusot \
+      --cargo /tmp/opencode/ligature-e2e/bin/cargo \
+      --run-id run-3 --json
+Positive run result:
+  status: completed
+  verifier_version: 0.16.0
+  matrix_entry: creusot-0.16.0-nightly-2026-10-26-x86_64-linux
+  process.exit_code: 0
+  stdout_tail:
+    Generating /tmp/opencode/ligature-e2e/ci/results/verifier-runs/WP-DEMO/creusot/run-3/xdg/config/creusot/why3.conf
+    Proved (verif/demo_rlib/increment.coma) ✔
+  outputs:
+    proof/verif/demo_rlib/increment.coma  sha256:e34bcfc2ba22157ae571fefaea701ec9b2b7d255810876353f3bf5d1893acae5
+    proof/why3find.proofs/verif.demo_rlib.increment.json  sha256:c00148779b4af5d928ec9cad85ab30bf8b75fbc17a0f1a851f8e22d721a706f4
+
+Negative run command:
+  PATH=/tmp/opencode/creusot-build/result/bin:$PATH \
+    python3 scripts/verifier_run.py \
+      --workspace /tmp/opencode/ligature-e2e-neg \
+      --work-package WP-DEMO --verifier creusot \
+      --cargo /tmp/opencode/ligature-e2e-neg/bin/cargo \
+      --run-id run-neg-1 --json
+Negative run result:
+  status: failed
+  reason: verifier command exited 1
+  verifier_version: 0.16.0
+  matrix_entry: creusot-0.16.0-nightly-2026-10-26-x86_64-linux
+  process.exit_code: 1
+  stdout_tail:
+    Generating /tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/xdg/config/creusot/why3.conf
+    File "/tmp/opencode/ligature-e2e-neg/crates/demo/src/lib.rs", line 5, characters 1-38: proof failed
+    Goal Coma.vc_wrong_increment: ✘ (1/2)
+  stderr_tail (last lines):
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 24.22s
+    Error: 1 unproved file
+    Error: 'why3find prove' failed
+  outputs:
+    proof/verif/demo_rlib/wrong_increment.coma  sha256:d624d3c127a4b1559c77dfa5e8fb763a1444f7e4f0ab994798058392aa12dd54
+    proof/why3find.proofs/verif.demo_rlib.wrong_increment.json  sha256:d11795fdb2f41502d52ecfcc6fff883623083ece635d1161518fb976c487160f
+
+Export/check command:
+  python3 scripts/verifier_run_export.py check \
+    --workspace /tmp/opencode/ligature-e2e \
+    --run ci/results/verifier-runs/WP-DEMO/creusot/run-3/run.json \
+    --expected /tmp/opencode/e2e-export.json --json
+Export/check result:
+  overall: match
+  outputs: re-hashed to match (see ligature-export-check.json)
+
+Verdict: the positive run completed and proved; the negative run was
+published failed with the expected unproved verdict. This is synthetic
+compatibility evidence, not production source proof coverage.

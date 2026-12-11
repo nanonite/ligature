@@ -41,7 +41,7 @@ from verus_binary import resolve_verus_binary
 VERIFIERS = ("creusot", "kani", "verus")
 
 # The executable cargo would dispatch to for each plugin.  The Creusot
-# plugin answers its ``version`` subcommand (0.12.0-dev rejects
+# plugin answers its ``version`` subcommand (cargo-creusot rejects
 # ``--version``); Kani and Verus answer ``--version``.
 _EXECUTABLE_NAMES = {
     "creusot": ("cargo-creusot",),

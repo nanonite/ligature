@@ -61,7 +61,7 @@ class UnresolvedSelectionTest(unittest.TestCase):
 class SupportedTableTest(unittest.TestCase):
     def test_table_is_the_matrix_tested_selectable_versions(self):
         table = verifier_pins.supported_version_table()
-        self.assertEqual(table["creusot"], ["0.12.0-dev"])
+        self.assertEqual(table["creusot"], ["0.16.0"])
         self.assertEqual(table["kani"], ["0.68.0"])
         self.assertEqual(table["verus"], ["0.2026.12.06.d8ac11a"])
         # The 0.14 declared shell is explicitly unverified and not supported.
@@ -395,7 +395,7 @@ class DoctorAndCheckTest(unittest.TestCase):
 
     def test_doctor_accepts_an_exact_supported_used_verifier(self):
         executable = _script(
-            self.workspace / "cargo-creusot", "cargo-creusot 0.12.0-dev"
+            self.workspace / "cargo-creusot", "cargo-creusot 0.16.0"
         )
         self.declare_backend(f"{executable} creusot version")
 

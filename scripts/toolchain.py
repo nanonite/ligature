@@ -7,7 +7,7 @@ A project descriptor may declare::
       {
         "project_root": ".",
         "verifier": "creusot",
-        "matrix_entry": "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux",
+        "matrix_entry": "creusot-0.16.0-nightly-2026-10-26-x86_64-linux",
         "lock_id": "sha256:...",              # optional exact matrix pin
         "nix": {"lockfile": "flake.lock"}     # optional lock check
       }

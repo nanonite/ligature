@@ -1830,7 +1830,7 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
             {
                 "project_root": "rust/icl-creusot",
                 "verifier": "creusot",
-                "matrix_entry": "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux",
+                "matrix_entry": "creusot-0.16.0-nightly-2026-10-26-x86_64-linux",
             },
             {
                 "project_root": "rust/icl-verus",

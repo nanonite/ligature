@@ -1125,7 +1125,7 @@ def _verifier_executable(profile: str, entry: dict[str, Any]) -> tuple[Path, str
     """Locate the installed plugin executable and say how it was found.
 
     ``cargo creusot --version`` is not a supported cargo-creusot command (the
-    0.12.0-dev wrapper treats it as a build request and rejects it), so the
+    cargo-creusot wrapper treats it as a build request and rejects it), so the
     identity probe runs the executable itself with the argv cargo would pass.
     A PATH executable wins because that is what ``cargo creusot``/``cargo kani``
     would dispatch to; the selected matrix wrapper is the fallback so a

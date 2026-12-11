@@ -1,0 +1,6 @@
+    Checking ligature_creusot_negative v0.1.0 (/tmp/opencode/creusot-probe-016/negative)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.11s
+File "/tmp/opencode/creusot-probe-016/negative/src/lib.rs", line 5, characters 1-38: proof failed
+Goal Coma.vc_wrong_increment: ✘ (1/2)
+Error: 1 unproved file
+Error: 'why3find prove' failed

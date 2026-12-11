@@ -833,7 +833,7 @@ def _pinned_cargo_configs(
 def _creusot_why3find_paths(workspace: Path, crate_dir: str) -> tuple[Path, Path]:
     """The stable Creusot config source and the crate-root copy cargo-creusot reads.
 
-    cargo-creusot 0.12 checks the crate-root ``why3find.json`` before it invokes
+    cargo-creusot 0.16 checks the crate-root ``why3find.json`` before it invokes
     the prover, and why3find has no config-path flag. The pilot's documented
     procedure copies ``verif/why3find.json`` there for the proof and removes the
     copy afterwards. The source file is therefore the stable pinned input; the
@@ -859,6 +859,52 @@ def _creusot_why3find_state(workspace: Path, crate_dir: str) -> dict:
     }
 
 
+def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
+    """The exact crate-local paths cargo-creusot 0.16 writes for this target.
+
+    Creusot always compiles to ``verif/<target>_<kind>/`` relative to the
+    crate root. ``why3find`` reads that same directory, so a run cannot point
+    Creusot's ``OUTPUT_DIR`` at the run's proof directory and still prove: the
+    prover would look in a missing ``verif/`` tree. The run therefore lets the
+    tool write where it expects, then relocates only the artifacts this run
+    produced into the per-run proof directory.
+    """
+    suffix = {
+        "lib": "rlib",
+        "rlib": "rlib",
+        "bin": "bin",
+        "staticlib": "staticlib",
+        "cdylib": "cdylib",
+        "dylib": "dylib",
+    }.get(run.target_kind)
+    crate = run.workspace / run.crate_dir
+    directory = f"{run.target_name.replace('-', '_')}_{suffix}" if suffix else ""
+    return crate / "verif" / directory, crate / "why3find.proofs"
+
+
+def _relocate_creusot_outputs(
+    run: "VerifierRun", *, generated_before: bool, proofs_before: bool
+) -> None:
+    """Move this run's Creusot proof artifacts into ``run.proof_dir``.
+
+    A pre-existing crate-local artifact is never moved: it is not evidence of
+    this run, and overwriting or deleting a user's proof tree would be worse
+    than publishing a record with fewer outputs.
+    """
+    target, proofs = _creusot_generated_paths(run)
+    if not generated_before and target.is_dir():
+        destination = run.proof_dir / "verif" / target.name
+        if destination.exists():
+            shutil.rmtree(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(target), str(destination))
+    if not proofs_before and proofs.is_dir():
+        destination = run.proof_dir / "why3find.proofs"
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.move(str(proofs), str(destination))
+
+
 def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
     """Refuse unless the crate-root copy currently matches the stable source."""
     source, staged = _creusot_why3find_paths(workspace, crate_dir)
@@ -876,7 +922,7 @@ def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
         raise VerifierRunError(
             "why3find-config-missing",
             f"Creusot requires the regular file {staged_rel} at the crate root: "
-            "cargo-creusot 0.12 checks for it before it runs why3find, and why3find "
+            "cargo-creusot 0.16 checks for it before it runs why3find, and why3find "
             f"has no config-path flag. Stage it with `cp {source_rel} {staged_rel}` "
             "before the run (the pilot's documented step); run-verifier never writes "
             "into the shared crate directory.",
@@ -1595,10 +1641,10 @@ def _verifier_command(
     if target_kind != "lib":
         target_args.append(target_name)
     if verifier == "creusot":
-        # cargo-creusot 0.12 takes its own options before `--` and forwards
-        # Cargo flags after it. It does not accept --output-dir together with
-        # its why3find step, so proof output remains in the crate's verif/
-        # directory; that limitation is recorded in the run.
+        # cargo-creusot 0.16 takes its own options before `--` and forwards
+        # Cargo flags after it. It writes proof artifacts to the crate-local
+        # verif/ tree that its why3find step reads, so the run relocates them
+        # into the per-run proof directory after the verifier exits.
         cargo_flags = [
             "--package", package,
             *target_args,
@@ -1856,7 +1902,6 @@ def resolve_verifier_run(
         LIGATURE_VERIFIER=selected,
         LIGATURE_WORK_PACKAGE=work_package,
         CARGO_NET_OFFLINE="true",
-        **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
     passthrough_hashes = _passthrough_binary_hashes(workspace, environment, passthrough)
     if selected == "kani":
@@ -2388,6 +2433,12 @@ def execute_verifier_run(
     )
     before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
+    creusot_generated_before = False
+    creusot_proofs_before = False
+    if run.verifier == "creusot":
+        generated, proofs = _creusot_generated_paths(run)
+        creusot_generated_before = generated.exists()
+        creusot_proofs_before = proofs.exists()
     started_at = _now()
     environment = dict(run.environment)
     if runner is subprocess.run:
@@ -2442,6 +2493,13 @@ def execute_verifier_run(
             stdout = ""
             stderr = f"verifier run failed before completion: {exc}"
     ended_at = _now()
+
+    if run.verifier == "creusot":
+        _relocate_creusot_outputs(
+            run,
+            generated_before=creusot_generated_before,
+            proofs_before=creusot_proofs_before,
+        )
 
     # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
     # binary, which prints a JSON document stream on stdout. Capture the crate

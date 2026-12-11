@@ -10,7 +10,8 @@ The tests pin the properties the issue asks for:
   `toolchain check` rechecks pair compatibility, lock ids and a committed
   flake.lock;
 * intake-only, synthetic and project-level results stay distinct, and the
-  unresolved 0.14 declared shell is an explicit non-selectable mismatch.
+  historical 0.14 declared shell remains an explicit non-selectable mismatch
+  superseded by the tested 0.16.0 release.
 """
 from __future__ import annotations
 
@@ -29,7 +30,7 @@ import adjudicator  # noqa: E402
 import pipeline  # noqa: E402
 import verifier_matrix  # noqa: E402
 
-CREUSOT_ENTRY = "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux"
+CREUSOT_ENTRY = "creusot-0.16.0-nightly-2026-10-26-x86_64-linux"
 VERUS_ENTRY = "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux"
 KANI_ENTRY = "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux"
 MISMATCH_ENTRY = "creusot-0.14.0-dev-declared-shell-x86_64-linux"
@@ -106,12 +107,12 @@ class MatrixDocumentTest(unittest.TestCase):
 
     def test_measured_versions_match_the_retained_narrative(self):
         creusot = self.by_id[CREUSOT_ENTRY]["toolchain"]
-        self.assertEqual(creusot["primary"]["version"], "0.12.0-dev")
+        self.assertEqual(creusot["primary"]["version"], "0.16.0")
         self.assertIn(
-            {"name": "creusot-std", "version": "0.12.0-dev", "role": "verifier-std"},
+            {"name": "creusot-std", "version": "0.16.0", "role": "verifier-std"},
             creusot["supporting_tools"],
         )
-        self.assertEqual(creusot["rust"]["toolchain"], "nightly-2026-04-21")
+        self.assertEqual(creusot["rust"]["toolchain"], "nightly-2026-10-26")
         verus = self.by_id[VERUS_ENTRY]["toolchain"]
         self.assertEqual(verus["primary"]["version"], "0.2026.12.06.d8ac11a")
         self.assertEqual(verus["rust"]["toolchain"], "1.100.1")

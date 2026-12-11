@@ -1,0 +1,15 @@
+    Checking vstd v0.0.0-2026-12-06-0432
+    Checking demo v0.1.0 (/tmp/cvproj/demo)
+error: postcondition not satisfied
+  --> src/lib.rs:11:9
+   |
+11 |         r == a + b + 1,
+   |         ^^^^^^^^^^^^^^
+   |         |
+   |         failed this postcondition
+   |         note: ligature:Probe.C001
+12 | {
+13 |     a + b
+   |     ----- at the end of the function body
+
+error: could not compile `demo` (lib) due to 1 previous error

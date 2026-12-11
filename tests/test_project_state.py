@@ -1835,7 +1835,7 @@ class WorkPackageStageReportingTest(WorkspaceFixture):
             {
                 "project_root": "rust/icl-verus",
                 "verifier": "verus",
-                "matrix_entry": "verus-0.2026.05.24.ecee80a-rust-1.95.0-x86_64-linux",
+                "matrix_entry": "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux",
             },
         ]
         # The pilot's proof files are real verifier output, not pipeline

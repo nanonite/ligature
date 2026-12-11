@@ -3128,6 +3128,43 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
             )
         )
 
+    def test_a_verus_record_with_the_previous_pin_is_rejected_as_stale(self):
+        # Moving the stable slot to 0.2026.12.06.d8ac11a must not leave an
+        # older 0.2026.05.24.ecee80a record silently accepted.
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+        executable = self.install_version_probe(
+            "Verus\n"
+            "  Version: 0.2026.12.06.d8ac11a\n"
+            "  Profile: release\n"
+            "  Platform: linux_x86_64\n"
+            "  Toolchain: 1.100.1-x86_64-unknown-linux-gnu\n",
+            name="verus",
+        )
+        self.declare_backend("verus", f"{executable} --version")
+
+        run = self.fake_run(
+            self.resolve(verifier="verus", run_id="run-verus-stale-pin")
+        )
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["verifier_version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        record["verifier_version"] = "0.2026.05.24.ecee80a"
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "not a supported pin" in error
+                and "0.2026.05.24.ecee80a" in error
+                for error in errors
+            ),
+            errors,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
@@ -3136,7 +3173,7 @@ if __name__ == "__main__":
 def test_crate_verus_document_requires_both_keys_and_keeps_the_release():
     import verifier_run
 
-    release = {"version": "0.2026.05.24.ecee80a"}
+    release = {"version": "0.2026.12.06.d8ac11a"}
     toolchain = {"verus": release, "func-details": {}}
     crate = {"verification-results": {}, "func-details": {"f": {}}}
     assert verifier_run._crate_verus_document([toolchain, {"note": 1}]) is None

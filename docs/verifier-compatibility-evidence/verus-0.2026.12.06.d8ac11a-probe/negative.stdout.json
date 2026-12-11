@@ -1,0 +1,30 @@
+{
+  "func-details": {
+    "demo::add_comm_probe": {
+      "failed_proof_notes": [
+        "ligature:Probe.C001"
+      ],
+      "obligation_proof_notes": [
+        "ligature:Probe.C001"
+      ]
+    }
+  },
+  "verification-results": {
+    "encountered-error": true,
+    "encountered-vir-error": false,
+    "errors": 1,
+    "is-verifying-entire-crate": true,
+    "success": false,
+    "verified": 0
+  },
+  "verus": {
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f",
+    "platform": {
+      "arch": "x86_64",
+      "os": "linux"
+    },
+    "profile": "release",
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu (overridden by environment variable RUSTUP_TOOLCHAIN)",
+    "version": "0.2026.12.06.d8ac11a"
+  }
+}

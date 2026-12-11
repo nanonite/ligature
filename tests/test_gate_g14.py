@@ -3705,7 +3705,7 @@ class Cg3SoundnessTest(GateTestCase):
                 "errors": 0,
                 "is-verifying-entire-crate": True,
             },
-            "verus-build": {"version": "0.2026.05.24.ecee80a"},
+            "verus-build": {"version": "0.2026.12.06.d8ac11a"},
         }
         path = self.ws.root / "ci/results/verus-output.json"
         path.write_text(json.dumps(verus_json, indent=2) + "\n")
@@ -3780,7 +3780,7 @@ class Cg3SoundnessTest(GateTestCase):
                 "errors": 0,
                 "is-verifying-entire-crate": True,
             },
-            "verus-build": {"version": "0.2026.05.24.ecee80a"},
+            "verus-build": {"version": "0.2026.12.06.d8ac11a"},
         }
         self.ws.write("ci/results/verus-output.json", verus_json)
         recorded = record_assurance_module.record_assurance(

@@ -70,7 +70,9 @@ generated coverage-lemma route against the pinned Verus
 (0.2026.05.24.ecee80a) and found no supported mechanical way to state the
 target's own ``requires`` as the lemma's hypothesis: ``call_requires`` only
 carries the one-way axiom ``user requires ==> call_requires`` and
-``--output-json`` exposes no expression.  Nothing in this module claims the
+``--output-json`` exposes no expression.  The 0.2026.12.06.d8ac11a re-check
+kept the same conclusion: ``func-details`` still carries only the proof-note
+sets and no ``requires`` expression.  Nothing in this module claims the
 predicate is proved, and no existing refusal is weakened.  The captured
 probes and the gap in what Verus would have to expose are recorded under
 ``docs/verifier-compatibility-evidence/verus-input-domain-coverage/``.

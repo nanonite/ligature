@@ -30,7 +30,7 @@ import pipeline  # noqa: E402
 import verifier_matrix  # noqa: E402
 
 CREUSOT_ENTRY = "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux"
-VERUS_ENTRY = "verus-0.2026.05.24.ecee80a-rust-1.95.0-x86_64-linux"
+VERUS_ENTRY = "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux"
 KANI_ENTRY = "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux"
 MISMATCH_ENTRY = "creusot-0.14.0-dev-declared-shell-x86_64-linux"
 
@@ -112,8 +112,14 @@ class MatrixDocumentTest(unittest.TestCase):
             creusot["supporting_tools"],
         )
         self.assertEqual(creusot["rust"]["toolchain"], "nightly-2026-04-21")
-        self.assertEqual(self.by_id[VERUS_ENTRY]["toolchain"]["primary"]["version"], "0.2026.05.24.ecee80a")
-        self.assertEqual(self.by_id[VERUS_ENTRY]["toolchain"]["rust"]["toolchain"], "1.95.0")
+        verus = self.by_id[VERUS_ENTRY]["toolchain"]
+        self.assertEqual(verus["primary"]["version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(verus["rust"]["toolchain"], "1.100.1")
+        self.assertEqual(verus["rust"]["rustc"], "1.100.1")
+        self.assertEqual(verus["rust"]["commit"], "20ddd0171")
+        # The Verus stable slot moved from 1.95.0 to 1.100.1; each entry owns
+        # its Rust toolchain instead of a shared matrix-wide channel.
+        self.assertNotEqual(verus["rust"]["toolchain"], creusot["rust"]["toolchain"])
         kani = self.by_id[KANI_ENTRY]["toolchain"]
         self.assertEqual(kani["primary"]["version"], "0.68.0")
         self.assertIn(
@@ -214,6 +220,29 @@ class ToolchainCommandTest(unittest.TestCase):
         self.assertEqual(code, 0, stderr)
         self.assertIn("nightly-2026-08-21", stdout)
         self.assertIn("CBMC 6.11.0", stdout)
+
+    def test_verus_plan_uses_the_stable_1_100_1_toolchain_and_release_hash(self):
+        code, plan_json, stderr = run_cli(
+            "toolchain", "plan", "--entry", VERUS_ENTRY, "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(plan_json)
+        self.assertEqual(plan["entry"]["id"], VERUS_ENTRY)
+        self.assertEqual(plan["verifier"], "verus")
+        toolchain = plan["entry"]["toolchain"]
+        self.assertEqual(toolchain["primary"]["version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(toolchain["rust"]["toolchain"], "1.100.1")
+        self.assertEqual(toolchain["rust"]["rustc"], "1.100.1")
+        self.assertEqual(toolchain["rust"]["commit"], "20ddd0171")
+        self.assertEqual(
+            plan["entry"]["source"]["sha256"],
+            "sha256-/0YdeHPX8zSj0FCkulcZcea0ZdRuMZmno0F6wUXgaxc=",
+        )
+
+        code, plan_text, stderr = run_cli("toolchain", "plan", "--entry", VERUS_ENTRY)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("rust: 1.100.1", plan_text)
+        self.assertIn("0.2026.12.06.d8ac11a", plan_text)
 
     def test_plan_refuses_the_unverified_declared_shell(self):
         code, _stdout, stderr = run_cli("toolchain", "plan", "--entry", MISMATCH_ENTRY)

@@ -1,0 +1,172 @@
+{
+  "artifact_id": "sha256:a6521380723b9204e051bc0dec7e1caa29027fc2877f919af2b935d1cb5f16c8",
+  "checks": [
+    {
+      "actual": "sha256:09c323efbbab1677290c90611b3d591a7523ada5422a6a918223e56d97873534",
+      "check": "record",
+      "claimed": true,
+      "expected": "sha256:09c323efbbab1677290c90611b3d591a7523ada5422a6a918223e56d97873534",
+      "outcome": "match"
+    },
+    {
+      "actual": "sha256:a6521380723b9204e051bc0dec7e1caa29027fc2877f919af2b935d1cb5f16c8",
+      "check": "artifact",
+      "claimed": true,
+      "expected": "sha256:a6521380723b9204e051bc0dec7e1caa29027fc2877f919af2b935d1cb5f16c8",
+      "outcome": "match"
+    },
+    {
+      "actual": "sha256:550fb1ed10c3dcdc080a5c9503d6bf5fe20a442db4c657f9c8bea3ca97bbd7f5",
+      "check": "configuration",
+      "claimed": true,
+      "expected": "sha256:550fb1ed10c3dcdc080a5c9503d6bf5fe20a442db4c657f9c8bea3ca97bbd7f5",
+      "outcome": "match"
+    },
+    {
+      "actual": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+      "base": "workspace",
+      "check": "lockfile",
+      "claimed": true,
+      "expected": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+      "label": "lockfile",
+      "outcome": "match",
+      "path": "crates/demo/Cargo.lock"
+    },
+    {
+      "actual": "sha256:2c091f46db4187cb53816c9ecbcc204b38a9f2741a3fb9c49715a3a8f47042d8",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:2c091f46db4187cb53816c9ecbcc204b38a9f2741a3fb9c49715a3a8f47042d8",
+      "label": "bin/cargo",
+      "outcome": "match",
+      "path": "bin/cargo"
+    },
+    {
+      "actual": "sha256:8351ffeb5d9dab53911f118c0e56ba8a935f325040a99de9b7ff1b85e9c6dae8",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:8351ffeb5d9dab53911f118c0e56ba8a935f325040a99de9b7ff1b85e9c6dae8",
+      "label": "ci/manifest/WP-DEMO.json",
+      "outcome": "match",
+      "path": "ci/manifest/WP-DEMO.json"
+    },
+    {
+      "actual": "sha256:2c7587cf8a5b8964853e9126acbd528afef7d8005db734596842a06341fc7897",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:2c7587cf8a5b8964853e9126acbd528afef7d8005db734596842a06341fc7897",
+      "label": "ci/results/verifier-runs/WP-DEMO/creusot/run-3/config/cargo-config.toml",
+      "outcome": "match",
+      "path": "ci/results/verifier-runs/WP-DEMO/creusot/run-3/config/cargo-config.toml"
+    },
+    {
+      "actual": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+      "label": "crates/demo/Cargo.lock",
+      "outcome": "match",
+      "path": "crates/demo/Cargo.lock"
+    },
+    {
+      "actual": "sha256:8b575800ca8c0767155c091aa4b356a6017ee74de45f3e3a2827843486887217",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:8b575800ca8c0767155c091aa4b356a6017ee74de45f3e3a2827843486887217",
+      "label": "crates/demo/Cargo.toml",
+      "outcome": "match",
+      "path": "crates/demo/Cargo.toml"
+    },
+    {
+      "actual": "sha256:315705f41d3a1a39445b5ae1169fca69da30bfd8f331930cfce16b048d8f7b2e",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:315705f41d3a1a39445b5ae1169fca69da30bfd8f331930cfce16b048d8f7b2e",
+      "label": "crates/demo/rust-toolchain.toml",
+      "outcome": "match",
+      "path": "crates/demo/rust-toolchain.toml"
+    },
+    {
+      "actual": "sha256:4be2eea6c2126e3a5e3cab30c675d56a942ad5a017c468c9c2c6373d4c2a9925",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:4be2eea6c2126e3a5e3cab30c675d56a942ad5a017c468c9c2c6373d4c2a9925",
+      "label": "crates/demo/src/lib.rs",
+      "outcome": "match",
+      "path": "crates/demo/src/lib.rs"
+    },
+    {
+      "actual": "sha256:88031d01f83fe04d131a9dc8df517ccd6f2ec6acd78053a7a28711d3d779f59c",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:88031d01f83fe04d131a9dc8df517ccd6f2ec6acd78053a7a28711d3d779f59c",
+      "label": "crates/demo/verif/why3find.json",
+      "outcome": "match",
+      "path": "crates/demo/verif/why3find.json"
+    },
+    {
+      "actual": "sha256:4072fe8a9d5c9b6fcf568a51e055a96b4d17ec0c7d5b831e514cf250fcc1d318",
+      "base": "workspace",
+      "check": "input",
+      "claimed": true,
+      "expected": "sha256:4072fe8a9d5c9b6fcf568a51e055a96b4d17ec0c7d5b831e514cf250fcc1d318",
+      "label": "project-descriptor.json",
+      "outcome": "match",
+      "path": "project-descriptor.json"
+    },
+    {
+      "actual": "sha256:e34bcfc2ba22157ae571fefaea701ec9b2b7d255810876353f3bf5d1893acae5",
+      "base": "run",
+      "check": "output",
+      "claimed": true,
+      "expected": "sha256:e34bcfc2ba22157ae571fefaea701ec9b2b7d255810876353f3bf5d1893acae5",
+      "label": "proof/verif/demo_rlib/increment.coma",
+      "outcome": "match",
+      "path": "proof/verif/demo_rlib/increment.coma"
+    },
+    {
+      "actual": "sha256:c00148779b4af5d928ec9cad85ab30bf8b75fbc17a0f1a851f8e22d721a706f4",
+      "base": "run",
+      "check": "output",
+      "claimed": true,
+      "expected": "sha256:c00148779b4af5d928ec9cad85ab30bf8b75fbc17a0f1a851f8e22d721a706f4",
+      "label": "proof/why3find.proofs/verif.demo_rlib.increment.json",
+      "outcome": "match",
+      "path": "proof/why3find.proofs/verif.demo_rlib.increment.json"
+    },
+    {
+      "actual": null,
+      "check": "producer_provenance",
+      "claimed": false,
+      "expected": null,
+      "message": "the record has no run-linked producer-provenance.json output; no producer identity is available",
+      "outcome": "unavailable",
+      "path": null,
+      "producer_version": null
+    },
+    {
+      "actual": "sha256:65c2518c981d96cace5ebb283627cca463e8173705a8dbfd3772797ce57a6f9c",
+      "base": "workspace",
+      "check": "cache",
+      "claimed": true,
+      "expected": "sha256:65c2518c981d96cace5ebb283627cca463e8173705a8dbfd3772797ce57a6f9c",
+      "file_count": 1464,
+      "outcome": "match",
+      "path": "ci/cache/cargo-home/a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1"
+    }
+  ],
+  "expected_export": true,
+  "overall": "match",
+  "record": "/tmp/opencode/ligature-e2e/ci/results/verifier-runs/WP-DEMO/creusot/run-3/run.json",
+  "record_sha256": "sha256:09c323efbbab1677290c90611b3d591a7523ada5422a6a918223e56d97873534",
+  "schema": "ligature-verifier-run-evidence/1.0",
+  "workspace": "/tmp/opencode/ligature-e2e"
+}

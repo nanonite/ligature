@@ -58,7 +58,7 @@
           "id": "creusot-0.16-probe-readme",
           "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/README.md",
           "result_class": "intake-only",
-          "sha256": "sha256:fa7f5cf3e34bc60dc31cb714b6df92d95b6879755805c5b88329e898122e00a6"
+          "sha256": "sha256:8622da0c05ca2b55eeff72a8221cb68967c605eec0f45800a8a8dc9fa7176be0"
         },
         {
           "claim": "The reproduction script rebuilds the tag with its locked flake and runs both the positive and negative fixtures.",
@@ -66,6 +66,34 @@
           "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/commands.sh",
           "result_class": "intake-only",
           "sha256": "sha256:8e348d53b1551e4deb1ed9329c146aeeda39fa4294722b45818a3ddad64bc6c0"
+        },
+        {
+          "claim": "The retained transcript records the real run-verifier positive completed run, its proof outputs and the failed negative run with the expected unproved verdict.",
+          "id": "creusot-0.16-ligature-e2e",
+          "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-end-to-end.txt",
+          "result_class": "synthetic",
+          "sha256": "sha256:bacca727a2ce96f012905dc6205b73c8c8e45b95644c748b75796cb4d71fb568"
+        },
+        {
+          "claim": "The retained positive run record completed with verifier_version 0.16.0, the 0.16.0 matrix entry and both proof outputs hashed.",
+          "id": "creusot-0.16-ligature-positive-run",
+          "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-run-verifier-positive.json",
+          "result_class": "synthetic",
+          "sha256": "sha256:09c323efbbab1677290c90611b3d591a7523ada5422a6a918223e56d97873534"
+        },
+        {
+          "claim": "The retained negative run record was published failed with exit 1 and the expected unproved verdict.",
+          "id": "creusot-0.16-ligature-negative-run",
+          "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-run-verifier-negative.json",
+          "result_class": "synthetic",
+          "sha256": "sha256:6c1d698506e8ca850ac0dc6267df02d0e9e75557111af1d21ad460e01b75342e"
+        },
+        {
+          "claim": "check-verifier-run re-hashed the completed positive run, its inputs and both proof outputs to overall match.",
+          "id": "creusot-0.16-ligature-export-check",
+          "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-export-check.json",
+          "result_class": "intake-only",
+          "sha256": "sha256:60635c94e837b366c729d0a4363d9d6811e95eef92598e2934f7dfcaf54b08e5"
         }
       ],
       "exclusions": [

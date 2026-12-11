@@ -99,6 +99,34 @@ published `failed` with the same `proof failed` verdict. `export-verifier-run`
 and `check-verifier-run` then re-hashed the completed record, its inputs and
 both proof outputs to `match`.
 
+Retained run artifacts:
+
+- `ligature-end-to-end.txt` — raw command/output transcript for both runs and
+  the export check;
+- `ligature-run-verifier-positive.json` — the completed positive `run.json`;
+- `ligature-run-verifier-negative.json` — the failed negative `run.json`;
+- `ligature-export-check.json` — the `check-verifier-run --json` output whose
+  overall result is `match`.
+
+## Could not verify / deferred
+
+- The `v0.16.0` tag carries a PGP signature, but the signature was **not**
+  independently verified against a trusted upstream key. What was verified is
+  that annotated tag object `1d9d8691…` dereferences to commit
+  `bd2a1c6070…`, that the tagger/date metadata is `2026-12-02`, and that the
+  commit's `rust-toolchain` is `nightly-2026-10-26`.
+- No upstream binary or binary hash could be verified: the release publishes
+  no binaries. The measurement is a source build from the signed tag.
+- Only linux/x86_64 was exercised. aarch64, macOS and Windows were not tested.
+- The 0.16.0 `creusot-setup` cvc5 detector prints a cosmetic
+  `bad CVC5 version` banner for the static cvc5 1.4.1 binary. That upstream
+  detector was not fixed here; `cvc5 --version` confirms 1.4.1 and the proof
+  still runs.
+- No production-source proof coverage was attempted or claimed; every result
+  is synthetic or intake-only as classified in the matrix.
+- Nothing else remains unverified or deferred for the tested linux/x86_64
+  Creusot 0.16.0 entry.
+
 ## Reproduction
 
 `commands.sh` re-creates both probes from the tag. The retained Nix store

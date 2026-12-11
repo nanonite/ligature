@@ -1,0 +1,138 @@
+{
+  "cache": {
+    "fetch_shape": 1,
+    "file_count": 1464,
+    "key": "a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+    "listing_sha256": "sha256:65c2518c981d96cace5ebb283627cca463e8173705a8dbfd3772797ce57a6f9c",
+    "path": "ci/cache/cargo-home/a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1"
+  },
+  "configuration": {
+    "cargo": "/tmp/opencode/ligature-e2e-neg/bin/cargo",
+    "cargo_config_note": null,
+    "cargo_manifest": "crates/demo/Cargo.toml",
+    "cfg": [],
+    "command": [
+      "/tmp/opencode/ligature-e2e-neg/bin/cargo",
+      "+nightly-2026-10-26",
+      "--config",
+      "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/config/cargo-config.toml",
+      "creusot",
+      "--",
+      "--package",
+      "demo",
+      "--lib",
+      "--target",
+      "x86_64-unknown-linux-gnu",
+      "--target-dir",
+      "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/target",
+      "--locked",
+      "--offline"
+    ],
+    "command_shape": 3,
+    "config_digest": "sha256:91c44c0669ddd826c6a37f77db1246aaa37ce1e3676b43ee60bd278e3e22a44d",
+    "config_file": "ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/config/cargo-config.toml",
+    "crate_dir": "crates/demo",
+    "cwd": "crates/demo",
+    "environment": {
+      "CARGO_HOME": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/cargo-home",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_TARGET_DIR": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/target",
+      "HOME": "/home/goya",
+      "LANG": "en_US.UTF-8",
+      "LIGATURE_CARGO_HOME_SOURCE": "/home/goya/.cargo",
+      "LIGATURE_RUN_ID": "run-neg-1",
+      "LIGATURE_RUN_ROOT": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1",
+      "LIGATURE_VERIFIER": "creusot",
+      "LIGATURE_WORK_PACKAGE": "WP-DEMO",
+      "LOGNAME": "goya",
+      "NO_PROXY": "127.0.0.1,localhost,::1",
+      "PATH": "/tmp/opencode/creusot-build/result/bin:/home/goya/.bun/bin:/home/goya/.opencode/bin:/home/goya/.nvm/versions/node/v24.18.0/bin:/usr/local/cuda-12.4/bin:/home/goya/anaconda3/condabin:/home/goya/.juliaup/bin:/home/goya/.elan/bin:/home/goya/.atuin/bin:/home/goya/.cargo/bin:/home/goya/.local/bin:/home/goya/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games:/snap/bin:/snap/bin:/home/goya/Android/Sdk/platform-tools",
+      "SHELL": "/bin/bash",
+      "TMPDIR": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/tmp",
+      "USER": "goya",
+      "XDG_CACHE_HOME": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/xdg/cache",
+      "XDG_CONFIG_HOME": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/xdg/config",
+      "XDG_DATA_HOME": "/tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/xdg/data"
+    },
+    "features": [
+      "default"
+    ],
+    "lockfile": {
+      "path": "crates/demo/Cargo.lock",
+      "sha256": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1"
+    },
+    "matrix_entry": "creusot-0.16.0-nightly-2026-10-26-x86_64-linux",
+    "package": "demo",
+    "target": {
+      "kind": "lib",
+      "name": "demo"
+    },
+    "target_triple": "x86_64-unknown-linux-gnu",
+    "toolchain": "nightly-2026-10-26",
+    "why3find": {
+      "sha256": "sha256:88031d01f83fe04d131a9dc8df517ccd6f2ec6acd78053a7a28711d3d779f59c",
+      "source": "crates/demo/verif/why3find.json",
+      "staged": "crates/demo/why3find.json"
+    }
+  },
+  "ended_at": "2026-12-11T16:40:27.481571+00:00",
+  "environment_passthrough": [
+    "LD_LIBRARY_PATH"
+  ],
+  "environment_passthrough_hashes": {},
+  "input_hashes": {
+    "bin/cargo": "sha256:2c091f46db4187cb53816c9ecbcc204b38a9f2741a3fb9c49715a3a8f47042d8",
+    "ci/manifest/WP-DEMO.json": "sha256:8351ffeb5d9dab53911f118c0e56ba8a935f325040a99de9b7ff1b85e9c6dae8",
+    "ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/config/cargo-config.toml": "sha256:ed9b6f0676618d834973d9ff2ba81bc1a2e2e89d43d38c0f3d0cb65b9fbec631",
+    "crates/demo/Cargo.lock": "sha256:a7731780abb908266d3cc93730abb4505a22445a4dd95282dec99ebc0fd78af1",
+    "crates/demo/Cargo.toml": "sha256:8b575800ca8c0767155c091aa4b356a6017ee74de45f3e3a2827843486887217",
+    "crates/demo/rust-toolchain.toml": "sha256:315705f41d3a1a39445b5ae1169fca69da30bfd8f331930cfce16b048d8f7b2e",
+    "crates/demo/src/lib.rs": "sha256:9aa61701e9ebcf17cfd4c8c348a25bad8ffdce7c78fb905fba0b0815d688ed93",
+    "crates/demo/verif/why3find.json": "sha256:88031d01f83fe04d131a9dc8df517ccd6f2ec6acd78053a7a28711d3d779f59c",
+    "project-descriptor.json": "sha256:4072fe8a9d5c9b6fcf568a51e055a96b4d17ec0c7d5b831e514cf250fcc1d318"
+  },
+  "kind": "verifier-run",
+  "obligations": [
+    "Demo.C001"
+  ],
+  "outputs": [
+    {
+      "path": "proof/verif/demo_rlib/wrong_increment.coma",
+      "sha256": "sha256:d624d3c127a4b1559c77dfa5e8fb763a1444f7e4f0ab994798058392aa12dd54"
+    },
+    {
+      "path": "proof/why3find.proofs/verif.demo_rlib.wrong_increment.json",
+      "sha256": "sha256:d11795fdb2f41502d52ecfcc6fff883623083ece635d1161518fb976c487160f"
+    }
+  ],
+  "process": {
+    "exit_code": 1,
+    "stderr_tail": "   Compiling proc-macro2 v1.0.107\n   Compiling libc v0.2.191\n   Compiling unicode-ident v1.0.27\n   Compiling quote v1.0.47\n   Compiling getrandom v0.4.4\n   Compiling cfg-if v1.0.5\n   Compiling syn v2.0.119\n   Compiling uuid v1.29.3\n   Compiling pearlite-syn v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/pearlite-syn)\n   Compiling creusot-std-proc v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/creusot-std-proc)\n    Checking creusot-std v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/creusot-std)\n    Checking demo v0.1.0 (/tmp/opencode/ligature-e2e-neg/crates/demo)\n    Finished `dev` profile [unoptimized + debuginfo] target(s) in 24.22s\nError: 1 unproved file\nError: 'why3find prove' failed\n",
+    "stdout_tail": "Generating /tmp/opencode/ligature-e2e-neg/ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1/xdg/config/creusot/why3.conf\nFile \"/tmp/opencode/ligature-e2e-neg/crates/demo/src/lib.rs\", line 5, characters 1-38: proof failed\nGoal Coma.vc_wrong_increment: \u2718 (1/2)\n",
+    "timed_out": false
+  },
+  "reason": "verifier command exited 1",
+  "run_id": "run-neg-1",
+  "run_root": "ci/results/verifier-runs/WP-DEMO/creusot/run-neg-1",
+  "schema_version": "1.0",
+  "source_scan": {
+    "fallbacks": [],
+    "mode": "module-tree",
+    "packages": [
+      {
+        "crate_dir": "crates/demo",
+        "fallback": null,
+        "files": [
+          "crates/demo/src/lib.rs"
+        ],
+        "manifest": "crates/demo/Cargo.toml",
+        "package": "demo"
+      }
+    ]
+  },
+  "started_at": "2026-12-11T16:39:55.899181+00:00",
+  "status": "failed",
+  "verifier": "creusot",
+  "verifier_version": "0.16.0",
+  "work_package": "WP-DEMO"
+}

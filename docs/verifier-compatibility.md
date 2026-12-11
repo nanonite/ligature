@@ -42,22 +42,24 @@ checked. `project-level` means a declared project source obligation was
 proved/checked and meets the release gates. A successful launch never reads
 as proof coverage.
 
-## 1.5.0 measured entries
+## Measured entries
 
-The matrix published by Ligature 1.5.0 carries the P4 workspace
-measurements made with Ligature 1.4.3. The publishing release carries them
-as evidence; it does not relabel the 1.4.3 artifact.
+The Verus and Kani rows carry the P4 workspace measurements made with
+Ligature 1.4.3. The Creusot 0.16.0 row was measured from the current source
+tree (1.6.9) and is not relabelled onto an older or newly rebuilt artifact;
+the maintainer re-publishes the matrix with the next bundle.
 
 | Verifier | Exact pins | Evidence level | Selection |
 |---|---|---|---|
-| Creusot | `cargo-creusot 0.12.0-dev` + `creusot-std 0.12.0-dev`; Rust `nightly-2026-04-21`; Why3/why3find and Alt-Ergo/Z3/cvc4/cvc5 pinned | intake + synthetic (synthetic obligation proved) | selectable, with a content-addressed wrapper/source NAR identity (no portable flake revision was retained for this control) |
+| Creusot | `cargo-creusot 0.16.0` + `creusot-std 0.16.0`; Rust `nightly-2026-10-26`; Why3/why3find and Alt-Ergo/Z3/cvc4/cvc5/Colibri2 pinned | intake + synthetic (positive proof passed, negative fixture failed as expected) | selectable, built from source at the signed `v0.16.0` tag with its locked flake inputs and a content-addressed wrapper/source NAR identity |
 | Verus | `0.2026.05.24.ecee80a`; Rust `1.95.0` | intake + synthetic (`success=true`, `verified=1`, `errors=0`) | selectable, with the pinned nixpkgs input and release-zip hash |
 | Kani | `cargo-kani 0.67.0`; CBMC `6.8.0`; Rust `1.95.0` | intake + synthetic (synthetic harness successful) | selectable for planning; no portable Nix lock is claimed |
-| Creusot declared shell | `cargo-creusot 0.14.0-dev` with `creusot-std 0.14.0`; Rust `nightly-2026-08-03` | intake only | **not selectable** — exact pair mismatch unresolved |
+| Creusot declared shell (historical) | `cargo-creusot 0.14.0-dev` with `creusot-std 0.14.0`; Rust `nightly-2026-08-03` | intake only | **not selectable** — exact pair mismatch, superseded by the tested 0.16.0 release |
 
 None of these entries establishes production source proof coverage or
-resolves the 0.14 declared-shell mismatch (epic #2). The 0.14 row exists so
-that the mismatch cannot be mistaken for the tested 0.12 pair.
+resolves the historical 0.14 declared-shell mismatch (epic #2). The
+historical 0.14 row is retained as an explicit negative control so that
+mismatch cannot be mistaken for the tested 0.16.0 release pair.
 
 ## Exact supported versions are enforced (#245)
 
@@ -111,8 +113,8 @@ The project descriptor may select one entry per independent root:
     {
       "project_root": ".",
       "verifier": "creusot",
-      "matrix_entry": "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux",
-      "lock_id": "sha256:707d678219fd2a622f456ff86e4b0cd3de48ddf8bd3e5b3b5036ed53e86bfec6"
+      "matrix_entry": "creusot-0.16.0-nightly-2026-10-26-x86_64-linux",
+      "lock_id": "sha256:abbe39a3ff4ae0b4e332f6f16d8fc3432003237816d385ea34c478bda485f07e"
     }
   ]
 }
@@ -123,32 +125,35 @@ matches the declared verifier, has a compatible `cargo-creusot` /
 `creusot-std` pair, matches an optional `lock_id`, and matches every
 matrix-pinned node and input edge in an optional committed `flake.lock`.
 Extra project-local flake inputs are allowed. A Verus selection may add
-`"nix": { "lockfile": "flake.lock" }`; a Creusot 0.12 selection pins only the
-retained store `lock_id`, because no portable flake revision exists for that
-control. Nothing in the check writes a file or invokes Nix.
+`"nix": { "lockfile": "flake.lock" }`; a Creusot 0.16 selection pins the
+retained store `lock_id` and the tag-locked flake inputs, and does not declare
+a separate project `flake.lock`. Nothing in the check writes a file or invokes
+Nix.
 
 ## Reproducible Creusot Nix identity
 
 The selectable Creusot entry records the exact content-addressed store/source
-identity that the measured control used:
+identity that the measured control used, built from the signed `v0.16.0` tag
+because the release publishes no binaries:
 
-- wrapper `/nix/store/9y9g4kpsppxn6zqmyfkvfcc2234qkdwv-creusot-wrapped`,
-  NAR hash `sha256-JwDDUiHsS6SLOdIDI92hx92XY+Zqz+zxrtMJyRD0B4I=`;
-- source `/nix/store/22j5g9088m140fgx2l6vbskkmg5ra5pp-creusot-source`,
-  NAR hash `sha256-fflYrng0knZwLc57qGVZz3bZXEaLmWC1FsQBIPyZ8eI=`,
-  content address `fixed:r:sha256:1qpik7y200f42ssn16cb8rfdjxngb5jshyyf5mq7d4ilg2p5iybx`;
-- the matching `creusot-std 0.12.0-dev` source is the same retained source
+- wrapper `/nix/store/3hc4m7904xyyljk1kzgxgciar7mcflv3-creusot-wrapped`,
+  NAR hash `sha256-mism3q3W9keGgmu6H4vaZLylX32WgsOaFrOT7XDDplM=`;
+- source `/nix/store/4xs01z9hjc4kxgbn74sxpvgcjzyjvs4v-creusot-source`,
+  NAR hash `sha256-TA3mG6s/Q/O6s4UtP+TAvOVrc/oLqmNM0458x1Jsu3o=`,
+  content address `fixed:r:sha256:0ymvdi9cfz4fsd667ahbz9rnprdwq3j3ybc5nfxg6hrzmcdyc3ac`;
+- the matching `creusot-std 0.16.0` source is the same retained source
   identity.
 
-The retained Nix metadata does **not** record a portable flake revision for
-this 0.12 control. The matrix therefore says so explicitly and pins the
-content-addressed store/source identity instead of pretending the workspace's
-0.14 flake input is a 0.12 pin. `ligature toolchain lock --entry <id>` prints
+The entry also records the locked `nixpkgs`, `rust-overlay`, `crane` and
+`flake-parts` inputs from the tag's committed `flake.lock`. The store/source
+NAR hashes are local outputs of that exact tag plus those inputs, not a
+downstream binary release. `ligature toolchain lock --entry <id>` prints
 `ligature.toolchain-lock.v1` with that store identity and a `lock_id` computed
 over the canonical record; `toolchain plan --entry <id> --json` prints the
 same identity in a selection envelope. A project can pin `lock_id` in its
 descriptor. `toolchain check` refuses a declared `nix.lockfile` for an entry
-that retains no flake lock, rather than silently ignoring it.
+that retains no flake lock document, rather than silently ignoring it; the
+0.16.0 entry keeps the store identity and the locked inputs instead.
 
 The Verus entry does publish a flake-derived identity: its nixpkgs input is
 locked by revision and NAR hash, and its release zip is pinned by a

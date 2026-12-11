@@ -205,9 +205,9 @@ def creusot_pair_state(entry: dict) -> tuple[str, str]:
 
     The checked pair is the primary ``cargo-creusot`` version and the single
     ``role: verifier-std`` ``creusot-std`` supporting tool. Exact equality is
-    deliberate: the measured compatible 0.12 pair is
-    ``0.12.0-dev``/``0.12.0-dev``, while the unresolved declared shell is
-    ``0.14.0-dev``/``0.14.0`` and must not be treated as tested.
+    deliberate: the measured compatible pair is ``0.16.0``/``0.16.0``, while
+    the historical declared shell is ``0.14.0-dev``/``0.14.0`` and must not be
+    treated as tested.
     Non-Creusot entries are not applicable and return ``compatible`` so the
     caller can ignore the result.
     """

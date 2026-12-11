@@ -208,7 +208,7 @@ class VerifierRunFixture(unittest.TestCase):
             '[lib]\nname = "demo"\n'
         )
         (self.root / "crates/demo/src/lib.rs").write_text("pub fn run() {}\n")
-        # cargo-creusot 0.12 only looks for a crate-root why3find.json (the
+        # cargo-creusot 0.16 only looks for a crate-root why3find.json (the
         # pilot's documented copy of verif/why3find.json). The verif/ file is
         # the stable pinned source; the root copy is staged for the run.
         (self.root / "crates/demo/verif").mkdir(parents=True)
@@ -445,7 +445,7 @@ class ResolutionTest(VerifierRunFixture):
         self.assertNotIn("--features", command)
         self.assertIn("--target-dir", command)
         self.assertIn(str(run.build_dir), command)
-        # cargo-creusot 0.12 cannot redirect proof output and still run
+        # cargo-creusot 0.16 cannot redirect proof output and still run
         # why3find; proof output remains in the crate's verif/ directory.
         self.assertNotIn("--output-dir", command)
         self.assertIn("crates/demo/src/lib.rs", run.input_hashes)
@@ -467,7 +467,10 @@ class ResolutionTest(VerifierRunFixture):
         self.assertNotIn("--no-default-features", command)
         self.assertNotIn("--features", command)
         self.assertNotIn("--output-dir", command)
-        self.assertEqual(run.environment["OUTPUT_DIR"], str(run.proof_dir))
+        # Creusot's why3find step reads the crate-root verif/ tree; pointing
+        # OUTPUT_DIR at the run proof directory would hide the generated coma
+        # files from the prover, so the run relocates them after the fact.
+        self.assertNotIn("OUTPUT_DIR", run.environment)
 
     def test_kani_smoke_command_omits_unsupported_cargo_flags(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -1263,6 +1266,35 @@ class ExecutionTest(VerifierRunFixture):
         # sees that directory's `.cargo/config.toml`.
         self.assertEqual(captured["workspace"], run.cwd)
         self.assertEqual(run.cwd, self.root / "crates/demo")
+
+    def test_creusot_relocates_generated_proof_artifacts_into_the_run_root(self):
+        run = self.resolve(run_id="run-creusot-relocate")
+
+        def fake_process(command, *, workspace, environment, timeout):
+            # cargo-creusot 0.16 writes to the crate-root verif/ tree that its
+            # why3find step reads, then the run moves the artifacts out.
+            generated = workspace / "verif" / "demo_rlib"
+            generated.mkdir(parents=True)
+            (generated / "increment.coma").write_text("coma\n")
+            proofs = workspace / "why3find.proofs"
+            proofs.mkdir()
+            (proofs / "verif.demo_rlib.increment.json").write_text("{}\n")
+            return 0, "Proved (verif/demo_rlib/increment.coma)\n", "", False
+
+        with patch("verifier_run._run_process", side_effect=fake_process):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "completed")
+        self.assertIn(
+            "proof/verif/demo_rlib/increment.coma",
+            [output["path"] for output in record["outputs"]],
+        )
+        self.assertIn(
+            "proof/why3find.proofs/verif.demo_rlib.increment.json",
+            [output["path"] for output in record["outputs"]],
+        )
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
 
     def test_kani_runs_in_the_crate_dir_and_pins_its_cargo_config(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -3024,17 +3056,35 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
         return code, json.loads(out.getvalue())
 
     def test_exact_supported_version_is_recorded_and_revalidates(self):
-        executable = self.install_version_probe("cargo-creusot 0.12.0-dev")
+        executable = self.install_version_probe("cargo-creusot 0.16.0")
         self.declare_backend("creusot", f"{executable} creusot version")
 
         run = self.fake_run(self.resolve(run_id="run-version-ok"))
         self.assertIsNone(run.verifier_version_problem)
-        self.assertEqual(run.verifier_version, "0.12.0-dev")
+        self.assertEqual(run.verifier_version, "0.16.0")
 
         record = verifier_run.execute_verifier_run(run)
-        self.assertEqual(record["verifier_version"], "0.12.0-dev")
+        self.assertEqual(record["verifier_version"], "0.16.0")
         self.assertEqual(
             verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_old_version_record_is_rejected_as_stale(self):
+        executable = self.install_version_probe("cargo-creusot 0.16.0")
+        self.declare_backend("creusot", f"{executable} creusot version")
+
+        run = self.fake_run(self.resolve(run_id="run-version-old-record"))
+        record = verifier_run.execute_verifier_run(run)
+        record["verifier_version"] = "0.12.0-dev"
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "records verifier version '0.12.0-dev', which is not a supported pin" in error
+                for error in errors
+            ),
+            errors,
         )
 
     def test_unsupported_version_refuses_before_executing_and_dry_run_warns(self):

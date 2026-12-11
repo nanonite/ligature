@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed (behavior)
+
+- #275: the tested Creusot compatibility pin moves from `cargo-creusot 0.12.0-dev` on `nightly-2026-04-21` to `cargo-creusot 0.16.0` with the exact `creusot-std 0.16.0` pair on `nightly-2026-10-26`, built from source at the signed `v0.16.0` tag (annotated tag `1d9d869…`, commit `bd2a1c6…`) because the release publishes no binaries. The matrix entry, source/lock identity, nix store metadata and retained evidence move together; the supported-version table is now upgrade-only to `0.16.0`, so `doctor`, `version --verify`, `toolchain list|plan|lock|check`, `run-verifier` and record-assurance reject or flag a 0.12-era version as stale instead of silently accepting it. Retained evidence records a real positive proof (`Proved … ✔`) and a deliberately false postcondition that fails with `1 unproved file` and exit 1. The historical `0.14.0-dev` declared-shell entry is retained as an explicit non-selectable negative control and marked superseded. Upstream release-note review found no wrapper-breaking `cargo creusot version` output change; `cargo-creusot` now passes `--no-autodetect --no-autoload` to why3find internally (Ligature does not reproduce or parse that command line), honours `CARGO_HOME`, and adds Colibri2 0.7.1. The 0.16.0 `creusot-setup` cvc5 detector prints a cosmetic `bad CVC5 version` banner for the static 1.4.1 binary; the version is confirmed directly and proofs still run. `run-verifier` now lets cargo-creusot write to the crate-local `verif/` tree its why3find step reads and then moves this run's generated target directory and `why3find.proofs/` into the per-run `proof/` root; the previous `OUTPUT_DIR` redirection made why3find find no `.coma` files. A real end-to-end `run-verifier` run now completes and records both proof outputs, and a deliberately false postcondition is published `failed` with the expected `1 unproved file` verdict. No product version bump or bundle rebuild.
+
 ## [1.6.9] - 2026-12-10
 
 ### Added

@@ -1,0 +1,14 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling libc v0.2.191
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.27
+   Compiling getrandom v0.4.4
+   Compiling cfg-if v1.0.5
+   Compiling syn v2.0.119
+   Compiling uuid v1.29.3
+   Compiling pearlite-syn v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/pearlite-syn)
+   Compiling creusot-std-proc v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/creusot-std-proc)
+    Checking creusot-std v0.16.0 (/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/creusot-std)
+    Checking ligature_creusot_probe v0.1.0 (/tmp/opencode/creusot-probe-016/crate)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 21.65s
+Proved (verif/ligature_creusot_probe_rlib/increment.coma) ✔

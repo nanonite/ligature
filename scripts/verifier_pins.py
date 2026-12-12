@@ -56,7 +56,7 @@ _CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
 # ``kani 0.68.0`` line. The CBMC line that follows the banner is not a Kani
 # version and must not be mistaken for one.
 _KANI_VERSION_RE = re.compile(
-    r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$"
+    r"(?m)^(?:cargo-kani|kani)[ \t]+(\S+)[ \t]*$"
     r"|^(?:Kani Rust Verifier)[ \t]+(\S+)(?:[ \t]+\([^)]*\))*[ \t]*$"
 )
 #: Shared with configure-crate so both probes accept the same banner shapes.

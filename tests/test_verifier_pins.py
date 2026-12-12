@@ -166,6 +166,11 @@ class ObservationTest(unittest.TestCase):
             )
         )
 
+    def test_a_bare_kani_line_does_not_match_the_next_line(self):
+        for output in ("kani\n0.68.0", "cargo-kani\n0.68.0"):
+            with self.subTest(output=output):
+                self.assertIsNone(verifier_pins.normalize_version("kani", output))
+
     def test_configure_crate_shares_the_kani_version_pattern(self):
         import configure_crate_profile
 

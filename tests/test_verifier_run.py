@@ -1316,6 +1316,9 @@ class ExecutionTest(VerifierRunFixture):
 
         self.assertEqual(caught.exception.code, "creusot-output-exists")
         self.assertTrue((stale / "old.coma").is_file())
+        # A refusal leaves nothing behind, so the same run id can be retried.
+        self.assertFalse(run.run_root.exists())
+        self.assertTrue(self._lock_is_free(run))
 
     def test_creusot_refuses_an_unmapped_target_kind(self):
         run = self.resolve(run_id="run-creusot-kind")
@@ -1367,7 +1370,52 @@ class ExecutionTest(VerifierRunFixture):
         ):
             record = verifier_run.execute_verifier_run(run)
 
-        self.assertNotEqual(record["status"], "completed")
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record["reason"].startswith("could not relocate Creusot outputs"))
+        self.assertNotIn("exited None", record["reason"])
+        # Leftovers are cleaned so the next run is not refused.
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertTrue(self._lock_is_free(run))
+
+    def _lock_is_free(self, run):
+        done = threading.Event()
+
+        def take():
+            with verifier_run._creusot_crate_lock(run):
+                done.set()
+
+        worker = threading.Thread(target=take, daemon=True)
+        worker.start()
+        return done.wait(5)
+
+    def test_a_waiting_creusot_run_revalidates_its_inputs_after_the_lock(self):
+        first = self.resolve(run_id="run-creusot-wait-a")
+        second = self.fake_run(self.resolve(run_id="run-creusot-wait-b"))
+        outcome = {}
+
+        def attempt():
+            try:
+                outcome["record"] = verifier_run.execute_verifier_run(second)
+            except verifier_run.VerifierRunError as exc:
+                outcome["error"] = exc
+
+        with verifier_run._creusot_crate_lock(first):
+            worker = threading.Thread(target=attempt)
+            worker.start()
+            time.sleep(0.3)
+            lockfile = self.root / "crates/demo/Cargo.lock"
+            lockfile.write_text(lockfile.read_text() + "# edited while queued\n")
+        worker.join(30)
+
+        self.assertIn("error", outcome)
+        self.assertEqual(outcome["error"].code, "input-changed")
+
+    def test_an_unusable_lock_directory_is_a_refusal_not_a_traceback(self):
+        run = self.resolve(run_id="run-creusot-lock-dir")
+        with patch("verifier_run.os.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
 
     def test_kani_runs_in_the_crate_dir_and_pins_its_cargo_config(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(

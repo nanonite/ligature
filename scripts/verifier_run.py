@@ -894,39 +894,63 @@ def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
 def _creusot_crate_lock(run: "VerifierRun"):
     """Serialise Creusot runs on one crate: they share crate-local output.
 
-    The lock file lives in the system temp directory, keyed by the crate path,
-    so it never writes into the shared crate. A second run on the same crate
-    waits for the first to finish relocating its artifacts, so concurrent runs
-    still all complete but never see or move each other's output.
+    The lock file lives in a per-user, owner-only directory under the system
+    temp directory, keyed by the crate path, so it never writes into the
+    shared crate. A second run on the same crate waits for the first to finish
+    relocating its artifacts, so concurrent runs still all complete but never
+    see or move each other's output. Serialisation holds for one user and one
+    ``TMPDIR`` on one machine.
     """
     crate = (run.workspace / run.crate_dir).resolve()
     key = hashlib.sha256(str(crate).encode()).hexdigest()[:24]
-    handle = open(Path(tempfile.gettempdir()) / f"ligature-creusot-{key}.lock", "w")
+    lock_dir = Path(tempfile.gettempdir()) / f"ligature-locks-{os.getuid()}"
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        if lock_dir.stat().st_uid != os.getuid() or lock_dir.is_symlink():
+            raise OSError(f"{lock_dir} is not an owner-only directory")
+        descriptor = os.open(
+            lock_dir / f"creusot-{key}.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as exc:
+        raise VerifierRunError(
+            "creusot-lock-unavailable",
+            f"cannot take the per-crate Creusot run lock: {exc}",
+        ) from exc
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
     finally:
-        handle.close()
+        os.close(descriptor)
 
 
 def _relocate_creusot_outputs(run: "VerifierRun") -> None:
     """Move this run's Creusot proof artifacts into ``run.proof_dir``.
 
-    The run refuses to start when either crate-local path already exists, so
-    anything found here was produced by this run.
+    The run refuses to start when either crate-local path already exists and
+    holds the per-crate lock, so anything found here was produced by this run,
+    unless something outside Ligature (a manual ``cargo creusot``) wrote to the
+    same crate meanwhile; that cannot be detected. If a move fails, the
+    leftovers are removed so they cannot block the next run.
     """
     target, proofs = _creusot_generated_paths(run)
-    if target.is_dir():
-        destination = run.proof_dir / "verif" / target.name
-        if destination.exists():
-            shutil.rmtree(destination)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(target), str(destination))
-    if proofs.is_dir():
-        destination = run.proof_dir / "why3find.proofs"
-        if destination.exists():
-            shutil.rmtree(destination)
-        shutil.move(str(proofs), str(destination))
+    try:
+        if target.is_dir():
+            destination = run.proof_dir / "verif" / target.name
+            if destination.exists():
+                shutil.rmtree(destination)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(target), str(destination))
+        if proofs.is_dir():
+            destination = run.proof_dir / "why3find.proofs"
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.move(str(proofs), str(destination))
+    except OSError:
+        shutil.rmtree(target, ignore_errors=True)
+        shutil.rmtree(proofs, ignore_errors=True)
+        raise
 
 
 def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
@@ -2355,7 +2379,24 @@ def execute_verifier_run(
     runner=subprocess.run,
     timeout: int = 3600,
 ) -> dict:
-    """Execute a resolved run, publish its record atomically and return it."""
+    """Execute a resolved run, publish its record atomically and return it.
+
+    Creusot runs on one crate are serialised: the lock is taken before any
+    pre-flight check, so a run that waited re-validates its pinned inputs
+    against what the earlier run left behind, and is always released.
+    """
+    if run.verifier == "creusot":
+        with _creusot_crate_lock(run):
+            return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
+    return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
+
+
+def _execute_verifier_run_locked(
+    run: VerifierRun,
+    *,
+    runner=subprocess.run,
+    timeout: int = 3600,
+) -> dict:
     # chainlink #245: refuse an absent/unsupported verifier before creating
     # anything or invoking Cargo. --dry-run reports the same condition as a
     # pending warning, and with_command_executable() clears it for a
@@ -2372,6 +2413,17 @@ def execute_verifier_run(
             "run-root-exists",
             f"refusing to reuse the existing verifier run root {run.run_root}",
         )
+    if run.verifier == "creusot":
+        # Checked before anything is created, so a refusal leaves no run root.
+        for existing in _creusot_generated_paths(run):
+            if existing.exists():
+                raise VerifierRunError(
+                    "creusot-output-exists",
+                    f"{_display_path(run.workspace, existing)} already exists; "
+                    "cargo-creusot would write into it and the run could not "
+                    "tell its artifacts from the old ones. Move or remove it first.",
+                    [_display_path(run.workspace, existing)],
+                )
     # B4: enforce the pins taken at resolve time BEFORE creating anything or
     # invoking the verifier. A changed lockfile/configuration is a refusal,
     # not a run that later reports "input changed".
@@ -2457,20 +2509,6 @@ def execute_verifier_run(
     )
     before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
-    creusot_lock = contextlib.ExitStack()
-    if run.verifier == "creusot":
-        generated, proofs = _creusot_generated_paths(run)
-        creusot_lock.enter_context(_creusot_crate_lock(run))
-        for existing in (generated, proofs):
-            if existing.exists():
-                creusot_lock.close()
-                raise VerifierRunError(
-                    "creusot-output-exists",
-                    f"{_display_path(run.workspace, existing)} already exists; "
-                    "cargo-creusot would write into it and the run could not "
-                    "tell its artifacts from the old ones. Move or remove it first.",
-                    [_display_path(run.workspace, existing)],
-                )
     started_at = _now()
     environment = dict(run.environment)
     if runner is subprocess.run:
@@ -2526,14 +2564,13 @@ def execute_verifier_run(
             stderr = f"verifier run failed before completion: {exc}"
     ended_at = _now()
 
+    relocation_error: str | None = None
     if run.verifier == "creusot":
         try:
             _relocate_creusot_outputs(run)
         except OSError as exc:
-            exit_code = None
-            stderr += f"\ncould not relocate Creusot outputs into the run root: {exc}"
-        finally:
-            creusot_lock.close()
+            relocation_error = f"could not relocate Creusot outputs into the run root: {exc}"
+            stderr += f"\n{relocation_error}"
 
     # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
     # binary, which prints a JSON document stream on stdout. Capture the crate
@@ -2582,6 +2619,9 @@ def execute_verifier_run(
             + (f"; removed {', '.join(removed)}" if removed else "")
         )
         status = "failed"
+    elif relocation_error is not None:
+        status = "failed"
+        reason = relocation_error
     elif timed_out:
         status = "failed"
         reason = f"verifier run timed out after {timeout}s"

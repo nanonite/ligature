@@ -1410,6 +1410,65 @@ class ExecutionTest(VerifierRunFixture):
         self.assertIn("error", outcome)
         self.assertEqual(outcome["error"].code, "input-changed")
 
+    def test_an_interrupted_creusot_run_cleans_its_crate_local_output(self):
+        run = self.resolve(run_id="run-creusot-interrupt")
+
+        def interrupted(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").mkdir()
+            raise KeyboardInterrupt
+
+        with patch("verifier_run._run_process", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                verifier_run.execute_verifier_run(run)
+
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
+        self.assertTrue(self._lock_is_free(run))
+        # The crate is usable again: another run is not refused.
+        again = self.fake_run(self.resolve(run_id="run-creusot-after-interrupt"))
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            self.assertEqual(verifier_run.execute_verifier_run(again)["status"], "completed")
+
+    def test_a_dangling_symlink_at_the_output_path_is_refused(self):
+        run = self.resolve(run_id="run-creusot-symlink")
+        link = self.root / "crates/demo/verif/demo_rlib"
+        link.symlink_to(self.root / "does-not-exist")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(caught.exception.code, "creusot-output-exists")
+        self.assertTrue(link.is_symlink())
+
+    def test_the_lock_wait_is_bounded(self):
+        first = self.resolve(run_id="run-creusot-wait-bound-a")
+        second = self.resolve(run_id="run-creusot-wait-bound-b")
+
+        with verifier_run._creusot_crate_lock(first):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                with verifier_run._creusot_crate_lock(second, wait=0.3):
+                    pass
+
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
+
+    def test_a_loose_existing_lock_directory_is_tightened(self):
+        run = self.resolve(run_id="run-creusot-lock-mode")
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        lock_dir = base / f"ligature-locks-{os.getuid()}"
+        lock_dir.mkdir()
+        lock_dir.chmod(0o777)
+
+        with patch("verifier_run.tempfile.gettempdir", return_value=str(base)):
+            with verifier_run._creusot_crate_lock(run):
+                pass
+
+        self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o700)
+
     def test_an_unusable_lock_directory_is_a_refusal_not_a_traceback(self):
         run = self.resolve(run_id="run-creusot-lock-dir")
         with patch("verifier_run.os.open", side_effect=PermissionError("denied")):

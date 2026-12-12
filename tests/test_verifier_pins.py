@@ -166,6 +166,11 @@ class ObservationTest(unittest.TestCase):
             )
         )
 
+    def test_crlf_kani_output_still_parses(self):
+        for output in ("cargo-kani 0.68.0\r\n", "Kani Rust Verifier 0.68.0 (cargo plugin)\r\nCBMC 6.11.0\r\n"):
+            with self.subTest(output=output):
+                self.assertEqual(verifier_pins.normalize_version("kani", output), "0.68.0")
+
     def test_a_bare_kani_line_does_not_match_the_next_line(self):
         for output in ("kani\n0.68.0", "cargo-kani\n0.68.0"):
             with self.subTest(output=output):

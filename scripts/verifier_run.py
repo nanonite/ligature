@@ -48,9 +48,11 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import uuid
 from dataclasses import dataclass, replace
@@ -890,8 +892,23 @@ def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
     return crate / "verif" / directory, crate / "why3find.proofs"
 
 
+def _remove_path(path: Path) -> None:
+    """Best-effort removal of a file, symlink or directory tree."""
+    try:
+        if path.is_symlink() or path.is_file():
+            path.unlink()
+        elif path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
+#: How long (seconds) a run waits for another Creusot run on the same crate.
+CREUSOT_LOCK_WAIT_SECONDS = 3600 + 120
+
+
 @contextlib.contextmanager
-def _creusot_crate_lock(run: "VerifierRun"):
+def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
     """Serialise Creusot runs on one crate: they share crate-local output.
 
     The lock file lives in a per-user, owner-only directory under the system
@@ -908,6 +925,8 @@ def _creusot_crate_lock(run: "VerifierRun"):
         lock_dir.mkdir(mode=0o700, exist_ok=True)
         if lock_dir.stat().st_uid != os.getuid() or lock_dir.is_symlink():
             raise OSError(f"{lock_dir} is not an owner-only directory")
+        if stat.S_IMODE(lock_dir.stat().st_mode) & 0o077:
+            os.chmod(lock_dir, 0o700)
         descriptor = os.open(
             lock_dir / f"creusot-{key}.lock",
             os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
@@ -919,7 +938,25 @@ def _creusot_crate_lock(run: "VerifierRun"):
             f"cannot take the per-crate Creusot run lock: {exc}",
         ) from exc
     try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        deadline = time.monotonic() + (CREUSOT_LOCK_WAIT_SECONDS if wait is None else wait)
+        announced = False
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if time.monotonic() >= deadline:
+                    raise VerifierRunError(
+                        "creusot-lock-unavailable",
+                        f"timed out waiting for another Creusot run on {run.crate_dir} to finish",
+                    ) from exc
+                if not announced:
+                    print(
+                        f"waiting for another Creusot run on {run.crate_dir} to finish",
+                        file=sys.stderr,
+                    )
+                    announced = True
+                time.sleep(0.2)
         yield
     finally:
         os.close(descriptor)
@@ -948,8 +985,8 @@ def _relocate_creusot_outputs(run: "VerifierRun") -> None:
                 shutil.rmtree(destination)
             shutil.move(str(proofs), str(destination))
     except OSError:
-        shutil.rmtree(target, ignore_errors=True)
-        shutil.rmtree(proofs, ignore_errors=True)
+        _remove_path(target)
+        _remove_path(proofs)
         raise
 
 
@@ -2416,7 +2453,7 @@ def _execute_verifier_run_locked(
     if run.verifier == "creusot":
         # Checked before anything is created, so a refusal leaves no run root.
         for existing in _creusot_generated_paths(run):
-            if existing.exists():
+            if os.path.lexists(existing):
                 raise VerifierRunError(
                     "creusot-output-exists",
                     f"{_display_path(run.workspace, existing)} already exists; "
@@ -2509,68 +2546,77 @@ def _execute_verifier_run_locked(
     )
     before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
-    started_at = _now()
-    environment = dict(run.environment)
-    if runner is subprocess.run:
-        timed_out = False
-        try:
-            # All verifiers run from the crate directory, so Cargo discovers
-            # that crate's `.cargo/config.toml` (a `[patch.crates-io]` entry,
-            # for example) and the pinned configuration is actually applied.
-            exit_code, stdout, stderr, timed_out = _run_process(
-                list(run.command),
-                workspace=run.cwd,
-                environment=environment,
-                timeout=timeout,
-            )
-        except OSError as exc:
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run could not be executed: {exc}"
-        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run failed before completion: {exc}"
-    else:
-        timed_out = False
-        try:
-            completed = runner(
-                list(run.command),
-                cwd=run.cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=environment,
-                start_new_session=True,
-            )
-            exit_code = completed.returncode
-            stdout = _as_text(completed.stdout)
-            stderr = _as_text(completed.stderr)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = None
-            stdout = _as_text(
-                exc.stdout if getattr(exc, "stdout", None) is not None else getattr(exc, "output", None)
-            )
-            stderr = _as_text(exc.stderr)
-            stderr += f"\nverifier run timed out after {timeout}s"
-        except OSError as exc:
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run could not be executed: {exc}"
-        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run failed before completion: {exc}"
-    ended_at = _now()
+    try:
+        started_at = _now()
+        environment = dict(run.environment)
+        if runner is subprocess.run:
+            timed_out = False
+            try:
+                # All verifiers run from the crate directory, so Cargo discovers
+                # that crate's `.cargo/config.toml` (a `[patch.crates-io]` entry,
+                # for example) and the pinned configuration is actually applied.
+                exit_code, stdout, stderr, timed_out = _run_process(
+                    list(run.command),
+                    workspace=run.cwd,
+                    environment=environment,
+                    timeout=timeout,
+                )
+            except OSError as exc:
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run could not be executed: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run failed before completion: {exc}"
+        else:
+            timed_out = False
+            try:
+                completed = runner(
+                    list(run.command),
+                    cwd=run.cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=environment,
+                    start_new_session=True,
+                )
+                exit_code = completed.returncode
+                stdout = _as_text(completed.stdout)
+                stderr = _as_text(completed.stderr)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                exit_code = None
+                stdout = _as_text(
+                    exc.stdout if getattr(exc, "stdout", None) is not None else getattr(exc, "output", None)
+                )
+                stderr = _as_text(exc.stderr)
+                stderr += f"\nverifier run timed out after {timeout}s"
+            except OSError as exc:
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run could not be executed: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run failed before completion: {exc}"
+        ended_at = _now()
 
-    relocation_error: str | None = None
-    if run.verifier == "creusot":
-        try:
-            _relocate_creusot_outputs(run)
-        except OSError as exc:
-            relocation_error = f"could not relocate Creusot outputs into the run root: {exc}"
-            stderr += f"\n{relocation_error}"
+        relocation_error: str | None = None
+        if run.verifier == "creusot":
+            try:
+                _relocate_creusot_outputs(run)
+            except OSError as exc:
+                relocation_error = f"could not relocate Creusot outputs into the run root: {exc}"
+                stderr += f"\n{relocation_error}"
+    except BaseException:
+        # An interrupt (Ctrl-C, SIGTERM) or an unexpected error after cargo-creusot
+        # may have started writing: remove its crate-local output so the next
+        # run is not refused by creusot-output-exists, then re-raise.
+        if run.verifier == "creusot":
+            for leftover in _creusot_generated_paths(run):
+                _remove_path(leftover)
+        raise
 
     # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
     # binary, which prints a JSON document stream on stdout. Capture the crate

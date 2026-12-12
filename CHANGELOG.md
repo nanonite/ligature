@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-12
+
 ### Added
 - #276: hardened the Creusot output relocation introduced with #275. `run-verifier` now serialises Creusot runs on one crate with a lock held in the system temp directory (concurrent runs still all complete), refuses a crate whose `verif/<target>_<kind>/` or `why3find.proofs/` already exists instead of publishing a completed run with no outputs, refuses a target kind it cannot map to cargo-creusot's output path, and turns a failed move into a failed run record rather than a traceback. The stale "shared crate directory is never written" wording is corrected. `configure-crate` and `record-assurance` now share one Kani version pattern, and the 0.68 banner alternative no longer matches across a newline.
 - #277: restructured the #276 Creusot lock. `run-verifier` takes the per-crate lock before any pre-flight check (a run that waited re-validates its pinned inputs) and always releases it; the output-exists and target-kind refusals happen before the run root is created, so the run id can be retried; a failed move publishes a failed record with its own reason and removes the half-moved output; the lock file lives in an owner-only per-user directory opened with `O_NOFOLLOW` and mode 0600, and a lock error is a `creusot-lock-unavailable` refusal. Documented limits: serialisation holds for one user and one `TMPDIR`, and a manual `cargo creusot` during a run cannot be told apart from the run's own output. Both Kani version alternatives no longer match across a newline.

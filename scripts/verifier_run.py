@@ -896,6 +896,7 @@ def _remove_path(path: Path) -> bool:
     """Best-effort removal of a file, symlink or directory tree.
 
     Returns False (after a stderr line) when the path could not be removed.
+    A path that cannot even be inspected counts as not removed.
     """
     try:
         if path.is_dir() and not path.is_symlink():
@@ -904,7 +905,14 @@ def _remove_path(path: Path) -> bool:
             path.unlink()
     except OSError as exc:
         print(f"could not remove leftover Creusot output {path}: {exc}", file=sys.stderr)
-    return not os.path.lexists(path)
+        return False
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
 
 
 #: How long (seconds) a run waits for another Creusot run on the same crate.
@@ -996,9 +1004,10 @@ def _relocate_creusot_outputs(run: "VerifierRun") -> None:
             shutil.move(str(proofs), str(destination))
         for leftover in (target, proofs):
             if os.path.lexists(leftover):
-                _remove_path(leftover)
+                removed = _remove_path(leftover)
                 raise OSError(
-                    f"unexpected non-directory Creusot output {leftover.name} was removed"
+                    f"unexpected non-directory Creusot output {leftover.name}"
+                    + (" was removed" if removed else "")
                 )
     except OSError as exc:
         stuck = [p.name for p in (target, proofs) if not _remove_path(p)]
@@ -2637,7 +2646,12 @@ def _execute_verifier_run_locked(
         # run is not refused by creusot-output-exists, then re-raise.
         if run.verifier == "creusot":
             for leftover in _creusot_generated_paths(run):
-                _remove_path(leftover)
+                if not _remove_path(leftover):
+                    print(
+                        f"leftover Creusot output {leftover} could not be removed and "
+                        "will block the next run until it is deleted",
+                        file=sys.stderr,
+                    )
             # The run root and its `.incomplete` marker stay as evidence of the
             # aborted run (every verifier); a retry uses a new run id.
         raise

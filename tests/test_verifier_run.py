@@ -1494,6 +1494,59 @@ class ExecutionTest(VerifierRunFixture):
         self.assertIn("could not be removed", record["reason"])
         self.assertIn("demo_rlib", record["reason"])
 
+    def test_a_non_directory_output_that_cannot_be_removed_is_not_called_removed(self):
+        run = self.resolve(run_id="run-creusot-file-stuck")
+
+        def writes_a_file(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").write_text("not a directory\n")
+            return 0, "Proved\n", "", False
+
+        real_remove = verifier_run._remove_path
+
+        def stuck_remove(path):
+            # The non-directory output cannot be removed (read-only crate).
+            return False if path.name == "why3find.proofs" else real_remove(path)
+
+        with patch("verifier_run._run_process", side_effect=writes_a_file), patch(
+            "verifier_run._remove_path", side_effect=stuck_remove
+        ):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn("was removed", record["reason"])
+        self.assertIn("could not be removed", record["reason"])
+
+    def test_an_uninspectable_leftover_counts_as_not_removed(self):
+        target = self.root / "crates/demo/verif/demo_rlib"
+        target.mkdir(parents=True)
+        with patch("verifier_run.shutil.rmtree", side_effect=OSError("denied")):
+            self.assertFalse(verifier_run._remove_path(target))
+        with patch("verifier_run.os.lstat", side_effect=PermissionError("denied")), patch(
+            "verifier_run.shutil.rmtree"
+        ):
+            self.assertFalse(verifier_run._remove_path(target))
+
+    def test_an_interrupt_names_a_leftover_it_could_not_remove(self):
+        run = self.resolve(run_id="run-creusot-interrupt-stuck")
+
+        def interrupted(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            raise KeyboardInterrupt
+
+        stderr = io.StringIO()
+        with patch("verifier_run._run_process", side_effect=interrupted), patch(
+            "verifier_run.shutil.rmtree", side_effect=OSError("read-only")
+        ), patch("sys.stderr", stderr):
+            with self.assertRaises(KeyboardInterrupt):
+                verifier_run.execute_verifier_run(run)
+
+        self.assertIn("will block the next run", stderr.getvalue())
+
     def test_the_lock_wait_follows_the_run_timeout(self):
         run = self.fake_run(self.resolve(run_id="run-creusot-wait-timeout"))
         seen = {}

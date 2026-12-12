@@ -2150,3 +2150,14 @@ def test_real_verifier_integration_creusot_version_mismatch_rolls_back(tmp_path)
         f"{alternate['version']} ({alternate['executable']}); "
         f"command={alternate['command']}; rollback passed"
     )
+
+
+def test_the_creusot_rust_toolchain_line_pattern():
+    pattern = configure_crate_profile._CREUSOT_TOOLCHAIN_LINE_RE
+    for output in (
+        "Rust toolchain nightly-2026-10-26\n",
+        "Rust toolchain nightly-2026-10-26\r\n",
+    ):
+        assert pattern.search(output).group(1) == "nightly-2026-10-26"
+    assert pattern.search("Rust toolchain\nnightly-2026-10-26\n") is None
+    assert pattern.search("Rust toolchain\r\nnightly-2026-10-26\r\n") is None

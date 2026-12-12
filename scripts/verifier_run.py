@@ -892,8 +892,11 @@ def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
     return crate / "verif" / directory, crate / "why3find.proofs"
 
 
-def _remove_path(path: Path) -> None:
-    """Best-effort removal of a file, symlink or directory tree."""
+def _remove_path(path: Path) -> bool:
+    """Best-effort removal of a file, symlink or directory tree.
+
+    Returns False (after a stderr line) when the path could not be removed.
+    """
     try:
         if path.is_dir() and not path.is_symlink():
             shutil.rmtree(path)
@@ -901,6 +904,7 @@ def _remove_path(path: Path) -> None:
             path.unlink()
     except OSError as exc:
         print(f"could not remove leftover Creusot output {path}: {exc}", file=sys.stderr)
+    return not os.path.lexists(path)
 
 
 #: How long (seconds) a run waits for another Creusot run on the same crate.
@@ -948,7 +952,8 @@ def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
                 if time.monotonic() >= deadline:
                     raise VerifierRunError(
                         "creusot-lock-unavailable",
-                        f"timed out waiting for another Creusot run on {run.crate_dir} to finish",
+                        f"timed out waiting for another Creusot run on {run.crate_dir} "
+                        "to finish; retry once it has ended",
                     ) from exc
                 if not announced:
                     print(
@@ -957,14 +962,12 @@ def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
                     )
                     announced = True
                 time.sleep(0.2)
+            except OSError as exc:
+                raise VerifierRunError(
+                    "creusot-lock-unavailable",
+                    f"cannot take the per-crate Creusot run lock: {exc}",
+                ) from exc
         yield
-    except OSError as exc:
-        if isinstance(exc, VerifierRunError):
-            raise
-        raise VerifierRunError(
-            "creusot-lock-unavailable",
-            f"cannot take the per-crate Creusot run lock: {exc}",
-        ) from exc
     finally:
         os.close(descriptor)
 
@@ -997,9 +1000,13 @@ def _relocate_creusot_outputs(run: "VerifierRun") -> None:
                 raise OSError(
                     f"unexpected non-directory Creusot output {leftover.name} was removed"
                 )
-    except OSError:
-        _remove_path(target)
-        _remove_path(proofs)
+    except OSError as exc:
+        stuck = [p.name for p in (target, proofs) if not _remove_path(p)]
+        if stuck:
+            raise OSError(
+                f"{exc}; leftover {', '.join(stuck)} could not be removed and will "
+                "block the next run until it is deleted"
+            ) from exc
         raise
 
 
@@ -2436,7 +2443,9 @@ def execute_verifier_run(
     against what the earlier run left behind, and is always released.
     """
     if run.verifier == "creusot":
-        with _creusot_crate_lock(run, wait=timeout + 300):
+        with _creusot_crate_lock(
+            run, wait=max(timeout + 300, CREUSOT_LOCK_WAIT_SECONDS)
+        ):
             return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
     return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
 

@@ -1458,6 +1458,42 @@ class ExecutionTest(VerifierRunFixture):
         self.assertIn("No locks available", str(caught.exception))
         self.assertLess(time.monotonic() - started, 5)
 
+    def test_an_oserror_inside_the_lock_is_not_reported_as_a_lock_error(self):
+        run = self.resolve(run_id="run-creusot-body-error")
+        with self.assertRaises(OSError) as caught:
+            with verifier_run._creusot_crate_lock(run):
+                raise OSError(28, "No space left on device")
+        self.assertNotIsInstance(caught.exception, verifier_run.VerifierRunError)
+        self.assertIn("No space left", str(caught.exception))
+
+    def test_a_short_timeout_still_waits_at_least_the_default(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-wait-floor"))
+        seen = {}
+
+        @contextlib.contextmanager
+        def spy(spied_run, *, wait=None):
+            seen["wait"] = wait
+            yield
+
+        with patch("verifier_run._creusot_crate_lock", spy), patch(
+            "verifier_run._run_process", side_effect=self._creusot_ok_process
+        ):
+            verifier_run.execute_verifier_run(run, timeout=60)
+
+        self.assertEqual(seen["wait"], verifier_run.CREUSOT_LOCK_WAIT_SECONDS)
+
+    def test_an_unremovable_leftover_is_named_in_the_failed_record(self):
+        run = self.resolve(run_id="run-creusot-stuck")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process), patch(
+            "verifier_run.shutil.move", side_effect=OSError("cross-device")
+        ), patch("verifier_run.shutil.rmtree", side_effect=OSError("read-only")):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("could not be removed", record["reason"])
+        self.assertIn("demo_rlib", record["reason"])
+
     def test_the_lock_wait_follows_the_run_timeout(self):
         run = self.fake_run(self.resolve(run_id="run-creusot-wait-timeout"))
         seen = {}

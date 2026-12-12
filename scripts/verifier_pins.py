@@ -49,7 +49,7 @@ _EXECUTABLE_NAMES = {
     "verus": ("verus",),
 }
 
-_CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
+_CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot[ \t]+(\S+)[ \t\r]*$")
 # Kani's ``--version`` output has two shapes in the wild: the release banner
 # ``Kani Rust Verifier 0.68.0 (cargo plugin)`` (with an optional build id
 # before the plugin tag) and the legacy ``cargo-kani 0.68.0`` / standalone
@@ -57,7 +57,7 @@ _CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
 # version and must not be mistaken for one.
 _KANI_VERSION_RE = re.compile(
     r"(?m)^(?:cargo-kani|kani)[ \t]+(\S+)[ \t\r]*$"
-    r"|^(?:Kani Rust Verifier)[ \t]+(\S+)(?:[ \t]+\([^)]*\))*[ \t\r]*$"
+    r"|^(?:Kani Rust Verifier)[ \t]+(\S+)(?:[ \t]+\([^)\r\n]*\))*[ \t\r]*$"
 )
 #: Shared with configure-crate so both probes accept the same banner shapes.
 KANI_VERSION_RE = _KANI_VERSION_RE

@@ -166,6 +166,21 @@ class ObservationTest(unittest.TestCase):
             )
         )
 
+    def test_unstripped_crlf_and_multiline_shapes_use_the_shared_patterns(self):
+        pattern = verifier_pins.KANI_VERSION_RE
+        match = pattern.search("cargo-kani 0.68.0\r\n")
+        self.assertEqual(match.group(1), "0.68.0")
+        banner = pattern.search("Kani Rust Verifier 0.68.0 (cargo plugin)\r\nCBMC 6.11.0\r\n")
+        self.assertEqual(banner.group(2), "0.68.0")
+        self.assertIsNone(pattern.search("Kani Rust Verifier 0.68.0 (cargo\nplugin)"))
+        self.assertIsNone(
+            verifier_pins.normalize_version("creusot", "cargo-creusot\n0.16.0")
+        )
+        self.assertEqual(
+            verifier_pins.normalize_version("creusot", "cargo-creusot 0.16.0\r\n"),
+            "0.16.0",
+        )
+
     def test_crlf_kani_output_still_parses(self):
         for output in ("cargo-kani 0.68.0\r\n", "Kani Rust Verifier 0.68.0 (cargo plugin)\r\nCBMC 6.11.0\r\n"):
             with self.subTest(output=output):

@@ -116,7 +116,7 @@ _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*
 #: plugin answers the ``version`` subcommand (the argv cargo passes for
 #: ``cargo creusot version``); it does not implement ``--version`` at all, so
 #: probing that flag proves nothing about the installed identity.
-_CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
+_CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot[ \t]+(\S+)[ \t\r]*$")
 _KANI_VERSION_LINE_RE = verifier_pins.KANI_VERSION_RE
 _CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain\s+(\S+)\s*$")
 

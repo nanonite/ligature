@@ -1,4 +1,5 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
+import contextlib
 import copy
 import dataclasses
 import hashlib
@@ -1427,7 +1428,9 @@ class ExecutionTest(VerifierRunFixture):
         self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
         self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
         self.assertTrue(self._lock_is_free(run))
-        # The crate is usable again: another run is not refused.
+        # The aborted run keeps its .incomplete root as evidence; the crate
+        # itself is usable again under a new run id.
+        self.assertTrue((run.run_root / ".incomplete").is_file())
         again = self.fake_run(self.resolve(run_id="run-creusot-after-interrupt"))
         with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
             self.assertEqual(verifier_run.execute_verifier_run(again)["status"], "completed")
@@ -1443,6 +1446,50 @@ class ExecutionTest(VerifierRunFixture):
 
         self.assertEqual(caught.exception.code, "creusot-output-exists")
         self.assertTrue(link.is_symlink())
+
+    def test_a_real_flock_error_is_not_reported_as_contention(self):
+        run = self.resolve(run_id="run-creusot-enolck")
+        started = time.monotonic()
+        with patch("verifier_run.fcntl.flock", side_effect=OSError(37, "No locks available")):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                with verifier_run._creusot_crate_lock(run, wait=30):
+                    pass
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
+        self.assertIn("No locks available", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_the_lock_wait_follows_the_run_timeout(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-wait-timeout"))
+        seen = {}
+
+        @contextlib.contextmanager
+        def spy(spied_run, *, wait=None):
+            seen["wait"] = wait
+            yield
+
+        with patch("verifier_run._creusot_crate_lock", spy), patch(
+            "verifier_run._run_process", side_effect=self._creusot_ok_process
+        ):
+            verifier_run.execute_verifier_run(run, timeout=7200)
+
+        self.assertEqual(seen["wait"], 7500)
+
+    def test_a_non_directory_creusot_output_fails_the_run_and_is_removed(self):
+        run = self.resolve(run_id="run-creusot-file-output")
+
+        def writes_a_file(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").write_text("not a directory\n")
+            return 0, "Proved\n", "", False
+
+        with patch("verifier_run._run_process", side_effect=writes_a_file):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("non-directory Creusot output", record["reason"])
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
 
     def test_the_lock_wait_is_bounded(self):
         first = self.resolve(run_id="run-creusot-wait-bound-a")

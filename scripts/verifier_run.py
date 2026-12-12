@@ -895,12 +895,12 @@ def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
 def _remove_path(path: Path) -> None:
     """Best-effort removal of a file, symlink or directory tree."""
     try:
-        if path.is_symlink() or path.is_file():
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
             path.unlink()
-        elif path.is_dir():
-            shutil.rmtree(path, ignore_errors=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"could not remove leftover Creusot output {path}: {exc}", file=sys.stderr)
 
 
 #: How long (seconds) a run waits for another Creusot run on the same crate.
@@ -944,7 +944,7 @@ def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
-            except OSError as exc:
+            except BlockingIOError as exc:
                 if time.monotonic() >= deadline:
                     raise VerifierRunError(
                         "creusot-lock-unavailable",
@@ -958,6 +958,13 @@ def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
                     announced = True
                 time.sleep(0.2)
         yield
+    except OSError as exc:
+        if isinstance(exc, VerifierRunError):
+            raise
+        raise VerifierRunError(
+            "creusot-lock-unavailable",
+            f"cannot take the per-crate Creusot run lock: {exc}",
+        ) from exc
     finally:
         os.close(descriptor)
 
@@ -984,6 +991,12 @@ def _relocate_creusot_outputs(run: "VerifierRun") -> None:
             if destination.exists():
                 shutil.rmtree(destination)
             shutil.move(str(proofs), str(destination))
+        for leftover in (target, proofs):
+            if os.path.lexists(leftover):
+                _remove_path(leftover)
+                raise OSError(
+                    f"unexpected non-directory Creusot output {leftover.name} was removed"
+                )
     except OSError:
         _remove_path(target)
         _remove_path(proofs)
@@ -2423,7 +2436,7 @@ def execute_verifier_run(
     against what the earlier run left behind, and is always released.
     """
     if run.verifier == "creusot":
-        with _creusot_crate_lock(run):
+        with _creusot_crate_lock(run, wait=timeout + 300):
             return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
     return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
 
@@ -2616,6 +2629,8 @@ def _execute_verifier_run_locked(
         if run.verifier == "creusot":
             for leftover in _creusot_generated_paths(run):
                 _remove_path(leftover)
+            # The run root and its `.incomplete` marker stay as evidence of the
+            # aborted run (every verifier); a retry uses a new run id.
         raise
 
     # chainlink #222: cargo-verus's --output-json is forwarded to the Verus

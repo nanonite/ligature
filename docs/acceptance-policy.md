@@ -73,10 +73,13 @@ The command:
 
 1. refuses if the policy path is not a protected-root document, or if the
    reviewer is a declared verifier-agent or supervisor;
-2. requires exactly one rule per `(artifact_kind, risk_tier)` and refuses
+2. requires exactly one rule per `(artifact_kind, risk_tier)`, validates the
+   optional `default_risk_tier` / `artifact_risk_tiers` mapping, and refuses
    any rule that tries to make a reserved category agent-approvable;
-3. stamps the policy's `review` block (`reviewer`, `reviewed_at`) and writes
-   the file atomically;
+3. reads and checks the acceptance ledger *before* touching the policy, then
+   stamps the policy's `review` block (`reviewer`, `reviewed_at`) and writes
+   the file atomically; if the pin append then fails, the original bytes are
+   restored (chainlink #284);
 4. appends one signed acceptance row to
    `ci/results/acceptance_policy.jsonl`, binding the exact policy bytes
    (`policy_sha256`), policy id/version, reviewer and date.
@@ -102,17 +105,30 @@ Schema: [`docs/acceptance-policy-schema.json`](acceptance-policy-schema.json).
   "schema_version": "1.0",
   "policy_id": "AP-swisstable-stage3",
   "version": "swisstable-stage3@1.0",
+  "default_risk_tier": "high",
+  "artifact_risk_tiers": [
+    {"path_glob": "crates/*/specs/_boundaries/*.json", "risk_tier": "medium"},
+    {"path_glob": "crates/*/specs/_bridges/*.json",    "risk_tier": "medium"}
+  ],
   "rules": [
     {"artifact_kind": "concept",     "risk_tier": "low",    "authority": "verifier-agent-allowed"},
     {"artifact_kind": "boundary",    "risk_tier": "medium", "authority": "verifier-agent-allowed"},
     {"artifact_kind": "interaction", "risk_tier": "low",    "authority": "verifier-agent-allowed"},
-    {"artifact_kind": "bridge",      "risk_tier": "low",    "authority": "verifier-agent-allowed"},
+    {"artifact_kind": "bridge",      "risk_tier": "medium", "authority": "verifier-agent-allowed"},
     {"artifact_kind": "witness",     "risk_tier": "low",    "authority": "verifier-agent-allowed"}
   ],
   "spot_check": {"percentage": 10},
   "review": {"reviewer": "alice", "reviewed_at": "2026-12-12"}
 }
 ```
+
+The risk tier is **derived, never caller-chosen** (chainlink #284). Each
+artifact path is matched against `artifact_risk_tiers` (workspace-relative
+bounded globs); the highest matching tier wins, and with no match the
+`default_risk_tier` applies. The default is `high`, so an unmapped artifact
+stays human-required. `verify-stage` and `approve-stage` both compute the
+tier this way; an optional `--risk-tier` may restate the derived tier or
+raise it, and a lower value is refused rather than honored.
 
 The authority vocabulary is:
 
@@ -144,11 +160,12 @@ everything. That is today's behaviour and is the default in
 Schema: [`docs/verification-record-schema.json`](verification-record-schema.json).
 
 `ligature verify-stage <stage> --artifact PATH...` writes one record per
-artifact to `ci/results/verifications/<VR-id>.json`. The record is
-deterministic: it contains no wall-clock time and no absolute workspace
-path, so re-running it in a clean archive with the same inputs produces the
-same `verification_id` and byte-identical JSON (sorted keys, two-space
-indent). It binds:
+artifact to `ci/results/verifications/<VR-id>.json`. The deterministic body
+contains no wall-clock time and no absolute workspace path, so re-running it
+in a clean archive with the same inputs reproduces the same
+`verification_id` and the same body (sorted keys, two-space indent); the
+written file adds only a `logged_at` timestamp outside that body
+(chainlink #284). It binds:
 
 * the staged draft's SHA-256 and the canonical target's SHA-256 (or null for
   a new artifact);
@@ -163,6 +180,20 @@ indent). It binds:
 * the policy path, policy SHA-256, policy id and version (or null when no
   policy file was loaded);
 * one entry per check with its status and a hash of its inputs.
+
+The deterministic body is everything above. The written file additionally
+carries `logged_at`, the real write instant (chainlink #284), so
+`approve-stage` can select the newest record; it is excluded from
+`verification_id` and `record_sha256`, so a re-run with the same inputs keeps
+the same id and an existing attested record is never overwritten. Older
+records without the field are ordered by their file mtime.
+
+The author identity/run id is recorded here and carried into the approval
+row, so the approval cannot substitute a different author. Real signed author
+attestation (an author-signed stage record rather than a caller-supplied
+string) is **chainlink #285**, not this slice; `verify-stage` already refuses
+an `--author`/`--author-run` equal to any declared verifier-agent or
+supervisor identity.
 
 Implemented checks reuse existing code rather than re-deriving it:
 
@@ -193,7 +224,8 @@ silently reported as passing:
 --approver-run RUN`:
 
 1. loads the signed policy (or the human-required default);
-2. resolves each artifact's kind and risk tier;
+2. resolves each artifact's kind and derives its risk tier from the signed
+   policy (an optional `--risk-tier` may only restate or raise it);
 3. asks `policy_decision()`. Reserved/high-tier/unknown rules produce a
    pending-human record and **continue with other artifacts**, so one
    human-required artifact never stalls the batch;
@@ -203,19 +235,25 @@ silently reported as passing:
    * names the same verifier identity and run id as `--approver`/`--approver-run`,
    * names an author identity/run id different from the verifier's,
    * carries the current policy SHA-256;
-5. issues a one-shot `verifier-agent` write grant for the exact target path
-   (`authorize-write`, TTL ≤ 900 s, `note` carries the verification id and
-   policy hash), then promotes the draft through the existing
-   `review_checkpoint.approve()` validator path. The review block's reviewer
-   is the verifier identity (`verifier-agent:<id>`); the canonical write is
-   attributed to the grant id;
+5. validates the draft and re-checks the draft/policy hashes *before* issuing
+   the one-shot `verifier-agent` write grant for the exact target path
+   (`authorize-write`, TTL ≤ 900 s, `note` carries the verification id, draft
+   hash and policy hash), so a refusal leaves no active grant. It then builds
+   and validates the approval row, promotes through
+   `review_checkpoint.approve()`, and appends the row last. If the promotion
+   fails after the grant exists, a `grant-revoked` event withdraws it; if the
+   row cannot be appended after promotion, the command reports the partial
+   state instead of claiming approval;
 6. appends one approval row to `ci/results/acceptance_approvals.jsonl` with
    artifact SHA-256, verifier identity, verification record id, policy
    hash, grant id and the approval result.
 
 The one-shot grant is not a second, weaker route into the protected tree:
 `write-set-check` consumes it (and reports it `spent`), and it cannot
-authorize a pattern, another issue, another path, or a longer TTL.
+authorize a pattern, another issue, another path, or a longer TTL. The grant
+reader itself re-derives the lane's shape (one-shot, exact `specs/`/`evidence/`
+path) and a passing verification record backed by the note, so a hand-appended
+line that skips the writer still authorizes nothing.
 
 `approve-stage` exits 0 when every artifact was approved, 3 when at least
 one is pending a human (the batch still processed the rest), and 1 when an
@@ -229,9 +267,11 @@ unexpected check/approval failure occurred. That matches the existing
   fails, `approve-stage` writes
   `ci/results/pending_human_steps/<stage>.<artifact>.json` and an executable
   sibling `.sh`. The script defaults to `DRY=1`: it prints the exact
-  `ligature approve ...` command and exits without writing. `DRY=0
-  REVIEWER=<human> ./<script>.sh` runs it. The record names the artifact,
-  hash, reason, policy, verification id (if any) and script path.
+  `ligature approve ...` command and exits without writing. The command is
+  assigned with shell quoting, so `$REVIEWER` stays literal on the preview
+  path and is expanded only by the `DRY=0` inner `sh -c` (chainlink #284).
+  `DRY=0 REVIEWER=<human> ./<script>.sh` runs it. The record names the
+  artifact, hash, reason, policy, verification id (if any) and script path.
 * **Audit log.** `ci/results/acceptance_approvals.jsonl` is append-only.
   Each row is schema-checked by `scripts/acceptance_policy.py` on read and
   carries the four fields the issue requires: artifact hash, verifier
@@ -264,14 +304,16 @@ Implemented now:
    row.
 5. Pending-human escalation records with `DRY=1` scripts; batch continues.
 6. Audit rows with the required four fields.
+7. #284 hardening: the grant reader enforces the verifier-agent lane on read
+   (one-shot, exact stage-artifact path, backing passing verification record)
+   with closed `invalid-verifier-grant`/`no-verification-record`/`revoked`
+   statuses; the caller cannot lower the policy-derived risk tier; approval
+   validates before minting a grant, builds the audit row before promotion,
+   and withdraws the grant if the promotion fails.
 
 Deferred, explicitly (not silently weakened):
 
 * `auto-on-mechanical-pass` (schema value refused by the loader).
-* Per-artifact risk tiers inside one batch: both verbs take one
-  `--risk-tier` for the run (default `medium`). A stage whose artifacts
-  span tiers therefore takes one invocation per tier, or stays human for
-  the higher tier; a per-artifact tier manifest is a later slice.
 * Verifier-agent approval for evidence, conflict-resolution, callsite
   decisions, promotion and closure — those stay human-required.
 * `decide-callsites --issuer-kind verifier-agent`, `record-ruling` and
@@ -317,3 +359,10 @@ needs a real signing key and is outside this slice.
    matches, is refused;
 6. no policy ⇒ `human-required`, and the existing human `approve` path still
    works unchanged.
+7. #284: a verifier-agent grant is inert on read when it is not one-shot, not
+   an exact `specs/`/`evidence/` path, cites no `VR-` id, cites a record for
+   another path, or no mapping is supplied; a refused approval leaves zero
+   active grants (and a post-grant promotion failure is revoked);
+   `--risk-tier low` is refused for a high-mapped artifact, and an unmapped
+   artifact derives the high default; the pending-human preview script does
+   not expand `$REVIEWER` on the DRY path.

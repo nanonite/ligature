@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/verification-record-schema.json",
   "title": "Stage verification record \u2014 v1.0",
-  "description": "One deterministic acceptance check of one staged artifact, written by `ligature verify-stage`. The record contains no wall-clock time and no absolute workspace path, so the same inputs in a clean archive reproduce the same verification_id and the same bytes. It is an attestation in this repository's audit-trail model (a self-hash bound to a declared verifier identity), not a cryptographic signature. `approve-stage` treats it as one key of a two-key approval: the record must pass, name a different author identity and run id from the verifier, and carry the current policy SHA-256.",
+  "description": "One deterministic acceptance check of one staged artifact, written by `ligature verify-stage`. The deterministic body contains no wall-clock time and no absolute workspace path, so the same inputs in a clean archive reproduce the same verification_id and the same body; the file also carries a `logged_at` write timestamp outside that body (chainlink #284). It is an attestation in this repository's audit-trail model (a self-hash bound to a declared verifier identity), not a cryptographic signature. `approve-stage` treats it as one key of a two-key approval: the record must pass, name a different author identity and run id from the verifier, and carry the current policy SHA-256.",
   "type": "object",
   "required": [
     "schema_version",
@@ -39,6 +39,11 @@
       "type": "string",
       "minLength": 1,
       "description": "The stage label, e.g. stage-3. A label, not a path."
+    },
+    "logged_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Write timestamp (ISO-8601) added by `write_verification_record` (chainlink #284) so `approve-stage` can pick the newest record. Deliberately excluded from `verification_id` and `record_sha256`: the deterministic body still reproduces the same id for the same inputs, and a re-run does not overwrite an existing attested record."
     },
     "artifact": {
       "type": "object",
@@ -318,7 +323,7 @@
     "record_sha256": {
       "type": "string",
       "pattern": "^sha256:[0-9a-f]{64}$",
-      "description": "SHA-256 over the canonical JSON of every other field. Recomputed on read; a tampered record is refused rather than treated as a passing verification."
+      "description": "SHA-256 over the canonical JSON of every field except `logged_at` and this one (chainlink #284). Recomputed on read; a tampered record is refused rather than treated as a passing verification."
     }
   }
 }

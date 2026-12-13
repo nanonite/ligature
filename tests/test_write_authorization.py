@@ -643,19 +643,98 @@ class LedgerStatusTest(WorkspaceFixture):
             ledger.authorizing("ci/manifest/WP-114.json", "delete", issue=114, now=self.now())
         )
 
-    def test_supervisor_authorities_reads_the_whitelist_and_defaults_to_none(self):
-        self.assertEqual(wa.supervisor_authorities(None), frozenset())
-        self.assertEqual(wa.supervisor_authorities({}), frozenset())
-        self.assertEqual(wa.supervisor_authorities({"write_set": None}), frozenset())
+    def test_a_verifier_agent_grant_is_read_only_with_a_backing_verification(self):
+        """Chainlink #284: the verifier-agent lane is enforced on READ too.
+
+        A hand-appended line naming a declared verifier is still not authority
+        unless it is the one-shot exact stage-artifact capability the writer
+        issues AND a passing verification record for that same path backs it.
+        """
+        verification_id = "VR-0123456789abcdef"
+        path = "crates/scheduler/specs/_boundaries/example.json"
+        base = valid_record(
+            path=path,
+            path_kind="exact",
+            one_shot=True,
+            issuer="verifier-01",
+            issuer_kind="verifier-agent",
+            note=f"acceptance verification={verification_id} policy=sha256:{'0' * 64}",
+        )
+        declared = frozenset({"verifier-01"})
+        mapping = {verification_id: path}
+
+        def status(record, *, verifiers=declared, ids=mapping):
+            return self.statuses(
+                self.ledger_with(record),
+                issue=114,
+                verifiers=verifiers,
+                verification_ids=ids,
+                now=self.now(),
+            )
+
+        # The one allowed shape is active.
+        self.assertEqual(status(base), ["active"])
+        # No mapping supplied fails closed.
+        self.assertEqual(status(base, ids=None), ["no-verification-record"])
+        # Not one-shot: a standing verifier capability is refused.
+        standing = valid_record(
+            path=path,
+            path_kind="exact",
+            one_shot=False,
+            issuer="verifier-01",
+            issuer_kind="verifier-agent",
+            note=f"acceptance verification={verification_id}",
+        )
+        self.assertEqual(status(standing), ["invalid-verifier-grant"])
+        # A pattern, even one over a stage tree, is not the one-file capability.
+        pattern = valid_record(
+            path="crates/scheduler/specs/**",
+            path_kind="pattern",
+            one_shot=False,
+            issuer="verifier-01",
+            issuer_kind="verifier-agent",
+            note=f"acceptance verification={verification_id}",
+        )
+        self.assertEqual(status(pattern), ["invalid-verifier-grant"])
+        # Outside specs/ and evidence/ is refused structurally.
+        outside = valid_record(
+            path="scripts/pipeline.py",
+            path_kind="exact",
+            one_shot=True,
+            issuer="verifier-01",
+            issuer_kind="verifier-agent",
+            note=f"acceptance verification={verification_id}",
+        )
+        self.assertEqual(status(outside), ["invalid-verifier-grant"])
+        # A note with no VR id cites no verification record.
         self.assertEqual(
-            wa.supervisor_authorities({"write_set": {"authorized_supervisors": "ci-bot"}}), frozenset()
+            status({**base, "note": "acceptance verification=trust-me"}),
+            ["no-verification-record"],
+        )
+        # A VR id for another artifact does not back this path.
+        self.assertEqual(
+            status(base, ids={verification_id: "crates/scheduler/specs/other.json"}),
+            ["no-verification-record"],
         )
         self.assertEqual(
-            wa.supervisor_authorities(
-                {"write_set": {"authorized_supervisors": ["ci-bot", "", 7, "other"]}}
-            ),
-            frozenset({"ci-bot", "other"}),
+            status(base, ids={}),
+            ["no-verification-record"],
         )
+
+    def test_a_revoked_grant_is_reported_and_authorizes_nothing(self):
+        """Chainlink #284: a grant issued for a promotion that then failed is
+        withdrawn by a later `grant-revoked` event, never by editing the line."""
+        record = valid_record()
+        revocation = {
+            "event": wa.REVOKE_EVENT,
+            "schema_version": wa.GRANT_SCHEMA_VERSION,
+            "grant_id": record["grant_id"],
+            "revoked_at": ISSUED,
+            "reason": "simulated promotion failure",
+        }
+        ledger = self.ledger_with(record, revocation)
+        self.assertEqual(self.statuses(ledger, issue=114, now=self.now()), ["revoked"])
+        self.assertEqual(ledger.active_grants(issue=114, now=self.now()), [])
 
 
 class AuthorizeWriteTest(WorkspaceFixture):

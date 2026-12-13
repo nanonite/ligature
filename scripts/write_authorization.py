@@ -69,7 +69,10 @@ passing verification record for that exact path under the current signed
 acceptance policy is required. A declared automation identity is refused
 structurally when it asks for an `issuer-kind human` grant. `--note` is
 recorded as audit metadata and is deliberately excluded from the grant id: no
-prose field is ever read when deciding whether a grant authorizes a write.
+free-form prose is read when deciding whether a grant authorizes a write.
+The one machine-checkable value the reader takes from it (chainlink #284) is
+the `VR-...` id that backs a verifier-agent grant -- and a note that cites no
+passing record for the grant path backs nothing.
 
 **Trust model, stated rather than implied.** The ledger is an audit trail,
 not a signature -- the same model `record-ruling`/`human_rulings.jsonl` and
@@ -101,6 +104,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -124,6 +128,19 @@ from validate_work_package import _pattern_covers_path  # noqa: E402
 GRANT_LEDGER_REL = "ci/results/protected-writes.jsonl"
 
 GRANT_SCHEMA_VERSION = "1.0"
+
+#: The one non-grant event the ledger reader acts on. A `grant-revoked` line
+#: names a grant id and revokes every earlier record with that id; it is never
+#: itself a capability. Chainlink #284 needs it so a grant issued for an
+#: approval that then failed does not stay live when there is no supported way
+#: to delete an append-only line.
+REVOKE_EVENT = "grant-revoked"
+
+#: The verification-record id form (`VR-` plus sixteen hex digits), found in a
+#: verifier-agent grant's `note`. `note` is the one audit field outside the
+#: grant binding; chainlink #284 makes the reader consult it for exactly one
+#: machine-checkable fact -- which verification record backs this grant.
+_VERIFICATION_ID_RE = re.compile(r"VR-[0-9a-f]{16}")
 
 OP_WRITE = "write"
 OP_DELETE = "delete"
@@ -165,6 +182,19 @@ def _verifier_agent_writable(rel: str) -> bool:
     parts = [part for part in rel.split("/") if part]
     return any(segment in parts[:-1] for segment in VERIFIER_AGENT_WRITABLE_SEGMENTS)
 
+
+def _verification_ids_in_note(note: str | None) -> tuple[str, ...]:
+    """The `VR-...` ids a grant note cites, in order, without duplicates.
+
+    The note is audit metadata and is deliberately outside `grant_id`, so it
+    cannot make a real grant invalid by prose alone. It *is* read for this one
+    value (chainlink #284): a verifier-agent grant's authority is the passing
+    verification record it names, and a note that names none backs nothing.
+    """
+    if not isinstance(note, str):
+        return ()
+    return tuple(dict.fromkeys(_VERIFICATION_ID_RE.findall(note)))
+
 PATH_KIND_EXACT = "exact"
 PATH_KIND_PATTERN = "pattern"
 
@@ -200,23 +230,42 @@ PATH_KIND_PATTERN = "pattern"
 #:   * `expired` -- `now >= expires_at`, recomputed from the binding.
 #:   * `unverified-issuer` -- a supervisor (or, since chainlink #283, a
 #:     verifier-agent) the descriptor does not declare.
+#:   * `invalid-verifier-grant` -- a verifier-agent record that is not the
+#:     narrow one-shot, exact-path, stage-artifact capability the lane is.
+#:     Chainlink #284: the reader re-derives that shape rather than trusting
+#:     the writer, so a hand-appended line cannot widen the lane to a
+#:     standing grant or a `scripts/**` pattern.
+#:   * `no-verification-record` -- a verifier-agent record whose note cites no
+#:     `VR-...` id, or cites one that is absent from the passing verification
+#:     records supplied for this read, or cites one whose artifact path is not
+#:     the grant path. No mapping supplied fails closed: a verifier-agent grant
+#:     is only ever authority because a passing verification record backs it.
+#:   * `revoked` -- a later `grant-revoked` event names this grant id. Used by
+#:     `approve-stage` when a grant was issued but the promotion it authorized
+#:     then failed, so no active grant is left behind (chainlink #284).
 #:   * `active` -- authorizes.
 STATUS_LEDGER_PROTECTED = "ledger-protected"
 STATUS_DUPLICATE = "duplicate"
+STATUS_REVOKED = "revoked"
 STATUS_NO_ISSUE = "no-issue-named"
 STATUS_OTHER_ISSUE = "other-issue"
 STATUS_NOT_YET_ISSUED = "not-yet-issued"
 STATUS_EXPIRED = "expired"
 STATUS_UNVERIFIED_ISSUER = "unverified-issuer"
+STATUS_INVALID_VERIFIER_GRANT = "invalid-verifier-grant"
+STATUS_NO_VERIFICATION_RECORD = "no-verification-record"
 STATUS_ACTIVE = "active"
 GRANT_STATUSES = (
     STATUS_LEDGER_PROTECTED,
     STATUS_DUPLICATE,
+    STATUS_REVOKED,
     STATUS_NO_ISSUE,
     STATUS_OTHER_ISSUE,
     STATUS_NOT_YET_ISSUED,
     STATUS_EXPIRED,
     STATUS_UNVERIFIED_ISSUER,
+    STATUS_INVALID_VERIFIER_GRANT,
+    STATUS_NO_VERIFICATION_RECORD,
     STATUS_ACTIVE,
 )
 
@@ -230,12 +279,14 @@ _GRANT_ID_HEX_DIGITS = 12
 
 #: The fields a grant's authority is *of*. Every one is recomputed on read
 #: (types, vocabulary, the expiry relation, and the id), so none of them is
-#: stored-and-trusted. `note` is the one field outside this list, and it is
-#: audit metadata only: prose that never authorizes anything must not be able
-#: to invalidate a real record either. The record carries nothing else -- no
-#: `logged_at`, no separate append timestamp -- because `issued_at` already
-#: says when the grant was issued, and a second clock reading would be one
-#: more value a hand-written line could disagree with for no gain.
+#: stored-and-trusted. `note` is the one field outside this list: no free-form
+#: prose in it authorizes anything, so it cannot invalidate a real record
+#: either. The reader takes exactly one machine-checkable value from it -- the
+#: `VR-...` id backing a verifier-agent grant (chainlink #284). The record
+#: carries nothing else -- no `logged_at`, no separate append timestamp --
+#: because `issued_at` already says when the grant was issued, and a second
+#: clock reading would be one more value a hand-written line could disagree
+#: with for no gain.
 _BINDING_FIELDS = (
     "issue",
     "path",
@@ -359,9 +410,10 @@ def grant_id_for(binding: dict) -> str:
     of, so a record cannot be edited into a different authorization while
     keeping its id (the reader recomputes this and rejects a disagreement).
 
-    Deliberately excludes `note`, the only field outside the binding:
-    audit metadata that authorizes nothing should not be able to change an id
-    either.
+    Deliberately excludes `note`, the only field outside the binding: no
+    free-form audit text should be able to change an id, and the one value the
+    reader takes from it (a verifier-agent grant's `VR-...` backing id) is
+    checked against the verification records, not trusted into the id.
     """
     canonical = json.dumps(
         {field: binding[field] for field in _BINDING_FIELDS},
@@ -569,6 +621,7 @@ class GrantLedger:
     path: Path | None = None
     entries: list[Grant] = field(default_factory=list)
     rejected: list[RejectedGrant] = field(default_factory=list)
+    revoked: dict[str, int] = field(default_factory=dict)
     ignored: int = 0
     error: str | None = None
 
@@ -598,11 +651,15 @@ class GrantLedger:
         now: datetime,
         ledger_protected: str | None = None,
         verifiers: frozenset[str] = frozenset(),
+        revoked_line: int | None = None,
+        verification_ids: dict[str, str] | None = None,
     ) -> str:
         if ledger_protected is not None:
             return STATUS_LEDGER_PROTECTED
         if last_line[grant.grant_id] != grant.line:
             return STATUS_DUPLICATE
+        if revoked_line is not None and revoked_line > grant.line:
+            return STATUS_REVOKED
         if issue is None:
             return STATUS_NO_ISSUE
         if grant.issue != issue:
@@ -615,8 +672,34 @@ class GrantLedger:
             return STATUS_EXPIRED
         if grant.issuer_kind == ISSUER_KIND_SUPERVISOR and grant.issuer not in supervisors:
             return STATUS_UNVERIFIED_ISSUER
-        if grant.issuer_kind == ISSUER_KIND_VERIFIER_AGENT and grant.issuer not in verifiers:
-            return STATUS_UNVERIFIED_ISSUER
+        if grant.issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
+            if grant.issuer not in verifiers:
+                return STATUS_UNVERIFIED_ISSUER
+            # Chainlink #284: enforce the lane's shape on READ. A
+            # verifier-agent capability is one-shot, an exact stage-artifact
+            # path, and backed by a passing verification record for that same
+            # path. The writer refuses every other shape; the reader has to
+            # hold the same rule when the line was appended by something else.
+            if (
+                not grant.one_shot
+                or grant.path_kind != PATH_KIND_EXACT
+                or not _verifier_agent_writable(grant.path)
+            ):
+                return STATUS_INVALID_VERIFIER_GRANT
+            cited = _verification_ids_in_note(grant.note)
+            if not cited:
+                return STATUS_NO_VERIFICATION_RECORD
+            # A mapping (verification id -> artifact path) is supplied by the
+            # consumer from the passing verification records it can read. No
+            # mapping at all fails closed: this lane is authority only because
+            # a passing record exists, never by a grant alone.
+            backed = {
+                verification_ids[verification_id]
+                for verification_id in cited
+                if verification_ids is not None and verification_id in verification_ids
+            }
+            if grant.path not in backed:
+                return STATUS_NO_VERIFICATION_RECORD
         return STATUS_ACTIVE
 
     def statuses(
@@ -627,6 +710,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
+        verification_ids: dict[str, str] | None = None,
     ) -> list[tuple[Grant, str]]:
         """Every usable record with its status, in ledger order -- the audit
         view, so a report can say why a grant did not authorize as well as
@@ -642,13 +726,31 @@ class GrantLedger:
         whitelist. It is re-verified here every run, exactly as `supervisors`
         is: withdrawing an identity from the descriptor withdraws its grants
         on the next run.
+
+        `verification_ids` maps a passing verification record id to its
+        artifact path (`passing_verification_ids`). A verifier-agent grant is
+        `active` only when its note cites one of those ids and the grant path
+        is that record's artifact path; no mapping fails closed. Chainlink #284.
         """
         moment = now or datetime.now(timezone.utc)
         last_line: dict[str, int] = {}
         for grant in self.entries:
             last_line[grant.grant_id] = max(last_line.get(grant.grant_id, grant.line), grant.line)
         return [
-            (grant, self._status(grant, last_line, issue, supervisors, moment, ledger_protected, verifiers))
+            (
+                grant,
+                self._status(
+                    grant,
+                    last_line,
+                    issue,
+                    supervisors,
+                    moment,
+                    ledger_protected,
+                    verifiers,
+                    self.revoked.get(grant.grant_id),
+                    verification_ids,
+                ),
+            )
             for grant in self.entries
         ]
 
@@ -660,6 +762,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
+        verification_ids: dict[str, str] | None = None,
     ) -> list[Grant]:
         """The records that authorize something right now, in ledger order."""
         return [
@@ -670,6 +773,7 @@ class GrantLedger:
                 verifiers=verifiers,
                 now=now,
                 ledger_protected=ledger_protected,
+                verification_ids=verification_ids,
             )
             if status == STATUS_ACTIVE
         ]
@@ -684,6 +788,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
+        verification_ids: dict[str, str] | None = None,
     ) -> Grant | None:
         """The record authorizing `op` at `rel`, or None."""
         return authorizing_grant(
@@ -693,6 +798,7 @@ class GrantLedger:
                 verifiers=verifiers,
                 now=now,
                 ledger_protected=ledger_protected,
+                verification_ids=verification_ids,
             ),
             rel,
             op,
@@ -774,6 +880,18 @@ def read_grant_ledger(workspace_root: Path, ledger: Path | None = None) -> Grant
             )
             continue
         if not isinstance(record, dict) or record.get("event") != "grant":
+            if isinstance(record, dict) and record.get("event") == REVOKE_EVENT:
+                revoked_id = record.get("grant_id")
+                if isinstance(revoked_id, str) and revoked_id:
+                    result.revoked[revoked_id] = lineno
+                else:
+                    result.rejected.append(
+                        RejectedGrant(
+                            lineno,
+                            "grant-revoked record names no grant_id, so it revokes nothing",
+                        )
+                    )
+                continue
             result.ignored += 1
             continue
         grant, reason = parse_grant(record, lineno)
@@ -818,6 +936,38 @@ def verifier_agents(descriptor: dict | None) -> frozenset[str]:
     if not isinstance(declared, list):
         return frozenset()
     return frozenset(name for name in declared if isinstance(name, str) and name)
+
+
+def passing_verification_ids(workspace_root: Path) -> dict[str, str]:
+    """The passing verification records a grant read may rely on.
+
+    Chainlink #284: returns `{verification_id: artifact_path}` for every
+    verification record under `ci/results/verifications/` whose `result` is
+    `pass`. `GrantLedger.statuses()` consults this mapping for the
+    verifier-agent lane, so a hand-appended grant naming a verification id
+    that does not exist (or names a passing record for a different artifact)
+    authorizes nothing.
+
+    Fails closed: an unreadable or unusable verification directory returns an
+    empty mapping rather than a partial one. The lazy import keeps
+    `acceptance_policy` (which imports this module at module scope) from
+    becoming a cycle.
+    """
+    from acceptance_policy import read_verification_records
+
+    records, problems = read_verification_records(workspace_root)
+    if problems:
+        return {}
+    mapping: dict[str, str] = {}
+    for record in records:
+        if record.get("result") != "pass":
+            continue
+        artifact = record.get("artifact") or {}
+        verification_id = record.get("verification_id")
+        path = artifact.get("path")
+        if isinstance(verification_id, str) and isinstance(path, str) and path:
+            mapping[verification_id] = path
+    return mapping
 
 
 # ---------------------------------------------------------------------------
@@ -1160,3 +1310,57 @@ def authorize_write(
         stream.flush()
         os.fsync(stream.fileno())
     return grant
+
+
+def revoke_grant(
+    workspace_root: Path,
+    grant: Grant,
+    *,
+    reason: str,
+    revoked_at: str | None = None,
+    ledger: Path | None = None,
+) -> dict:
+    """Append one `grant-revoked` event for `grant`, returning the record.
+
+    Chainlink #284. The ledger is append-only, so a grant that was issued but
+    whose approving operation then failed cannot be deleted. This writes the
+    narrow event the reader acts on (`GrantLedger.revoked`), so the grant is
+    reported `revoked` and authorizes nothing from the next read on.
+
+    Both the grant and the revocation are audit rows, not signatures; this
+    adds no authority, it only withdraws one the caller itself just recorded.
+    """
+    if not isinstance(reason, str) or not reason.strip():
+        raise WriteAuthorizationError(
+            "revoke_grant requires a non-empty reason: a withdrawal with no stated cause is not "
+            "an audit event"
+        )
+    now = datetime.now(timezone.utc)
+    if revoked_at is None:
+        moment = now
+    else:
+        parsed = _parse_timestamp(revoked_at)
+        if parsed is None:
+            raise WriteAuthorizationError(
+                f"--revoked-at {revoked_at!r} is not an ISO-8601 timestamp with a UTC offset"
+            )
+        moment = parsed.astimezone(timezone.utc)
+    ledger_path = grant_ledger_path(workspace_root) if ledger is None else ledger
+    existing = read_grant_ledger(workspace_root, ledger=ledger_path)
+    if existing.error is not None:
+        raise WriteAuthorizationError(
+            f"{existing.error}; fix or remove the damaged ledger before revoking a grant"
+        )
+    record = {
+        "event": REVOKE_EVENT,
+        "schema_version": GRANT_SCHEMA_VERSION,
+        "grant_id": grant.grant_id,
+        "revoked_at": moment.replace(microsecond=0).isoformat(),
+        "reason": reason.strip(),
+    }
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    with ledger_path.open("a") as stream:
+        stream.write(json.dumps(record, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return record

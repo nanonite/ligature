@@ -54,6 +54,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -84,6 +85,7 @@ AUTHORITY_AUTO = "auto-on-mechanical-pass"
 AUTHORITIES = (AUTHORITY_HUMAN, AUTHORITY_VERIFIER, AUTHORITY_AUTO)
 
 RISK_TIERS = ("low", "medium", "high", "critical")
+RISK_ORDER = {tier: index for index, tier in enumerate(RISK_TIERS)}
 
 ARTIFACT_KINDS = (
     "concept",
@@ -195,6 +197,11 @@ class Policy:
     rules: dict[tuple[str, str], str] = field(default_factory=dict)
     raw: dict | None = None
     signed: bool = False
+    #: Chainlink #284: the caller does not choose the tier. A signed policy
+    #: may map artifact paths to a tier (`artifact_risk_tiers`, highest match
+    #: wins) and declares the fallback (`default_risk_tier`, default `high`).
+    default_risk_tier: str = "high"
+    artifact_risk_tiers: tuple[tuple[str, str], ...] = ()
 
     @property
     def is_default(self) -> bool:
@@ -230,6 +237,30 @@ def validate_policy_rules(document: dict) -> None:
     rules = document.get("rules")
     if not isinstance(rules, list):
         raise AcceptanceError("acceptance policy rules must be an array")
+    default_tier = document.get("default_risk_tier", "high")
+    if default_tier not in RISK_TIERS:
+        raise AcceptanceError(
+            f"acceptance policy default_risk_tier {default_tier!r} is not one of {', '.join(RISK_TIERS)}"
+        )
+    mappings = document.get("artifact_risk_tiers", [])
+    if not isinstance(mappings, list):
+        raise AcceptanceError("acceptance policy artifact_risk_tiers must be an array")
+    for index, mapping in enumerate(mappings):
+        context = f"acceptance policy artifact_risk_tiers[{index}]"
+        if not isinstance(mapping, dict):
+            raise AcceptanceError(f"{context} must be an object")
+        glob = mapping.get("path_glob")
+        tier = mapping.get("risk_tier")
+        if not isinstance(glob, str) or not glob.strip():
+            raise AcceptanceError(f"{context}: path_glob must be a non-empty string")
+        if glob.startswith(("/", "~")) or ".." in glob.split("/"):
+            raise AcceptanceError(
+                f"{context}: path_glob {glob!r} must be workspace-relative and must not escape it"
+            )
+        if tier not in RISK_TIERS:
+            raise AcceptanceError(
+                f"{context}: risk_tier {tier!r} is not one of {', '.join(RISK_TIERS)}"
+            )
     seen: set[tuple[str, str]] = set()
     for index, rule in enumerate(rules):
         context = f"acceptance policy rules[{index}]"
@@ -445,7 +476,8 @@ def sign_policy(
         )
 
     try:
-        document = json.loads(path.read_text())
+        original_bytes = path.read_bytes()
+        document = json.loads(original_bytes)
     except (OSError, json.JSONDecodeError) as exc:
         raise AcceptanceError(f"acceptance policy {path} cannot be read as JSON: {exc}") from exc
     if not isinstance(document, dict):
@@ -474,10 +506,13 @@ def sign_policy(
             + "\n".join(f"  - {error.message}" for error in errors)
         )
 
-    # Validation passed; only now touch the protected file.
-    write_atomically(path, json.dumps(document, indent=2) + "\n")
-    digest = sha256_file(path)
+    content = json.dumps(document, indent=2) + "\n"
+    digest = sha256_bytes(content.encode("utf-8"))
 
+    # Chainlink #284: every ledger read/check happens BEFORE the protected
+    # file is rewritten. A damaged ledger used to be discovered only after
+    # the policy bytes had already changed, leaving an unsigned policy on
+    # disk; now a refusal here writes nothing.
     entries, problems = read_policy_ledger(workspace)
     if problems:
         raise AcceptanceError("; ".join(problems))
@@ -502,7 +537,17 @@ def sign_policy(
         "logged_at": datetime.now(timezone.utc).isoformat(),
     }
     entry["acceptance_hash"] = _policy_hash(entry)
-    _append_policy_acceptance(workspace, entry)
+
+    # Validation and every ledger check passed; only now touch the protected
+    # file. If the pin append fails after this point, restore the original
+    # bytes so a policy edit never exists without its signature row.
+    write_atomically(path, content)
+    try:
+        _append_policy_acceptance(workspace, entry)
+    except Exception:
+        # Restore the exact original bytes, not a re-serialization.
+        path.write_bytes(original_bytes)
+        raise
 
     policy = Policy(
         path=path,
@@ -516,6 +561,11 @@ def sign_policy(
         },
         raw=document,
         signed=True,
+        default_risk_tier=document.get("default_risk_tier", "high"),
+        artifact_risk_tiers=tuple(
+            (mapping["path_glob"], mapping["risk_tier"])
+            for mapping in document.get("artifact_risk_tiers", [])
+        ),
     )
     return policy, entry
 
@@ -623,6 +673,11 @@ def load_policy(
         },
         raw=document,
         signed=True,
+        default_risk_tier=document.get("default_risk_tier", "high"),
+        artifact_risk_tiers=tuple(
+            (mapping["path_glob"], mapping["risk_tier"])
+            for mapping in document.get("artifact_risk_tiers", [])
+        ),
     )
 
 
@@ -650,6 +705,48 @@ def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
             f"authority {AUTHORITY_AUTO!r} is not implemented; treat it as human-required"
         )
     return AUTHORITY_VERIFIER if authority == AUTHORITY_VERIFIER else AUTHORITY_HUMAN
+
+
+def derived_risk_tier(policy: Policy, artifact_rel: str) -> str:
+    """The risk tier the signed policy maps `artifact_rel` to.
+
+    Chainlink #284: the caller must not choose the tier. The highest matching
+    `artifact_risk_tiers` entry wins; with no matching entry the policy's
+    `default_risk_tier` applies (and that default is `high`, so an unmapped
+    artifact stays human-required rather than silently medium).
+    """
+    matches = [
+        tier
+        for path_glob, tier in policy.artifact_risk_tiers
+        if write_authorization.protecting_pattern([path_glob], artifact_rel) is not None
+    ]
+    if not matches:
+        return policy.default_risk_tier
+    return max(matches, key=lambda tier: RISK_ORDER[tier])
+
+
+def resolve_risk_tier(policy: Policy, artifact_rel: str, requested: str | None) -> str:
+    """The effective tier for one artifact, refusing a less-conservative claim.
+
+    A `--risk-tier` may restate the derived tier or raise it, never lower it.
+    With no flag, the derived tier is used. A caller that could claim `low`
+    for a `high`-mapped bridge would bypass the always-human high-tier rule,
+    so a lower request is refused rather than silently promoted.
+    """
+    derived = derived_risk_tier(policy, artifact_rel)
+    if requested is None:
+        return derived
+    if requested not in RISK_TIERS:
+        raise AcceptanceError(
+            f"unknown risk tier {requested!r}; choose from {', '.join(RISK_TIERS)}"
+        )
+    if RISK_ORDER[requested] < RISK_ORDER[derived]:
+        raise AcceptanceError(
+            f"--risk-tier {requested!r} is less conservative than the tier the signed policy "
+            f"derives for {artifact_rel!r} ({derived!r}); a policy edit and a fresh human "
+            "signature are the only way to lower it"
+        )
+    return requested
 
 
 # ---------------------------------------------------------------------------
@@ -770,11 +867,15 @@ def _record_without(record: dict, *names: str) -> dict:
 
 
 def verification_record_hash(record: dict) -> str:
-    return sha256_text(canonical_json(_record_without(record, "record_sha256")))
+    # `logged_at` is a real write timestamp (chainlink #284), deliberately
+    # outside the deterministic body: the same inputs still reproduce the same
+    # verification id and the same record hash, while `_find_verification` can
+    # order records by when they were actually written.
+    return sha256_text(canonical_json(_record_without(record, "record_sha256", "logged_at")))
 
 
 def _verification_id_inputs(record: dict) -> dict:
-    return _record_without(record, "verification_id", "record_sha256")
+    return _record_without(record, "verification_id", "record_sha256", "logged_at")
 
 
 def verification_id_for(record: dict) -> str:
@@ -937,16 +1038,30 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
     if validated is None:
         raise AcceptanceError(f"refusing to write an invalid verification record: {reason}")
     path = verification_path(workspace, record)
-    content = json.dumps(record, indent=2, sort_keys=True) + "\n"
     if path.exists():
-        existing = path.read_text()
-        if existing != content:
+        # The deterministic body (everything except `logged_at`) defines the
+        # id. An existing record for the same id is the same attestation; do
+        # not overwrite it, and do not reject a re-run just because its write
+        # timestamp differs (chainlink #284).
+        try:
+            existing = read_verification_record(path)
+        except AcceptanceError as exc:
             raise AcceptanceError(
-                f"verification record {path} already exists with different bytes for the same "
-                "verification id: refusing to overwrite an attested record"
+                f"verification record {path} exists but is unusable: {exc}; refusing to overwrite "
+                "an attested record"
+            ) from exc
+        if existing.get("verification_id") != record.get("verification_id"):
+            raise AcceptanceError(
+                f"verification record {path} already exists for {existing.get('verification_id')!r}, "
+                f"not {record.get('verification_id')!r}: refusing to overwrite an attested record"
             )
         return path
-    write_atomically(path, content)
+    stamped = dict(record)
+    stamped["logged_at"] = datetime.now(timezone.utc).isoformat()
+    validated, reason = validate_verification_record(stamped)
+    if validated is None:  # pragma: no cover -- the record was just built here
+        raise AcceptanceError(f"refusing to write an invalid verification record: {reason}")
+    write_atomically(path, json.dumps(stamped, indent=2, sort_keys=True) + "\n")
     return path
 
 
@@ -969,9 +1084,20 @@ def read_verification_records(workspace: Path) -> tuple[list[dict], list[str]]:
     problems: list[str] = []
     for path in sorted(directory.glob("*.json")):
         try:
-            records.append(read_verification_record(path))
+            record = read_verification_record(path)
         except AcceptanceError as exc:
             problems.append(str(exc))
+            continue
+        if "logged_at" not in record:
+            # Older records carry no write timestamp. The file's own mtime is
+            # the real recorded instant, so ordering by it is not a guess.
+            try:
+                mtime = path.stat().st_mtime
+            except OSError:
+                mtime = 0
+            record = dict(record)
+            record["logged_at"] = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+        records.append(record)
     return records, problems
 
 
@@ -1010,6 +1136,22 @@ def verify_artifact(
         raise AcceptanceError("--author and --author-run are required: a verification needs the author identity/run it is checking")
     if not verifier_identity or not verifier_run_id:
         raise AcceptanceError("--verifier and --verifier-run are required")
+    # Chainlink #284: a declared verifier-agent/supervisor identity cannot be
+    # the author either, and neither can its run id. Without this, an agent
+    # could name a verifier's identity as `--author` and then verify its own
+    # artifact under the "different identity" rule. Real author attestation
+    # (a signed author/stage record) is chainlink #285; this is the structural
+    # half available in this slice.
+    declared_automation = write_authorization.verifier_agents(
+        descriptor
+    ) | write_authorization.supervisor_authorities(descriptor)
+    for label, value in (("--author", author_identity), ("--author-run", author_run_id)):
+        if value in declared_automation:
+            raise AcceptanceError(
+                f"{label} {value!r} equals a declared verifier-agent/supervisor identity: the "
+                "author of an artifact cannot be an automation identity that is allowed to verify "
+                "or approve it (chainlink #284; signed author attestation is #285)"
+            )
     if author_identity == verifier_identity:
         raise AcceptanceError(
             f"author identity {author_identity!r} equals verifier identity: the authoring agent "
@@ -1384,7 +1526,14 @@ def build_approval_record(
     return record
 
 
-def append_approval(workspace: Path, record: dict) -> Path:
+def validate_approval_record(record: object) -> dict:
+    """Validate one approval row without appending it.
+
+    Chainlink #284 builds and validates the row BEFORE promotion, so a row
+    that cannot be audited cannot promote an artifact in the first place.
+    """
+    if not isinstance(record, dict):
+        raise AcceptanceError("approval row is not a JSON object")
     schema = _load_schema("acceptance-approval-schema.json")
     errors = list(make_validator(schema).iter_errors(record))
     if errors:
@@ -1396,6 +1545,11 @@ def append_approval(workspace: Path, record: dict) -> Path:
         raise AcceptanceError("approval row does not hash to its own binding")
     if record.get("approval_id") != approval_id_for(record):
         raise AcceptanceError("approval id does not match its binding")
+    return record
+
+
+def append_approval(workspace: Path, record: dict) -> Path:
+    validate_approval_record(record)
     path = approval_ledger_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as stream:
@@ -1463,13 +1617,22 @@ def _slug(rel: str) -> str:
 
 
 def _preview_script(command: str, reason: str) -> str:
+    """The DRY=1 pending-human script.
+
+    Chainlink #284: `cmd` is assigned with `shlex.quote`, so the string is a
+    single-quoted literal. In particular `$REVIEWER` stays literal under
+    `set -eu` on the DRY=1 preview path (it used to be expanded at assignment
+    time and abort when unset). On the DRY=0 path the variable is required and
+    expanded by the inner `sh -c`, where a reviewer value containing a quote or
+    a path containing `$`/backticks cannot change the parse.
+    """
     return (
         "#!/bin/sh\n"
         "# Generated by Ligature for a human-required acceptance step (chainlink #283).\n"
         f"# Reason: {reason.replace(chr(10), ' ')}\n"
         "set -eu\n"
         ': "${DRY:=1}"\n'
-        f"cmd={json.dumps(command)}\n"
+        f"cmd={shlex.quote(command)}\n"
         'if [ "$DRY" = 1 ]; then\n'
         "  printf '%s\\n' \"$cmd\"\n"
         "  exit 0\n"

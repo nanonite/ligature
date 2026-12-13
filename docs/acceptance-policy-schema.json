@@ -98,6 +98,45 @@
         }
       }
     },
+    "default_risk_tier": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "default": "high",
+      "description": "The tier an artifact gets when no artifact_risk_tiers entry matches. Chainlink #284: the caller cannot choose the tier with a flag; verify-stage/approve-stage derive it from this signed policy, and a lower --risk-tier is refused. Defaults to high, so an unmapped artifact stays human-required."
+    },
+    "artifact_risk_tiers": {
+      "type": "array",
+      "description": "Path mappings for the derived risk tier (chainlink #284). The highest matching entry wins; see default_risk_tier for the fallback. Paths are workspace-relative globs.",
+      "items": {
+        "type": "object",
+        "required": [
+          "path_glob",
+          "risk_tier"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path_glob": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A workspace-relative bounded glob, e.g. crates/*/specs/_bridges/*.json."
+          },
+          "risk_tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ]
+          }
+        }
+      }
+    },
     "review": {
       "type": "object",
       "description": "Filled by `ligature sign-acceptance-policy`, never by the authoring agent. The acceptance ledger's latest row for this path must name the same reviewer/date and the exact file SHA-256.",

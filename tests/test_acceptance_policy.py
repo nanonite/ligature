@@ -17,17 +17,21 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 import acceptance_policy
 import pipeline
+import write_authorization
 from schema_utils import make_validator
 
 BOUNDARY_ID = "scheduler_dispatch__to__task_queue_pop_ready"
@@ -38,11 +42,27 @@ VERIFIER = "verifier-01"
 AUTHOR = "author-01"
 
 
-def _policy_document(rules=None, version="acceptance-test@1.0"):
+def _policy_document(
+    rules=None,
+    version="acceptance-test@1.0",
+    default_risk_tier="high",
+    artifact_risk_tiers=None,
+):
     return {
         "schema_version": "1.0",
         "policy_id": "AP-acceptance-test",
         "version": version,
+        "default_risk_tier": default_risk_tier,
+        "artifact_risk_tiers": (
+            artifact_risk_tiers
+            if artifact_risk_tiers is not None
+            else [
+                {
+                    "path_glob": "crates/*/specs/_boundaries/*.json",
+                    "risk_tier": "medium",
+                }
+            ]
+        ),
         "rules": rules
         if rules is not None
         else [
@@ -105,8 +125,8 @@ class AcceptanceFixture(unittest.TestCase):
     def sign(self, reviewer="alice", policy=POLICY_REL):
         return self.run_cli("sign-acceptance-policy", "--reviewer", reviewer, "--policy", policy)
 
-    def verify(self, target=BOUNDARY_REL, *, author=AUTHOR, author_run="run-author", verifier=VERIFIER, verifier_run="run-verifier", policy=POLICY_REL, stage="stage-3"):
-        return self.run_cli(
+    def verify(self, target=BOUNDARY_REL, *, author=AUTHOR, author_run="run-author", verifier=VERIFIER, verifier_run="run-verifier", policy=POLICY_REL, stage="stage-3", risk_tier=None):
+        args = [
             "verify-stage",
             stage,
             "--artifact",
@@ -126,9 +146,12 @@ class AcceptanceFixture(unittest.TestCase):
             "--gate",
             "g18",
             "--json",
-        )
+        ]
+        if risk_tier is not None:
+            args.extend(["--risk-tier", risk_tier])
+        return self.run_cli(*args)
 
-    def approve(self, target=BOUNDARY_REL, *, approver=VERIFIER, approver_run="run-verifier", policy=POLICY_REL, stage="stage-3", issue="283"):
+    def approve(self, target=BOUNDARY_REL, *, approver=VERIFIER, approver_run="run-verifier", policy=POLICY_REL, stage="stage-3", issue="283", risk_tier=None):
         args = [
             "approve-stage",
             stage,
@@ -146,6 +169,8 @@ class AcceptanceFixture(unittest.TestCase):
         ]
         if policy is not None:
             args.extend(["--policy", policy])
+        if risk_tier is not None:
+            args.extend(["--risk-tier", risk_tier])
         return self.run_cli(*args)
 
     def verification_files(self):
@@ -154,6 +179,49 @@ class AcceptanceFixture(unittest.TestCase):
     def approval_rows(self):
         path = self.workspace / "ci" / "results" / "acceptance_approvals.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def synthetic_verification(self, *, draft: Path, target_rel: str, kind: str = "boundary", risk_tier: str = "medium"):
+        """A hand-built passing verification record for tests that need to get
+        past `_find_verification` to exercise a later refusal."""
+        descriptor = json.loads(self.descriptor_path.read_text())
+        policy = acceptance_policy.load_policy(
+            self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+        )
+        draft_data = json.loads(draft.read_text())
+        draft_sha = acceptance_policy.sha256_file(draft)
+        record = acceptance_policy.build_verification_record(
+            stage="stage-3",
+            artifact_rel=target_rel,
+            artifact_sha256=draft_sha,
+            artifact_kind=kind,
+            risk_tier=risk_tier,
+            body_sha256=acceptance_policy.sha256_text(
+                acceptance_policy.canonical_json(
+                    {k: v for k, v in draft_data.items() if k != "review"}
+                )
+            ),
+            canonical_sha256=None,
+            author_identity=AUTHOR,
+            author_run_id="run-author",
+            author_model=None,
+            verifier_identity=VERIFIER,
+            verifier_run_id="run-verifier",
+            verifier_model=None,
+            source_commit_value="deadbeef",
+            ligature_version="1.7.1",
+            ligature_content_hash=None,
+            checks=[{"name": "validate", "status": "pass", "detail": None, "inputs": {}}],
+            inputs={
+                "artifact_sha256": draft_sha,
+                "source_commit": "deadbeef",
+                "reports": {},
+                "gate_reports": {},
+                "ligature_content_hash": None,
+            },
+            policy=policy,
+        )
+        acceptance_policy.write_verification_record(self.workspace, record)
+        return record
 
 
 class PolicyUnitTest(unittest.TestCase):
@@ -344,7 +412,10 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(self.sign()[0], 0)
         same_identity = self.verify(author=VERIFIER, author_run="run-verifier")
         self.assertEqual(same_identity[0], 1)
-        self.assertIn("cannot verify", same_identity[1] + same_identity[2])
+        self.assertRegex(
+            same_identity[1] + same_identity[2],
+            "cannot verify|automation identity",
+        )
 
         # A fresh draft, because the first refusal may not consume it.
         (self.workspace / (BOUNDARY_REL + ".draft")).write_text(
@@ -645,3 +716,234 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(statuses[CONCEPT_REL], "pending-human")
         self.assertTrue((self.workspace / BOUNDARY_REL).exists())
         self.assertTrue((self.workspace / (CONCEPT_REL + ".draft")).exists())
+
+    # -- chainlink #284 negative tests ---------------------------------------
+    def test_refused_approval_leaves_no_active_grant(self):
+        """F2: a validation refusal must happen before a grant is issued, and
+        repeating the refusal must still leave zero active grants."""
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        data = json.loads(draft.read_text())
+        data.pop("boundary_id", None)
+        draft.write_text(json.dumps(data, indent=2) + "\n")
+        self.synthetic_verification(draft=draft, target_rel=BOUNDARY_REL)
+
+        for _attempt in range(2):
+            code, out, err = self.approve()
+            self.assertEqual(code, 3, out + err)
+            self.assertIn("refused", out + err)
+            ledger = write_authorization.read_grant_ledger(self.workspace)
+            self.assertEqual(
+                ledger.active_grants(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER}),
+                    verification_ids=write_authorization.passing_verification_ids(self.workspace),
+                ),
+                [],
+            )
+
+    def test_grant_is_revoked_when_promotion_fails_after_issuance(self):
+        """F2: if the promotion still fails after the grant exists, the reader
+        must see it revoked rather than live."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+
+        with mock.patch.object(
+            pipeline,
+            "checkpoint_approve",
+            side_effect=pipeline.ApprovalRefused("simulated promotion failure"),
+        ):
+            code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+
+        ledger = write_authorization.read_grant_ledger(self.workspace)
+        statuses = [
+            status
+            for _, status in ledger.statuses(
+                issue=283,
+                verifiers=frozenset({VERIFIER}),
+                verification_ids=write_authorization.passing_verification_ids(self.workspace),
+            )
+        ]
+        self.assertEqual(statuses, ["revoked"])
+        self.assertEqual(
+            ledger.active_grants(
+                issue=283,
+                verifiers=frozenset({VERIFIER}),
+                verification_ids=write_authorization.passing_verification_ids(self.workspace),
+            ),
+            [],
+        )
+
+    def test_verify_stage_refuses_a_tier_lower_than_the_signed_policy(self):
+        """F3: the caller cannot choose a lower tier than the policy maps."""
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(
+                artifact_risk_tiers=[
+                    {
+                        "path_glob": "crates/*/specs/_boundaries/*.json",
+                        "risk_tier": "high",
+                    }
+                ]
+            ),
+        )
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify(risk_tier="low")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("less conservative", out + err)
+        self.assertEqual(self.verification_files(), [])
+
+    def test_unmapped_artifact_derives_the_default_high_tier(self):
+        """F3: the policy default is high, not the old blanket medium."""
+        self.assertEqual(self.sign()[0], 0)
+        concept = (self.workspace / CONCEPT_REL).read_text()
+        (self.workspace / (CONCEPT_REL + ".draft")).write_text(concept)
+        self.assertEqual(self.verify(target=CONCEPT_REL)[0], 0)
+
+        code, out, err = self.approve(target=CONCEPT_REL)
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertIn("high risk", result["reason"])
+
+    def test_high_bridge_cannot_be_approved_by_claiming_low(self):
+        """F3: a high-mapped bridge stays human-required even when the caller
+        passes --risk-tier low; the claim is refused, not silently honored."""
+        bridge_rel = "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json"
+        fixture = (
+            ROOT
+            / "tests"
+            / "fixtures"
+            / "bridges"
+            / "valid"
+            / "specs"
+            / "_bridges"
+            / "BR-SCHED-TQ-001.json"
+        )
+        draft = self.workspace / (bridge_rel + ".draft")
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        draft.write_text(fixture.read_text())
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(
+                artifact_risk_tiers=[
+                    {
+                        "path_glob": "crates/*/specs/_bridges/*.json",
+                        "risk_tier": "high",
+                    }
+                ]
+            ),
+        )
+        self.assertEqual(self.sign()[0], 0)
+
+        code, out, err = self.approve(target=bridge_rel, risk_tier="low")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("less conservative", out + err)
+        self.assertFalse((self.workspace / bridge_rel).exists())
+
+    def test_pending_human_script_keeps_reviewer_literal_in_dry_run(self):
+        """F4: `$REVIEWER` must not be expanded at assignment under set -eu."""
+        artifact = "crates/scheduler/specs/x$y`z.json"
+        command = f'printf "%s\\n" "$REVIEWER" {shlex.quote(artifact)}'
+        _record, script = acceptance_policy.write_pending_step(
+            self.workspace,
+            stage="stage-3",
+            artifact_path=artifact,
+            artifact_sha256="sha256:" + "0" * 64,
+            reason="test",
+            command=command,
+            policy=None,
+            directory=self.workspace / "tmp-pending",
+        )
+        env = {key: value for key, value in os.environ.items() if key != "REVIEWER"}
+        env["DRY"] = "1"
+        preview = subprocess.run(
+            ["sh", str(script)],
+            cwd=self.workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("$REVIEWER", preview.stdout)
+        self.assertIn(artifact, preview.stdout)
+
+        env["DRY"] = "0"
+        env["REVIEWER"] = 'a"b'
+        executed = subprocess.run(
+            ["sh", str(script)],
+            cwd=self.workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        self.assertEqual(executed.stdout.splitlines(), ['a"b', artifact])
+
+
+class GateAndVerificationSelectionUnitTest(unittest.TestCase):
+    """The #284 nits that are pure selection logic, pinned without a CLI."""
+
+    @staticmethod
+    def _record(verification_id: str, logged_at: str) -> dict:
+        return {
+            "verification_id": verification_id,
+            "logged_at": logged_at,
+            "artifact": {
+                "path": BOUNDARY_REL,
+                "sha256": "sha256:" + "1" * 64,
+                "kind": "boundary",
+                "risk_tier": "medium",
+            },
+            "author": {"identity": AUTHOR, "run_id": "run-author"},
+            "verifier": {"identity": VERIFIER, "run_id": "run-verifier"},
+            "policy": {"sha256": "sha256:" + "2" * 64},
+            "result": "pass",
+        }
+
+    def test_find_verification_picks_the_newest_logged_record(self):
+        policy = type("P", (), {"sha256": "sha256:" + "2" * 64})()
+        older = self._record("VR-" + "0" * 16, "2026-12-13T10:00:00+00:00")
+        newer = self._record("VR-" + "f" * 16, "2026-12-13T11:00:00+00:00")
+        chosen = pipeline._find_verification(
+            [newer, older],
+            target_rel=BOUNDARY_REL,
+            artifact_sha256="sha256:" + "1" * 64,
+            artifact_kind="boundary",
+            risk_tier="medium",
+            approver=VERIFIER,
+            approver_run="run-verifier",
+            policy=policy,
+        )
+        self.assertIs(chosen, newer)
+
+    def test_gates_run_once_and_findings_are_scoped_to_the_target(self):
+        class Finding:
+            def __init__(self, subject):
+                self.subject = subject
+                self.severity = "error"
+
+            def __str__(self):
+                return self.subject
+
+        targets = (
+            "crates/a/specs/_boundaries/one.json",
+            "crates/a/specs/_boundaries/two.json",
+        )
+        calls = []
+
+        def raw(name):
+            calls.append(name)
+            return acceptance_policy.GateResult(
+                tuple(Finding(target) for target in targets), len(targets)
+            )
+
+        cache = {}
+        first = pipeline._scoped_gate_runner(raw, cache, targets[0], targets)("g18")
+        second = pipeline._scoped_gate_runner(raw, cache, targets[1], targets)("g18")
+        self.assertEqual([str(finding) for finding in first.findings], [targets[0]])
+        self.assertEqual([str(finding) for finding in second.findings], [targets[1]])
+        self.assertEqual(calls, ["g18"])

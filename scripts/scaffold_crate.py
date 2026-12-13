@@ -536,6 +536,7 @@ def authorizing_grant(
         verifiers=verifiers,
         now=now,
         ledger_protected=ledger_protected,
+        verification_ids=write_authorization.passing_verification_ids(workspace),
     )
     active = [
         grant for grant, status in statuses if status == write_authorization.STATUS_ACTIVE

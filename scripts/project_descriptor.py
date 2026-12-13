@@ -262,6 +262,22 @@ def _did_you_mean(
     return f"; did you mean {', '.join(clauses)}?" if clauses else ""
 
 
+def _error_json_path(error) -> str:
+    """The violation's JSON path in one fixed format: ``$`` then ``.key`` for
+    an object key and ``[n]`` for an array index.
+
+    Built here from ``absolute_path`` rather than taken from jsonschema's
+    ``error.json_path``, whose rendering of keys that are not plain
+    identifiers (``clusters['crypto-mixed']`` against ``clusters.crypto-mixed``)
+    differs between 4.x releases, so the same descriptor error would read
+    differently depending on the installed library (chainlink #282). The
+    format matches `_schema_property_paths` and the `propertyNames` branch."""
+    return "$" + "".join(
+        f"[{part}]" if isinstance(part, int) else f".{part}"
+        for part in error.absolute_path
+    )
+
+
 def _diagnostic_line(error, property_paths: list[tuple[str, str]]) -> str:
     """One actionable line for a schema violation: the offending value's
     JSON path, what was wrong, the permitted alternatives, and -- when the
@@ -275,7 +291,7 @@ def _diagnostic_line(error, property_paths: list[tuple[str, str]]) -> str:
     unexpected key buried in prose, propertyNames reports the containing
     object with the offending key as its "instance", and the if/then/else
     guard prints the entire descriptor as the "instance"."""
-    path = error.json_path
+    path = _error_json_path(error)
     validator_name = error.validator
     schema = error.schema if isinstance(error.schema, dict) else {}
     if "propertyNames" in error.schema_path:

@@ -3662,6 +3662,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             "the verification directory contains unusable records, so no approval can rely on it:\n"
             + "\n".join(f"  - {problem}" for problem in problems)
         )
+    approver_os = acceptance_policy.current_os_identity()
     targets = _acceptance_artifact_targets(args, workspace)
 
     results: list[dict] = []
@@ -3724,6 +3725,45 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             approver_run=args.approver_run,
             policy=policy,
         )
+        if record is not None:
+            # Chainlink #285: identity strings and run ids are not OS
+            # separation. Refuse a record made by the author's own uid, or a
+            # record the current process cannot claim as the verifying user.
+            separation_error = acceptance_policy.os_separation_error(
+                (record.get("author") or {}),
+                (record.get("verifier") or {}),
+                approver_os,
+            )
+            if separation_error is not None:
+                pending += 1
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=separation_error,
+                    command=command,
+                    policy=policy,
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": separation_error,
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
         if record is None:
             pending += 1
             reason = (
@@ -3839,8 +3879,12 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 risk_tier=risk_tier,
                 author_identity=record["author"]["identity"],
                 author_run_id=record["author"]["run_id"],
+                author_uid=record["author"]["uid"],
+                author_username=record["author"]["username"],
                 verifier_identity=args.approver,
                 verifier_run_id=args.approver_run,
+                verifier_uid=approver_os["uid"],
+                verifier_username=approver_os["username"],
                 verification_id=record["verification_id"],
                 verification_path_rel=acceptance_policy.workspace_rel(verification_file, workspace),
                 verification_sha256=acceptance_policy.sha256_file(verification_file),
@@ -4186,9 +4230,11 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
     """`ligature sign-acceptance-policy --reviewer <human>` (chainlink #283).
 
     The one human act per project/stage: stamp the policy's review block and
-    pin its exact bytes in ci/results/acceptance_policy.jsonl. Refuses a
-    non-protected policy path, an undeclared/automation identity, an
-    invalid rule set, and a re-signature at identical bytes.
+    pin its exact bytes in ci/results/acceptance_policy.jsonl with a real
+    `ssh-keygen -Y` signature (chainlink #285). Refuses a non-protected
+    policy path, an undeclared/automation identity, an invalid rule set, a
+    re-signature at identical bytes, an unverifiable signature, and a
+    missing ssh-keygen.
     """
     workspace = Path(args.workspace).resolve()
     descriptor = load_project_descriptor(args.descriptor, workspace)
@@ -4202,11 +4248,18 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
             reviewer=args.reviewer,
             policy_path=policy_path,
             reviewed_at=args.reviewed_at,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
         )
     except AcceptanceError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
     print(f"signed: {policy.rel_path} {policy.sha256} by {args.reviewer}")
+    print(
+        f"signature: {entry['signer']} ({acceptance_policy.POLICY_SIGNATURE_NAMESPACE})"
+    )
     print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
     return 0
 
@@ -4683,12 +4736,79 @@ def cmd_contract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
+    """`ligature doctor acceptance [--strict]` (chainlink #285).
+
+    Report the deployment preconditions the verifier-agent lane assumes:
+    writable policy/descriptor/ledger paths, same-user verification records,
+    and SSH_AUTH_SOCK exposure. `--strict` turns any finding into exit 1;
+    without it the report is informational and exits 0.
+    """
+    workspace = Path(args.workspace).resolve()
+    try:
+        descriptor = load_project_descriptor(args.descriptor, workspace)
+    except PipelineError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    descriptor_path = Path(args.descriptor) if args.descriptor else workspace / "project-descriptor.json"
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    report = acceptance_policy.acceptance_doctor(
+        workspace,
+        descriptor,
+        descriptor_path,
+        policy_path=policy_path,
+        strict=args.strict,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 1 if args.strict and report["findings"] else 0
+
+    print("Acceptance separation:")
+    identity = report["effective_identity"]
+    print(f"  effective identity: uid {identity['uid']} ({identity['username']})")
+    print(
+        "  ssh-keygen: "
+        + (report["ssh_keygen"] or "MISSING -- signing/verification fail closed")
+        + f" (namespace {report['signature_namespace']})"
+    )
+    print(
+        "  SSH_AUTH_SOCK: "
+        + (f"VISIBLE ({report['ssh_auth_sock']})" if report["ssh_auth_sock"] else "not visible")
+    )
+    print("  files:")
+    for item in report["files"]:
+        print(f"    - {item['role']}: {item['path']} ({item['state']})")
+    verification = report["verification"]
+    print(f"  verification records: {verification['checked']} readable")
+    for run in verification["same_user"]:
+        print(
+            f"    - same-user: {run['verification_id']} ({run['artifact']}, uid {run['uid']})"
+        )
+    for problem in verification["problems"]:
+        print(f"    - unusable: {problem}")
+    if report["findings"]:
+        print(f"  findings: {len(report['findings'])}")
+        for finding in report["findings"]:
+            print(f"    - {finding['message']}")
+    else:
+        print("  findings: none")
+    if args.strict and report["findings"]:
+        print("acceptance separation: FAIL")
+        return 1
+    print("acceptance separation: ok" if not report["findings"] else "acceptance separation: review")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """The capability manifest (docs/cli-contract.md §8). This used to be
     `status`'s body; it moved here when #56 rewired `status` to the real
     project-state query, per §8's own resolution that the capability text
     becomes `doctor`'s content rather than disappearing or being reused
     under the bare `status` name."""
+    if getattr(args, "section", None) == "acceptance":
+        return cmd_doctor_acceptance(args)
     print(
         "Implemented: draft (Stage 0/3), approve (checkpoint), "
         "approve-pair (transactional interaction + protocol-debt checkpoint), "
@@ -5452,8 +5572,9 @@ def build_parser() -> argparse.ArgumentParser:
     sign_acceptance_policy_p = sub.add_parser(
         "sign-acceptance-policy",
         help=(
-            "Human checkpoint: sign one stage acceptance policy and hash-pin its exact bytes "
-            "(chainlink #283). A policy edit without this fresh signature is refused"
+            "Human checkpoint: sign one stage acceptance policy with ssh-keygen and hash-pin "
+            "its exact bytes (chainlink #283/#285). A policy edit without this fresh signature "
+            "is refused"
         ),
     )
     sign_acceptance_policy_p.add_argument(
@@ -5465,6 +5586,29 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"workspace-relative policy path (default: {acceptance_policy.DEFAULT_POLICY_REL})",
     )
     sign_acceptance_policy_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    sign_acceptance_policy_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "workspace-relative allowed_signers file (ssh-keygen's format). Its exact bytes are "
+            "pinned in the signed ledger row and used to verify the signature"
+        ),
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--signer", default=None,
+        help=(
+            "the allowed_signers principal/identity to verify (default: --reviewer). The "
+            "namespace is fixed to ligature-policy"
+        ),
+    )
+    signature_source = sign_acceptance_policy_p.add_mutually_exclusive_group(required=True)
+    signature_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical policy row with ssh-keygen -Y sign (unattended key; use --signature for an agent-held key)",
+    )
+    signature_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made ssh-keygen -Y signature (armored) over the canonical policy row",
+    )
     sign_acceptance_policy_p.set_defaults(func=cmd_sign_acceptance_policy)
 
     verify_stage_p = sub.add_parser(
@@ -6123,7 +6267,26 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_p.add_argument("--json", action="store_true", help="emit the machine-readable migration audit result (chainlink #117)")
     migrate_p.set_defaults(func=cmd_migrate)
 
-    doctor_p = sub.add_parser("doctor", help="Capability manifest + installed-file/version diagnostics")
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Capability manifest + installed-file/version diagnostics; `doctor acceptance` checks OS separation (chainlink #285)",
+    )
+    doctor_p.add_argument(
+        "section", nargs="?", choices=["acceptance"], default=None,
+        help="`acceptance`: report writable policy/descriptor/ledger files, same-user verifier runs and SSH_AUTH_SOCK exposure",
+    )
+    doctor_p.add_argument(
+        "--strict", action="store_true",
+        help="with `doctor acceptance`, exit 1 when any separation finding is reported",
+    )
+    doctor_p.add_argument(
+        "--policy", default=None,
+        help="with `doctor acceptance`, the workspace-relative acceptance policy to inspect",
+    )
+    doctor_p.add_argument(
+        "--json", action="store_true",
+        help="with `doctor acceptance`, emit the report as JSON",
+    )
     doctor_p.set_defaults(func=cmd_doctor)
 
     version_p = sub.add_parser(

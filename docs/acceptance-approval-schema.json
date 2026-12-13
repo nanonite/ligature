@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/acceptance-approval-schema.json",
   "title": "Acceptance approval audit row \u2014 v1.0",
-  "description": "One append-only row in ci/results/acceptance_approvals.jsonl, written by `ligature approve-stage` when a verifier-agent approves a staged artifact under a human-signed acceptance policy. It is the per-approval audit record the issue requires: artifact hash, verifier identity, verification record id and policy hash, plus the one-shot grant id. The row is an audit trail in the same sense as review_log.jsonl and human_rulings.jsonl, not a cryptographic signature; approval_hash is recomputed on read so an existing row cannot be edited into a different approval while keeping its id.",
+  "description": "One append-only row in ci/results/acceptance_approvals.jsonl, written by `ligature approve-stage` when a verifier-agent approves a staged artifact under a human-signed acceptance policy. It is the per-approval audit record the issue requires: artifact hash, verifier identity, verification record id and policy hash, plus the one-shot grant id. The author/verifier objects also carry the effective uid and username (chainlink #285), and approve-stage refuses a record whose author uid equals the verifier/approver uid. The row is an audit trail in the same sense as review_log.jsonl and human_rulings.jsonl, not a cryptographic signature; approval_hash is recomputed on read so an existing row cannot be edited into a different approval while keeping its id.",
   "type": "object",
   "required": [
     "kind",
@@ -77,7 +77,9 @@
       "type": "object",
       "required": [
         "identity",
-        "run_id"
+        "run_id",
+        "uid",
+        "username"
       ],
       "additionalProperties": false,
       "properties": {
@@ -86,6 +88,15 @@
           "minLength": 1
         },
         "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The author uid carried from the verification record (chainlink #285). Approve-stage refuses the record when it equals the verifier/approver uid."
+        },
+        "username": {
           "type": "string",
           "minLength": 1
         }
@@ -95,7 +106,9 @@
       "type": "object",
       "required": [
         "identity",
-        "run_id"
+        "run_id",
+        "uid",
+        "username"
       ],
       "additionalProperties": false,
       "properties": {
@@ -104,6 +117,15 @@
           "minLength": 1
         },
         "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The approving process's effective uid (chainlink #285)."
+        },
+        "username": {
           "type": "string",
           "minLength": 1
         }

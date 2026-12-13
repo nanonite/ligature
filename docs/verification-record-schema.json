@@ -113,7 +113,9 @@
       "type": "object",
       "required": [
         "identity",
-        "run_id"
+        "run_id",
+        "uid",
+        "username"
       ],
       "additionalProperties": false,
       "properties": {
@@ -133,6 +135,16 @@
             "null"
           ],
           "description": "Optional model identifier recorded for audit."
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The staged draft's owner uid (chainlink #285). Approval refuses the record when this equals the verifier uid: identity strings alone cannot prove OS separation."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The account name for author.uid, or `uid:<n>` when the account has no passwd entry."
         }
       }
     },
@@ -140,7 +152,9 @@
       "type": "object",
       "required": [
         "identity",
-        "run_id"
+        "run_id",
+        "uid",
+        "username"
       ],
       "additionalProperties": false,
       "properties": {
@@ -158,6 +172,16 @@
             "string",
             "null"
           ]
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The verifying process's effective uid (chainlink #285)."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The account name for verifier.uid."
         }
       }
     },
@@ -236,7 +260,7 @@
         "type": "string",
         "minLength": 1
       },
-      "description": "Checks a full human review might perform that this slice does NOT run. Named here rather than silently passing: adversary-table/constraint coverage beyond G1a/G2+, and source-level coverage proofs."
+      "description": "Checks a full human review might perform that this slice does NOT run. Named here rather than silently passing: adversary-table/constraint coverage beyond G1a/G2+, and a cryptographic signature over this record itself. The acceptance policy is SSH-signed (chainlink #285); verification and approval rows remain hash-bound audit records, not key signatures (record signing is deferred)."
     },
     "inputs": {
       "type": "object",

@@ -19,6 +19,7 @@ import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,6 +42,11 @@ CONCEPT_REL = "crates/scheduler/specs/task_queue.json"
 POLICY_REL = "docs/acceptance-policy.json"
 VERIFIER = "verifier-01"
 AUTHOR = "author-01"
+SIGNING_KEY_REL = "test-signing-key"
+ALLOWED_SIGNERS_REL = "test-allowed-signers"
+AUTHOR_OS = {"uid": 1000, "username": "author"}
+VERIFIER_OS = {"uid": 1001, "username": "verifier"}
+SSH_KEYGEN = shutil.which("ssh-keygen")
 
 
 def _policy_document(
@@ -109,6 +115,32 @@ class AcceptanceFixture(unittest.TestCase):
         (self.workspace / (BOUNDARY_REL + ".draft")).write_text(boundary)
         self.write_json(self.workspace / POLICY_REL, _policy_document())
 
+        # Chainlink #285: the human's SSH key and allowed_signers are real
+        # files in the fixture workspace; every signing test signs and
+        # verifies through the actual ssh-keygen binary.
+        if SSH_KEYGEN:
+            self.signing_key_path = self.workspace / SIGNING_KEY_REL
+            subprocess.run(
+                [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(self.signing_key_path)],
+                check=True,
+            )
+            public = (self.workspace / (SIGNING_KEY_REL + ".pub")).read_text().split()
+            self.allowed_signers_path = self.workspace / ALLOWED_SIGNERS_REL
+            self.allowed_signers_path.write_text(f"alice {public[0]} {public[1]}\n")
+        # The author and verifier run as different OS users in a real
+        # deployment. Tests default to that separation; the same-uid negative
+        # test overrides these seams.
+        for patcher in (
+            mock.patch.object(
+                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+            ),
+            mock.patch.object(
+                acceptance_policy, "current_os_identity", return_value=dict(VERIFIER_OS)
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def tearDown(self):
         self._tmp.cleanup()
 
@@ -123,8 +155,23 @@ class AcceptanceFixture(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data, indent=2) + "\n")
 
-    def sign(self, reviewer="alice", policy=POLICY_REL):
-        return self.run_cli("sign-acceptance-policy", "--reviewer", reviewer, "--policy", policy)
+    def sign(self, reviewer="alice", policy=POLICY_REL, *, signing_key=None, signature=None, allowed_signers=None, signer="alice"):
+        args = [
+            "sign-acceptance-policy",
+            "--reviewer",
+            reviewer,
+            "--policy",
+            policy,
+            "--allowed-signers",
+            str(allowed_signers or self.allowed_signers_path),
+            "--signer",
+            signer,
+        ]
+        if signature is not None:
+            args.extend(["--signature", str(signature)])
+        else:
+            args.extend(["--signing-key", str(signing_key or self.signing_key_path)])
+        return self.run_cli(*args)
 
     def verify(self, target=BOUNDARY_REL, *, author=AUTHOR, author_run="run-author", verifier=VERIFIER, verifier_run="run-verifier", policy=POLICY_REL, stage="stage-3", risk_tier=None):
         args = [
@@ -236,9 +283,13 @@ class AcceptanceFixture(unittest.TestCase):
             author_identity=AUTHOR,
             author_run_id="run-author",
             author_model=None,
+            author_uid=1000,
+            author_username="author",
             verifier_identity=VERIFIER,
             verifier_run_id="run-verifier",
             verifier_model=None,
+            verifier_uid=1001,
+            verifier_username="verifier",
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
@@ -254,6 +305,38 @@ class AcceptanceFixture(unittest.TestCase):
         )
         acceptance_policy.write_verification_record(self.workspace, record)
         return record
+
+    # -- chainlink #285 SSH signature helpers --------------------------------
+    def ssh_sign(self, payload: bytes, *, key: Path | None = None, namespace: str = acceptance_policy.POLICY_SIGNATURE_NAMESPACE) -> str:
+        with tempfile.TemporaryDirectory() as raw:
+            payload_path = Path(raw) / "payload"
+            payload_path.write_bytes(payload)
+            subprocess.run(
+                [
+                    SSH_KEYGEN,
+                    "-Y",
+                    "sign",
+                    "-f",
+                    str(key or self.signing_key_path),
+                    "-n",
+                    namespace,
+                    str(payload_path),
+                ],
+                check=True,
+                capture_output=True,
+            )
+            return Path(str(payload_path) + ".sig").read_text()
+
+    def rewrite_latest_policy_row(self, mutate) -> dict:
+        path = self.workspace / acceptance_policy.POLICY_LEDGER_REL
+        rows = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+        row = rows[-1]
+        mutate(row)
+        # An attacker can recompute the self-hash; the SSH signature is the
+        # part they cannot forge without the human's key.
+        row["acceptance_hash"] = acceptance_policy._policy_hash(row)
+        path.write_text("".join(json.dumps(item, sort_keys=True) + "\n" for item in rows))
+        return row
 
 
 class PolicyUnitTest(unittest.TestCase):
@@ -326,9 +409,13 @@ class PolicyUnitTest(unittest.TestCase):
             author_identity=AUTHOR,
             author_run_id="run-author",
             author_model="model-a",
+            author_uid=1000,
+            author_username="author",
             verifier_identity=VERIFIER,
             verifier_run_id="run-verifier",
             verifier_model="model-b",
+            verifier_uid=1001,
+            verifier_username="verifier",
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
@@ -353,9 +440,13 @@ class PolicyUnitTest(unittest.TestCase):
             author_identity=AUTHOR,
             author_run_id="run-author",
             author_model="model-a",
+            author_uid=1000,
+            author_username="author",
             verifier_identity=VERIFIER,
             verifier_run_id="run-verifier",
             verifier_model="model-b",
+            verifier_uid=1001,
+            verifier_username="verifier",
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
@@ -380,6 +471,26 @@ class PolicyUnitTest(unittest.TestCase):
         self.assertIsNone(ok)
         self.assertIn("edited after it was written", reason)
 
+    def test_os_identity_helpers_use_effective_uid_and_file_owner(self):
+        with tempfile.NamedTemporaryFile() as handle:
+            identity = acceptance_policy.current_os_identity()
+            self.assertEqual(identity["uid"], os.geteuid())
+            self.assertTrue(identity["username"])
+            self.assertEqual(
+                acceptance_policy.path_owner_identity(Path(handle.name))["uid"],
+                os.geteuid(),
+            )
+            self.assertTrue(
+                acceptance_policy.same_os_user(
+                    {"uid": identity["uid"]}, {"uid": identity["uid"]}
+                )
+            )
+            self.assertFalse(
+                acceptance_policy.same_os_user(
+                    {"uid": identity["uid"]}, {"uid": identity["uid"] + 1}
+                )
+            )
+
     def test_verification_record_schema_is_valid(self):
         schema = json.loads(
             (ROOT / "docs" / "verification-record-schema.json").read_text()
@@ -395,6 +506,7 @@ class PolicyUnitTest(unittest.TestCase):
                 make_validator(document)
 
 
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
 class StageAcceptanceCliTest(AcceptanceFixture):
     def test_verify_then_approve_writes_audit_and_one_shot_grant(self):
         code, out, err = self.sign()
@@ -483,9 +595,13 @@ class StageAcceptanceCliTest(AcceptanceFixture):
             author_identity=VERIFIER,
             author_run_id="run-verifier",
             author_model=None,
+            author_uid=1001,
+            author_username="verifier",
             verifier_identity=VERIFIER,
             verifier_run_id="run-verifier",
             verifier_model=None,
+            verifier_uid=1001,
+            verifier_username="verifier",
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
@@ -1189,6 +1305,220 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         )
         self.assertEqual(executed.returncode, 0, executed.stderr)
         self.assertEqual(executed.stdout.splitlines(), ['a"b', artifact])
+
+    # -- chainlink #285 negative tests ---------------------------------------
+    def expected_policy_payload(
+        self,
+        *,
+        reviewer="alice",
+        reviewed_at="2026-12-12",
+        signer="alice",
+        allowed_signers=None,
+    ) -> bytes:
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+        content = json.dumps(document, indent=2) + "\n"
+        signers = (
+            allowed_signers
+            if allowed_signers is not None
+            else self.allowed_signers_path.read_text()
+        )
+        entry = {
+            "kind": acceptance_policy.POLICY_KIND,
+            "schema_version": acceptance_policy.POLICY_LEDGER_SCHEMA_VERSION,
+            "policy_path": POLICY_REL,
+            "policy_sha256": acceptance_policy.sha256_bytes(content.encode("utf-8")),
+            "policy_id": document["policy_id"],
+            "policy_version": document["version"],
+            "reviewer": reviewer,
+            "reviewed_at": reviewed_at,
+            "signer": signer,
+            "signature_namespace": acceptance_policy.POLICY_SIGNATURE_NAMESPACE,
+            "allowed_signers": signers,
+            "allowed_signers_sha256": acceptance_policy.sha256_text(signers),
+        }
+        return acceptance_policy.policy_signature_payload(entry)
+
+    def test_tampered_policy_signature_is_refused(self):
+        self.assertEqual(self.sign()[0], 0)
+        forged = self.ssh_sign(b"a different message entirely")
+        self.rewrite_latest_policy_row(lambda row: row.update(signature=forged))
+
+        code, out, err = self.verify()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("does not verify", err)
+        self.assertEqual(self.verification_files(), [])
+
+        # A re-sign repairs a row whose signature no longer verifies; the
+        # human's fresh signature is appended and the policy becomes usable.
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+
+    def test_wrong_namespace_signature_is_refused_at_signing(self):
+        payload = self.expected_policy_payload()
+        with tempfile.TemporaryDirectory() as raw:
+            signature = Path(raw) / "policy.sig"
+            signature.write_text(self.ssh_sign(payload, namespace="not-ligature-policy"))
+            code, _out, err = self.sign(signature=signature)
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not verify", err)
+        self.assertFalse(
+            (self.workspace / acceptance_policy.POLICY_LEDGER_REL).exists()
+        )
+
+    def test_unknown_signer_is_refused_at_signing(self):
+        payload = self.expected_policy_payload()
+        with tempfile.TemporaryDirectory() as raw:
+            other_key = Path(raw) / "other-key"
+            subprocess.run(
+                [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(other_key)],
+                check=True,
+            )
+            signature = Path(raw) / "policy.sig"
+            signature.write_text(self.ssh_sign(payload, key=other_key))
+            code, _out, err = self.sign(signature=signature)
+        self.assertEqual(code, 2, err)
+        self.assertIn("does not verify", err)
+        self.assertFalse(
+            (self.workspace / acceptance_policy.POLICY_LEDGER_REL).exists()
+        )
+
+    def test_missing_ssh_keygen_fails_closed(self):
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            code, _out, err = self.sign()
+            self.assertEqual(code, 2, err)
+            self.assertIn("ssh-keygen", err)
+            self.assertFalse(
+                (self.workspace / acceptance_policy.POLICY_LEDGER_REL).exists()
+            )
+
+        self.assertEqual(self.sign()[0], 0)
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            code, _out, err = self.verify()
+        self.assertEqual(code, 1, err)
+        self.assertIn("ssh-keygen", err)
+        self.assertEqual(self.verification_files(), [])
+
+    def test_same_os_user_verification_is_not_approvable(self):
+        self.assertEqual(self.sign()[0], 0)
+        with (
+            mock.patch.object(
+                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+            ),
+            mock.patch.object(
+                acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+            ),
+        ):
+            code, out, err = self.verify()
+            self.assertEqual(code, 0, out + err)
+            record = json.loads(self.verification_files()[0].read_text())
+            self.assertEqual(record["author"]["uid"], AUTHOR_OS["uid"])
+            self.assertEqual(record["verifier"]["uid"], AUTHOR_OS["uid"])
+
+            code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("same OS user", out)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "acceptance_approvals.jsonl").exists()
+        )
+
+    def test_legacy_hash_only_policy_row_requires_a_re_sign(self):
+        # The old signing command stamped the review block and wrote a
+        # self-hash row. Reproduce that state, then show it is no longer
+        # authority until it is re-signed with ssh-keygen.
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["review"] = {"reviewer": "alice", "reviewed_at": "2026-12-12"}
+        self.write_json(self.workspace / POLICY_REL, document)
+        ledger = self.workspace / acceptance_policy.POLICY_LEDGER_REL
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        # The pre-#285 row: a self-hash acceptance with no SSH signature.
+        ledger.write_text(
+            json.dumps(
+                {
+                    "kind": acceptance_policy.POLICY_KIND,
+                    "schema_version": acceptance_policy.LEGACY_POLICY_LEDGER_SCHEMA_VERSION,
+                    "policy_path": POLICY_REL,
+                    "policy_sha256": "sha256:" + "0" * 64,
+                    "policy_id": "AP-acceptance-test",
+                    "policy_version": "acceptance-test@1.0",
+                    "reviewer": "alice",
+                    "reviewed_at": "2026-12-12",
+                    "acceptance_hash": "sha256:" + "1" * 64,
+                    "logged_at": "2026-12-12T00:00:00+00:00",
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1, err)
+        self.assertIn("legacy", err)
+        self.assertIn("re-sign", err)
+
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
+class AcceptanceDoctorTest(AcceptanceFixture):
+    """`ligature doctor acceptance` reports the OS-separation preconditions."""
+
+    def test_reports_writable_files_and_ssh_auth_sock(self):
+        env = dict(os.environ)
+        env["SSH_AUTH_SOCK"] = "/tmp/fake-agent.sock"
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["ssh_auth_sock"], "/tmp/fake-agent.sock")
+        policy = next(item for item in report["files"] if item["role"] == "policy")
+        self.assertEqual(policy["state"], "writable")
+        codes = {finding["code"] for finding in report["findings"]}
+        self.assertIn("ssh-auth-sock", codes)
+        self.assertIn("writable", codes)
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            code, out, err = self.run_cli("doctor", "acceptance", "--strict")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("acceptance separation: FAIL", out)
+
+    def test_reports_same_user_verification_runs(self):
+        self.assertEqual(self.sign()[0], 0)
+        with (
+            mock.patch.object(
+                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+            ),
+            mock.patch.object(
+                acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+            ),
+        ):
+            self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(len(report["verification"]["same_user"]), 1)
+        self.assertEqual(
+            report["verification"]["same_user"][0]["verification_id"],
+            json.loads(self.verification_files()[0].read_text())["verification_id"],
+        )
+        codes = {finding["code"] for finding in report["findings"]}
+        self.assertIn("same-user-verification", codes)
+
+    def test_reports_a_missing_ssh_keygen(self):
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertIsNone(report["ssh_keygen"])
+        codes = {finding["code"] for finding in report["findings"]}
+        self.assertIn("ssh-keygen-missing", codes)
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            code, out, err = self.run_cli("doctor", "acceptance", "--strict")
+        self.assertEqual(code, 1, out + err)
 
 
 class GateAndVerificationSelectionUnitTest(unittest.TestCase):

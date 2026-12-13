@@ -73,28 +73,36 @@ Separation is structural, not a convention:
 
 The human writes `docs/acceptance-policy.json` (or another path passed to
 `--policy`), keeps the public keys that may sign policies in an
-`allowed_signers` file (the `ssh-keygen` format), and runs:
+`allowed_signers` file (the `ssh-keygen` format) outside both agents' write
+sets, records that file's hash in the descriptor as
+`write_set.acceptance_allowed_signers_sha256`, and runs:
 
 ```sh
 ligature sign-acceptance-policy \
   --policy docs/acceptance-policy.json \
   --reviewer alice \
-  --allowed-signers docs/acceptance-allowed-signers \
+  --allowed-signers ~/.config/ligature/acceptance-allowed-signers \
   --signer alice@example.com \
   --signing-key ~/.ssh/id_ed25519
 ```
 
 `--signature <file>` accepts a pre-made `ssh-keygen -Y` signature instead of
-`--signing-key` (for a human whose key lives in an agent, not on disk). The
-namespace is fixed to `ligature-policy`; neither the namespace nor the signed
-payload is caller-parameterised.
+`--signing-key` (for a human whose key lives in an agent, not on disk). Use
+`--print-signing-payload` with no key or signature to print the exact
+canonical row bytes to stdout, sign them externally with
+`ssh-keygen -Y sign -n ligature-policy -f <key>`, and pass the resulting
+armored signature to `--signature`. `--signing-key`, `--signature` and
+`--allowed-signers` resolve against the directory the command was invoked
+from. The namespace is fixed to `ligature-policy`; neither the namespace nor
+the signed payload is caller-parameterised.
 
 The command:
 
 1. fails closed if `ssh-keygen` is not on `PATH` -- there is no fallback to
    the old self-computed hash row;
-2. refuses if the policy path is not a protected-root document, or if the
-   reviewer is a declared verifier-agent or supervisor;
+2. refuses if the policy path is not a protected-root document, if the
+   reviewer or signer is a declared verifier-agent or supervisor, or if the
+   `allowed_signers` file's hash is not the descriptor's anchor;
 3. requires exactly one rule per `(artifact_kind, risk_tier)`, validates the
    optional `default_risk_tier` / `artifact_risk_tiers` mapping, and refuses
    any rule that tries to make a reserved category agent-approvable;
@@ -114,12 +122,16 @@ The command:
    write, the original policy bytes are restored.
 
 The row is both a hash pin and a signed attestation. Every later policy load
-recomputes the file's SHA-256, matches the latest row for that path, and
-verifies the row's SSH signature in the `ligature-policy` namespace against
-the pinned `allowed_signers` content. Editing the policy, the row or the
-allowed-signers content without re-signing makes the policy unusable; a
-policy file that exists but was never signed is an error, not a silent
-fallback.
+recomputes the file's SHA-256, matches the latest row for that path, checks
+that the row's pinned signer-list hash is the descriptor's
+`write_set.acceptance_allowed_signers_sha256` anchor, and verifies the row's
+SSH signature in the `ligature-policy` namespace against the pinned
+`allowed_signers` content. The anchor is what stops a writer who can rewrite
+`ci/results/acceptance_policy.jsonl` (and the policy) from embedding their
+own key and signing with it: the row's own hash is not authority. Editing the
+policy, the row, the allowed-signers content or the anchor without
+re-signing makes the policy unusable; a policy file that exists but was
+never signed is an error, not a silent fallback.
 
 Rows written by the pre-#285 command (`schema_version: "1.0"`, a
 self-computed `acceptance_hash` only) are recognised as **legacy**, never
@@ -233,12 +245,22 @@ The author identity/run id and OS identity are recorded here and carried
 into the approval row, so the approval cannot substitute a different author.
 `verify-stage` already refuses an `--author`/`--author-run` equal to any
 declared verifier-agent or supervisor identity; the remaining structural
-half is the uid check in `approve-stage` (see §5.1). A signed author/stage
-record is still future work; the draft owner's uid is the OS-observable
-author evidence this slice can use without inventing a flag. Verification
-records and approval rows written before #285 have no uid fields and are
-refused on read; re-run `verify-stage` and `approve-stage` to replace them
-with records that carry the OS evidence.
+half is the uid check enforced by `approve-stage`, `authorize-write` and the
+grant reader (see §5.1). A signed author/stage record is still future work;
+the draft owner's uid is the OS-observable author evidence this slice can use
+without inventing a flag. The draft is `lstat`ed: a symlink (or any special
+file) is refused rather than lending the link target's owner to the author
+evidence. Verification records and approval rows written before #285 have no
+uid fields; they remain readable but are skipped as needing a re-verify, so
+one legacy file never fails the whole batch. Re-run `verify-stage` and
+`approve-stage` to replace them with records that carry the OS evidence.
+
+The `verification_id` stays archive-portable (chainlink #287): it includes
+the author/verifier identities and run ids plus a derived
+`separated`/`same-user` OS marker, not the raw uid numbers. The same
+separated inputs therefore reproduce the same id on another machine, while
+the raw uid/username evidence still changes the record's own `record_sha256`.
+The pre-#287 id shape (which included raw uids) is still accepted on read.
 
 Implemented checks reuse existing code rather than re-deriving it:
 
@@ -280,13 +302,20 @@ accounts:
   must not be exported into its environment (otherwise it can ask the
   human's ssh-agent to sign a policy);
 * the **policy owner** keeps the SSH private key and the
-  `allowed_signers` file outside both accounts' write sets, and runs
+  `allowed_signers` file outside both accounts' write sets, records the
+  signer file's hash in `project-descriptor.json` as
+  `write_set.acceptance_allowed_signers_sha256`, and runs
   `sign-acceptance-policy` as themselves.
 
 `verify-stage` records both uids. `approve-stage` refuses a record when the
 author and verifier uid are equal, when the approving process is the
-author's user, or when it is not the verifying user. The refusal is a
-pending-human step with the remedy named; it is not a silent fallback.
+author's user, or when it is not the verifying user, and it filters that
+rule before choosing the newest record. The same rule is enforced by
+`authorize_write()` and by the grant reader (`passing_verification_ids()`),
+so a hand-appended verifier-agent grant citing a legacy or same-user record
+backs nothing; the grant status reports `ssh-keygen-unavailable` when the
+signature check cannot run at all. The refusal is a pending-human step with
+the reason-specific remedy named; it is not a silent fallback.
 
 `ligature doctor acceptance [--strict] [--json]` reports the deployment
 preconditions:
@@ -296,7 +325,8 @@ preconditions:
   `not-writable`, `creatable` or `absent` for the account running the
   command;
 * every verification record whose author and verifier uid are the same
-  ("same-user verifier runs"), plus unusable records;
+  ("same-user verifier runs"), every record that predates the uid evidence
+  ("legacy, needs re-verify"), plus unusable records;
 * whether `SSH_AUTH_SOCK` is visible;
 * whether `ssh-keygen` is installed (missing is a finding: signing and
   verification fail closed, so the lane cannot be used).
@@ -316,7 +346,8 @@ environment the verifier agent will use.
 3. asks `policy_decision()`. Reserved/high-tier/unknown rules produce a
    pending-human record and **continue with other artifacts**, so one
    human-required artifact never stalls the batch;
-4. for `verifier-agent-allowed`, requires a verification record that
+4. for `verifier-agent-allowed`, filters candidates on every rule below
+   before choosing the newest, then requires a verification record that
    * matches this artifact's current draft SHA-256,
    * passed all implemented checks,
    * names the same verifier identity and run id as `--approver`/`--approver-run`,
@@ -324,7 +355,10 @@ environment the verifier agent will use.
    * carries the current policy SHA-256, and
    * carries author and verifier uids that prove OS separation: author uid
      ≠ verifier uid, the approving process's effective uid is the
-     verifier's, and it is not the author's;
+     verifier's, and it is not the author's. A newer same-user record cannot
+     shadow an older separated one; when none survives, the pending reason
+     and remedy name the specific condition (legacy record, same OS user, or
+     wrong approving user);
 5. validates the draft and re-checks the draft/policy hashes *before* issuing
    the one-shot `verifier-agent` write grant for the exact target path
    (`authorize-write`, TTL ≤ 900 s, `note` must cite the verification id the
@@ -393,13 +427,17 @@ Implemented now:
    path checks; default human-required with no policy. The pin is an
    `ssh-keygen -Y` signature row in the fixed `ligature-policy` namespace
    over the canonical policy row, with the allowed_signers content pinned
-   in the row; a missing ssh-keygen fails closed (chainlink #285).
+   in the row and anchored by
+   `write_set.acceptance_allowed_signers_sha256`; a missing ssh-keygen
+   fails closed (chainlink #285/#287).
 3. `verify-stage` with deterministic, reproducible records, batch
    artifacts, existing validators/write-set/gates, explicit deferred
-   checks, and recorded author/verifier uid/username.
+   checks, and recorded author/verifier uid/username; a symlinked draft is
+   refused and the verification id is portable across machines that share
+   the same separated inputs (chainlink #287).
 4. `approve-stage` two-key approval: separate author/verifier identity and
-   run, distinct OS uids, current artifact hash, current policy hash,
-   one-shot grant, audit row.
+   run, distinct OS uids filtered before newest-record selection, current
+   artifact hash, current policy hash, one-shot grant, audit row.
 5. Pending-human escalation records with `DRY=1` scripts; batch continues.
 6. Audit rows with the required four fields and the author/approver uids.
 7. #284 hardening: the grant reader enforces the verifier-agent lane on read
@@ -408,8 +446,14 @@ Implemented now:
    statuses; the caller cannot lower the policy-derived risk tier; approval
    validates before minting a grant, builds the audit row before promotion,
    and withdraws the grant if the promotion fails.
-8. `ligature doctor acceptance [--strict] [--json]`: writable
-   policy/descriptor/ledger report, same-user verifier runs,
+8. #287 hardening: `authorize_write()` and `passing_verification_ids()`
+   enforce the same OS-separation rule as `approve-stage`; legacy records
+   are skipped instead of failing the batch; a missing ssh-keygen is
+   reported as the grant status `ssh-keygen-unavailable`; and the verified
+   policy is cached per process so a grant read does not spawn ssh-keygen
+   once per record.
+9. `ligature doctor acceptance [--strict] [--json]`: writable
+   policy/descriptor/ledger report, same-user verifier runs, legacy records,
    `SSH_AUTH_SOCK` visibility and ssh-keygen availability (chainlink #285).
 
 Deferred, explicitly (not silently weakened):
@@ -438,16 +482,21 @@ the reason the feature is safe to use:
 1. A verifier-agent is only honored when declared in the descriptor, and the
    descriptor is a user-owned protected document.
 2. The policy row is signed by the human's SSH key in the fixed namespace,
-   and its allowed_signers content is pinned in the row; editing the policy,
-   the row, the allowed-signers content or the namespace without a fresh
-   signature disables it (fail-closed). `ssh-keygen` is required.
+   and its allowed_signers content is pinned in the row and anchored by the
+   descriptor's `write_set.acceptance_allowed_signers_sha256`; editing the
+   policy, the row, the allowed-signers content, the anchor or the namespace
+   without a fresh signature disables it (fail-closed). A row that embeds an
+   attacker's keys and is signed by them fails the anchor check.
+   `ssh-keygen` is required.
 3. The author/verifier split, the run-id split and the OS uid split are
-   recomputed from the verification record and the approval arguments on
-   every approval; a record naming the same identity, run or uid is refused
-   structurally.
+   recomputed from the verification record not only at approval but also by
+   `authorize-write` and the grant reader; a record naming the same identity,
+   run or uid backs nothing structurally. Records from before the uid
+   evidence are skipped as needing a re-verify.
 4. `ligature doctor acceptance --strict` reports the deployment gaps (a
-   writable policy/ledger, a same-user verifier run, a visible
-   `SSH_AUTH_SOCK`, a missing ssh-keygen) so the operator can fix them.
+   writable policy/descriptor/ledger, a same-user verifier run, a legacy
+   record, a visible `SSH_AUTH_SOCK`, a missing ssh-keygen) so the operator
+   can fix them.
 
 A deliberate forgery of a verification or approval row remains a deliberate,
 logged act; the doctor makes the writable-ledger case visible, and OS
@@ -486,3 +535,13 @@ themselves is the remaining deferred step (`record-signing`).
    re-sign appends the `1.1` SSH-signed row. `doctor acceptance --strict`
    reports writable files, same-user runs and `SSH_AUTH_SOCK`, and exits 1
    on any finding.
+9. #287: a correctly signed row that embeds its own signer list fails the
+   descriptor anchor; a legacy verification record is skipped (needs a
+   re-verify) instead of failing the batch; `authorize_write` and
+   `passing_verification_ids` refuse a same-user record; a symlinked draft is
+   refused; `--print-signing-payload` plus `--signature` round-trips; a
+   declared automation identity is refused as `--signer`; relative signing
+   inputs resolve against the invoking directory; the verification id is
+   stable across uid-only changes; the policy load is cached per process; and
+   a missing ssh-keygen surfaces as the grant status
+   `ssh-keygen-unavailable`.

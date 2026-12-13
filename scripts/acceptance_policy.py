@@ -60,6 +60,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
@@ -99,6 +100,15 @@ SCHEMA_VERSION = "1.0"
 #: honored.
 POLICY_LEDGER_SCHEMA_VERSION = "1.1"
 LEGACY_POLICY_LEDGER_SCHEMA_VERSION = "1.0"
+
+#: Chainlink #287: the descriptor field that anchors the trusted signer list.
+#: The signed row still pins the exact bytes it was verified against, but a
+#: row is written by the same side that can write the policy and the ledger.
+#: The hash of the human-owned allowed_signers file lives in the
+#: descriptor (which the doctor reports as writable/not-writable) so a forged
+#: row naming an attacker's keys cannot become policy authority merely by
+#: rewriting ci/results/acceptance_policy.jsonl.
+POLICY_SIGNERS_ANCHOR_FIELD = "acceptance_allowed_signers_sha256"
 
 #: The fixed SSH signature namespace. A namespace is part of the signed
 #: message in the SSH signature format, so a signature made for another
@@ -240,6 +250,31 @@ def current_os_identity() -> dict:
     return {"uid": int(uid), "username": username_for_uid(int(uid))}
 
 
+def _regular_file_stat(path: Path, *, label: str) -> os.stat_result:
+    """`lstat` a path that must be a regular file and not a symlink.
+
+    Chainlink #287: `stat()` follows a symlink, so a draft that is a link
+    would record the *target's* owner as the author. The author uid is OS
+    evidence, so it has to describe the draft itself. A symlink (or any
+    special file) is refused rather than silently following it.
+    """
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        raise AcceptanceError(f"cannot read the owner of {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise AcceptanceError(
+            f"{label} {path} is a symbolic link; the author uid must be the draft's own owner, "
+            "not the owner of a link target. Refusing a symlinked draft"
+        )
+    if not stat.S_ISREG(info.st_mode):
+        raise AcceptanceError(
+            f"{label} {path} is not a regular file; the author uid evidence is only defined "
+            "for a regular staged draft"
+        )
+    return info
+
+
 def path_owner_identity(path: Path) -> dict:
     """The OS identity that owns `path` (the staged draft, for an author).
 
@@ -247,12 +282,10 @@ def path_owner_identity(path: Path) -> dict:
     principal behind the authoring agent. This is deliberately an observed
     filesystem fact rather than a caller-supplied --author-uid flag: a flag
     would be exactly as forgeable as the --author string it is supposed to
-    strengthen.
+    strengthen. Chainlink #287 uses `lstat` and refuses a symlink/special
+    file, so a link cannot lend its target's owner to the author evidence.
     """
-    try:
-        owner = path.stat().st_uid
-    except OSError as exc:
-        raise AcceptanceError(f"cannot read the owner of {path}: {exc}") from exc
+    owner = _regular_file_stat(path, label="staged draft").st_uid
     return {"uid": int(owner), "username": username_for_uid(int(owner))}
 
 
@@ -461,13 +494,49 @@ def sign_policy_payload(
         return signature_file.read_text()
 
 
-def verify_policy_signature(entry: dict) -> None:
+def _policy_anchor_config(descriptor: dict | None) -> str | None:
+    """The anchored allowed_signers hash declared by the descriptor."""
+    write_set = descriptor.get("write_set") if isinstance(descriptor, dict) else None
+    write_set = write_set if isinstance(write_set, dict) else {}
+    anchor = write_set.get(POLICY_SIGNERS_ANCHOR_FIELD)
+    if anchor is None:
+        return None
+    if not isinstance(anchor, str) or not _HASH_RE.match(anchor):
+        raise AcceptanceError(
+            f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} is not a "
+            "`sha256:<64 hex>` hash"
+        )
+    return anchor
+
+
+def policy_allowed_signers_anchor(descriptor: dict | None) -> str:
+    """The trusted allowed_signers hash, or a fail-closed refusal.
+
+    Chainlink #287: the signed policy row embeds the signer list it was
+    verified against. That is enough to detect an edit *after* it was signed,
+    but not enough to stop a writer who can rewrite both the policy and the
+    row: they can embed their own key and sign with it. The descriptor is the
+    user-owned document the doctor checks, so its declared hash is the anchor
+    the row is compared against on every load.
+    """
+    anchor = _policy_anchor_config(descriptor)
+    if anchor is None:
+        raise AcceptanceError(
+            "project-descriptor.json does not anchor the trusted acceptance-policy signers: add "
+            f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD} = sha256 of the human-owned allowed_signers "
+            "file. A signature row that carries its own signer list cannot anchor itself"
+        )
+    return anchor
+
+
+def verify_policy_signature(entry: dict, descriptor: dict | None) -> None:
     """Verify one policy ledger row with `ssh-keygen -Y verify`.
 
     Checks, in order: the row names the fixed namespace, its pinned
-    allowed_signers content matches its own hash, and ssh-keygen accepts
-    the signature over the canonical row with the named signer. Any failure
-    is an AcceptanceError; there is no "hash row only" path.
+    allowed_signers content matches its own hash *and* the hash the
+    project descriptor anchors, and ssh-keygen accepts the signature over
+    the canonical row with the named signer. Any failure is an
+    AcceptanceError; there is no "hash row only" path.
     """
     for name in ("signer", "signature", "allowed_signers", "allowed_signers_sha256"):
         value = entry.get(name)
@@ -488,6 +557,14 @@ def verify_policy_signature(entry: dict) -> None:
         raise AcceptanceError(
             "the pinned allowed_signers content does not hash to allowed_signers_sha256; "
             "the row was edited after it was pinned"
+        )
+    anchor = policy_allowed_signers_anchor(descriptor)
+    if entry["allowed_signers_sha256"] != anchor:
+        raise AcceptanceError(
+            "the policy row's allowed_signers hash does not match the trusted anchor in "
+            f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} (row "
+            f"{entry['allowed_signers_sha256']}, anchor {anchor}); a row that carries its own "
+            "signer list is not authority"
         )
     with tempfile.TemporaryDirectory(prefix="ligature-policy-verify-") as raw:
         allowed_path = Path(raw) / "allowed_signers"
@@ -818,10 +895,17 @@ def _policy_protection_error(descriptor: dict, rel: str) -> str | None:
     return None
 
 
-def _resolve_input(path: Path | None, workspace: Path) -> Path | None:
+def _resolve_input(path: Path | None) -> Path | None:
+    """Resolve a caller-supplied input path against the process cwd.
+
+    Chainlink #287: these are file arguments (`--signing-key`, `--signature`,
+    `--allowed-signers`), so they follow the normal shell rule and are
+    relative to where the human ran the command -- not silently relative to
+    `--workspace`.
+    """
     if path is None:
         return None
-    return path if path.is_absolute() else workspace / path
+    return path if path.is_absolute() else (Path.cwd() / path)
 
 
 def sign_policy(
@@ -835,35 +919,48 @@ def sign_policy(
     signature_path: Path | None = None,
     allowed_signers_path: Path | None = None,
     signer: str | None = None,
-) -> tuple[Policy, dict]:
+    print_payload: bool = False,
+) -> tuple[Policy | None, dict]:
     """Human-sign one acceptance policy with `ssh-keygen -Y sign`.
 
     This is the one human act the feature needs per project/stage. The
-    command refuses a policy path that is not protected, a reviewer that is
-    a declared automation identity, an invalid rule set, a policy that is
-    already signed at exactly these bytes, a missing ssh-keygen, and any
-    signature that does not verify in the `ligature-policy` namespace
-    against the pinned allowed_signers file.
+    command refuses a policy path that is not protected, a reviewer or
+    signer that is a declared automation identity, an invalid rule set, a
+    policy that is already signed at exactly these bytes, a missing
+    ssh-keygen, a signer list whose hash is not the descriptor's anchor, and
+    any signature that does not verify in the `ligature-policy` namespace
+    against the trusted allowed_signers file.
 
     `signing_key` signs now; `signature_path` reuses a signature the human
-    made elsewhere. Exactly one is required: the old self-computed hash row
-    is never accepted as authority.
+    made elsewhere. Exactly one is required unless `print_payload` is set,
+    in which case nothing is written and the exact bytes to sign are
+    returned in `entry` for `--print-signing-payload`.
     """
     if not isinstance(reviewer, str) or not reviewer.strip():
         raise AcceptanceError("sign-acceptance-policy requires a non-empty --reviewer")
     reviewer = reviewer.strip()
-    if reviewer in _declared_exception_identities(descriptor):
+    declared_automation = _declared_exception_identities(descriptor)
+    if reviewer in declared_automation:
         raise AcceptanceError(
             f"--reviewer {reviewer!r} is declared as an automation identity "
             "(write_set.authorized_verifiers/authorized_supervisors); a policy signature is a "
             "human act and cannot be performed by an agent identity"
         )
     # Fail closed before any check that could otherwise leave the policy in
-    # a half-signed state.
-    require_ssh_keygen()
-    signing_key = _resolve_input(signing_key, workspace)
-    signature_path = _resolve_input(signature_path, workspace)
-    allowed_signers_path = _resolve_input(allowed_signers_path, workspace)
+    # a half-signed state. `--print-signing-payload` signs nothing here, so
+    # it works even on a host that has no ssh-keygen (the human signs
+    # elsewhere and passes the result back with --signature).
+    if not print_payload:
+        require_ssh_keygen()
+    signing_key = _resolve_input(signing_key)
+    signature_path = _resolve_input(signature_path)
+    allowed_signers_path = _resolve_input(allowed_signers_path)
+    if not print_payload and (signing_key is None) == (signature_path is None):
+        raise AcceptanceError(
+            "signing an acceptance policy requires exactly one of --signing-key "
+            "(sign now with ssh-keygen) or --signature (a pre-made ssh-keygen -Y "
+            "signature), because the hash row alone is not authority"
+        )
     if allowed_signers_path is None:
         raise AcceptanceError(
             "sign-acceptance-policy requires --allowed-signers: the SSH public keys that may "
@@ -875,9 +972,24 @@ def sign_policy(
         raise AcceptanceError(f"cannot read --allowed-signers {allowed_signers_path}: {exc}") from exc
     if not allowed_signers.strip():
         raise AcceptanceError(f"--allowed-signers {allowed_signers_path} is empty")
+    anchor = policy_allowed_signers_anchor(descriptor)
+    allowed_signers_hash = sha256_text(allowed_signers)
+    if allowed_signers_hash != anchor:
+        raise AcceptanceError(
+            f"--allowed-signers {allowed_signers_path} hashes to {allowed_signers_hash}, but "
+            f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} anchors {anchor}: "
+            "the signer list must be the human-owned file the descriptor names, not a different "
+            "key set supplied to the command"
+        )
     signer = (signer or reviewer).strip()
     if not signer:
         raise AcceptanceError("sign-acceptance-policy requires a non-empty --signer")
+    if signer in declared_automation:
+        raise AcceptanceError(
+            f"--signer {signer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); a policy signature is a "
+            "human act and cannot be performed by an agent identity"
+        )
 
     path = policy_path or (workspace / DEFAULT_POLICY_REL)
     if not path.exists():
@@ -948,12 +1060,12 @@ def sign_policy(
         "reviewed_at": stamp,
     }
     latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
-    if latest is not None and _policy_review_binding(latest) == review_binding:
+    if not print_payload and latest is not None and _policy_review_binding(latest) == review_binding:
         # Refuse only when the existing row is genuinely usable. A row whose
         # signature no longer verifies is exactly the case a re-sign must be
         # able to repair.
         try:
-            verify_policy_signature(latest)
+            verify_policy_signature(latest, descriptor)
         except AcceptanceError:
             pass
         else:
@@ -968,9 +1080,13 @@ def sign_policy(
         "signer": signer,
         "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
         "allowed_signers": allowed_signers,
-        "allowed_signers_sha256": sha256_text(allowed_signers),
+        "allowed_signers_sha256": allowed_signers_hash,
         "logged_at": datetime.now(timezone.utc).isoformat(),
     }
+    if print_payload:
+        # Nothing is written: the caller prints exactly these bytes (without
+        # a signature) for an external `ssh-keygen -Y sign`. Chainlink #287.
+        return None, entry
     entry["signature"] = sign_policy_payload(
         policy_signature_payload(entry),
         signing_key=signing_key,
@@ -979,7 +1095,7 @@ def sign_policy(
     entry["acceptance_hash"] = _policy_hash(entry)
     # The human's actual signature is verified before anything is written.
     # A row that cannot be checked never becomes a policy acceptance.
-    verify_policy_signature(entry)
+    verify_policy_signature(entry, descriptor)
 
     # Validation, the SSH signature and every ledger check passed; only now
     # touch the protected file. If the pin append fails after this point,
@@ -1012,6 +1128,21 @@ def sign_policy(
         ),
     )
     return policy, entry
+
+
+#: Chainlink #287: a process-local cache of verified policies. The signature
+#: verification runs ssh-keygen, and `passing_verification_ids()` can consult
+#: the same policy for many verification records (and `approve-stage` loads it
+#: again). The key includes the policy bytes hash and the descriptor's anchor,
+#: so a re-signed policy or a changed anchor misses the cache; a successful
+#: load is immutable, so returning it changes nothing. Failures are never
+#: cached.
+_POLICY_CACHE: dict[tuple[str, str, str, str], Policy] = {}
+
+
+def clear_policy_cache() -> None:
+    """Drop every cached verified policy (tests and long-lived processes)."""
+    _POLICY_CACHE.clear()
 
 
 def load_policy(
@@ -1115,12 +1246,19 @@ def load_policy(
             f"({latest['reviewer']!r}, {latest['reviewed_at']!r})"
         )
     # Chainlink #285: the row's own hash is not authority; the human's SSH
-    # signature over the canonical row is. This runs on every load, so a
-    # tampered signature, a wrong namespace or an allowed_signers change is
-    # refused rather than silently reverted to the old hash-pin trust.
-    verify_policy_signature(latest)
+    # signature over the canonical row is. Chainlink #287 anchors the pinned
+    # signer list in the descriptor, so a row cannot carry its own authority.
+    # The verified policy is cached per process keyed by the exact policy
+    # bytes, the anchored signer hash and the ledger row that attested it: a
+    # re-signed policy, a changed anchor or a changed ledger all miss.
+    anchor = policy_allowed_signers_anchor(descriptor)
+    cache_key = (str(path.resolve()), digest, anchor, latest["acceptance_hash"])
+    cached = _POLICY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    verify_policy_signature(latest, descriptor)
 
-    return Policy(
+    policy = Policy(
         path=path,
         rel_path=rel,
         sha256=digest,
@@ -1138,6 +1276,8 @@ def load_policy(
             for mapping in document.get("artifact_risk_tiers", [])
         ),
     )
+    _POLICY_CACHE[cache_key] = policy
+    return policy
 
 
 def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
@@ -1333,12 +1473,67 @@ def verification_record_hash(record: dict) -> str:
     return sha256_text(canonical_json(_record_without(record, "record_sha256", "logged_at")))
 
 
+_OS_EVIDENCE_FIELDS = ("uid", "username")
+
+
+def has_os_evidence(record: dict) -> bool:
+    """Whether both sides of a verification record carry uid/username.
+
+    Chainlink #287: #283/#284 records predate the OS-separation evidence.
+    They stay readable (so one legacy file cannot fail the whole batch) but
+    are never authority; callers use this to report them as needing a
+    re-verify instead of bricking the directory.
+    """
+    author = record.get("author") if isinstance(record, dict) else None
+    verifier = record.get("verifier") if isinstance(record, dict) else None
+    return (
+        isinstance(author, dict)
+        and isinstance(verifier, dict)
+        and all(name in author for name in _OS_EVIDENCE_FIELDS)
+        and all(name in verifier for name in _OS_EVIDENCE_FIELDS)
+    )
+
+
 def _verification_id_inputs(record: dict) -> dict:
-    return _record_without(record, "verification_id", "record_sha256", "logged_at")
+    """The inputs that define a verification id.
+
+    Chainlink #287: the OS uid/username are evidence, not identity. Keeping
+    the raw numbers in the id made the same inputs produce different ids on
+    two machines with different accounts, defeating the archive-portable
+    property. For a record with OS evidence the id uses a derived
+    `same-user`/`separated` marker instead, so a separated run is stable
+    across machines while a same-user and a separated run still get
+    different ids. A pre-#285 record (no uid fields) keeps its old id so it
+    remains readable and can be reported as legacy.
+    """
+    body = json.loads(json.dumps(_record_without(record, "verification_id", "record_sha256", "logged_at")))
+    author = body.get("author") if isinstance(body.get("author"), dict) else {}
+    verifier = body.get("verifier") if isinstance(body.get("verifier"), dict) else {}
+    author_has = any(name in author for name in _OS_EVIDENCE_FIELDS)
+    verifier_has = any(name in verifier for name in _OS_EVIDENCE_FIELDS)
+    if not author_has and not verifier_has:
+        return body
+    for side in (author, verifier):
+        for name in _OS_EVIDENCE_FIELDS:
+            side.pop(name, None)
+    same = same_os_user(record.get("author"), record.get("verifier"))
+    body["os_separation"] = "separated" if not same else "same-user"
+    return body
 
 
 def verification_id_for(record: dict) -> str:
     digest = hashlib.sha256(canonical_json(_verification_id_inputs(record)).encode("utf-8")).hexdigest()
+    return "VR-" + digest[:16]
+
+
+def legacy_verification_id_for(record: dict) -> str:
+    """The pre-#287 id: canonical body including the raw uid/username fields.
+
+    Accepted on read so a record written by #285 keeps its id; new records
+    use the machine-portable `verification_id_for`.
+    """
+    body = _record_without(record, "verification_id", "record_sha256", "logged_at")
+    digest = hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
     return "VR-" + digest[:16]
 
 
@@ -1482,11 +1677,16 @@ def validate_verification_record(record: object) -> tuple[dict | None, str | Non
             f"(recomputed {expected_hash!r}) -- the record was edited after it was written"
         )
     expected_id = verification_id_for(record)
-    if record.get("verification_id") != expected_id:
-        return None, (
+    if record.get("verification_id") not in (expected_id, legacy_verification_id_for(record)):
+        raise_expected = (
             f"verification_id {record.get('verification_id')!r} does not match its inputs "
-            f"(recomputed {expected_id!r})"
+            f"(recomputed {expected_id!r}"
         )
+        legacy_id = legacy_verification_id_for(record)
+        if legacy_id != expected_id:
+            raise_expected += f" or legacy {legacy_id!r}"
+        raise_expected += ")"
+        return None, raise_expected
     schema = _load_schema("verification-record-schema.json")
     errors = list(make_validator(schema).iter_errors(record))
     if errors:
@@ -1607,7 +1807,13 @@ def verify_artifact(
     # identities. The author is the staged draft's owner; the verifier is
     # this process's effective uid. Approval refuses the record when they
     # are the same uid, so a single-user deployment cannot fake separation
-    # with identity strings alone.
+    # with identity strings alone. Chainlink #287: lstat the draft itself so
+    # a symlink cannot lend its target's owner to the author evidence.
+    if draft.is_symlink():
+        _regular_file_stat(draft, label="staged draft")
+    if not draft.exists():
+        raise AcceptanceError(f"staged draft {draft} does not exist")
+    _regular_file_stat(draft, label="staged draft")
     author_os = path_owner_identity(draft)
     verifier_os = current_os_identity()
     # Chainlink #284: a declared verifier-agent/supervisor identity cannot be
@@ -2197,9 +2403,18 @@ def acceptance_doctor(
 
     records, problems = read_verification_records(workspace)
     same_user_runs: list[dict] = []
+    legacy_records: list[dict] = []
     for record in records:
         author = record.get("author") or {}
         verifier = record.get("verifier") or {}
+        if not has_os_evidence(record):
+            legacy_records.append(
+                {
+                    "verification_id": record.get("verification_id"),
+                    "artifact": (record.get("artifact") or {}).get("path"),
+                }
+            )
+            continue
         if same_os_user(author, verifier):
             same_user_runs.append(
                 {
@@ -2209,6 +2424,19 @@ def acceptance_doctor(
                     "username": author.get("username"),
                 }
             )
+    for run in legacy_records:
+        findings.append(
+            {
+                "code": "legacy-verification",
+                "verification_id": run["verification_id"],
+                "path": run["artifact"],
+                "message": (
+                    f"verification {run['verification_id']} for {run['artifact']} predates the "
+                    "OS-separation uid evidence; it is skipped, not authority, and must be "
+                    "re-made by `ligature verify-stage`"
+                ),
+            }
+        )
     for run in same_user_runs:
         findings.append(
             {
@@ -2267,6 +2495,7 @@ def acceptance_doctor(
         "verification": {
             "checked": len(records),
             "same_user": same_user_runs,
+            "legacy": legacy_records,
             "problems": list(problems),
         },
         "findings": findings,

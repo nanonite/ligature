@@ -349,6 +349,11 @@
             "minLength": 1
           },
           "description": "The verifier-agent identities allowed to approve stage artifacts under a human-signed acceptance policy (chainlink #283) -- the explicit machine-checkable whitelist `verify-stage`/`approve-stage` and the `verifier-agent` write-grant lane are checked against. A verifier-agent grant is always one-shot and limited to a `specs/` or `evidence/` artifact path; it is issued by the policy engine from a passing verification record whose author identity/run id differs from the verifier's, never typed as a general permission. `write-set-check` re-verifies every record against this list, so a hand-written record naming an undeclared verifier authorizes nothing, and a declared verifier-agent is structurally refused when it tries to mint an issuer-kind human grant. Absent/empty (the default) means no agent may approve anything: the effective policy is human-required for every artifact, exactly as before this feature."
+        },
+        "acceptance_allowed_signers_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "The trusted-anchor hash of the human-owned `allowed_signers` file that may sign the acceptance policy (chainlink #287). The signed policy ledger row still pins the exact bytes it verified against, but a row is written by the same side that can write the policy and the ledger; this descriptor field is the anchor the loader compares that row against on every read. A forged row embedding an attacker's keys and signing with them fails here. This document is the user-owned descriptor the acceptance doctor reports as writable/not-writable; changing this hash is a policy-owner act, and it must be kept outside the agent's write set. Required whenever a signed acceptance policy is loaded or signed (absence fails closed with the remediation)."
         }
       }
     },

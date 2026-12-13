@@ -104,6 +104,7 @@ class AcceptanceFixture(unittest.TestCase):
         descriptor["write_set"]["authorized_verifiers"] = [VERIFIER]
         descriptor["review"] = {"reviewer": "pilot", "reviewed_at": "2026-12-12"}
         self.write_json(self.descriptor_path, descriptor)
+        acceptance_policy.clear_policy_cache()
 
         fixtures = ROOT / "tests" / "fixtures" / "boundary_contracts" / "valid_crate"
         specs = self.workspace / "crates" / "scheduler" / "specs"
@@ -127,6 +128,11 @@ class AcceptanceFixture(unittest.TestCase):
             public = (self.workspace / (SIGNING_KEY_REL + ".pub")).read_text().split()
             self.allowed_signers_path = self.workspace / ALLOWED_SIGNERS_REL
             self.allowed_signers_path.write_text(f"alice {public[0]} {public[1]}\n")
+            descriptor = json.loads(self.descriptor_path.read_text())
+            descriptor["write_set"]["acceptance_allowed_signers_sha256"] = (
+                acceptance_policy.sha256_text(self.allowed_signers_path.read_text())
+            )
+            self.write_json(self.descriptor_path, descriptor)
         # The author and verifier run as different OS users in a real
         # deployment. Tests default to that separation; the same-uid negative
         # test overrides these seams.
@@ -259,7 +265,18 @@ class AcceptanceFixture(unittest.TestCase):
         path = self.workspace / "ci" / "results" / "acceptance_approvals.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def synthetic_verification(self, *, draft: Path, target_rel: str, kind: str = "boundary", risk_tier: str = "medium"):
+    def synthetic_verification(
+        self,
+        *,
+        draft: Path,
+        target_rel: str,
+        kind: str = "boundary",
+        risk_tier: str = "medium",
+        author_uid: int = 1000,
+        author_username: str = "author",
+        verifier_uid: int = 1001,
+        verifier_username: str = "verifier",
+    ):
         """A hand-built passing verification record for tests that need to get
         past `_find_verification` to exercise a later refusal."""
         descriptor = json.loads(self.descriptor_path.read_text())
@@ -283,13 +300,13 @@ class AcceptanceFixture(unittest.TestCase):
             author_identity=AUTHOR,
             author_run_id="run-author",
             author_model=None,
-            author_uid=1000,
-            author_username="author",
+            author_uid=author_uid,
+            author_username=author_username,
             verifier_identity=VERIFIER,
             verifier_run_id="run-verifier",
             verifier_model=None,
-            verifier_uid=1001,
-            verifier_username="verifier",
+            verifier_uid=verifier_uid,
+            verifier_username=verifier_username,
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
@@ -305,6 +322,38 @@ class AcceptanceFixture(unittest.TestCase):
         )
         acceptance_policy.write_verification_record(self.workspace, record)
         return record
+
+    def expected_policy_payload(
+        self,
+        *,
+        reviewer="alice",
+        reviewed_at="2026-12-12",
+        signer="alice",
+        allowed_signers=None,
+    ) -> bytes:
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+        content = json.dumps(document, indent=2) + "\n"
+        signers = (
+            allowed_signers
+            if allowed_signers is not None
+            else self.allowed_signers_path.read_text()
+        )
+        entry = {
+            "kind": acceptance_policy.POLICY_KIND,
+            "schema_version": acceptance_policy.POLICY_LEDGER_SCHEMA_VERSION,
+            "policy_path": POLICY_REL,
+            "policy_sha256": acceptance_policy.sha256_bytes(content.encode("utf-8")),
+            "policy_id": document["policy_id"],
+            "policy_version": document["version"],
+            "reviewer": reviewer,
+            "reviewed_at": reviewed_at,
+            "signer": signer,
+            "signature_namespace": acceptance_policy.POLICY_SIGNATURE_NAMESPACE,
+            "allowed_signers": signers,
+            "allowed_signers_sha256": acceptance_policy.sha256_text(signers),
+        }
+        return acceptance_policy.policy_signature_payload(entry)
 
     # -- chainlink #285 SSH signature helpers --------------------------------
     def ssh_sign(self, payload: bytes, *, key: Path | None = None, namespace: str = acceptance_policy.POLICY_SIGNATURE_NAMESPACE) -> str:
@@ -471,6 +520,61 @@ class PolicyUnitTest(unittest.TestCase):
         self.assertIsNone(ok)
         self.assertIn("edited after it was written", reason)
 
+    def test_verification_id_is_stable_across_uid_only_changes(self):
+        def build(author_uid, verifier_uid):
+            return acceptance_policy.build_verification_record(
+                stage="stage-3",
+                artifact_rel=BOUNDARY_REL,
+                artifact_sha256="sha256:" + "1" * 64,
+                artifact_kind="boundary",
+                risk_tier="medium",
+                body_sha256="sha256:" + "2" * 64,
+                canonical_sha256=None,
+                author_identity=AUTHOR,
+                author_run_id="run-author",
+                author_model=None,
+                author_uid=author_uid,
+                author_username=f"author-{author_uid}",
+                verifier_identity=VERIFIER,
+                verifier_run_id="run-verifier",
+                verifier_model=None,
+                verifier_uid=verifier_uid,
+                verifier_username=f"verifier-{verifier_uid}",
+                source_commit_value="deadbeef",
+                ligature_version="1.7.1",
+                ligature_content_hash=None,
+                checks=[{"name": "validate", "status": "pass", "detail": None, "inputs": {}}],
+                inputs={
+                    "artifact_sha256": "sha256:" + "1" * 64,
+                    "source_commit": "deadbeef",
+                    "reports": {},
+                    "gate_reports": {},
+                    "ligature_content_hash": None,
+                },
+                policy=None,
+            )
+
+        first = build(1000, 1001)
+        other_machine = build(2000, 2001)
+        # The id is archive-portable: a different pair of separated uids is
+        # the same attestation. The uid evidence itself still differs, so the
+        # record's own self-hash changes.
+        self.assertEqual(first["verification_id"], other_machine["verification_id"])
+        self.assertNotEqual(first["record_sha256"], other_machine["record_sha256"])
+
+        same_user = build(1000, 1000)
+        self.assertNotEqual(first["verification_id"], same_user["verification_id"])
+
+        # The pre-#287 id shape (raw uid fields in the id body) is still
+        # accepted on read so records written by #285 keep working.
+        old_shape = build(1000, 1001)
+        old_shape["verification_id"] = acceptance_policy.legacy_verification_id_for(old_shape)
+        old_shape["record_sha256"] = acceptance_policy.verification_record_hash(old_shape)
+        self.assertNotEqual(old_shape["verification_id"], first["verification_id"])
+        validated, reason = acceptance_policy.validate_verification_record(old_shape)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(validated)
+
     def test_os_identity_helpers_use_effective_uid_and_file_owner(self):
         with tempfile.NamedTemporaryFile() as handle:
             identity = acceptance_policy.current_os_identity()
@@ -490,6 +594,17 @@ class PolicyUnitTest(unittest.TestCase):
                     {"uid": identity["uid"]}, {"uid": identity["uid"] + 1}
                 )
             )
+
+    def test_path_owner_identity_refuses_symlinks_and_non_regular_files(self):
+        with tempfile.TemporaryDirectory() as raw:
+            real = Path(raw) / "real.json"
+            real.write_text("{}")
+            link = Path(raw) / "link.json"
+            link.symlink_to(real)
+            with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "symbolic link"):
+                acceptance_policy.path_owner_identity(link)
+            with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "not a regular file"):
+                acceptance_policy.path_owner_identity(Path(raw))
 
     def test_verification_record_schema_is_valid(self):
         schema = json.loads(
@@ -1307,38 +1422,6 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(executed.stdout.splitlines(), ['a"b', artifact])
 
     # -- chainlink #285 negative tests ---------------------------------------
-    def expected_policy_payload(
-        self,
-        *,
-        reviewer="alice",
-        reviewed_at="2026-12-12",
-        signer="alice",
-        allowed_signers=None,
-    ) -> bytes:
-        document = json.loads((self.workspace / POLICY_REL).read_text())
-        document["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
-        content = json.dumps(document, indent=2) + "\n"
-        signers = (
-            allowed_signers
-            if allowed_signers is not None
-            else self.allowed_signers_path.read_text()
-        )
-        entry = {
-            "kind": acceptance_policy.POLICY_KIND,
-            "schema_version": acceptance_policy.POLICY_LEDGER_SCHEMA_VERSION,
-            "policy_path": POLICY_REL,
-            "policy_sha256": acceptance_policy.sha256_bytes(content.encode("utf-8")),
-            "policy_id": document["policy_id"],
-            "policy_version": document["version"],
-            "reviewer": reviewer,
-            "reviewed_at": reviewed_at,
-            "signer": signer,
-            "signature_namespace": acceptance_policy.POLICY_SIGNATURE_NAMESPACE,
-            "allowed_signers": signers,
-            "allowed_signers_sha256": acceptance_policy.sha256_text(signers),
-        }
-        return acceptance_policy.policy_signature_payload(entry)
-
     def test_tampered_policy_signature_is_refused(self):
         self.assertEqual(self.sign()[0], 0)
         forged = self.ssh_sign(b"a different message entirely")
@@ -1464,6 +1547,223 @@ class StageAcceptanceCliTest(AcceptanceFixture):
 
 
 @unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
+class Acceptance287HardeningTest(AcceptanceFixture):
+    """Chainlink #287: anchor the signer list, enforce uid separation on every
+    grant path, tolerate legacy records, and refuse symlinked drafts."""
+
+    def test_forged_row_with_its_own_signer_list_fails_the_descriptor_anchor(self):
+        self.assertEqual(self.sign()[0], 0)
+        with tempfile.TemporaryDirectory() as raw:
+            attacker_key = Path(raw) / "attacker-key"
+            subprocess.run(
+                [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(attacker_key)],
+                check=True,
+            )
+            public = Path(str(attacker_key) + ".pub").read_text().split()
+            attacker_signers = f"alice {public[0]} {public[1]}\n"
+            payload = self.expected_policy_payload(allowed_signers=attacker_signers)
+            forged = self.ssh_sign(payload, key=attacker_key)
+
+            def mutate(row):
+                row["allowed_signers"] = attacker_signers
+                row["allowed_signers_sha256"] = acceptance_policy.sha256_text(attacker_signers)
+                row["signature"] = forged
+
+            self.rewrite_latest_policy_row(mutate)
+
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1, err)
+        self.assertIn("anchor", err)
+        self.assertEqual(self.verification_files(), [])
+
+    def test_authorize_write_and_grant_reader_enforce_uid_separation(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        record = self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1000,
+            verifier_username="author",
+        )
+        self.assertEqual(
+            write_authorization.passing_verification_ids(self.workspace),
+            {},
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with self.assertRaises(write_authorization.WriteAuthorizationError) as raised:
+            write_authorization.authorize_write(
+                self.workspace,
+                issue=283,
+                path=BOUNDARY_REL,
+                op=write_authorization.OP_WRITE,
+                issuer=VERIFIER,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                one_shot=True,
+                note=f"acceptance verification={record['verification_id']}",
+                descriptor=descriptor,
+                verification_record=record,
+            )
+        self.assertIn("same OS user", str(raised.exception))
+
+    def test_legacy_verification_records_are_skipped_not_fatal(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        record = self.synthetic_verification(draft=draft, target_rel=BOUNDARY_REL)
+        for path in self.verification_files():
+            path.unlink()
+        record.pop("logged_at", None)
+        for side in ("author", "verifier"):
+            record[side].pop("uid", None)
+            record[side].pop("username", None)
+        record["verification_id"] = acceptance_policy.legacy_verification_id_for(record)
+        record["record_sha256"] = acceptance_policy.verification_record_hash(record)
+        path = acceptance_policy.verification_path(self.workspace, record)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        self.assertEqual(write_authorization.passing_verification_ids(self.workspace), {})
+
+        # The legacy file is readable and skipped; the batch is pending a
+        # human, not failed as an unusable verification directory.
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("predates", out)
+        self.assertNotIn("unusable records", err)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+        # A fresh verify-stage record replaces it as authority.
+        self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue((self.workspace / BOUNDARY_REL).exists())
+
+    def test_symlink_draft_is_refused(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        real = self.workspace / "real-boundary.json"
+        real.write_bytes(draft.read_bytes())
+        draft.unlink()
+        draft.symlink_to(real)
+
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1, err)
+        self.assertIn("symbolic link", _out + err)
+        self.assertEqual(self.verification_files(), [])
+
+    def test_print_signing_payload_and_signature_round_trip(self):
+        expected = self.expected_policy_payload()
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            code, out, err = self.run_cli(
+                "sign-acceptance-policy",
+                "--reviewer",
+                "alice",
+                "--reviewed-at",
+                "2026-12-12",
+                "--policy",
+                POLICY_REL,
+                "--allowed-signers",
+                str(self.allowed_signers_path),
+                "--signer",
+                "alice",
+                "--print-signing-payload",
+            )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.encode("utf-8"), expected)
+        self.assertFalse(
+            (self.workspace / acceptance_policy.POLICY_LEDGER_REL).exists()
+        )
+
+        with tempfile.TemporaryDirectory() as raw:
+            signature = Path(raw) / "policy.sig"
+            signature.write_text(self.ssh_sign(out.encode("utf-8")))
+            code, out, err = self.run_cli(
+                "sign-acceptance-policy",
+                "--reviewer",
+                "alice",
+                "--reviewed-at",
+                "2026-12-12",
+                "--policy",
+                POLICY_REL,
+                "--allowed-signers",
+                str(self.allowed_signers_path),
+                "--signer",
+                "alice",
+                "--signature",
+                str(signature),
+            )
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_signer_automation_identity_is_refused(self):
+        code, _out, err = self.sign(signer=VERIFIER)
+        self.assertEqual(code, 2)
+        self.assertIn("automation identity", err)
+
+    def test_relative_signing_inputs_resolve_against_cwd(self):
+        previous = os.getcwd()
+        try:
+            os.chdir(self.workspace)
+            code, out, err = self.run_cli(
+                "sign-acceptance-policy",
+                "--reviewer",
+                "alice",
+                "--policy",
+                POLICY_REL,
+                "--allowed-signers",
+                ALLOWED_SIGNERS_REL,
+                "--signer",
+                "alice",
+                "--signing-key",
+                SIGNING_KEY_REL,
+            )
+        finally:
+            os.chdir(previous)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_policy_load_is_cached_in_process(self):
+        self.assertEqual(self.sign()[0], 0)
+        descriptor = json.loads(self.descriptor_path.read_text())
+        acceptance_policy.clear_policy_cache()
+        with mock.patch.object(
+            acceptance_policy,
+            "verify_policy_signature",
+            wraps=acceptance_policy.verify_policy_signature,
+        ) as verify:
+            first = acceptance_policy.load_policy(
+                self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+            )
+            second = acceptance_policy.load_policy(
+                self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+            )
+        self.assertEqual(verify.call_count, 1)
+        self.assertIs(first, second)
+
+    def test_grant_status_reports_missing_ssh_keygen(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        self.append_grant(
+            path=BOUNDARY_REL, issuer=VERIFIER, verification_id=record["verification_id"]
+        )
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            backing = write_authorization.passing_verification_ids(self.workspace)
+            self.assertEqual(backing, {})
+            self.assertTrue(backing.ssh_keygen_unavailable)
+            ledger = write_authorization.read_grant_ledger(self.workspace)
+            statuses = [
+                status
+                for _, status in ledger.statuses(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER}),
+                    verification_ids=backing,
+                )
+            ]
+        self.assertEqual(statuses, ["ssh-keygen-unavailable"])
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
 class AcceptanceDoctorTest(AcceptanceFixture):
     """`ligature doctor acceptance` reports the OS-separation preconditions."""
 
@@ -1545,7 +1845,7 @@ class GateAndVerificationSelectionUnitTest(unittest.TestCase):
         policy = type("P", (), {"sha256": "sha256:" + "2" * 64})()
         older = self._record("VR-" + "0" * 16, "2026-12-13T10:00:00+00:00")
         newer = self._record("VR-" + "f" * 16, "2026-12-13T11:00:00+00:00")
-        chosen = pipeline._find_verification(
+        chosen, reason = pipeline._find_verification(
             [newer, older],
             target_rel=BOUNDARY_REL,
             artifact_sha256="sha256:" + "1" * 64,
@@ -1555,7 +1855,49 @@ class GateAndVerificationSelectionUnitTest(unittest.TestCase):
             approver_run="run-verifier",
             policy=policy,
         )
+        self.assertIsNone(reason)
         self.assertIs(chosen, newer)
+
+    def test_find_verification_filters_separation_before_picking_newest(self):
+        policy = type("P", (), {"sha256": "sha256:" + "2" * 64})()
+        separated = self._record("VR-" + "1" * 16, "2026-12-13T10:00:00+00:00")
+        separated["author"]["uid"] = 1000
+        separated["author"]["username"] = "author"
+        separated["verifier"]["uid"] = 1001
+        separated["verifier"]["username"] = "verifier"
+        same_user = self._record("VR-" + "2" * 16, "2026-12-13T11:00:00+00:00")
+        same_user["author"]["uid"] = 1000
+        same_user["author"]["username"] = "author"
+        same_user["verifier"]["uid"] = 1000
+        same_user["verifier"]["username"] = "author"
+
+        chosen, reason = pipeline._find_verification(
+            [same_user, separated],
+            target_rel=BOUNDARY_REL,
+            artifact_sha256="sha256:" + "1" * 64,
+            artifact_kind="boundary",
+            risk_tier="medium",
+            approver=VERIFIER,
+            approver_run="run-verifier",
+            policy=policy,
+            approver_os=VERIFIER_OS,
+        )
+        self.assertIsNone(reason)
+        self.assertIs(chosen, separated)
+
+        chosen, reason = pipeline._find_verification(
+            [same_user],
+            target_rel=BOUNDARY_REL,
+            artifact_sha256="sha256:" + "1" * 64,
+            artifact_kind="boundary",
+            risk_tier="medium",
+            approver=VERIFIER,
+            approver_run="run-verifier",
+            policy=policy,
+            approver_os=VERIFIER_OS,
+        )
+        self.assertIsNone(chosen)
+        self.assertIn("same OS user", reason)
 
     def test_gates_run_once_and_findings_are_scoped_to_the_target(self):
         class Finding:

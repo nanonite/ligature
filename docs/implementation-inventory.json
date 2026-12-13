@@ -512,17 +512,17 @@
     {
       "name": "sign-acceptance-policy",
       "func": "cmd_sign_acceptance_policy",
-      "stable_mapping": "stable human checkpoint (chainlink #283/#285); stamps one protected acceptance policy's review block, signs the canonical row with ssh-keygen (namespace ligature-policy), pins the allowed_signers bytes, and appends the signed row to ci/results/acceptance_policy.jsonl. Refuses an unprotected policy path, a rule that makes a reserved kind or high/critical tier agent-approvable, an automation-identity reviewer, an unverifiable/wrong-namespace/unknown-signer signature, a missing ssh-keygen, and a legacy hash-only row as authority. docs/cli-contract.md \u00a71/\u00a710"
+      "stable_mapping": "stable human checkpoint (chainlink #283/#285/#287); stamps one protected acceptance policy's review block, signs the canonical row with ssh-keygen (namespace ligature-policy), pins the allowed_signers bytes and anchors their hash in the descriptor's write_set.acceptance_allowed_signers_sha256, and appends the signed row to ci/results/acceptance_policy.jsonl. --print-signing-payload emits the exact bytes to sign; signing-input paths resolve against the invoking directory. Refuses an unprotected policy path, a rule that makes a reserved kind or high/critical tier agent-approvable, an automation-identity reviewer or signer, a signer list that is not the descriptor anchor, an unverifiable/wrong-namespace/unknown-signer signature, a missing ssh-keygen (except print mode), and a legacy hash-only row as authority. docs/cli-contract.md \u00a71/\u00a710"
     },
     {
       "name": "verify-stage",
       "func": "cmd_verify_stage",
-      "stable_mapping": "stable deterministic acceptance check (chainlink #283/#284/#285); reuses the approve validator dispatcher, write-set-check, G18/G20 or G9/R1-G16 gates, and writes replayable verification records under ci/results/verifications/ with author/verifier identity, run id and OS uid/username. No approval authority; deferred record writing is named. docs/cli-contract.md \u00a71/\u00a710"
+      "stable_mapping": "stable deterministic acceptance check (chainlink #283/#284/#285/#287); reuses the approve validator dispatcher, write-set-check, G18/G20 or G9/R1-G16 gates, and writes replayable verification records under ci/results/verifications/ with author/verifier identity, run id and OS uid/username. The author uid is lstat'ed and a symlinked draft is refused; the id uses a portable separated/same-user marker rather than raw uids; pre-#285 records are skipped as needing a re-verify. No approval authority; deferred record writing is named. docs/cli-contract.md \u00a71/\u00a710"
     },
     {
       "name": "approve-stage",
       "func": "cmd_approve_stage",
-      "stable_mapping": "stable policy engine (chainlink #283/#284/#285); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and OS user, a one-shot verifier-agent grant, and the current signed policy; appends the per-approval audit row and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
+      "stable_mapping": "stable policy engine (chainlink #283/#284/#285/#287); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and OS user, a one-shot verifier-agent grant, and the current signed policy; OS separation is filtered before newest-record selection with a reason-specific pending remedy, and the same rule is enforced by authorize-write and the grant reader. Appends the per-approval audit row and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
     }
   ],
   "python_modules": [
@@ -988,7 +988,7 @@
       "path": "scripts/acceptance_policy.py",
       "role": "helper",
       "disposition": "runtime-required",
-      "summary": "chainlink #283: human-signed acceptance policy, verifier-agent identity, deterministic verification records, pending-human escalation, and the per-approval audit row. Implements the slices docs/acceptance-policy.md names as implemented; refuses rather than silently downgrades the deferred ones."
+      "summary": "chainlink #283/#287: human-signed acceptance policy, verifier-agent identity, deterministic verification records, pending-human escalation, and the per-approval audit row. Anchors the signer list in the descriptor, enforces OS separation in approve/authorize-write/grant reads, skips legacy records as needing re-verify, and caches verified policies per process. Implements the slices docs/acceptance-policy.md names as implemented; refuses rather than silently downgrades the deferred ones."
     }
   ],
   "schemas": [

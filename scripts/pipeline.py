@@ -3521,7 +3521,7 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
     return 0 if not failures else 1
 
 
-def _find_verification(
+def _matching_verifications(
     records: list[dict],
     *,
     target_rel: str,
@@ -3531,15 +3531,9 @@ def _find_verification(
     approver: str,
     approver_run: str,
     policy,
-) -> dict | None:
-    """The newest usable verification record for one approval.
-
-    The match is deliberately strict: current draft hash, current policy
-    hash, same artifact kind/tier, same verifier identity/run, passing
-    result, and an author that is not the verifier. Anything else is not
-    evidence for this approval.
-    """
-    candidates: list[dict] = []
+) -> list[dict]:
+    """Records that match one approval on every non-OS dimension."""
+    matches: list[dict] = []
     for record in records:
         artifact = record.get("artifact") or {}
         verifier = record.get("verifier") or {}
@@ -3559,17 +3553,73 @@ def _find_verification(
         recorded_policy = record.get("policy") or {}
         if policy is None or recorded_policy.get("sha256") != policy.sha256:
             continue
-        candidates.append(record)
+        matches.append(record)
+    return matches
+
+
+def _find_verification(
+    records: list[dict],
+    *,
+    target_rel: str,
+    artifact_sha256: str,
+    artifact_kind: str,
+    risk_tier: str,
+    approver: str,
+    approver_run: str,
+    policy,
+    approver_os: dict | None = None,
+) -> tuple[dict | None, str | None]:
+    """The newest usable verification record, or the reason none is usable.
+
+    The match is deliberately strict: current draft hash, current policy
+    hash, same artifact kind/tier, same verifier identity/run, passing
+    result, and an author that is not the verifier. Chainlink #287 filters
+    the OS-separation rule *before* choosing the newest record, so a newer
+    same-user record cannot shadow an older separated one; when nothing
+    survives, the returned reason names that specific remedy.
+    """
+    candidates = _matching_verifications(
+        records,
+        target_rel=target_rel,
+        artifact_sha256=artifact_sha256,
+        artifact_kind=artifact_kind,
+        risk_tier=risk_tier,
+        approver=approver,
+        approver_run=approver_run,
+        policy=policy,
+    )
     if not candidates:
-        return None
+        return None, None
+    ordered = sorted(
+        candidates,
+        key=lambda item: (item.get("logged_at") or "", item.get("verification_id") or ""),
+        reverse=True,
+    )
+    separated: list[dict] = []
+    refusal: str | None = None
+    for record in ordered:
+        separation_error = (
+            acceptance_policy.os_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                approver_os,
+            )
+            if approver_os is not None
+            else None
+        )
+        if separation_error is None:
+            separated.append(record)
+        elif refusal is None:
+            # Newest-first order means the first refusal we retain is the one
+            # a human most likely needs to act on.
+            refusal = separation_error
+    if not separated:
+        return None, refusal
     # Chainlink #284: newest by the real recorded write timestamp, not by a
     # random verification id. `logged_at` is outside the deterministic body;
     # records written before the field existed get the file's mtime at read
     # time. The id is only a deterministic tie-break.
-    return max(
-        candidates,
-        key=lambda item: (item.get("logged_at") or "", item.get("verification_id") or ""),
-    )
+    return separated[0], None
 
 
 def _sha256_matches(path: Path, expected_sha: str | None) -> bool:
@@ -3715,7 +3765,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             )
             continue
 
-        record = _find_verification(
+        record, separation_error = _find_verification(
             records,
             target_rel=target_rel,
             artifact_sha256=draft_sha,
@@ -3724,46 +3774,44 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             approver=args.approver,
             approver_run=args.approver_run,
             policy=policy,
+            approver_os=approver_os,
         )
-        if record is not None:
-            # Chainlink #285: identity strings and run ids are not OS
-            # separation. Refuse a record made by the author's own uid, or a
-            # record the current process cannot claim as the verifying user.
-            separation_error = acceptance_policy.os_separation_error(
-                (record.get("author") or {}),
-                (record.get("verifier") or {}),
-                approver_os,
+        if record is None and separation_error is not None:
+            # Chainlink #287: the rejected candidates are otherwise valid;
+            # the specific reason (legacy record, same OS user, wrong
+            # approving user) is the remedy the human needs.
+            pending += 1
+            legacy = "predates" in separation_error or "no recorded" in separation_error
+            command = (
+                f"ligature verify-stage {shlex.quote(args.stage)} "
+                f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                f"--verifier-run {shlex.quote(args.approver_run)} "
+                "--author <author-id> --author-run <author-run> "
+                "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                if legacy
+                else "ligature doctor acceptance --strict"
             )
-            if separation_error is not None:
-                pending += 1
-                command = (
-                    f"ligature verify-stage {shlex.quote(args.stage)} "
-                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
-                    f"--verifier-run {shlex.quote(args.approver_run)} "
-                    "--author <author-id> --author-run <author-run> "
-                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
-                )
-                record_path, script_path = acceptance_policy.write_pending_step(
-                    workspace,
-                    stage=args.stage,
-                    artifact_path=target_rel,
-                    artifact_sha256=draft_sha,
-                    reason=separation_error,
-                    command=command,
-                    policy=policy,
-                )
-                results.append(
-                    {
-                        **common,
-                        "kind": kind,
-                        "risk_tier": risk_tier,
-                        "status": "pending-human",
-                        "reason": separation_error,
-                        "pending_record": str(record_path),
-                        "script": str(script_path),
-                    }
-                )
-                continue
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=separation_error,
+                command=command,
+                policy=policy,
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reason": separation_error,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
         if record is None:
             pending += 1
             reason = (
@@ -4233,8 +4281,9 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
     pin its exact bytes in ci/results/acceptance_policy.jsonl with a real
     `ssh-keygen -Y` signature (chainlink #285). Refuses a non-protected
     policy path, an undeclared/automation identity, an invalid rule set, a
-    re-signature at identical bytes, an unverifiable signature, and a
-    missing ssh-keygen.
+    re-signature at identical bytes, an unverifiable signature, a signer
+    list that is not the descriptor's anchor, and a missing ssh-keygen
+    (except `--print-signing-payload`, which signs nothing locally).
     """
     workspace = Path(args.workspace).resolve()
     descriptor = load_project_descriptor(args.descriptor, workspace)
@@ -4252,10 +4301,23 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
             signature_path=Path(args.signature) if args.signature else None,
             allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
             signer=args.signer,
+            print_payload=args.print_signing_payload,
         )
     except AcceptanceError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.print_signing_payload:
+        # Exactly the bytes `ssh-keygen -Y sign -n ligature-policy` must sign.
+        # No trailing newline is added here: the payload already ends with one.
+        payload = acceptance_policy.policy_signature_payload(entry)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:  # redirected text stream (tests)
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
     print(f"signed: {policy.rel_path} {policy.sha256} by {args.reviewer}")
     print(
         f"signature: {entry['signer']} ({acceptance_policy.POLICY_SIGNATURE_NAMESPACE})"
@@ -4785,6 +4847,10 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     for run in verification["same_user"]:
         print(
             f"    - same-user: {run['verification_id']} ({run['artifact']}, uid {run['uid']})"
+        )
+    for run in verification.get("legacy", []):
+        print(
+            f"    - legacy (needs re-verify): {run['verification_id']} ({run['artifact']})"
         )
     for problem in verification["problems"]:
         print(f"    - unusable: {problem}")
@@ -5589,25 +5655,34 @@ def build_parser() -> argparse.ArgumentParser:
     sign_acceptance_policy_p.add_argument(
         "--allowed-signers", required=True,
         help=(
-            "workspace-relative allowed_signers file (ssh-keygen's format). Its exact bytes are "
-            "pinned in the signed ledger row and used to verify the signature"
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory. "
+            "Its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+            + ", and are pinned in the signed ledger row"
         ),
     )
     sign_acceptance_policy_p.add_argument(
         "--signer", default=None,
         help=(
-            "the allowed_signers principal/identity to verify (default: --reviewer). The "
-            "namespace is fixed to ligature-policy"
+            "the allowed_signers principal/identity to verify (default: --reviewer); a declared "
+            "verifier-agent/supervisor identity is refused. The namespace is fixed to ligature-policy"
         ),
     )
-    signature_source = sign_acceptance_policy_p.add_mutually_exclusive_group(required=True)
+    signature_source = sign_acceptance_policy_p.add_mutually_exclusive_group(required=False)
     signature_source.add_argument(
         "--signing-key", default=None,
         help="private key to sign the canonical policy row with ssh-keygen -Y sign (unattended key; use --signature for an agent-held key)",
     )
     signature_source.add_argument(
         "--signature", default=None,
-        help="a pre-made ssh-keygen -Y signature (armored) over the canonical policy row",
+        help="a pre-made ssh-keygen -Y signature (armored) over the canonical policy row; pair with --print-signing-payload",
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical policy-row bytes to stdout for an external `ssh-keygen -Y "
+            "sign -n ligature-policy`, then exit without writing anything"
+        ),
     )
     sign_acceptance_policy_p.set_defaults(func=cmd_sign_acceptance_policy)
 

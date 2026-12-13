@@ -254,6 +254,7 @@ STATUS_EXPIRED = "expired"
 STATUS_UNVERIFIED_ISSUER = "unverified-issuer"
 STATUS_INVALID_VERIFIER_GRANT = "invalid-verifier-grant"
 STATUS_NO_VERIFICATION_RECORD = "no-verification-record"
+STATUS_SSH_KEYGEN_UNAVAILABLE = "ssh-keygen-unavailable"
 STATUS_ACTIVE = "active"
 GRANT_STATUSES = (
     STATUS_LEDGER_PROTECTED,
@@ -266,6 +267,7 @@ GRANT_STATUSES = (
     STATUS_UNVERIFIED_ISSUER,
     STATUS_INVALID_VERIFIER_GRANT,
     STATUS_NO_VERIFICATION_RECORD,
+    STATUS_SSH_KEYGEN_UNAVAILABLE,
     STATUS_ACTIVE,
 )
 
@@ -488,6 +490,20 @@ class VerificationBacking:
     verifier: str
     policy_sha256: str
     artifact_sha256: str
+
+
+class VerificationBackings(dict):
+    """`verification_id -> VerificationBacking`, plus why the map may be empty.
+
+    Chainlink #287: when ssh-keygen is missing, no policy can be verified, so
+    no record backs a grant. A plain empty dict made that look like "no record
+    cites the grant"; the reader reports `ssh-keygen-unavailable` instead so
+    the deployment gap is visible in the grant status rather than hidden.
+    """
+
+    def __init__(self, *args, ssh_keygen_unavailable: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ssh_keygen_unavailable = ssh_keygen_unavailable
 
 
 def authorizing_grant(grants: list[Grant], rel: str, op: str) -> Grant | None:
@@ -718,6 +734,8 @@ class GrantLedger:
             # records whose policy or draft bytes are no longer current.
             if verification_ids is None:
                 return STATUS_NO_VERIFICATION_RECORD
+            if getattr(verification_ids, "ssh_keygen_unavailable", False):
+                return STATUS_SSH_KEYGEN_UNAVAILABLE
             backed = False
             for verification_id in cited:
                 backing = verification_ids.get(verification_id)
@@ -994,11 +1012,17 @@ def passing_verification_ids(
       `verifier-agent-allowed` (the writer refuses the lane otherwise, and the
       reader holds the same rule), and
     * the staged draft `<artifact>.draft` still hashes to the artifact hash the
-      record pinned.
+      record pinned, and
+    * the record carries author/verifier uid evidence that proves separation
+      (chainlink #287). A pre-#285 record is skipped as needing a re-verify,
+      never treated as an error that empties the whole mapping.
 
     A hand-appended verifier-agent grant citing an old passing record for the
     same path therefore authorizes nothing. `GrantLedger.statuses()` consults
-    this mapping for the verifier-agent lane; no mapping fails closed.
+    this mapping for the verifier-agent lane; no mapping fails closed. A
+    missing ssh-keygen is returned as `ssh-keygen-unavailable` on the mapping
+    so the reader can surface that deployment gap rather than reporting a
+    generic missing record.
 
     Fails closed: an unusable verification directory, an unreadable
     descriptor, or a record whose policy/draft is stale yields no entry for
@@ -1009,28 +1033,38 @@ def passing_verification_ids(
     from acceptance_policy import (
         AUTHORITY_VERIFIER,
         AcceptanceError,
+        has_os_evidence,
         load_policy,
+        os_separation_error,
         policy_decision,
         read_verification_records,
         sha256_file,
+        ssh_keygen_path,
     )
 
     records, problems = read_verification_records(workspace_root)
     if problems:
-        return {}
+        return VerificationBackings()
     if descriptor is None:
         try:
             descriptor = load_project_descriptor(workspace_root / "project-descriptor.json")
         except (ProjectDescriptorError, OSError):
-            return {}
+            return VerificationBackings()
 
+    ssh_keygen_unavailable = ssh_keygen_path() is None
+    if ssh_keygen_unavailable:
+        # No policy signature can be verified now, so nothing backs a grant
+        # on this run. A process-local cached policy is not a substitute for
+        # the binary that makes the signature check possible.
+        return VerificationBackings(ssh_keygen_unavailable=True)
     current_policies: dict[str, object | None] = {}
-    mapping: dict[str, VerificationBacking] = {}
+    mapping = VerificationBackings()
     for record in records:
         if record.get("result") != "pass":
             continue
         artifact = record.get("artifact") or {}
         verifier = record.get("verifier") or {}
+        author = record.get("author") or {}
         recorded_policy = record.get("policy") or {}
         verification_id = record.get("verification_id")
         path = artifact.get("path")
@@ -1049,6 +1083,14 @@ def passing_verification_ids(
                 policy_sha,
             )
         ):
+            continue
+        # Chainlink #287: a record without uid evidence predates the
+        # separation check. It is skipped (needs a re-verify), never allowed
+        # to brick the whole grant read, and a same-user record backs nothing
+        # even if it passed verification.
+        if not has_os_evidence(record):
+            continue
+        if os_separation_error(author, verifier, verifier) is not None:
             continue
         if Path(path).is_absolute() or ".." in Path(path).parts:
             continue
@@ -1250,7 +1292,9 @@ def authorize_write(
         from acceptance_policy import (
             AUTHORITY_VERIFIER,
             AcceptanceError,
+            current_os_identity,
             load_policy,
+            os_separation_error,
             policy_decision,
             validate_verification_record,
         )
@@ -1259,6 +1303,19 @@ def authorize_write(
         if validated is None:
             raise WriteAuthorizationError(
                 f"the supplied verification record is not usable: {reason}"
+            )
+        # Chainlink #287: #285 enforced the OS split only in approve-stage.
+        # A verifier-agent grant is itself authority, so the writer holds the
+        # same rule: the author and verifier must be different uids, and the
+        # process issuing the grant must be the verifying user.
+        separation_error = os_separation_error(
+            validated.get("author") or {},
+            validated.get("verifier") or {},
+            current_os_identity(),
+        )
+        if separation_error is not None:
+            raise WriteAuthorizationError(
+                f"the verification record cannot authorize a grant: {separation_error}"
             )
         # Chainlink #286: the reader honors a verifier-agent grant only for the
         # verification record its note cites. A grant whose note omits the id

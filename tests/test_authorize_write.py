@@ -41,9 +41,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import acceptance_policy  # noqa: E402
 import pipeline  # noqa: E402
 import write_authorization  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
@@ -1610,10 +1612,14 @@ class GrantAuditReportTest(GrantFixture):
                 one_shot=True,
                 issuer="declared-verifier",
                 issuer_kind="verifier-agent",
-                note="acceptance verification=not-a-record",
+                note="acceptance verification=VR-0000000000000000",
             )
         )
         seen |= statuses("--issue", "114")                      # no-verification-record
+        # Chainlink #287: the deployment gap is its own status, not a silent
+        # "no record" (a policy cannot be verified without ssh-keygen).
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            seen |= statuses("--issue", "114")                  # ssh-keygen-unavailable
         revoked = self._unexpired_record(path="ci/manifest/WP-118.json")
         self.append_ledger(revoked)
         self.append_ledger(

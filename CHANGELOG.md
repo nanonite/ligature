@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-12
+
 ### Fixed
 - #282: descriptor schema diagnostics build their JSON path in Ligature (`$.a.b[0]`) instead of taking jsonschema's `error.json_path`, whose rendering of non-identifier keys (`clusters['crypto-mixed']` against `clusters.crypto-mixed`) differs between 4.x releases. The same descriptor error now reads the same on every supported jsonschema, and the schema-diagnostics test no longer fails on jsonschema 4.26.
 

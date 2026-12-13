@@ -538,6 +538,7 @@ def _authorize(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
         now=now,
     )
     matching = [grant for grant, _status in statuses if grant.covers(MANIFEST_REL)]

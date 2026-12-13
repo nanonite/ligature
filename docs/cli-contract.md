@@ -35,7 +35,7 @@ ligature contract [--json]                    # #167 -- print this build's bundl
 ligature status [--json] [--revalidate]      # #56/#166 -- project state; Kani reruns are explicit
 ligature check [--json] [next] [--issue N] [--no-revalidate]  # #56/#227 -- consolidated gate run + next action; --no-revalidate reads recorded Kani evidence without rerunning it
 ligature write-set-check [--json] [--issue N]  # #77, #103, #114 -- read-only write-set conformance
-ligature authorize-write --issue N --path P --op K --issuer <name>  # #114 -- record one issue-scoped capability for a sanctioned protected-root write
+ligature authorize-write --issue N --path P --op K --issuer <name> [--issuer-kind human|supervisor|verifier-agent] [--one-shot] [--verification PATH]  # #114/#283 -- record one issue-scoped capability for a sanctioned protected-root write
 ligature scaffold-crate --issue N --crate <name>  # #115 -- deterministic Cargo.toml + canonical src skeleton for a missing declared crate of a port-mode project
 ligature configure-crate --issue N --crate <name> --profile cargo-verus   # #125 -- configure an existing declared crate's Verus Cargo profile
 ligature configure-crate --issue N --crate <name> --profile cargo-creusot # #212 -- Creusot build profile from the descriptor's tested selection
@@ -43,6 +43,9 @@ ligature configure-crate --issue N --crate <name> --profile cargo-kani    # #212
 ligature configure-cargo-profile --issue N --profile <name> [typed settings...]  # merge authorized Cargo profile settings into the workspace-root manifest
 ligature generate-work-package --plan <path> --issue N --toolchain <value> --target <triple> [--feature <name> ...] [--regenerate] [--adopt-existing]  # #122/#164 -- derive and authorize ci/manifest/WP-*.json from validated workspace authority; --regenerate atomically updates this package's own existing generated manifest
 ligature accept-policy --reviewer <name> [--version <name>@<major>.<minor>]  # #78, #113 -- record a reviewed governance change
+ligature sign-acceptance-policy --reviewer <name> [--policy <path>] [--reviewed-at YYYY-MM-DD]  # #283 -- human-sign one stage acceptance policy and hash-pin its bytes
+ligature verify-stage <stage> [--artifact PATH ...] [--author ID --author-run RUN --verifier ID --verifier-run RUN] [--policy PATH] [--report PATH ...] [--gate g18|g20|g9|r1-g16 ...] [--json]  # #283 -- deterministic, replayable acceptance checks; writes verification records
+ligature approve-stage <stage> --issue N [--artifact PATH ...] [--approver ID --approver-run RUN] [--policy PATH] [--json]  # #283 -- policy engine: two-key approval or a pending-human DRY=1 step
 ligature accept-fixture-value --path <descriptor-field> --reviewer <name>  # #145 -- explicitly retain one unchanged shipped fixture value
 ligature promote-evidence <target>           # #79 -- mechanically promote a staged evidence draft
 ligature record-ruling --reviewer <name> --verdict ratified|rejected --artifact <path>  # #82 -- the human-ruling gate accept-promotion enforces
@@ -154,6 +157,22 @@ generated file. `generate-work-package`
 (#122) consumes the same bounded capability to create the canonical Stage 7
 manifest from validated authority. None of them is a supervisory verb, and
 none changed the two-level grammar.
+
+**Agent-run stage acceptance (#283).** `sign-acceptance-policy` is the one
+human act per project/stage: it stamps the protected policy's `review`
+block and pins its exact bytes in `ci/results/acceptance_policy.jsonl`.
+`verify-stage` is read-only with respect to artifacts and writes only
+deterministic verification records under `ci/results/verifications/`; it
+reuses the existing validators, write-set check and gates. `approve-stage`
+is the policy engine: for a `verifier-agent-allowed` artifact it requires a
+passing verification record from a different identity/run, issues one
+one-shot `verifier-agent` write grant for the exact path and policy hash,
+then promotes through the ordinary `review_checkpoint.approve()` path. A
+`human-required` artifact, a missing/stale/tampered verification record or a
+failed check becomes a pending-human record with a `DRY=1` preview script
+and does not stop the rest of the batch. With no policy file every artifact
+is `human-required`, which is the pre-#283 behaviour. The trust model and
+deferred slices are in `docs/acceptance-policy.md`.
 
 **Unverifiable regions (#232/#238).** `reduce-scope` and `restore-scope`
 own the two audited halves of one operation: narrowing a cluster's verified
@@ -2649,7 +2668,7 @@ gate, §5 approve, §6 report). An alias:
 resolution, which reserves the bare name for project state from the
 first release rather than treating it as an alias with a removal floor.
 
-## 10. Legacy command → disposition (complete, 60/60)
+## 10. Legacy command → disposition (complete, 63/63)
 
 Every command `scripts/pipeline.py:build_parser()` registers today,
 mapped to exactly one disposition. `tests/test_cli_contract.py` asserts
@@ -2689,6 +2708,9 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `approve-exemption-pair` | alias → `approve exemption-pair` |
 | `accept-promotion` | alias → `approve promotion` |
 | `accept-policy` | stable; records a reviewed change to the normative reliance-policy document as the manifest's reviewed `base_hash` (the explicit accept path for governance drift; `--policy-path` defaults to the descriptor's `compatibility_policy.reliance_policy_path`, and a disagreeing explicit path is refused) (#78, §8). `--version <name>@<major>.<minor>` stamps the document's single `Policy version:` marker line first — that line and nothing else — so the template `init` installs can reach an accepted state, and be re-versioned, without a hand-edit of a `protected_root`; a human checkpoint like `approve` and `accept-promotion` (#113, §8) |
+| `sign-acceptance-policy` | stable human checkpoint (#283); stamps one protected acceptance policy's `review` block and appends a hash-pinned acceptance row to `ci/results/acceptance_policy.jsonl` binding the exact policy bytes, id, version, reviewer and date. Refuses a policy path not covered by `protected_roots` (or one under `allowed_roots`), a reviewer that is a declared verifier-agent/supervisor, a duplicate rule pair, and a rule that makes a reserved kind or high/critical tier agent-approvable. Exit 0 signed / 2 refused |
+| `verify-stage` | stable (#283); runs deterministic acceptance checks over one stage's staged artifacts and writes one replayable verification record per artifact under `ci/results/verifications/`. Reuses the `approve` validator dispatcher, the read-only write-set check, the Stage 3/4 G18/G20 gates and the Stage 8 G9/R1-G16 gates; the record contains no wall-clock or absolute path, binds artifact/body/source/report/policy hashes and names the author and verifier identity/run. Deferred checks are named, never silently passed. Exit 0 all pass / 1 any check or record failure |
+| `approve-stage` | stable policy engine (#283); approves `verifier-agent-allowed` artifacts under a human-signed policy only with a passing verification record from a different identity and run, the current draft hash, the current policy hash, and a one-shot `verifier-agent` grant for the exact path; promotes through `review_checkpoint.approve()` and appends the per-approval audit row (artifact hash, verifier identity, verification id, policy hash, grant id). `human-required`, missing/stale/tampered verification and failed checks become pending-human records with a `DRY=1` script; the batch continues. Exit 0 all approved / 3 at least one pending human / 1 unexpected failure |
 | `accept-fixture-value` | stable human checkpoint; accepts only a supported unchanged shipped descriptor value, records reviewer/date and a SHA-256 of its exact JSON value under `review.accepted_fixture_values`, and lets P0 distinguish an explicit decision from initialization. Sentinel identity/repository values cannot be accepted; a later value change invalidates the record (#145, §8) |
 | `promote-evidence` | stable; mechanically promotes a staged evidence draft (`evidence/<id>.json.draft`) to its target and records the move in `ci/results/evidence_promotions.jsonl` -- the Stage 0 promotion path `approve` cannot provide (evidence carries no `review` block, so `review_checkpoint.approve()` cannot promote it). No `--reviewer`: evidence is non-normative, so promotion is mechanical, not a human checkpoint (#79, §1). The `compile-time` evidence kind is descriptive only and is not verifier assurance (#156) |
 | `record-ruling` | stable; records an explicit human verdict (`ratified`\|`rejected`) over an exact artifact set in `ci/results/human_rulings.jsonl` -- the human-ruling gate `accept-promotion` enforces: no receipt is minted until every artifact in the accepted set carries a `ratified` ruling over its current content (#82, §5) |

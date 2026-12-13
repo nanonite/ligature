@@ -1,0 +1,647 @@
+"""Stage acceptance under a human-signed policy (chainlink #283).
+
+The feature's value is the trust model, so these tests are mostly negative:
+an authoring agent cannot approve its own artifact, a declared agent cannot
+mint human authority, a policy edit without a fresh signature is inert, an
+approval needs a verification record from a different identity and run, and
+a stale or tampered record/policy is refused. The positive path proves a
+whole stage can be one batch approval under policy while human-required
+items become DRY=1 pending steps instead of stalling the batch.
+
+The end-to-end cases drive the real CLI through `pipeline.main()` against a
+real `ligature init` workspace; the unit cases call
+`scripts/acceptance_policy.py` directly for policy parsing and record
+determinism.
+"""
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import acceptance_policy
+import pipeline
+from schema_utils import make_validator
+
+BOUNDARY_ID = "scheduler_dispatch__to__task_queue_pop_ready"
+BOUNDARY_REL = f"crates/scheduler/specs/_boundaries/{BOUNDARY_ID}.json"
+CONCEPT_REL = "crates/scheduler/specs/task_queue.json"
+POLICY_REL = "docs/acceptance-policy.json"
+VERIFIER = "verifier-01"
+AUTHOR = "author-01"
+
+
+def _policy_document(rules=None, version="acceptance-test@1.0"):
+    return {
+        "schema_version": "1.0",
+        "policy_id": "AP-acceptance-test",
+        "version": version,
+        "rules": rules
+        if rules is not None
+        else [
+            {
+                "artifact_kind": "boundary",
+                "risk_tier": "medium",
+                "authority": "verifier-agent-allowed",
+            }
+        ],
+    }
+
+
+class AcceptanceFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._tmp.name).resolve()
+        self.descriptor_path = self.workspace / "project-descriptor.json"
+        code, out, err = self.run_cli("init", "--mode", "port", "--name", "acceptance")
+        self.assertEqual(code, 0, out + err)
+
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["crates"] = [
+            {
+                "crate_dir": "crates/scheduler",
+                "contracts_crate": "contracts",
+                "specs_search_root": "crates/scheduler/specs",
+            }
+        ]
+        descriptor["write_set"]["protected_roots"] = list(
+            dict.fromkeys(list(descriptor["write_set"]["protected_roots"]) + [POLICY_REL])
+        )
+        descriptor["write_set"]["authorized_verifiers"] = [VERIFIER]
+        descriptor["review"] = {"reviewer": "pilot", "reviewed_at": "2026-12-12"}
+        self.write_json(self.descriptor_path, descriptor)
+
+        fixtures = ROOT / "tests" / "fixtures" / "boundary_contracts" / "valid_crate"
+        specs = self.workspace / "crates" / "scheduler" / "specs"
+        (specs / "_boundaries").mkdir(parents=True, exist_ok=True)
+        (specs / "task_queue.json").write_text(
+            (fixtures / "specs" / "task_queue.json").read_text()
+        )
+        boundary = (fixtures / "specs" / "_boundaries" / f"{BOUNDARY_ID}.json").read_text()
+        (self.workspace / (BOUNDARY_REL + ".draft")).write_text(boundary)
+        self.write_json(self.workspace / POLICY_REL, _policy_document())
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    # -- helpers ------------------------------------------------------------
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = pipeline.main(["--workspace", str(self.workspace), *args])
+        return code, out.getvalue(), err.getvalue()
+
+    def write_json(self, path: Path, data: dict) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2) + "\n")
+
+    def sign(self, reviewer="alice", policy=POLICY_REL):
+        return self.run_cli("sign-acceptance-policy", "--reviewer", reviewer, "--policy", policy)
+
+    def verify(self, target=BOUNDARY_REL, *, author=AUTHOR, author_run="run-author", verifier=VERIFIER, verifier_run="run-verifier", policy=POLICY_REL, stage="stage-3"):
+        return self.run_cli(
+            "verify-stage",
+            stage,
+            "--artifact",
+            target,
+            "--author",
+            author,
+            "--author-run",
+            author_run,
+            "--verifier",
+            verifier,
+            "--verifier-run",
+            verifier_run,
+            "--policy",
+            policy,
+            "--source-commit",
+            "deadbeef",
+            "--gate",
+            "g18",
+            "--json",
+        )
+
+    def approve(self, target=BOUNDARY_REL, *, approver=VERIFIER, approver_run="run-verifier", policy=POLICY_REL, stage="stage-3", issue="283"):
+        args = [
+            "approve-stage",
+            stage,
+            "--issue",
+            issue,
+            "--artifact",
+            target,
+            "--approver",
+            approver,
+            "--approver-run",
+            approver_run,
+            "--reviewed-at",
+            "2026-12-12",
+            "--json",
+        ]
+        if policy is not None:
+            args.extend(["--policy", policy])
+        return self.run_cli(*args)
+
+    def verification_files(self):
+        return sorted((self.workspace / "ci" / "results" / "verifications").glob("*.json"))
+
+    def approval_rows(self):
+        path = self.workspace / "ci" / "results" / "acceptance_approvals.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+
+class PolicyUnitTest(unittest.TestCase):
+    def test_default_policy_is_human_required(self):
+        policy = acceptance_policy.effective_policy()
+        for kind in ("concept", "boundary", "interaction", "bridge", "witness"):
+            self.assertEqual(
+                acceptance_policy.policy_decision(policy, kind, "low"),
+                acceptance_policy.AUTHORITY_HUMAN,
+            )
+
+    def test_reserved_kinds_and_high_tiers_cannot_be_agent_approved(self):
+        for rules in (
+            [
+                {
+                    "artifact_kind": "promotion",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "boundary",
+                    "risk_tier": "high",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "medium",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+        ):
+            with self.subTest(rules=rules), self.assertRaises(acceptance_policy.AcceptanceError):
+                acceptance_policy.validate_policy_rules(_policy_document(rules=rules))
+
+    def test_auto_on_mechanical_pass_is_refused_not_silently_downgraded(self):
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "boundary",
+                    "risk_tier": "low",
+                    "authority": "auto-on-mechanical-pass",
+                }
+            ]
+        )
+        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "not implemented"):
+            acceptance_policy.validate_policy_rules(document)
+
+    def test_duplicate_rules_are_refused(self):
+        rule = {
+            "artifact_kind": "boundary",
+            "risk_tier": "medium",
+            "authority": "human-required",
+        }
+        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "duplicate"):
+            acceptance_policy.validate_policy_rules(_policy_document(rules=[rule, rule]))
+
+    def test_verification_record_is_deterministic_and_self_hashing(self):
+        record = acceptance_policy.build_verification_record(
+            stage="stage-3",
+            artifact_rel=BOUNDARY_REL,
+            artifact_sha256="sha256:" + "1" * 64,
+            artifact_kind="boundary",
+            risk_tier="medium",
+            body_sha256="sha256:" + "2" * 64,
+            canonical_sha256=None,
+            author_identity=AUTHOR,
+            author_run_id="run-author",
+            author_model="model-a",
+            verifier_identity=VERIFIER,
+            verifier_run_id="run-verifier",
+            verifier_model="model-b",
+            source_commit_value="deadbeef",
+            ligature_version="1.7.1",
+            ligature_content_hash=None,
+            checks=[{"name": "validate", "status": "pass", "detail": None, "inputs": {}}],
+            inputs={
+                "artifact_sha256": "sha256:" + "1" * 64,
+                "source_commit": "deadbeef",
+                "reports": {},
+                "gate_reports": {},
+                "ligature_content_hash": None,
+            },
+            policy=None,
+        )
+        second = acceptance_policy.build_verification_record(
+            stage="stage-3",
+            artifact_rel=BOUNDARY_REL,
+            artifact_sha256="sha256:" + "1" * 64,
+            artifact_kind="boundary",
+            risk_tier="medium",
+            body_sha256="sha256:" + "2" * 64,
+            canonical_sha256=None,
+            author_identity=AUTHOR,
+            author_run_id="run-author",
+            author_model="model-a",
+            verifier_identity=VERIFIER,
+            verifier_run_id="run-verifier",
+            verifier_model="model-b",
+            source_commit_value="deadbeef",
+            ligature_version="1.7.1",
+            ligature_content_hash=None,
+            checks=[{"name": "validate", "status": "pass", "detail": None, "inputs": {}}],
+            inputs={
+                "artifact_sha256": "sha256:" + "1" * 64,
+                "source_commit": "deadbeef",
+                "reports": {},
+                "gate_reports": {},
+                "ligature_content_hash": None,
+            },
+            policy=None,
+        )
+        self.assertEqual(record, second)
+        self.assertEqual(record["verification_id"], second["verification_id"])
+        ok, reason = acceptance_policy.validate_verification_record(record)
+        self.assertIsNone(reason)
+        self.assertIsNotNone(ok)
+
+        record["artifact"]["sha256"] = "sha256:" + "3" * 64
+        ok, reason = acceptance_policy.validate_verification_record(record)
+        self.assertIsNone(ok)
+        self.assertIn("edited after it was written", reason)
+
+    def test_verification_record_schema_is_valid(self):
+        schema = json.loads(
+            (ROOT / "docs" / "verification-record-schema.json").read_text()
+        )
+        policy_schema = json.loads(
+            (ROOT / "docs" / "acceptance-policy-schema.json").read_text()
+        )
+        approval_schema = json.loads(
+            (ROOT / "docs" / "acceptance-approval-schema.json").read_text()
+        )
+        for document in (schema, policy_schema, approval_schema):
+            with self.subTest(document=document.get("$id")):
+                make_validator(document)
+
+
+class StageAcceptanceCliTest(AcceptanceFixture):
+    def test_verify_then_approve_writes_audit_and_one_shot_grant(self):
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        records = self.verification_files()
+        self.assertEqual(len(records), 1)
+        record = json.loads(records[0].read_text())
+        self.assertEqual(record["result"], "pass")
+        self.assertEqual(record["author"]["identity"], AUTHOR)
+        self.assertEqual(record["verifier"]["identity"], VERIFIER)
+        self.assertNotEqual(record["author"]["run_id"], record["verifier"]["run_id"])
+        self.assertNotIn(str(self.workspace), records[0].read_text())
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        target = self.workspace / BOUNDARY_REL
+        self.assertTrue(target.exists())
+        self.assertFalse((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+        self.assertEqual(
+            json.loads(target.read_text())["review"]["reviewer"],
+            f"verifier-agent:{VERIFIER}",
+        )
+
+        rows = self.approval_rows()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["artifact"]["path"], BOUNDARY_REL)
+        self.assertEqual(row["verifier"]["identity"], VERIFIER)
+        self.assertEqual(row["author"]["identity"], AUTHOR)
+        self.assertEqual(row["verification_record"]["id"], record["verification_id"])
+        self.assertEqual(row["policy"]["sha256"], acceptance_policy.sha256_file(self.workspace / POLICY_REL))
+        self.assertRegex(row["artifact"]["sha256"], r"^sha256:[0-9a-f]{64}$")
+        self.assertRegex(row["approval_id"], r"^AA-[0-9a-f]{16}$")
+
+        ledger = (self.workspace / "ci" / "results" / "protected-writes.jsonl").read_text()
+        grant = next(json.loads(line) for line in ledger.splitlines() if line.strip())
+        self.assertEqual(grant["issuer_kind"], "verifier-agent")
+        self.assertEqual(grant["issuer"], VERIFIER)
+        self.assertTrue(grant["one_shot"])
+        self.assertEqual(grant["path"], BOUNDARY_REL)
+        self.assertIn(record["verification_id"], grant["note"])
+
+    def test_authoring_agent_cannot_verify_its_own_artifact(self):
+        self.assertEqual(self.sign()[0], 0)
+        same_identity = self.verify(author=VERIFIER, author_run="run-verifier")
+        self.assertEqual(same_identity[0], 1)
+        self.assertIn("cannot verify", same_identity[1] + same_identity[2])
+
+        # A fresh draft, because the first refusal may not consume it.
+        (self.workspace / (BOUNDARY_REL + ".draft")).write_text(
+            (ROOT / "tests" / "fixtures" / "boundary_contracts" / "valid_crate" / "specs" / "_boundaries" / f"{BOUNDARY_ID}.json").read_text()
+        )
+        same_run = self.verify(author="someone-else", author_run="run-verifier")
+        self.assertEqual(same_run[0], 1)
+        self.assertIn("different run", same_run[1] + same_run[2])
+
+    def test_approval_rejects_a_record_whose_author_is_the_verifier(self):
+        """Defence in depth: even a hand-built record that slipped past
+        verify-stage (or was edited and re-hashed) is not approval evidence
+        when its author identity/run equals the verifier's."""
+        self.assertEqual(self.sign()[0], 0)
+        descriptor = json.loads(self.descriptor_path.read_text())
+        policy = acceptance_policy.load_policy(
+            self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+        )
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        draft_data = json.loads(draft.read_text())
+        record = acceptance_policy.build_verification_record(
+            stage="stage-3",
+            artifact_rel=BOUNDARY_REL,
+            artifact_sha256=acceptance_policy.sha256_file(draft),
+            artifact_kind="boundary",
+            risk_tier="medium",
+            body_sha256=acceptance_policy.sha256_text(
+                acceptance_policy.canonical_json(
+                    {k: v for k, v in draft_data.items() if k != "review"}
+                )
+            ),
+            canonical_sha256=None,
+            author_identity=VERIFIER,
+            author_run_id="run-verifier",
+            author_model=None,
+            verifier_identity=VERIFIER,
+            verifier_run_id="run-verifier",
+            verifier_model=None,
+            source_commit_value="deadbeef",
+            ligature_version="1.7.1",
+            ligature_content_hash=None,
+            checks=[
+                {"name": "validate", "status": "pass", "detail": None, "inputs": {}}
+            ],
+            inputs={
+                "artifact_sha256": acceptance_policy.sha256_file(draft),
+                "source_commit": "deadbeef",
+                "reports": {},
+                "gate_reports": {},
+                "ligature_content_hash": None,
+            },
+            policy=policy,
+        )
+        acceptance_policy.write_verification_record(self.workspace, record)
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no valid verification record", out)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_declared_verifier_cannot_mint_human_authority(self):
+        code, _out, err = self.run_cli(
+            "authorize-write",
+            "--issue",
+            "283",
+            "--path",
+            BOUNDARY_REL,
+            "--op",
+            "write",
+            "--issuer",
+            VERIFIER,
+            "--issuer-kind",
+            "human",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("cannot mint", err)
+
+        code, _out, err = self.sign(reviewer=VERIFIER)
+        self.assertEqual(code, 2)
+        self.assertIn("automation identity", err)
+
+    def test_verifier_agent_grant_scope_is_structural(self):
+        common = [
+            "authorize-write",
+            "--issue",
+            "283",
+            "--op",
+            "write",
+            "--issuer-kind",
+            "verifier-agent",
+            "--issuer",
+            VERIFIER,
+        ]
+        # Undeclared identity.
+        code, out, err = self.run_cli(
+            *common[:-1], "someone-undeclared", "--path", BOUNDARY_REL, "--one-shot"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("not a declared verifier-agent", err)
+
+        # A standing grant is refused: the acceptance lane is one-shot only.
+        code, out, err = self.run_cli(*common, "--path", BOUNDARY_REL)
+        self.assertEqual(code, 2)
+        self.assertIn("must be --one-shot", err)
+
+        # Outside specs/ and evidence/ is refused even for a declared identity.
+        code, _out, err = self.run_cli(*common, "--path", "scripts/pipeline.py", "--one-shot")
+        self.assertEqual(code, 2)
+        self.assertIn("outside the stage-artifact trees", err)
+
+        # A declared identity still needs a passing verification record.
+        code, _out, err = self.run_cli(*common, "--path", BOUNDARY_REL, "--one-shot")
+        self.assertEqual(code, 2)
+        self.assertIn("requires a passing verification record", err)
+
+        # The one allowed shape records a one-shot grant.
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = self.verification_files()[0]
+        code, out, err = self.run_cli(
+            *common, "--path", BOUNDARY_REL, "--one-shot", "--verification", str(record)
+        )
+        self.assertEqual(code, 0, out + err)
+
+    def test_policy_edit_without_fresh_signature_is_refused(self):
+        self.assertEqual(self.sign()[0], 0)
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["rules"][0]["risk_tier"] = "low"
+        self.write_json(self.workspace / POLICY_REL, document)
+
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("changed since it was signed", err)
+
+        # Deleting the pin is not a way around it either.
+        (self.workspace / "ci" / "results" / "acceptance_policy.jsonl").unlink()
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("no signed acceptance row", err)
+
+    def test_unsigned_policy_is_refused(self):
+        (self.workspace / "ci" / "results" / "acceptance_policy.jsonl").unlink(missing_ok=True)
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertTrue(
+            "no signed acceptance row" in err or "never signed" in err,
+            err,
+        )
+
+    def test_approval_needs_a_verification_and_emits_a_dry_run_step(self):
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["pending"], 1)
+        result = payload["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertTrue(result["pending_record"].endswith(".json"))
+        script = Path(result["script"])
+        self.assertTrue(script.exists())
+        content = script.read_text()
+        self.assertIn("DRY:=1", content)
+        self.assertIn("printf", content)
+
+        preview = subprocess.run(
+            [str(script)],
+            cwd=self.workspace,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertTrue(
+            "ligature approve" in preview.stdout or "ligature verify-stage" in preview.stdout
+        )
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_tampered_verification_record_is_refused(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        path = self.verification_files()[0]
+        record = json.loads(path.read_text())
+        record["artifact"]["sha256"] = "sha256:" + "0" * 64
+        path.write_text(json.dumps(record, indent=2) + "\n")
+
+        code, _out, err = self.approve()
+        self.assertEqual(code, 1)
+        self.assertIn("unusable records", err)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_stale_verification_after_draft_change_is_not_approved(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        data = json.loads(draft.read_text())
+        data["callee_guarantees"] = ["TaskQueue.C003"]
+        # A whitespace-only rewrite changes the bytes and therefore the hash.
+        draft.write_text(json.dumps(data, indent=4) + "\n")
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no valid verification record", out)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_policy_hash_change_after_verification_makes_the_record_stale(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["rules"].append(
+            {
+                "artifact_kind": "concept",
+                "risk_tier": "low",
+                "authority": "verifier-agent-allowed",
+            }
+        )
+        # A new version makes it a real policy change.
+        document["version"] = "acceptance-test@1.1"
+        self.write_json(self.workspace / POLICY_REL, document)
+        self.assertEqual(self.sign()[0], 0)
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("no valid verification record", out)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_high_tier_rule_is_refused_by_the_signer(self):
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(
+                rules=[
+                    {
+                        "artifact_kind": "boundary",
+                        "risk_tier": "high",
+                        "authority": "verifier-agent-allowed",
+                    }
+                ]
+            ),
+        )
+        code, _out, err = self.sign()
+        self.assertEqual(code, 2)
+        self.assertIn("always human-required", err)
+
+    def test_no_policy_defaults_to_human_and_human_approve_still_works(self):
+        (self.workspace / POLICY_REL).unlink()
+
+        code, out, err = self.approve(policy=None)
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertIn("human-required", result["reason"])
+
+        code, out, err = self.run_cli(
+            "approve",
+            str(self.workspace / BOUNDARY_REL),
+            "--reviewer",
+            "alice",
+            "--reviewed-at",
+            "2026-12-12",
+        )
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(
+            json.loads((self.workspace / BOUNDARY_REL).read_text())["review"]["reviewer"],
+            "alice",
+        )
+
+    def test_batch_approval_continues_after_a_human_required_artifact(self):
+        self.assertEqual(self.sign()[0], 0)
+        # A concept spec draft (human-required: the policy only allows boundary)
+        # and the boundary draft in one batch.
+        concept = (self.workspace / CONCEPT_REL).read_text()
+        (self.workspace / (CONCEPT_REL + ".draft")).write_text(concept)
+        self.assertEqual(self.verify(target=BOUNDARY_REL)[0], 0)
+        self.assertEqual(self.verify(target=CONCEPT_REL)[0], 0)
+
+        code, out, err = self.run_cli(
+            "approve-stage",
+            "stage-3",
+            "--issue",
+            "283",
+            "--artifact",
+            BOUNDARY_REL,
+            "--artifact",
+            CONCEPT_REL,
+            "--approver",
+            VERIFIER,
+            "--approver-run",
+            "run-verifier",
+            "--policy",
+            POLICY_REL,
+            "--reviewed-at",
+            "2026-12-12",
+            "--json",
+        )
+        self.assertEqual(code, 3, out + err)
+        payload = json.loads(out)
+        statuses = {result["artifact"]: result["status"] for result in payload["results"]}
+        self.assertEqual(statuses[BOUNDARY_REL], "approved")
+        self.assertEqual(statuses[CONCEPT_REL], "pending-human")
+        self.assertTrue((self.workspace / BOUNDARY_REL).exists())
+        self.assertTrue((self.workspace / (CONCEPT_REL + ".draft")).exists())

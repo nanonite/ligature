@@ -61,9 +61,15 @@ identity to appear in the descriptor's explicit
 `write_set.authorized_supervisors` whitelist -- so the automation lane is
 machine-checkable end to end: `write_set` re-verifies the issuer against the
 descriptor every time it consumes a record, and a hand-written line naming a
-supervisor nobody declared authorizes nothing. `--note` is recorded as audit
-metadata and is deliberately excluded from the grant id: no prose field is
-ever read when deciding whether a grant authorizes a write.
+supervisor nobody declared authorizes nothing. `--issuer-kind verifier-agent`
+(chainlink #283) is the stage-acceptance lane and is narrower still: the
+identity must be declared in `write_set.authorized_verifiers`, the grant must
+be `--one-shot`, the path must be a `specs/` or `evidence/` artifact, and a
+passing verification record for that exact path under the current signed
+acceptance policy is required. A declared automation identity is refused
+structurally when it asks for an `issuer-kind human` grant. `--note` is
+recorded as audit metadata and is deliberately excluded from the grant id: no
+prose field is ever read when deciding whether a grant authorizes a write.
 
 **Trust model, stated rather than implied.** The ledger is an audit trail,
 not a signature -- the same model `record-ruling`/`human_rulings.jsonl` and
@@ -132,7 +138,32 @@ WRITE_OPERATIONS = (OP_WRITE, OP_DELETE)
 
 ISSUER_KIND_HUMAN = "human"
 ISSUER_KIND_SUPERVISOR = "supervisor"
-ISSUER_KINDS = (ISSUER_KIND_HUMAN, ISSUER_KIND_SUPERVISOR)
+#: Chainlink #283: a verifier-agent is a separate, declared automation
+#: identity that may authorize a canonical write only when a human-signed
+#: acceptance policy allows it and a passing verification record exists.
+#: `authorize_write()` accepts it only for an identity in the descriptor's
+#: `write_set.authorized_verifiers`, and only inside a stage-artifact tree
+#: (`specs/`, `evidence/`) -- never a policy, script, manifest or toolchain
+#: path. That keeps the new lane a narrowly scoped approval lane rather than
+#: a second general-purpose writer.
+ISSUER_KIND_VERIFIER_AGENT = "verifier-agent"
+ISSUER_KINDS = (ISSUER_KIND_HUMAN, ISSUER_KIND_SUPERVISOR, ISSUER_KIND_VERIFIER_AGENT)
+
+#: The only protected-root trees a verifier-agent grant may name. A
+#: verifier-agent approves stage artifacts; the acceptance policy, scripts,
+#: manifests and schemas are not stage artifacts, so a verifier-agent grant
+#: aiming at one is refused structurally (the policy engine never issues one
+#: either, but the writer is the half that has to hold when a line is
+#: appended by something else). Matching is by path segment so a crate-level
+#: `crates/<crate>/specs/...` passes while `scripts/specs/...` (not a path
+#: this pipeline uses) is still just a segment match; the gate is the
+#: declared protected root plus the segment, not a prefix spelling.
+VERIFIER_AGENT_WRITABLE_SEGMENTS = ("specs", "evidence")
+
+
+def _verifier_agent_writable(rel: str) -> bool:
+    parts = [part for part in rel.split("/") if part]
+    return any(segment in parts[:-1] for segment in VERIFIER_AGENT_WRITABLE_SEGMENTS)
 
 PATH_KIND_EXACT = "exact"
 PATH_KIND_PATTERN = "pattern"
@@ -167,7 +198,8 @@ PATH_KIND_PATTERN = "pattern"
 #:     reads a line somebody else appended. Ahead of `expired` because a
 #:     record in this state is not yet, rather than no longer, in its window.
 #:   * `expired` -- `now >= expires_at`, recomputed from the binding.
-#:   * `unverified-issuer` -- a supervisor the descriptor does not declare.
+#:   * `unverified-issuer` -- a supervisor (or, since chainlink #283, a
+#:     verifier-agent) the descriptor does not declare.
 #:   * `active` -- authorizes.
 STATUS_LEDGER_PROTECTED = "ledger-protected"
 STATUS_DUPLICATE = "duplicate"
@@ -565,6 +597,7 @@ class GrantLedger:
         supervisors: frozenset[str],
         now: datetime,
         ledger_protected: str | None = None,
+        verifiers: frozenset[str] = frozenset(),
     ) -> str:
         if ledger_protected is not None:
             return STATUS_LEDGER_PROTECTED
@@ -582,6 +615,8 @@ class GrantLedger:
             return STATUS_EXPIRED
         if grant.issuer_kind == ISSUER_KIND_SUPERVISOR and grant.issuer not in supervisors:
             return STATUS_UNVERIFIED_ISSUER
+        if grant.issuer_kind == ISSUER_KIND_VERIFIER_AGENT and grant.issuer not in verifiers:
+            return STATUS_UNVERIFIED_ISSUER
         return STATUS_ACTIVE
 
     def statuses(
@@ -589,6 +624,7 @@ class GrantLedger:
         *,
         issue: int | None,
         supervisors: frozenset[str] = frozenset(),
+        verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
     ) -> list[tuple[Grant, str]]:
@@ -601,13 +637,18 @@ class GrantLedger:
         reader holds the writer's own refusal -- a trail inside a protected
         root is not a capability record -- so every record is reported
         `ledger-protected` and none of them authorizes anything.
+
+        `verifiers` is the descriptor's `write_set.authorized_verifiers`
+        whitelist. It is re-verified here every run, exactly as `supervisors`
+        is: withdrawing an identity from the descriptor withdraws its grants
+        on the next run.
         """
         moment = now or datetime.now(timezone.utc)
         last_line: dict[str, int] = {}
         for grant in self.entries:
             last_line[grant.grant_id] = max(last_line.get(grant.grant_id, grant.line), grant.line)
         return [
-            (grant, self._status(grant, last_line, issue, supervisors, moment, ledger_protected))
+            (grant, self._status(grant, last_line, issue, supervisors, moment, ledger_protected, verifiers))
             for grant in self.entries
         ]
 
@@ -616,6 +657,7 @@ class GrantLedger:
         *,
         issue: int | None,
         supervisors: frozenset[str] = frozenset(),
+        verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
     ) -> list[Grant]:
@@ -625,6 +667,7 @@ class GrantLedger:
             for grant, status in self.statuses(
                 issue=issue,
                 supervisors=supervisors,
+                verifiers=verifiers,
                 now=now,
                 ledger_protected=ledger_protected,
             )
@@ -638,6 +681,7 @@ class GrantLedger:
         *,
         issue: int | None,
         supervisors: frozenset[str] = frozenset(),
+        verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
     ) -> Grant | None:
@@ -646,6 +690,7 @@ class GrantLedger:
             self.active_grants(
                 issue=issue,
                 supervisors=supervisors,
+                verifiers=verifiers,
                 now=now,
                 ledger_protected=ledger_protected,
             ),
@@ -754,6 +799,27 @@ def supervisor_authorities(descriptor: dict | None) -> frozenset[str]:
     return frozenset(name for name in declared if isinstance(name, str) and name)
 
 
+def verifier_agents(descriptor: dict | None) -> frozenset[str]:
+    """The verifier-agent identities the descriptor declares --
+    `write_set.authorized_verifiers`.
+
+    Chainlink #283. This is the acceptance lane's explicit whitelist, on the
+    same terms as `authorized_supervisors`: absent means no verifier-agent
+    may issue a grant, and the grant reader re-verifies every record against
+    it on every run. A descriptor that declares no verifier-agent therefore
+    keeps today's behaviour -- only a human can authorize a protected write.
+    """
+    if not isinstance(descriptor, dict):
+        return frozenset()
+    write_set = descriptor.get("write_set")
+    if not isinstance(write_set, dict):
+        return frozenset()
+    declared = write_set.get("authorized_verifiers")
+    if not isinstance(declared, list):
+        return frozenset()
+    return frozenset(name for name in declared if isinstance(name, str) and name)
+
+
 # ---------------------------------------------------------------------------
 # The writer
 # ---------------------------------------------------------------------------
@@ -772,6 +838,7 @@ def authorize_write(
     descriptor: dict | None = None,
     descriptor_path: Path | None = None,
     ledger: Path | None = None,
+    verification_record: dict | None = None,
 ) -> Grant:
     """Record one capability and return it.
 
@@ -784,6 +851,12 @@ def authorize_write(
       checked against (the same reason `record_ruling()` requires a
       descriptor);
     * a supervisor issuer must be a declared supervisor;
+    * a verifier-agent issuer must be a declared verifier-agent, must ask
+      for `--one-shot`, must name a `specs/`/`evidence/` path, and must
+      supply a passing verification record for that exact path under the
+      current signed acceptance policy (chainlink #283);
+    * a declared automation identity (supervisor or verifier-agent) cannot
+      mint an `issuer-kind human` grant;
     * the path must be workspace-relative, bounded, and covered by a declared
       `protected_roots` pattern -- otherwise the grant would be authorizing
       something no root protects, which is the widening case;
@@ -867,6 +940,111 @@ def authorize_write(
             "explicit machine-checkable whitelist, so list the identity in project-descriptor.json's "
             "write_set.authorized_supervisors (or have a human issue the grant with "
             "--issuer-kind human). No prose permission is accepted in its place"
+        )
+
+    declared_verifiers = verifier_agents(descriptor)
+    declared_supervisors = supervisor_authorities(descriptor)
+    if issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
+        if issuer not in declared_verifiers:
+            raise WriteAuthorizationError(
+                f"--issuer {issuer!r} is not a declared verifier-agent: the acceptance lane is an "
+                "explicit machine-checkable whitelist, so list the identity in "
+                "project-descriptor.json's write_set.authorized_verifiers. Absent/empty means no "
+                "verifier-agent may issue a grant at all (chainlink #283)"
+            )
+        if not one_shot:
+            raise WriteAuthorizationError(
+                "a verifier-agent grant must be --one-shot: the policy engine issues one capability "
+                "for one artifact at one hash, never a standing permission for the TTL"
+            )
+        if not _verifier_agent_writable(normalized):
+            raise WriteAuthorizationError(
+                f"--path {normalized!r} is outside the stage-artifact trees a verifier-agent may "
+                f"write ({', '.join(VERIFIER_AGENT_WRITABLE_SEGMENTS)}): the acceptance lane approves "
+                "stage artifacts, and a policy/script/manifest/toolchain path is never one"
+            )
+        if verification_record is None:
+            raise WriteAuthorizationError(
+                "a verifier-agent grant requires a passing verification record: the acceptance "
+                "lane authorizes a canonical write only after `verify-stage` checked the exact "
+                "draft under the current signed policy (chainlink #283)"
+            )
+        # Lazy import: acceptance_policy imports this module at module scope.
+        from acceptance_policy import (
+            AUTHORITY_VERIFIER,
+            AcceptanceError,
+            load_policy,
+            policy_decision,
+            validate_verification_record,
+        )
+
+        validated, reason = validate_verification_record(verification_record)
+        if validated is None:
+            raise WriteAuthorizationError(
+                f"the supplied verification record is not usable: {reason}"
+            )
+        artifact = validated.get("artifact") or {}
+        verifier = validated.get("verifier") or {}
+        recorded_policy = validated.get("policy") or {}
+        if artifact.get("path") != normalized:
+            raise WriteAuthorizationError(
+                f"the verification record names artifact {artifact.get('path')!r}, not the "
+                f"grant path {normalized!r}"
+            )
+        if validated.get("result") != "pass":
+            raise WriteAuthorizationError(
+                "the verification record did not pass, so it cannot authorize a canonical write"
+            )
+        if verifier.get("identity") != issuer:
+            raise WriteAuthorizationError(
+                f"the verification record's verifier {verifier.get('identity')!r} is not the "
+                f"grant issuer {issuer!r}: only the verifier that performed the check may write "
+                "under it"
+            )
+        if not recorded_policy:
+            raise WriteAuthorizationError(
+                "the verification record was made without a signed acceptance policy, so it "
+                "cannot authorize a verifier-agent write"
+            )
+        try:
+            policy_path = workspace_root / recorded_policy.get("path", "")
+            current_policy = load_policy(workspace_root, descriptor, policy_path=policy_path)
+        except AcceptanceError as exc:
+            raise WriteAuthorizationError(f"the acceptance policy is not usable: {exc}") from exc
+        if current_policy.sha256 != recorded_policy.get("sha256"):
+            raise WriteAuthorizationError(
+                "the acceptance policy has changed since the verification record was made "
+                f"(recorded {recorded_policy.get('sha256')}, current {current_policy.sha256}); "
+                "re-run verify-stage under the signed policy before granting a write"
+            )
+        decision = policy_decision(
+            current_policy,
+            artifact.get("kind", ""),
+            artifact.get("risk_tier", ""),
+        )
+        if decision != AUTHORITY_VERIFIER:
+            raise WriteAuthorizationError(
+                f"the signed policy says {artifact.get('kind')!r} at "
+                f"{artifact.get('risk_tier')!r} is {decision}, not verifier-agent-allowed; a "
+                "verifier-agent grant cannot override the policy"
+            )
+
+    # Chainlink #283: a declared automation identity cannot mint a *human*
+    # grant. This is the structural half of "an agent cannot mint
+    # issuer-kind human": an identity the descriptor itself declares as a
+    # supervisor or verifier-agent is refused here, so the acceptance engine
+    # (or any caller reusing the declared identity) has no code path to a
+    # human record. A genuine human identity is not on either list and keeps
+    # working unchanged.
+    if issuer_kind == ISSUER_KIND_HUMAN and (
+        issuer in declared_verifiers or issuer in declared_supervisors
+    ):
+        raise WriteAuthorizationError(
+            f"--issuer {issuer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors) and cannot mint an "
+            "--issuer-kind human grant: human authority is a human act, and the identity that "
+            "would be approving is an agent. Use a separate human identity, or the verifier-agent "
+            "lane under a signed acceptance policy (chainlink #283)"
         )
 
     # A path `allowed_roots` already permits is refused FIRST, and with the

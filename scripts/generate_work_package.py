@@ -737,6 +737,7 @@ def _grant_for_generation(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
         ledger_protected=None,
     )
     duplicate_ids = {

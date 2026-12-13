@@ -508,6 +508,21 @@
       "name": "toolchain",
       "func": "cmd_toolchain",
       "stable_mapping": "toolchain <action>"
+    },
+    {
+      "name": "sign-acceptance-policy",
+      "func": "cmd_sign_acceptance_policy",
+      "stable_mapping": "stable human checkpoint (chainlink #283); stamps one protected acceptance policy's review block and appends a hash-pinned acceptance row to ci/results/acceptance_policy.jsonl, binding the exact policy bytes/id/version/reviewer/date. Refuses an unprotected policy path, a rule that makes a reserved kind or high/critical tier agent-approvable, and an automation-identity reviewer. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "verify-stage",
+      "func": "cmd_verify_stage",
+      "stable_mapping": "stable deterministic acceptance check (chainlink #283); reuses the approve validator dispatcher, write-set-check, G18/G20 or G9/R1-G16 gates, and writes replayable verification records under ci/results/verifications/. No approval authority; deferred checks are named. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "approve-stage",
+      "func": "cmd_approve_stage",
+      "stable_mapping": "stable policy engine (chainlink #283); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and a one-shot verifier-agent grant, appends the per-approval audit row, and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
     }
   ],
   "python_modules": [
@@ -968,6 +983,12 @@
       "role": "helper",
       "disposition": "excluded",
       "summary": "chainlink #227: release-prep cross-release behavior gate. Exports pinned pilot commits with git archive, runs check --json with two released bundles, and fails on any exit-code/condition/severity/finding difference not mapped by the allowlist to a changelog entry or decision record. Never bundled."
+    },
+    {
+      "path": "scripts/acceptance_policy.py",
+      "role": "helper",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: human-signed acceptance policy, verifier-agent identity, deterministic verification records, pending-human escalation, and the per-approval audit row. Implements the slices docs/acceptance-policy.md names as implemented; refuses rather than silently downgrades the deferred ones."
     }
   ],
   "schemas": [
@@ -1161,6 +1182,21 @@
     {
       "path": "docs/concept-to-code-free-function-operations-schema.json",
       "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/acceptance-policy-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot-check percentage, and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable."
+    },
+    {
+      "path": "docs/verification-record-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: versioned deterministic verification record -- artifact/body/source/report/policy hashes, author and verifier identity/run, check statuses, deferred checks, self-hash and verification id. No wall-clock time and no absolute path, so a clean-archive replay reproduces it."
+    },
+    {
+      "path": "docs/acceptance-approval-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: versioned append-only approval audit row in ci/results/acceptance_approvals.jsonl -- artifact hash, verifier identity, verification record id, policy hash, one-shot grant id, review block, self-hash and approval id."
     }
   ],
   "schema_examples": [
@@ -1662,6 +1698,11 @@
       "path": "tests/test_free_function_operations.py",
       "kind": "schema",
       "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_acceptance_policy.py",
+      "kind": "unit",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1831,16 +1872,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 129,
+      "runtime-required": 133,
       "excluded": 2,
-      "documentation": 17,
+      "documentation": 18,
       "installed-template": 4,
-      "test-only": 98,
+      "test-only": 99,
       "vendored-runtime": 1
     },
-    "total_entries": 251,
-    "test_count": 81,
-    "registered_cli_command_count": 60
+    "total_entries": 257,
+    "test_count": 82,
+    "registered_cli_command_count": 63
   },
   "documentation_and_templates": [
     {
@@ -1902,6 +1943,11 @@
       "path": "docs/verifier-run-export.md",
       "disposition": "documentation",
       "summary": "chainlink #256: the read-only verifier-run version-record pilot -- export shape and artifact identity, run-linked producer provenance and its match/mismatch/unavailable states, evidence-check rules (raw record bytes, native configuration digest, raw-byte inputs/outputs, cache names-and-sizes), and the explicit boundary that export and checking confer no verifier or release-policy approval."
+    },
+    {
+      "path": "docs/acceptance-policy.md",
+      "disposition": "documentation",
+      "summary": "chainlink #283 design record: author != verifier != policy owner, the policy and verification-record schemas, the verifier-agent identity/attestation scheme, what the human signs once, the two-key approval and escalation flow, and the explicit fixed/deferred slice list."
     }
   ]
 }

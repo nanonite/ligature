@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/acceptance-policy-schema.json",
+  "title": "Stage acceptance policy \u2014 v1.0",
+  "description": "The human-signed policy that decides, per artifact kind and risk tier, whether a stage step may be approved by a verifier-agent. One document per project (or per stage) at a protected path such as docs/acceptance-policy.json. The document itself is not authority: `ligature sign-acceptance-policy` stamps the `review` block and appends a hash-pinned acceptance row to ci/results/acceptance_policy.jsonl. The loader recomputes the document's SHA-256 on every read and refuses an unsigned or edited policy. Reserved categories (promotion, closure, risk-tier-lowering, policy) and every high/critical tier are always human-required regardless of the rules here; scripts/acceptance_policy.py enforces that rule set and refuses a policy that tries to override it. With no policy file the effective policy is human-required for everything (today's behaviour).",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "policy_id",
+    "version",
+    "rules",
+    "review"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Versioned like every other artifact schema in this pipeline: a breaking change to the record's shape takes a new value and a migration note."
+    },
+    "policy_id": {
+      "type": "string",
+      "pattern": "^AP-[a-z0-9][a-z0-9._-]*$",
+      "description": "Stable human-chosen id for this policy, e.g. AP-swisstable-stage3. Its content is pinned by policy_sha256 in the acceptance ledger; the id is for humans and audit rows, not a hash substitute."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*@[0-9]+(?:\\.[0-9]+)*$",
+      "description": "Policy version in the same `name@major.minor` form docs/reliance-policy.md uses. A substantive policy change takes a new version and a new signature."
+    },
+    "rules": {
+      "type": "array",
+      "description": "One rule per (artifact_kind, risk_tier) pair. scripts/acceptance_policy.py refuses duplicates, and refuses a verifier-agent-allowed rule for a reserved kind or a high/critical tier. A pair with no rule is human-required.",
+      "items": {
+        "type": "object",
+        "required": [
+          "artifact_kind",
+          "risk_tier",
+          "authority"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "artifact_kind": {
+            "type": "string",
+            "enum": [
+              "concept",
+              "boundary",
+              "interaction",
+              "bridge",
+              "witness",
+              "evidence",
+              "conflict-resolution",
+              "closure-profile",
+              "degradation-record",
+              "callsite-risk-decision",
+              "promotion",
+              "closure",
+              "policy",
+              "risk-tier-lowering"
+            ],
+            "description": "The stage artifact kind. This slice only honors verifier-agent-allowed for concept, boundary, interaction, bridge and witness; every other kind stays human-required even at low tier."
+          },
+          "risk_tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "description": "The artifact's risk tier. high and critical are always human-required in this slice, including high-tier call-site decisions."
+          },
+          "authority": {
+            "type": "string",
+            "enum": [
+              "human-required",
+              "verifier-agent-allowed",
+              "auto-on-mechanical-pass"
+            ],
+            "description": "Who may approve. `auto-on-mechanical-pass` is accepted by the schema but refused by this slice's loader (deferred, and refusing is stricter than silently treating it as verifier-approved)."
+          }
+        }
+      }
+    },
+    "spot_check": {
+      "type": "object",
+      "description": "Optional sampling declaration. This slice records the value and lists approvals; it does not yet enforce a sampling quota or provide a revoke verb (deferred).",
+      "required": [
+        "percentage"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "percentage": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percentage of verifier-agent approvals a human should sample. 0 means none."
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "description": "Filled by `ligature sign-acceptance-policy`, never by the authoring agent. The acceptance ledger's latest row for this path must name the same reviewer/date and the exact file SHA-256.",
+      "required": [
+        "reviewer",
+        "reviewed_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The human who signed the policy. A declared verifier-agent or supervisor identity is refused by the signing command."
+        },
+        "reviewed_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "ISO date of the human signing event."
+        }
+      }
+    }
+  }
+}

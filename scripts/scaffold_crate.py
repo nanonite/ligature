@@ -524,6 +524,7 @@ def authorizing_grant(
 
     ledger = write_authorization.read_grant_ledger(workspace)
     supervisors = write_authorization.supervisor_authorities(descriptor)
+    verifiers = write_authorization.verifier_agents(descriptor)
     ledger_protected = (
         write_authorization.ledger_protected_by(protected_roots, write_authorization.GRANT_LEDGER_REL)
         if ledger.path is not None
@@ -532,6 +533,7 @@ def authorizing_grant(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=supervisors,
+        verifiers=verifiers,
         now=now,
         ledger_protected=ledger_protected,
     )

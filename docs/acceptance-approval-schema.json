@@ -1,0 +1,206 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/acceptance-approval-schema.json",
+  "title": "Acceptance approval audit row \u2014 v1.0",
+  "description": "One append-only row in ci/results/acceptance_approvals.jsonl, written by `ligature approve-stage` when a verifier-agent approves a staged artifact under a human-signed acceptance policy. It is the per-approval audit record the issue requires: artifact hash, verifier identity, verification record id and policy hash, plus the one-shot grant id. The row is an audit trail in the same sense as review_log.jsonl and human_rulings.jsonl, not a cryptographic signature; approval_hash is recomputed on read so an existing row cannot be edited into a different approval while keeping its id.",
+  "type": "object",
+  "required": [
+    "kind",
+    "schema_version",
+    "approval_id",
+    "stage",
+    "artifact",
+    "author",
+    "verifier",
+    "verification_record",
+    "policy",
+    "grant_id",
+    "review",
+    "result",
+    "logged_at",
+    "approval_hash"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "kind": {
+      "type": "string",
+      "const": "ligature.acceptance-approval"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "approval_id": {
+      "type": "string",
+      "pattern": "^AA-[0-9a-f]{16}$",
+      "description": "`AA-` plus the first 16 hex digits of SHA-256 over the binding fields (stage, artifact, author, verifier, verification record, policy, grant id, review). Recomputed on read."
+    },
+    "stage": {
+      "type": "string",
+      "minLength": 1
+    },
+    "artifact": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "kind",
+        "risk_tier"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of the canonical target bytes AFTER the approved write (the artifact that now exists)."
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "risk_tier": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "identity",
+        "run_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "verifier": {
+      "type": "object",
+      "required": [
+        "identity",
+        "run_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "verification_record": {
+      "type": "object",
+      "required": [
+        "id",
+        "path",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^VR-[0-9a-f]{16}$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "policy_id",
+        "version",
+        "authority"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "policy_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "authority": {
+          "type": "string",
+          "const": "verifier-agent-allowed"
+        }
+      }
+    },
+    "grant_id": {
+      "type": "string",
+      "pattern": "^GW-[0-9a-f]{12}$",
+      "description": "The one-shot verifier-agent write grant issued for this exact artifact path and approved write."
+    },
+    "review": {
+      "type": "object",
+      "required": [
+        "reviewer",
+        "reviewed_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reviewed_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+        }
+      }
+    },
+    "result": {
+      "type": "string",
+      "const": "approved"
+    },
+    "logged_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Wall-clock audit metadata. Excluded from approval_id/approval_hash, so a re-read is deterministic and a hand-edited timestamp cannot re-id the row."
+    },
+    "approval_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "SHA-256 over the canonical JSON of the binding fields; recomputed on read."
+    }
+  }
+}

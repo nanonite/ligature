@@ -341,6 +341,14 @@
             "minLength": 1
           },
           "description": "The identities allowed to issue a write grant in the SUPERVISOR lane (chainlink #114) -- the explicit machine-checkable whitelist `ligature authorize-write --issuer-kind supervisor` is checked against, and which `write-set-check` re-verifies every time it honors a record, so a record naming an identity nobody declared authorizes nothing. A supervisor grant is the automation path for a recurring sanctioned protected-root write; a human issues one with `--issuer-kind human` and a named `--issuer` instead, on the same terms as `approve`/`accept-policy`/`record-ruling`. The scoping beyond identity -- which issue, path, operation and TTL -- is the grant record's own binding, recomputed on read, not a property of this list. Optional and deliberately absent by default, like `closure_kind`: a project that authorizes no automation declares no supervisor, and this stays an empty/absent list until an operator writes one."
+        },
+        "authorized_verifiers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "The verifier-agent identities allowed to approve stage artifacts under a human-signed acceptance policy (chainlink #283) -- the explicit machine-checkable whitelist `verify-stage`/`approve-stage` and the `verifier-agent` write-grant lane are checked against. A verifier-agent grant is always one-shot and limited to a `specs/` or `evidence/` artifact path; it is issued by the policy engine from a passing verification record whose author identity/run id differs from the verifier's, never typed as a general permission. `write-set-check` re-verifies every record against this list, so a hand-written record naming an undeclared verifier authorizes nothing, and a declared verifier-agent is structurally refused when it tries to mint an issuer-kind human grant. Absent/empty (the default) means no agent may approve anything: the effective policy is human-required for every artifact, exactly as before this feature."
         }
       }
     },

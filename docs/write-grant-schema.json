@@ -77,9 +77,10 @@
       "type": "string",
       "enum": [
         "human",
-        "supervisor"
+        "supervisor",
+        "verifier-agent"
       ],
-      "description": "Which lane issued it. `human` (the default) is a human checkpoint on the same terms as `approve`/`accept-policy`/`record-ruling` -- the installed skill says an agent must never run it. `supervisor` is the automation lane, reachable only for an identity the descriptor declares in `write_set.authorized_supervisors`, and re-verified against that whitelist EVERY time a consumer honors the record: withdrawing the identity from the descriptor withdraws the grant on the next run, and a hand-written record naming an undeclared supervisor authorizes nothing. No unbounded LLM prose permission exists in either lane."
+      "description": "Which lane issued it. `human` (the default) is a human checkpoint on the same terms as `approve`/`accept-policy`/`record-ruling` -- the installed skill says an agent must never run it, and a declared automation identity (supervisor or verifier-agent) is refused structurally when it tries to mint one (chainlink #283). `supervisor` is the automation lane, reachable only for an identity the descriptor declares in `write_set.authorized_supervisors`, and re-verified against that whitelist EVERY time a consumer honors the record: withdrawing the identity from the descriptor withdraws the grant on the next run, and a hand-written record naming an undeclared supervisor authorizes nothing. `verifier-agent` is the stage-acceptance lane (chainlink #283): reachable only for an identity declared in `write_set.authorized_verifiers`, only with `one_shot: true`, only inside a `specs/` or `evidence/` artifact tree, and only when the writer is handed a passing verification record for that exact path under the current signed acceptance policy. It is issued by the policy engine from that record, never typed as a general permission. No unbounded LLM prose permission exists in any lane."
     },
     "issued_at": {
       "type": "string",

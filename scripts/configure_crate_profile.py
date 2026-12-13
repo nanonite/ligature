@@ -1708,7 +1708,11 @@ def _usable_grant(
     issue: int,
     grant_id: str | None,
 ) -> write_authorization.Grant | None:
-    statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
+    statuses = ledger.statuses(
+        issue=issue,
+        supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
+    )
     usable = [
         grant for grant, status in statuses
         if status == write_authorization.STATUS_ACTIVE
@@ -1741,7 +1745,11 @@ def _authorize(
     grant = _usable_grant(ledger, descriptor, manifest_rel, issue, grant_id)
     if grant is not None:
         return grant
-    statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
+    statuses = ledger.statuses(
+        issue=issue,
+        supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
+    )
     matching = [grant for grant, _status in statuses if grant.covers(manifest_rel)]
     if grant_id is not None:
         matching = [grant for grant in matching if grant.grant_id == grant_id]

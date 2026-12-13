@@ -392,9 +392,11 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import shlex
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -503,6 +505,8 @@ from validate_witness import validate_draft_data as validate_witness_draft_data 
 from validate_witness import validate_results as validate_witness_results  # noqa: E402
 from validate_witness import witness_dir_for as _witness_dir_for  # noqa: E402
 import write_authorization  # noqa: E402
+import acceptance_policy  # noqa: E402
+from acceptance_policy import AcceptanceError  # noqa: E402
 import generate_work_package  # noqa: E402
 from write_authorization import WriteAuthorizationError  # noqa: E402
 from scaffold_crate import ScaffoldError  # noqa: E402
@@ -1112,6 +1116,12 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
     its bounds, `--one-shot` on a pattern, a replayed grant, or a ledger
     inside a protected root), and a refusal writes nothing."""
     try:
+        verification_record = None
+        if getattr(args, "verification", None) is not None:
+            verification_path = Path(args.verification)
+            if not verification_path.is_absolute():
+                verification_path = args.workspace / verification_path
+            verification_record = acceptance_policy.read_verification_record(verification_path)
         grant = write_authorization.authorize_write(
             args.workspace,
             issue=args.issue,
@@ -1124,8 +1134,9 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
             note=args.note,
             issued_at=args.issued_at,
             descriptor_path=args.descriptor,
+            verification_record=verification_record,
         )
-    except (WriteAuthorizationError, ProjectDescriptorError) as e:
+    except (WriteAuthorizationError, ProjectDescriptorError, AcceptanceError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if args.json:
@@ -3199,6 +3210,522 @@ def cmd_approve_exemption_pair(args: argparse.Namespace) -> int:
     return 0
 
 
+def _acceptance_artifact_targets(args: argparse.Namespace, workspace: Path) -> list[Path]:
+    """The target paths one verify-stage/approve-stage run covers.
+
+    Repeated `--artifact` is the explicit form. With none, every staged
+    `*.draft` under `--stage-dir` (default: the workspace) is discovered,
+    which is what makes a 42-artifact stage one auditable operation. Hidden
+    directories (`.git`, `.chainlink`, `.ligature`) are never scanned.
+    """
+    targets: list[Path] = []
+    for raw in args.artifact:
+        candidate = Path(raw)
+        candidate = candidate if candidate.is_absolute() else workspace / candidate
+        if candidate.name.endswith(".draft"):
+            candidate = candidate.with_name(candidate.name[: -len(".draft")])
+        targets.append(candidate)
+    if targets:
+        return targets
+
+    root = Path(args.stage_dir) if args.stage_dir else workspace
+    root = root if root.is_absolute() else workspace / root
+    discovered: list[Path] = []
+    for draft in sorted(root.rglob("*.draft")):
+        relative = draft.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        discovered.append(draft.with_name(draft.name[: -len(".draft")]))
+    if not discovered:
+        raise PipelineError(
+            f"no staged drafts under {root} and no --artifact given: verify-stage/approve-stage "
+            "have nothing to check (stage a draft with `ligature draft` or name --artifact)"
+        )
+    return discovered
+
+
+def _acceptance_gate_runner(workspace: Path, descriptor: dict):
+    """A gate_runner for `acceptance_policy.verify_artifact`, reusing the
+    existing gate implementations. A missing prerequisite is reported
+    `not-applicable`, not turned into a pass or a crash."""
+
+    def run(name: str) -> acceptance_policy.GateResult:
+        if name == "g18":
+            findings, discovered = gate_g18_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "g20":
+            findings, discovered = gate_g20_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "g9":
+            findings, discovered = gate_g9_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "r1-g16":
+            report_dir = _callsite_report_dir_for(workspace)
+            if not report_dir.is_dir():
+                return acceptance_policy.GateResult(
+                    not_applicable_reason=(
+                        f"no C_static reports at {report_dir}; R1/G16 has no observation to "
+                        "reconcile (run `ligature extract-c-static` first)"
+                    )
+                )
+            interaction_dirs = {
+                crate["crate_dir"]: _interaction_dir_for(crate, workspace)
+                for crate in descriptor["crates"]
+            }
+            findings, _counts = gate_r1_g16_workspace(
+                workspace,
+                interaction_dirs,
+                require_complete_reconciliation=(
+                    (descriptor.get("interaction_policy") or {}).get(
+                        "require_complete_reconciliation", False
+                    )
+                ),
+            )
+            return acceptance_policy.GateResult(tuple(findings), len(findings))
+        raise PipelineError(
+            f"unknown acceptance gate {name!r}: choose from g18, g20, g9, r1-g16"
+        )
+
+    return run
+
+
+def _acceptance_policy_for(args: argparse.Namespace, workspace: Path, descriptor: dict):
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    return acceptance_policy.load_policy(workspace, descriptor, policy_path=policy_path)
+
+
+def _acceptance_record_summary(record: dict, path: Path) -> dict:
+    return {
+        "artifact": record["artifact"]["path"],
+        "kind": record["artifact"]["kind"],
+        "risk_tier": record["artifact"]["risk_tier"],
+        "verification_id": record["verification_id"],
+        "result": record["result"],
+        "record_path": str(path),
+        "checks": [
+            {"name": check["name"], "status": check["status"], "detail": check["detail"]}
+            for check in record["checks"]
+        ],
+        "deferred_checks": list(record["deferred_checks"]),
+    }
+
+
+def cmd_verify_stage(args: argparse.Namespace) -> int:
+    """`ligature verify-stage <stage> [--artifact PATH...]` (chainlink #283).
+
+    Run the implemented acceptance checks over one staged artifact, or a
+    whole stage of drafts, and write one deterministic verification record
+    per artifact. The record is reusable evidence for `approve-stage`; it is
+    not an approval, and it never names the author as the verifier.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    declared_verifiers = write_authorization.verifier_agents(descriptor)
+    if args.verifier not in declared_verifiers:
+        raise PipelineError(
+            f"--verifier {args.verifier!r} is not declared in write_set.authorized_verifiers: "
+            "verification records are made by a declared verifier-agent, not by an arbitrary "
+            "identity (chainlink #283)"
+        )
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+    except AcceptanceError as exc:
+        raise PipelineError(str(exc)) from exc
+
+    targets = _acceptance_artifact_targets(args, workspace)
+    gate_runner = _acceptance_gate_runner(workspace, descriptor)
+    gates = tuple(args.gate) if args.gate else acceptance_policy.default_gates_for_stage(args.stage)
+    reports = [
+        (Path(raw) if Path(raw).is_absolute() else workspace / raw) for raw in args.report
+    ]
+    ligature_hash = adjudicator.identity_hash()
+    commit = acceptance_policy.source_commit(workspace, args.source_commit)
+
+    summaries: list[dict] = []
+    failures: list[str] = []
+    for target in targets:
+        try:
+            _require_target_in_workspace(target, workspace, descriptor)
+        except PipelineError as exc:
+            failures.append(str(exc))
+            continue
+        draft = draft_path_for(target)
+        try:
+            draft_data = json.loads(draft.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            failures.append(f"{target}: cannot read staged draft {draft}: {exc}")
+            continue
+        try:
+            kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
+            validator = _select_validate_fn(target, workspace, descriptor)
+            record = acceptance_policy.verify_artifact(
+                workspace,
+                stage=args.stage,
+                target=target,
+                draft=draft,
+                artifact_kind=kind,
+                risk_tier=args.risk_tier,
+                validator=validator,
+                descriptor=descriptor,
+                descriptor_path=args.descriptor,
+                author_identity=args.author,
+                author_run_id=args.author_run,
+                author_model=args.author_model,
+                verifier_identity=args.verifier,
+                verifier_run_id=args.verifier_run,
+                verifier_model=args.verifier_model,
+                source_commit_value=commit,
+                ligature_version=adjudicator.PRODUCT_VERSION,
+                ligature_content_hash=ligature_hash,
+                policy=policy,
+                gates=gates,
+                gate_runner=gate_runner,
+                report_paths=reports,
+            )
+            path = acceptance_policy.write_verification_record(workspace, record)
+        except (AcceptanceError, PipelineError) as exc:
+            failures.append(f"{target}: {exc}")
+            continue
+        summaries.append(_acceptance_record_summary(record, path))
+        if record["result"] != "pass":
+            failures.append(f"{target}: verification result is {record['result']}")
+
+    if args.json:
+        print(json.dumps({"stage": args.stage, "records": summaries, "failures": failures}, indent=2, sort_keys=True))
+    else:
+        for summary in summaries:
+            print(
+                f"verified: {summary['artifact']} ({summary['kind']}, {summary['risk_tier']}) "
+                f"{summary['verification_id']} -> {summary['result']}"
+            )
+            for check in summary["checks"]:
+                print(f"  - {check['name']}: {check['status']}")
+            if summary["deferred_checks"]:
+                print(f"  deferred: {', '.join(summary['deferred_checks'])}")
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+    return 0 if not failures else 1
+
+
+def _find_verification(
+    records: list[dict],
+    *,
+    target_rel: str,
+    artifact_sha256: str,
+    artifact_kind: str,
+    risk_tier: str,
+    approver: str,
+    approver_run: str,
+    policy,
+) -> dict | None:
+    """The newest usable verification record for one approval.
+
+    The match is deliberately strict: current draft hash, current policy
+    hash, same artifact kind/tier, same verifier identity/run, passing
+    result, and an author that is not the verifier. Anything else is not
+    evidence for this approval.
+    """
+    candidates: list[dict] = []
+    for record in records:
+        artifact = record.get("artifact") or {}
+        verifier = record.get("verifier") or {}
+        author = record.get("author") or {}
+        if artifact.get("path") != target_rel:
+            continue
+        if artifact.get("sha256") != artifact_sha256:
+            continue
+        if artifact.get("kind") != artifact_kind or artifact.get("risk_tier") != risk_tier:
+            continue
+        if record.get("result") != "pass":
+            continue
+        if verifier.get("identity") != approver or verifier.get("run_id") != approver_run:
+            continue
+        if author.get("identity") == verifier.get("identity") or author.get("run_id") == verifier.get("run_id"):
+            continue
+        recorded_policy = record.get("policy") or {}
+        if policy is None or recorded_policy.get("sha256") != policy.sha256:
+            continue
+        candidates.append(record)
+    if not candidates:
+        return None
+    return sorted(candidates, key=lambda item: item["verification_id"])[-1]
+
+
+def cmd_approve_stage(args: argparse.Namespace) -> int:
+    """`ligature approve-stage <stage> --issue N ...` (chainlink #283).
+
+    The policy engine. It approves a verifier-agent-eligible artifact only
+    when a passing verification record from a different identity/run and the
+    current signed policy exist, then promotes it through the ordinary
+    `review_checkpoint.approve()` validator path and records the approval.
+    Human-required artifacts become pending-human records with a DRY=1
+    script; the batch continues, so one exception never stalls independent
+    work.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    if args.issue < 1:
+        raise PipelineError("--issue must be a positive integer")
+    if args.approver not in write_authorization.verifier_agents(descriptor):
+        raise PipelineError(
+            f"--approver {args.approver!r} is not declared in write_set.authorized_verifiers: "
+            "only a declared verifier-agent may approve under policy (chainlink #283)"
+        )
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+        records, problems = acceptance_policy.read_verification_records(workspace)
+    except AcceptanceError as exc:
+        raise PipelineError(str(exc)) from exc
+    if problems:
+        raise PipelineError(
+            "the verification directory contains unusable records, so no approval can rely on it:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    targets = _acceptance_artifact_targets(args, workspace)
+
+    results: list[dict] = []
+    failures = 0
+    pending = 0
+    for target in targets:
+        try:
+            _require_target_in_workspace(target, workspace, descriptor)
+            target_rel = acceptance_policy.workspace_rel(target, workspace)
+            draft = draft_path_for(target)
+            draft_data = json.loads(draft.read_text())
+            kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
+        except (PipelineError, OSError, json.JSONDecodeError, AcceptanceError) as exc:
+            failures += 1
+            results.append({"artifact": str(target), "stage": args.stage, "status": "failed", "reason": str(exc)})
+            continue
+        common = {"artifact": target_rel, "stage": args.stage}
+
+        authority = acceptance_policy.policy_decision(policy, kind, args.risk_tier)
+        draft_sha = acceptance_policy.sha256_file(draft)
+        if authority != acceptance_policy.AUTHORITY_VERIFIER:
+            pending += 1
+            reason = (
+                f"{kind} at {args.risk_tier} risk is human-required under "
+                f"{policy.rel_path or 'the default policy'}: {authority}"
+            )
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": args.risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+
+        record = _find_verification(
+            records,
+            target_rel=target_rel,
+            artifact_sha256=draft_sha,
+            artifact_kind=kind,
+            risk_tier=args.risk_tier,
+            approver=args.approver,
+            approver_run=args.approver_run,
+            policy=policy,
+        )
+        if record is None:
+            pending += 1
+            reason = (
+                "no valid verification record for this artifact and approver: the draft hash, "
+                "verifier identity/run, passing result and current policy hash must all match, "
+                "and the author must be a different identity/run"
+            )
+            command = (
+                f"ligature verify-stage {shlex.quote(args.stage)} "
+                f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                f"--verifier-run {shlex.quote(args.approver_run)} "
+                "--author <author-id> --author-run <author-run> "
+                "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": args.risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+
+        try:
+            grant = write_authorization.authorize_write(
+                workspace,
+                issue=args.issue,
+                path=target_rel,
+                op=write_authorization.OP_WRITE,
+                issuer=args.approver,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                ttl_seconds=900,
+                one_shot=True,
+                note=(
+                    f"acceptance verification={record['verification_id']} "
+                    f"policy={policy.sha256}"
+                ),
+                descriptor=descriptor,
+                verification_record=record,
+            )
+            validator = _select_validate_fn(target, workspace, descriptor)
+            reviewed_at = args.reviewed_at or datetime.now(timezone.utc).date().isoformat()
+            approval = checkpoint_approve(
+                draft,
+                target,
+                reviewer=f"verifier-agent:{args.approver}",
+                reviewed_at=reviewed_at,
+                review_log=_workspace_review_log(workspace),
+                validate_fn=validator,
+            )
+        except (WriteAuthorizationError, ApprovalRefused, DraftNotStaged, PipelineError) as exc:
+            pending += 1
+            reason = f"approval under policy was refused: {exc}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": args.risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+
+        verification_file = acceptance_policy.verification_path(workspace, record)
+        try:
+            approval_row = acceptance_policy.build_approval_record(
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=acceptance_policy.sha256_file(target),
+                artifact_kind=kind,
+                risk_tier=args.risk_tier,
+                author_identity=record["author"]["identity"],
+                author_run_id=record["author"]["run_id"],
+                verifier_identity=args.approver,
+                verifier_run_id=args.approver_run,
+                verification_id=record["verification_id"],
+                verification_path_rel=acceptance_policy.workspace_rel(verification_file, workspace),
+                verification_sha256=acceptance_policy.sha256_file(verification_file),
+                policy=policy,
+                authority=authority,
+                grant_id=grant.grant_id,
+                reviewer=f"verifier-agent:{args.approver}",
+                reviewed_at=approval.reviewed_at,
+            )
+            acceptance_policy.append_approval(workspace, approval_row)
+        except AcceptanceError as exc:
+            failures += 1
+            results.append({**common, "status": "failed", "reason": str(exc)})
+            continue
+
+        results.append(
+            {
+                **common,
+                "kind": kind,
+                "risk_tier": args.risk_tier,
+                "status": "approved",
+                "verification_id": record["verification_id"],
+                "grant_id": grant.grant_id,
+                "approval_id": approval_row["approval_id"],
+                "artifact_sha256": approval_row["artifact"]["sha256"],
+                "policy_sha256": policy.sha256,
+            }
+        )
+
+    if args.json:
+        print(json.dumps({"stage": args.stage, "results": results, "pending": pending, "failed": failures}, indent=2, sort_keys=True))
+    else:
+        for result in results:
+            status = result["status"]
+            print(f"{status}: {result['artifact']}")
+            if status == "approved":
+                print(
+                    f"  verification {result['verification_id']}, grant {result['grant_id']}, "
+                    f"approval {result['approval_id']}"
+                )
+            else:
+                print(f"  reason: {result.get('reason')}")
+                if result.get("script"):
+                    print(f"  script: {result['script']} (DRY=1 by default)")
+    if failures:
+        return 1
+    return 3 if pending else 0
+
+
+def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
+    """`ligature sign-acceptance-policy --reviewer <human>` (chainlink #283).
+
+    The one human act per project/stage: stamp the policy's review block and
+    pin its exact bytes in ci/results/acceptance_policy.jsonl. Refuses a
+    non-protected policy path, an undeclared/automation identity, an
+    invalid rule set, and a re-signature at identical bytes.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    try:
+        policy, entry = acceptance_policy.sign_policy(
+            workspace,
+            descriptor,
+            reviewer=args.reviewer,
+            policy_path=policy_path,
+            reviewed_at=args.reviewed_at,
+        )
+    except AcceptanceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(f"signed: {policy.rel_path} {policy.sha256} by {args.reviewer}")
+    print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
+    return 0
+
+
 def cmd_promote_evidence(args: argparse.Namespace) -> int:
     """`ligature promote-evidence <target>` (docs/cli-contract.md §1, §10):
     the mechanical promotion path for a staged evidence draft (chainlink
@@ -4437,6 +4964,82 @@ def build_parser() -> argparse.ArgumentParser:
     )
     accept_policy_p.set_defaults(func=cmd_accept_policy)
 
+    sign_acceptance_policy_p = sub.add_parser(
+        "sign-acceptance-policy",
+        help=(
+            "Human checkpoint: sign one stage acceptance policy and hash-pin its exact bytes "
+            "(chainlink #283). A policy edit without this fresh signature is refused"
+        ),
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human signing the policy -- no default, no LLM-supplied value; a declared verifier-agent/supervisor identity is refused",
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--policy", default=None,
+        help=f"workspace-relative policy path (default: {acceptance_policy.DEFAULT_POLICY_REL})",
+    )
+    sign_acceptance_policy_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    sign_acceptance_policy_p.set_defaults(func=cmd_sign_acceptance_policy)
+
+    verify_stage_p = sub.add_parser(
+        "verify-stage",
+        help=(
+            "Run the deterministic acceptance checks over a stage (or named artifacts) and write "
+            "replayable verification records; no approval authority (chainlink #283)"
+        ),
+    )
+    verify_stage_p.add_argument("stage", help="stage label, e.g. stage-3 or stage-8a")
+    verify_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="target path to verify (repeatable); with none, every *.draft under --stage-dir is discovered",
+    )
+    verify_stage_p.add_argument("--stage-dir", default=None, help="directory to discover staged drafts under")
+    verify_stage_p.add_argument(
+        "--risk-tier", default="medium", choices=list(acceptance_policy.RISK_TIERS),
+        help="risk tier used for the policy decision (default: medium)",
+    )
+    verify_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    verify_stage_p.add_argument("--author", required=True, help="authoring identity (must differ from --verifier)")
+    verify_stage_p.add_argument("--author-run", required=True, help="authoring run id (must differ from --verifier-run)")
+    verify_stage_p.add_argument("--author-model", default=None)
+    verify_stage_p.add_argument("--verifier", required=True, help="verifier-agent identity")
+    verify_stage_p.add_argument("--verifier-run", required=True, help="verifier run id")
+    verify_stage_p.add_argument("--verifier-model", default=None)
+    verify_stage_p.add_argument("--source-commit", default=None, help="source commit to pin (defaults to workspace HEAD)")
+    verify_stage_p.add_argument(
+        "--report", action="append", default=[],
+        help="workspace-relative report/evidence file to hash into the record (repeatable)",
+    )
+    verify_stage_p.add_argument(
+        "--gate", action="append", default=[],
+        help="gate id to run (repeatable: g18, g20, g9, r1-g16); default is stage-shaped",
+    )
+    verify_stage_p.add_argument("--json", action="store_true", help="emit the verification records as JSON")
+    verify_stage_p.set_defaults(func=cmd_verify_stage)
+
+    approve_stage_p = sub.add_parser(
+        "approve-stage",
+        help=(
+            "Policy engine: approve verifier-agent-eligible artifacts with a passing verification "
+            "record and a one-shot grant; emit pending-human steps for the rest (chainlink #283)"
+        ),
+    )
+    approve_stage_p.add_argument("stage", help="stage label, e.g. stage-3 or stage-8a")
+    approve_stage_p.add_argument("--issue", type=int, required=True, metavar="N", help="issue the one-shot grant is scoped to")
+    approve_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="target path to approve (repeatable); with none, every *.draft under --stage-dir is discovered",
+    )
+    approve_stage_p.add_argument("--stage-dir", default=None)
+    approve_stage_p.add_argument("--risk-tier", default="medium", choices=list(acceptance_policy.RISK_TIERS))
+    approve_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    approve_stage_p.add_argument("--approver", required=True, help="verifier-agent identity performing the approval")
+    approve_stage_p.add_argument("--approver-run", required=True, help="verifier run id that produced the verification")
+    approve_stage_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD approval date (defaults to today)")
+    approve_stage_p.add_argument("--json", action="store_true", help="emit per-artifact results as JSON")
+    approve_stage_p.set_defaults(func=cmd_approve_stage)
+
     reduce_scope_p = sub.add_parser(
         "reduce-scope",
         help=(
@@ -5303,7 +5906,21 @@ def build_parser() -> argparse.ArgumentParser:
             "which an agent must never run on a human's behalf. supervisor: the automation lane, "
             "reachable only for an identity the descriptor declares in "
             "write_set.authorized_supervisors, and re-verified by write-set-check every time it "
-            "honors the record"
+            "honors the record. verifier-agent: the stage-acceptance lane (chainlink #283), "
+            "reachable only for an identity in write_set.authorized_verifiers, one-shot only, "
+            "inside specs/ or evidence/, and only with --verification pointing at a passing "
+            "verification record under the current signed acceptance policy"
+        ),
+    )
+    authorize_write_p.add_argument(
+        "--verification",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "the verification record (ci/results/verifications/<VR-id>.json) that authorizes a "
+            "verifier-agent grant: it must pass, name the same artifact path and issuer, and carry "
+            "the current signed policy hash. Required for --issuer-kind verifier-agent"
         ),
     )
     authorize_write_p.add_argument(

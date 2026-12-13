@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- #283: agent-run stage acceptance under a human-signed policy, without letting an authoring agent approve its own work. New `issuer-kind verifier-agent` lane, declared only through `write_set.authorized_verifiers`, one-shot and limited to `specs/`/`evidence/` paths; a declared verifier-agent (or supervisor) identity is structurally refused when it tries to mint an `issuer-kind human` grant. `sign-acceptance-policy` is the one human act per project/stage: it stamps the protected policy's `review` block and pins its exact bytes in `ci/results/acceptance_policy.jsonl`, so an edit without a fresh signature is inert. `verify-stage` writes deterministic, replayable verification records under `ci/results/verifications/`, reusing the `approve` validator dispatcher, `write-set-check`, the Stage 3/4 G18/G20 gates and the Stage 8 G9/R1-G16 gates; it refuses an author identity/run equal to the verifier's and names deferred checks rather than passing them. `approve-stage` is the policy engine: for `verifier-agent-allowed` `(artifact kind, risk tier)` pairs it requires a passing verification record from a different identity and run, the current draft hash, the current policy hash, and a one-shot verifier-agent grant for the exact path, then promotes through `review_checkpoint.approve()` and appends an audit row with artifact hash, verifier identity, verification record id, policy hash and grant id. Reserved kinds (`promotion`, `closure`, `risk-tier-lowering`, `policy`) and every high/critical tier stay human-required; `auto-on-mechanical-pass`, callsite/promotion/closure policy approval, source-level constraint coverage, and spot-check/revoke enforcement are explicitly deferred in `docs/acceptance-policy.md`. With no policy file every artifact stays human-required and the existing `approve` path is unchanged. New schemas: `docs/acceptance-policy-schema.json`, `docs/verification-record-schema.json`, `docs/acceptance-approval-schema.json`; tests: `tests/test_acceptance_policy.py`.
+
 ## [1.7.1] - 2026-12-12
 
 ### Fixed

@@ -156,6 +156,9 @@ generic envelope.
 | `reduce-scope`, `restore-scope` | 0 scope-reduction record appended; 2 command-handled refusal (invalid cluster/work-package/region, missing or escaping evidence, unreadable/tampered ledger chain, unknown/already-restored reduction, or a tool version that is not strictly newer for a restore). Nothing is written on nonzero exit. | no |
 | `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation, including evidence whose recorded verifier version is absent or not a supported/pinned entry (`verifier-version-unsupported`); 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
 | `authorize-write` | 0 grant recorded; 2 invalid or refused grant request. | yes |
+| `sign-acceptance-policy` | 0 policy signed and hash-pinned; 2 command-handled refusal (unprotected path, invalid rule set, automation-identity reviewer, already signed at identical bytes, unreadable policy). Nothing is written on refusal. | no |
+| `verify-stage` | 0 every artifact's verification record passed; 1 any validation/write-set/gate/record failure or refusal. Artifact bytes are never written. | yes |
+| `approve-stage` | 0 every artifact approved under policy; 3 at least one artifact is pending a human step (the rest of the batch was processed); 1 unexpected approval/audit failure. | yes |
 | `scaffold-crate` | 0 created/already scaffolded; 1 post-generation validation failed; 2 invalid or refused request. | yes |
 | `configure-cargo-profile`, `configure-crate`, `generate-work-package` | 0 completed/unchanged; 2 command-handled invalid input or authorization refusal. | yes |
 

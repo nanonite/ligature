@@ -661,7 +661,22 @@ class LedgerStatusTest(WorkspaceFixture):
             note=f"acceptance verification={verification_id} policy=sha256:{'0' * 64}",
         )
         declared = frozenset({"verifier-01"})
-        mapping = {verification_id: path}
+
+        def backing(
+            *,
+            artifact=path,
+            verifier="verifier-01",
+            policy_sha="sha256:" + "0" * 64,
+            artifact_sha="sha256:" + "1" * 64,
+        ):
+            return wa.VerificationBacking(
+                path=artifact,
+                verifier=verifier,
+                policy_sha256=policy_sha,
+                artifact_sha256=artifact_sha,
+            )
+
+        mapping = {verification_id: backing()}
 
         def status(record, *, verifiers=declared, ids=mapping):
             return self.statuses(
@@ -713,11 +728,26 @@ class LedgerStatusTest(WorkspaceFixture):
         )
         # A VR id for another artifact does not back this path.
         self.assertEqual(
-            status(base, ids={verification_id: "crates/scheduler/specs/other.json"}),
+            status(
+                base,
+                ids={verification_id: backing(artifact="crates/scheduler/specs/other.json")},
+            ),
             ["no-verification-record"],
         )
         self.assertEqual(
             status(base, ids={}),
+            ["no-verification-record"],
+        )
+        # Chainlink #286: another verifier's passing record for the same path
+        # does not back this grant, even though the path and id match.
+        self.assertEqual(
+            status(base, ids={verification_id: backing(verifier="verifier-02")}),
+            ["no-verification-record"],
+        )
+        # The pre-#286 path-only value shape cannot prove a verifier, so it
+        # fails closed instead of being honored on the path alone.
+        self.assertEqual(
+            status(base, ids={verification_id: path}),
             ["no-verification-record"],
         )
 

@@ -1713,7 +1713,7 @@ def _usable_grant(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
         verifiers=write_authorization.verifier_agents(descriptor),
-        verification_ids=write_authorization.passing_verification_ids(workspace),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     usable = [
         grant for grant, status in statuses
@@ -1752,7 +1752,7 @@ def _authorize(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
         verifiers=write_authorization.verifier_agents(descriptor),
-        verification_ids=write_authorization.passing_verification_ids(workspace),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     matching = [grant for grant, _status in statuses if grant.covers(manifest_rel)]
     if grant_id is not None:

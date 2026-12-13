@@ -541,7 +541,7 @@ def _authorize(
         supervisors=write_authorization.supervisor_authorities(descriptor),
         verifiers=write_authorization.verifier_agents(descriptor),
         now=now,
-        verification_ids=write_authorization.passing_verification_ids(workspace),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     matching = [grant for grant, _status in statuses if grant.covers(MANIFEST_REL)]
     if expected_grant_id is not None:

@@ -740,7 +740,7 @@ def _grant_for_generation(
         supervisors=write_authorization.supervisor_authorities(descriptor),
         verifiers=write_authorization.verifier_agents(descriptor),
         ledger_protected=None,
-        verification_ids=write_authorization.passing_verification_ids(workspace),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     duplicate_ids = {
         grant.grant_id

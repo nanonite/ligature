@@ -507,6 +507,7 @@ from validate_witness import witness_dir_for as _witness_dir_for  # noqa: E402
 import write_authorization  # noqa: E402
 import acceptance_policy  # noqa: E402
 from acceptance_policy import AcceptanceError  # noqa: E402
+from atomic_write import write_atomically  # noqa: E402
 import generate_work_package  # noqa: E402
 from write_authorization import WriteAuthorizationError  # noqa: E402
 from scaffold_crate import ScaffoldError  # noqa: E402
@@ -1107,7 +1108,9 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
     `write_set.authorized_supervisors` -- a named machine-checkable list,
     re-verified by the consumer every time it honors a record, never an
     unbounded LLM prose permission. `--note` is recorded and never read back
-    as authority.
+    as authority, with one narrow exception: a verifier-agent grant's note
+    must cite the `--verification` record it relies on (chainlink #286),
+    because the reader honors the grant only for the record it names.
 
     Exit codes per docs/exit-code-contract.md: 0 recorded; 2 refused --
     every refusal is about the request (no valid descriptor, an unbound or
@@ -3321,30 +3324,63 @@ def _finding_target_tokens(finding) -> tuple[str, ...]:
     return tuple(tokens)
 
 
+def _normalize_target_token(raw: str) -> str:
+    """One path spelling for finding/target comparison (chainlink #286).
+
+    A finding's `path`/`subject` may be workspace-relative, absolute, carry a
+    `./` prefix, repeat separators, use Windows separators, or name a
+    directory with a trailing slash. Normalising both sides before comparing
+    is what makes "does this finding name that artifact" a path question
+    rather than a substring accident; symlinks are deliberately not resolved
+    (the gate sees the spelling it sees, and resolving would need the
+    workspace this helper does not have).
+    """
+    text = raw.strip().replace("\\", "/")
+    parts = [part for part in text.split("/") if part and part != "."]
+    return "/".join(parts)
+
+
+def _token_names_target(token: str, target_norm: str) -> bool:
+    """Whether one normalised finding token names one normalised target.
+
+    A path-shaped token must equal the target or end with it (an absolute
+    path naming the same file); a bare token is an id/stem (`one` or
+    `one.json`) and matches the target's stem. A different directory with
+    the same file name does NOT match, which is the substring/stem defect
+    chainlink #286 closes.
+    """
+    if token == target_norm or token.endswith("/" + target_norm):
+        return True
+    return "/" not in token and Path(token).stem == Path(target_norm).stem
+
+
 def _finding_matches_target(finding, target_rel: str, known_targets: tuple[str, ...]) -> bool:
     """Whether a gate finding belongs to this artifact, not another one.
 
     Chainlink #284: a batch used to fail every artifact for a finding about
-    one of them. A finding that names this target (by path, by a stem such as
-    a concept/boundary id) stays; one that names another artifact in the same
-    invocation is scoped away; one that names nothing recognisable is treated
-    as a workspace-wide finding and kept, which is the conservative choice.
+    one of them. A finding that names this target (by normalised path, or by
+    a bare stem such as a concept/boundary id) stays; one that names another
+    artifact in the same invocation is scoped away; one that names nothing
+    recognisable is treated as a workspace-wide finding and kept, which is
+    the conservative choice. Chainlink #286: comparison is on normalised
+    paths, so `one.json` is not a substring match for `xone.json` and a
+    differently-rooted `crates/b/one.json` does not match `crates/a/one.json`.
     """
-    tokens = _finding_target_tokens(finding)
+    tokens = tuple(
+        normalized
+        for token in _finding_target_tokens(finding)
+        if (normalized := _normalize_target_token(token))
+    )
     if not tokens:
         return True
-    target_stem = Path(target_rel).stem
-    for token in tokens:
-        if token == target_rel or token in target_rel or Path(token).stem == target_stem:
-            return True
+    target = _normalize_target_token(target_rel)
+    if any(_token_names_target(token, target) for token in tokens):
+        return True
     for other in known_targets:
-        if other == target_rel:
+        other_norm = _normalize_target_token(other)
+        if other_norm == target:
             continue
-        other_stem = Path(other).stem
-        if any(
-            token == other or token in other or Path(token).stem == other_stem
-            for token in tokens
-        ):
+        if any(_token_names_target(token, other_norm) for token in tokens):
             return False
     return True
 
@@ -3536,6 +3572,66 @@ def _find_verification(
     )
 
 
+def _sha256_matches(path: Path, expected_sha: str | None) -> bool:
+    """Whether `path` exists and hashes to `expected_sha` (False otherwise)."""
+    if expected_sha is None:
+        return False
+    try:
+        return acceptance_policy.sha256_file(path) == expected_sha
+    except OSError:
+        return False
+
+
+def _target_bytes_changed(target: Path, previous: bytes | None) -> bool:
+    """Whether the target now differs from the bytes snapshotted before
+    promotion. A target that still does not exist has not changed (a refusal
+    before the write); one that cannot be read counts as changed, because the
+    caller must report a partial state rather than claim nothing happened."""
+    try:
+        current = target.read_bytes()
+    except FileNotFoundError:
+        return previous is not None
+    except OSError:
+        return True
+    return current != previous
+
+
+def _restore_promoted_target(target: Path, previous: bytes | None) -> str | None:
+    """Put the pre-promotion target back after a promotion wrote other bytes.
+
+    Returns None on success, or a diagnostic when the restore itself failed
+    (the caller must report that, not silently leave unvalidated content in
+    place). A target that did not exist before is removed.
+    """
+    try:
+        if previous is None:
+            target.unlink(missing_ok=True)
+        else:
+            write_atomically(target, previous.decode("utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the target could not be restored to its pre-promotion bytes ({exc})"
+    return None
+
+
+def _revoke_failed_approval_grant(workspace: Path, grant, reason: str) -> str | None:
+    """Withdraw a grant issued for an approval that will not be recorded.
+
+    Chainlink #286: the old code swallowed a `WriteAuthorizationError` and
+    let an `OSError` escape, so a failed withdrawal was either invisible or
+    aborted the whole batch. Both are caught here; the returned diagnostic
+    names the grant that is still active so the caller can report it (and a
+    human can append the `grant-revoked` event by hand).
+    """
+    try:
+        write_authorization.revoke_grant(workspace, grant, reason=reason)
+    except (WriteAuthorizationError, OSError) as exc:
+        return (
+            f"grant {grant.grant_id} is still active: revoking it failed ({exc}); "
+            "append a grant-revoked event for it or let it expire"
+        )
+    return None
+
+
 def cmd_approve_stage(args: argparse.Namespace) -> int:
     """`ligature approve-stage <stage> --issue N ...` (chainlink #283).
 
@@ -3667,9 +3763,15 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
         # Chainlink #284, F2: validate the draft and re-check both hashes
         # BEFORE a grant is issued. A refusal must leave no active grant, so
         # the capability is only minted once the approval will proceed.
+        # Chainlink #286: this try covers ONLY the pre-promotion work. The
+        # promotion has its own try below, because `review_checkpoint.approve()`
+        # writes the target and deletes the draft BEFORE appending the review
+        # log -- an OSError after that write is a partial state, not a refusal.
         reviewed_at = args.reviewed_at or datetime.now(timezone.utc).date().isoformat()
         reviewer = f"verifier-agent:{args.approver}"
         grant: write_authorization.Grant | None = None
+        approval_row: dict | None = None
+        expected_sha: str | None = None
         try:
             validator = _select_validate_fn(target, workspace, descriptor)
             candidate = json.loads(draft.read_text())
@@ -3749,7 +3851,117 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 reviewed_at=reviewed_at,
             )
             acceptance_policy.validate_approval_record(approval_row)
+        except (
+            WriteAuthorizationError,
+            ApprovalRefused,
+            DraftNotStaged,
+            PipelineError,
+            AcceptanceError,
+            OSError,
+            json.JSONDecodeError,
+        ) as exc:
+            # Nothing was promoted: the grant was issued but the approval
+            # refused. No supported way exists to remove an append-only line,
+            # so record the withdrawal the reader honors; a withdrawal that
+            # itself fails is reported with the still-active grant id.
+            stale_grant = None
+            if grant is not None:
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason=f"approval refused after grant issuance: {exc}",
+                )
+            pending += 1
+            reason = f"approval under policy was refused: {exc}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
+            continue
 
+        # Chainlink #286: snapshot the target before promotion. `approve()`
+        # re-reads the draft itself, so a concurrent edit is validated against
+        # the OLD in-memory candidate and promoted; the snapshot lets this
+        # command restore the pre-promotion target instead of leaving bytes
+        # no validator saw.
+        try:
+            previous_target = target.read_bytes() if target.exists() else None
+        except OSError as exc:
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"approval refused before the target could be snapshotted: {exc}",
+            )
+            pending += 1
+            reason = (
+                "approval under policy was refused: cannot snapshot the target before "
+                f"promotion ({exc})"
+            )
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
+            continue
+
+        # Chainlink #286: a separate try. `approve()` may fail after writing
+        # the target and deleting the draft (the review-log append is last),
+        # which is a promoted-but-unaudited partial state, not a refusal.
+        try:
+            # Last-moment re-read: the grant and approval row took time to
+            # build, and `approve()` re-reads the draft itself. Refuse a draft
+            # that changed in that window instead of promoting it; the target
+            # snapshot below is the backstop for anything narrower.
+            if acceptance_policy.sha256_file(draft) != draft_sha:
+                raise AcceptanceError(
+                    "the staged draft changed after the grant was issued; re-run verify-stage "
+                    "before approving"
+                )
             checkpoint_approve(
                 draft,
                 target,
@@ -3767,21 +3979,86 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             OSError,
             json.JSONDecodeError,
         ) as exc:
-            if grant is not None:
-                # The grant was issued but the promotion did not happen. No
-                # supported way exists to remove an append-only line, so
-                # record the withdrawal the reader honors; otherwise a refused
-                # approval would leave a live capability behind.
-                try:
-                    write_authorization.revoke_grant(
-                        workspace,
-                        grant,
-                        reason=f"approval refused after grant issuance: {exc}",
-                    )
-                except WriteAuthorizationError:
-                    pass
+            promotion_error: Exception | None = exc
+        else:
+            promotion_error = None
+
+        target_matches = _sha256_matches(target, expected_sha)
+        draft_consumed = not draft.exists()
+        target_changed = _target_bytes_changed(target, previous_target)
+
+        if promotion_error is not None:
+            if target_matches and (target_changed or draft_consumed):
+                # The validated bytes are at the target but the approval could
+                # not be recorded. Leave the validated artifact in place (it is
+                # not unvalidated content) and report the partial state.
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason=(
+                        "the artifact was promoted but the approval could not be recorded: "
+                        f"{promotion_error}"
+                    ),
+                )
+                failures += 1
+                reason = (
+                    "the artifact was promoted but the approval could not be recorded "
+                    f"(partial state): {promotion_error}"
+                )
+                if stale_grant:
+                    reason += f"; {stale_grant}"
+                failed = {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "failed",
+                    "reason": reason,
+                }
+                if stale_grant:
+                    failed["active_grant_id"] = grant.grant_id
+                results.append(failed)
+                continue
+            if target_changed:
+                # The target changed but does not hold the validated bytes: a
+                # concurrent draft edit was promoted, or the write itself was
+                # partial. Restore, never leave it in place.
+                restore_problem = _restore_promoted_target(target, previous_target)
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason="the promotion wrote bytes other than the validated draft",
+                )
+                failures += 1
+                reason = (
+                    "the promotion wrote bytes other than the validated draft and then failed "
+                    f"({promotion_error}); the target was restored and no approval row was "
+                    "appended (partial state)"
+                )
+                if restore_problem:
+                    reason += f"; {restore_problem}"
+                if stale_grant:
+                    reason += f"; {stale_grant}"
+                failed = {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "failed",
+                    "reason": reason,
+                }
+                if stale_grant:
+                    failed["active_grant_id"] = grant.grant_id
+                results.append(failed)
+                continue
+            # Nothing was written: an ordinary refusal.
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"approval refused after grant issuance: {promotion_error}",
+            )
             pending += 1
-            reason = f"approval under policy was refused: {exc}"
+            reason = f"approval under policy was refused: {promotion_error}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
             command = (
                 f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
             )
@@ -3795,59 +4072,80 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 policy=policy,
                 verification_id=record["verification_id"],
             )
-            results.append(
-                {
-                    **common,
-                    "kind": kind,
-                    "risk_tier": risk_tier,
-                    "status": "pending-human",
-                    "reason": reason,
-                    "pending_record": str(record_path),
-                    "script": str(script_path),
-                }
-            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
             continue
 
-        if acceptance_policy.sha256_file(target) != expected_sha:
-            # The promotion wrote bytes other than the ones validated and
-            # recorded. Withdraw the grant and report the partial state rather
-            # than claiming an approval whose audit row would be untrue.
-            write_authorization.revoke_grant(
+        if not target_matches:
+            # The promotion succeeded but wrote bytes other than the ones
+            # validated and recorded (a concurrent draft edit). Restore the
+            # pre-promotion target and report the partial state rather than
+            # claiming an approval whose audit row would be untrue.
+            restore_problem = _restore_promoted_target(target, previous_target)
+            stale_grant = _revoke_failed_approval_grant(
                 workspace,
                 grant,
                 reason="promoted artifact hash differs from the validated draft",
             )
             failures += 1
-            results.append(
-                {
-                    **common,
-                    "kind": kind,
-                    "risk_tier": risk_tier,
-                    "status": "failed",
-                    "reason": (
-                        "the promoted artifact hash differs from the validated draft; the grant "
-                        "was revoked and no approval row was appended (partial state)"
-                    ),
-                }
+            reason = (
+                "the promoted artifact hash differs from the validated draft; the target was "
+                "restored to its pre-promotion bytes and no approval row was appended "
+                "(partial state)"
             )
+            if restore_problem:
+                reason += f"; {restore_problem}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            failed = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "failed",
+                "reason": reason,
+            }
+            if stale_grant:
+                failed["active_grant_id"] = grant.grant_id
+            results.append(failed)
             continue
 
         try:
             acceptance_policy.append_approval(workspace, approval_row)
-        except AcceptanceError as exc:
-            failures += 1
-            results.append(
-                {
-                    **common,
-                    "kind": kind,
-                    "risk_tier": risk_tier,
-                    "status": "failed",
-                    "reason": (
-                        f"artifact was promoted but the approval row was not appended "
-                        f"(partial state): {exc}"
-                    ),
-                }
+        except (AcceptanceError, OSError) as exc:
+            # Chainlink #286: the grant must not stay live for an approval that
+            # was never recorded; a failed withdrawal is reported, not raised.
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"the approval row was not appended: {exc}",
             )
+            failures += 1
+            reason = (
+                f"artifact was promoted but the approval row was not appended "
+                f"(partial state): {exc}"
+            )
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            failed = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "failed",
+                "reason": reason,
+            }
+            if stale_grant:
+                failed["active_grant_id"] = grant.grant_id
+            results.append(failed)
             continue
 
         results.append(
@@ -6148,7 +6446,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "free-text audit metadata, recorded and never read back as authority: no prose field "
             "is consulted when deciding whether a grant authorizes a write, and it is excluded from "
-            "the grant id so it cannot invalidate a real record either"
+            "the grant id so it cannot invalidate a real record either. A verifier-agent grant is "
+            "the one exception: its note must cite the --verification record id the grant relies "
+            "on, which is how the reader knows which passing record backs it (chainlink #286)"
         ),
     )
     authorize_write_p.add_argument(

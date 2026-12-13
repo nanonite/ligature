@@ -112,7 +112,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from project_descriptor import load_project_descriptor  # noqa: E402
+from project_descriptor import ProjectDescriptorError, load_project_descriptor  # noqa: E402
 from validate_work_package import _pattern_covers_path  # noqa: E402
 
 # The ledger. `ci/results/` is the pipeline's own output location, the same
@@ -471,6 +471,25 @@ class Grant:
         return record
 
 
+@dataclass(frozen=True)
+class VerificationBacking:
+    """One passing verification record a verifier-agent grant may cite.
+
+    Chainlink #286: an id-to-path mapping alone was not enough. A grant that
+    cites an OLD passing record for the same path -- one whose verifier is a
+    different identity, or whose policy/draft bytes have since changed --
+    would have read as active. This carries the record's own identity and
+    the exact hashes it pinned, and `passing_verification_ids()` only emits
+    records that still match the workspace now; the reader additionally
+    requires the record's verifier to be the grant's issuer.
+    """
+
+    path: str
+    verifier: str
+    policy_sha256: str
+    artifact_sha256: str
+
+
 def authorizing_grant(grants: list[Grant], rel: str, op: str) -> Grant | None:
     """The record authorizing `op` at `rel`, or None.
 
@@ -652,7 +671,7 @@ class GrantLedger:
         ledger_protected: str | None = None,
         verifiers: frozenset[str] = frozenset(),
         revoked_line: int | None = None,
-        verification_ids: dict[str, str] | None = None,
+        verification_ids: dict[str, VerificationBacking] | None = None,
     ) -> str:
         if ledger_protected is not None:
             return STATUS_LEDGER_PROTECTED
@@ -689,16 +708,32 @@ class GrantLedger:
             cited = _verification_ids_in_note(grant.note)
             if not cited:
                 return STATUS_NO_VERIFICATION_RECORD
-            # A mapping (verification id -> artifact path) is supplied by the
+            # A mapping (verification id -> backing record) is supplied by the
             # consumer from the passing verification records it can read. No
             # mapping at all fails closed: this lane is authority only because
-            # a passing record exists, never by a grant alone.
-            backed = {
-                verification_ids[verification_id]
-                for verification_id in cited
-                if verification_ids is not None and verification_id in verification_ids
-            }
-            if grant.path not in backed:
+            # a passing record exists, never by a grant alone. Chainlink #286:
+            # the record must also name this grant's issuer, so a hand-appended
+            # grant cannot borrow another verifier's passing record for the
+            # same path. `passing_verification_ids()` has already dropped
+            # records whose policy or draft bytes are no longer current.
+            if verification_ids is None:
+                return STATUS_NO_VERIFICATION_RECORD
+            backed = False
+            for verification_id in cited:
+                backing = verification_ids.get(verification_id)
+                # A plain path (the pre-#286 value shape) cannot prove which
+                # verifier made the record, so it fails closed rather than
+                # raising on the richer shape this function now requires.
+                if isinstance(backing, str):
+                    continue
+                if (
+                    backing is not None
+                    and backing.path == grant.path
+                    and backing.verifier == grant.issuer
+                ):
+                    backed = True
+                    break
+            if not backed:
                 return STATUS_NO_VERIFICATION_RECORD
         return STATUS_ACTIVE
 
@@ -710,7 +745,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
-        verification_ids: dict[str, str] | None = None,
+        verification_ids: dict[str, VerificationBacking] | None = None,
     ) -> list[tuple[Grant, str]]:
         """Every usable record with its status, in ledger order -- the audit
         view, so a report can say why a grant did not authorize as well as
@@ -728,9 +763,13 @@ class GrantLedger:
         on the next run.
 
         `verification_ids` maps a passing verification record id to its
-        artifact path (`passing_verification_ids`). A verifier-agent grant is
-        `active` only when its note cites one of those ids and the grant path
-        is that record's artifact path; no mapping fails closed. Chainlink #284.
+        backing (`passing_verification_ids`). A verifier-agent grant is
+        `active` only when its note cites one of those ids, the grant path is
+        that record's artifact path, and the record's verifier is the grant's
+        issuer; no mapping fails closed. The producer also drops records whose
+        policy hash or draft hash is no longer current, so an old passing
+        record cannot keep a grant alive after the policy or draft changed.
+        Chainlink #284/#286.
         """
         moment = now or datetime.now(timezone.utc)
         last_line: dict[str, int] = {}
@@ -762,7 +801,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
-        verification_ids: dict[str, str] | None = None,
+        verification_ids: dict[str, VerificationBacking] | None = None,
     ) -> list[Grant]:
         """The records that authorize something right now, in ledger order."""
         return [
@@ -788,7 +827,7 @@ class GrantLedger:
         verifiers: frozenset[str] = frozenset(),
         now: datetime | None = None,
         ledger_protected: str | None = None,
-        verification_ids: dict[str, str] | None = None,
+        verification_ids: dict[str, VerificationBacking] | None = None,
     ) -> Grant | None:
         """The record authorizing `op` at `rel`, or None."""
         return authorizing_grant(
@@ -938,35 +977,121 @@ def verifier_agents(descriptor: dict | None) -> frozenset[str]:
     return frozenset(name for name in declared if isinstance(name, str) and name)
 
 
-def passing_verification_ids(workspace_root: Path) -> dict[str, str]:
-    """The passing verification records a grant read may rely on.
+def passing_verification_ids(
+    workspace_root: Path, descriptor: dict | None = None
+) -> dict[str, VerificationBacking]:
+    """The currently usable passing verification records for a grant read.
 
-    Chainlink #284: returns `{verification_id: artifact_path}` for every
-    verification record under `ci/results/verifications/` whose `result` is
-    `pass`. `GrantLedger.statuses()` consults this mapping for the
-    verifier-agent lane, so a hand-appended grant naming a verification id
-    that does not exist (or names a passing record for a different artifact)
-    authorizes nothing.
+    Chainlink #284/#286: returns `{verification_id: VerificationBacking}` for
+    every record under `ci/results/verifications/` that is passing *and still
+    describes the workspace now*:
 
-    Fails closed: an unreadable or unusable verification directory returns an
-    empty mapping rather than a partial one. The lazy import keeps
+    * its verifier identity and artifact path back a grant only for that same
+      identity and path (`GrantLedger.statuses()` checks the identity half);
+    * the signed acceptance policy it pinned is still the current policy at
+      that path,
+    * that policy still says the record's kind/tier is
+      `verifier-agent-allowed` (the writer refuses the lane otherwise, and the
+      reader holds the same rule), and
+    * the staged draft `<artifact>.draft` still hashes to the artifact hash the
+      record pinned.
+
+    A hand-appended verifier-agent grant citing an old passing record for the
+    same path therefore authorizes nothing. `GrantLedger.statuses()` consults
+    this mapping for the verifier-agent lane; no mapping fails closed.
+
+    Fails closed: an unusable verification directory, an unreadable
+    descriptor, or a record whose policy/draft is stale yields no entry for
+    that record rather than a partial or stale one. The lazy imports keep
     `acceptance_policy` (which imports this module at module scope) from
     becoming a cycle.
     """
-    from acceptance_policy import read_verification_records
+    from acceptance_policy import (
+        AUTHORITY_VERIFIER,
+        AcceptanceError,
+        load_policy,
+        policy_decision,
+        read_verification_records,
+        sha256_file,
+    )
 
     records, problems = read_verification_records(workspace_root)
     if problems:
         return {}
-    mapping: dict[str, str] = {}
+    if descriptor is None:
+        try:
+            descriptor = load_project_descriptor(workspace_root / "project-descriptor.json")
+        except (ProjectDescriptorError, OSError):
+            return {}
+
+    current_policies: dict[str, object | None] = {}
+    mapping: dict[str, VerificationBacking] = {}
     for record in records:
         if record.get("result") != "pass":
             continue
         artifact = record.get("artifact") or {}
+        verifier = record.get("verifier") or {}
+        recorded_policy = record.get("policy") or {}
         verification_id = record.get("verification_id")
         path = artifact.get("path")
-        if isinstance(verification_id, str) and isinstance(path, str) and path:
-            mapping[verification_id] = path
+        artifact_sha = artifact.get("sha256")
+        verifier_identity = verifier.get("identity")
+        policy_rel = recorded_policy.get("path")
+        policy_sha = recorded_policy.get("sha256")
+        if not all(
+            isinstance(value, str) and value
+            for value in (
+                verification_id,
+                path,
+                artifact_sha,
+                verifier_identity,
+                policy_rel,
+                policy_sha,
+            )
+        ):
+            continue
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            continue
+        if Path(policy_rel).is_absolute() or ".." in Path(policy_rel).parts:
+            continue
+        if policy_rel not in current_policies:
+            try:
+                current_policies[policy_rel] = load_policy(
+                    workspace_root, descriptor, policy_path=workspace_root / policy_rel
+                )
+            except (AcceptanceError, OSError):
+                current_policies[policy_rel] = None
+        current_policy = current_policies[policy_rel]
+        if current_policy is None or current_policy.sha256 != policy_sha:
+            continue
+        # The writer refuses a verifier-agent grant for a kind/tier the signed
+        # policy leaves human-required; the reader holds the same rule for a
+        # hand-appended line (chainlink #283's guarantee, not weakened by the
+        # #286 hardening).
+        try:
+            decision = policy_decision(
+                current_policy,
+                artifact.get("kind", ""),
+                artifact.get("risk_tier", ""),
+            )
+        except AcceptanceError:
+            continue
+        if decision != AUTHORITY_VERIFIER:
+            continue
+        # Chainlink #286: the record pinned the exact staged draft bytes.
+        # After a promotion the draft is gone, so a grant is not kept alive by
+        # a verification that no longer describes a staged artifact.
+        try:
+            if sha256_file(workspace_root / (path + ".draft")) != artifact_sha:
+                continue
+        except OSError:
+            continue
+        mapping[verification_id] = VerificationBacking(
+            path=path,
+            verifier=verifier_identity,
+            policy_sha256=policy_sha,
+            artifact_sha256=artifact_sha,
+        )
     return mapping
 
 
@@ -1002,9 +1127,11 @@ def authorize_write(
       descriptor);
     * a supervisor issuer must be a declared supervisor;
     * a verifier-agent issuer must be a declared verifier-agent, must ask
-      for `--one-shot`, must name a `specs/`/`evidence/` path, and must
-      supply a passing verification record for that exact path under the
-      current signed acceptance policy (chainlink #283);
+      for `--one-shot`, must name a `specs/`/`evidence/` path, must supply a
+      passing verification record for that exact path under the current
+      signed acceptance policy, and must cite that record's id in its note
+      (the reader honors the grant only for the record it names; chainlink
+      #283/#286);
     * a declared automation identity (supervisor or verifier-agent) cannot
       mint an `issuer-kind human` grant;
     * the path must be workspace-relative, bounded, and covered by a declared
@@ -1132,6 +1259,17 @@ def authorize_write(
         if validated is None:
             raise WriteAuthorizationError(
                 f"the supplied verification record is not usable: {reason}"
+            )
+        # Chainlink #286: the reader honors a verifier-agent grant only for the
+        # verification record its note cites. A grant whose note omits the id
+        # is dead on arrival, so refuse it here instead of recording a line no
+        # consumer will ever honor.
+        if validated.get("verification_id") not in _verification_ids_in_note(note):
+            raise WriteAuthorizationError(
+                "a verifier-agent grant's note must cite the verification record it relies on "
+                f"({validated.get('verification_id')!r}): the reader honors the grant only for "
+                "the record its note names, so a note that omits it makes the grant dead on "
+                'arrival. Pass note="acceptance verification=<record id> ..."'
             )
         artifact = validated.get("artifact") or {}
         verifier = validated.get("verifier") or {}

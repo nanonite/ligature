@@ -24,6 +24,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -175,6 +176,37 @@ class AcceptanceFixture(unittest.TestCase):
 
     def verification_files(self):
         return sorted((self.workspace / "ci" / "results" / "verifications").glob("*.json"))
+
+    def append_grant(self, *, path: str, issuer: str, verification_id: str, issue: int = 283):
+        """Hand-append one verifier-agent grant line, as an intruder or a
+        second writer could, so the READER's rules are exercised directly."""
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        binding = {
+            "issue": issue,
+            "path": path,
+            "path_kind": "exact",
+            "op": "write",
+            "one_shot": True,
+            "issuer": issuer,
+            "issuer_kind": "verifier-agent",
+            "issued_at": now.isoformat(),
+            "ttl_seconds": 900,
+        }
+        record = dict(binding)
+        record.update(
+            {
+                "event": "grant",
+                "schema_version": write_authorization.GRANT_SCHEMA_VERSION,
+                "grant_id": write_authorization.grant_id_for(binding),
+                "expires_at": (now + timedelta(seconds=900)).isoformat(),
+                "note": f"acceptance verification={verification_id}",
+            }
+        )
+        ledger = self.workspace / write_authorization.GRANT_LEDGER_REL
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with ledger.open("a") as stream:
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
+        return record
 
     def approval_rows(self):
         path = self.workspace / "ci" / "results" / "acceptance_approvals.jsonl"
@@ -531,12 +563,35 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(code, 2)
         self.assertIn("requires a passing verification record", err)
 
-        # The one allowed shape records a one-shot grant.
+        # A note that does not cite the supplied record is dead on arrival,
+        # so the writer refuses it instead of recording an unusable line.
         self.assertEqual(self.sign()[0], 0)
         self.assertEqual(self.verify()[0], 0)
         record = self.verification_files()[0]
+        code, _out, err = self.run_cli(
+            *common,
+            "--path",
+            BOUNDARY_REL,
+            "--one-shot",
+            "--verification",
+            str(record),
+            "--note",
+            "acceptance verification=trust-me",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("must cite", err)
+
+        # The one allowed shape records a one-shot grant, citing the record.
+        verification_id = json.loads(record.read_text())["verification_id"]
         code, out, err = self.run_cli(
-            *common, "--path", BOUNDARY_REL, "--one-shot", "--verification", str(record)
+            *common,
+            "--path",
+            BOUNDARY_REL,
+            "--one-shot",
+            "--verification",
+            str(record),
+            "--note",
+            f"acceptance verification={verification_id}",
         )
         self.assertEqual(code, 0, out + err)
 
@@ -775,6 +830,258 @@ class StageAcceptanceCliTest(AcceptanceFixture):
             [],
         )
 
+    # -- chainlink #286: partial state, revocation failures, stale records ----
+    def test_a_review_log_failure_after_promotion_is_a_partial_state(self):
+        """`approve()` writes the target and deletes the draft before appending
+        the review log. An OSError there must be reported as a promoted-but-
+        unaudited partial state, not as a refused approval."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        target = self.workspace / BOUNDARY_REL
+
+        def promote_then_fail(
+            draft_path, target_path, *, reviewer, reviewed_at, review_log, validate_fn
+        ):
+            data = json.loads(draft_path.read_text())
+            data["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+            target_path.write_text(json.dumps(data, indent=2) + "\n")
+            draft_path.unlink()
+            raise OSError("simulated review-log append failure")
+
+        with mock.patch.object(pipeline, "checkpoint_approve", side_effect=promote_then_fail):
+            code, out, err = self.approve()
+        self.assertEqual(code, 1, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("partial state", result["reason"])
+        self.assertIn("promoted", result["reason"])
+        self.assertTrue(target.exists())
+        self.assertFalse((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "acceptance_approvals.jsonl").exists()
+        )
+        ledger = write_authorization.read_grant_ledger(self.workspace)
+        self.assertEqual(
+            [
+                status
+                for _, status in ledger.statuses(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER}),
+                    verification_ids=write_authorization.passing_verification_ids(self.workspace),
+                )
+            ],
+            ["revoked"],
+        )
+
+    def test_a_concurrent_draft_edit_is_restored_not_promoted(self):
+        """`approve()` re-reads the draft, so a change between validation and
+        promotion can reach the target. The pipeline must restore the
+        pre-promotion target instead of claiming an approval for bytes no
+        validator saw."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        target = self.workspace / BOUNDARY_REL
+
+        def promote_edited(
+            draft_path, target_path, *, reviewer, reviewed_at, review_log, validate_fn
+        ):
+            data = json.loads(draft_path.read_text())
+            data["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+            data["boundary_id"] = "edited_after_validation"
+            target_path.write_text(json.dumps(data, indent=2) + "\n")
+            draft_path.unlink()
+
+        with mock.patch.object(pipeline, "checkpoint_approve", side_effect=promote_edited):
+            code, out, err = self.approve()
+        self.assertEqual(code, 1, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("restored", result["reason"])
+        self.assertIn("partial state", result["reason"])
+        # The artifact did not exist before, so restoring removes it.
+        self.assertFalse(target.exists())
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "acceptance_approvals.jsonl").exists()
+        )
+        ledger = write_authorization.read_grant_ledger(self.workspace)
+        self.assertEqual(
+            [
+                status
+                for _, status in ledger.statuses(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER}),
+                    verification_ids=write_authorization.passing_verification_ids(self.workspace),
+                )
+            ],
+            ["revoked"],
+        )
+
+    def test_a_failed_revocation_is_reported_with_the_still_active_grant(self):
+        """A withdrawal that itself fails must not be swallowed, and must not
+        abort the batch: the result names the grant that is still live."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        with (
+            mock.patch.object(
+                pipeline,
+                "checkpoint_approve",
+                side_effect=pipeline.ApprovalRefused("simulated promotion failure"),
+            ),
+            mock.patch.object(
+                pipeline.write_authorization,
+                "revoke_grant",
+                side_effect=OSError("simulated read-only ledger"),
+            ),
+        ):
+            code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertIn("still active", result["reason"])
+        self.assertRegex(result["active_grant_id"], r"^GW-[0-9a-f]+$")
+
+    def test_a_failed_revocation_on_a_restore_path_does_not_abort(self):
+        """The hash-mismatch branch used to call `revoke_grant()` outside any
+        except; an OSError there aborted the whole command."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+
+        def promote_edited(
+            draft_path, target_path, *, reviewer, reviewed_at, review_log, validate_fn
+        ):
+            data = json.loads(draft_path.read_text())
+            data["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+            data["boundary_id"] = "edited_after_validation"
+            target_path.write_text(json.dumps(data, indent=2) + "\n")
+            draft_path.unlink()
+
+        with (
+            mock.patch.object(pipeline, "checkpoint_approve", side_effect=promote_edited),
+            mock.patch.object(
+                pipeline.write_authorization,
+                "revoke_grant",
+                side_effect=OSError("simulated read-only ledger"),
+            ),
+        ):
+            code, out, err = self.approve()
+        self.assertEqual(code, 1, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("still active", result["reason"])
+        self.assertRegex(result["active_grant_id"], r"^GW-[0-9a-f]+$")
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_passing_verification_ids_requires_the_current_policy_and_draft(self):
+        """Chainlink #286: a passing record only backs a grant while the
+        policy it pinned and the draft it hashed are still current."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        mapping = write_authorization.passing_verification_ids(self.workspace)
+        self.assertIn(record["verification_id"], mapping)
+        backing = mapping[record["verification_id"]]
+        self.assertEqual(backing.path, BOUNDARY_REL)
+        self.assertEqual(backing.verifier, VERIFIER)
+        self.assertEqual(backing.artifact_sha256, record["artifact"]["sha256"])
+        self.assertEqual(backing.policy_sha256, record["policy"]["sha256"])
+
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        original = draft.read_bytes()
+        draft.write_bytes(original + b"\n")
+        self.assertEqual(write_authorization.passing_verification_ids(self.workspace), {})
+        draft.write_bytes(original)
+        self.assertIn(
+            record["verification_id"],
+            write_authorization.passing_verification_ids(self.workspace),
+        )
+
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["version"] = "acceptance-test@1.1"
+        self.write_json(self.workspace / POLICY_REL, document)
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(write_authorization.passing_verification_ids(self.workspace), {})
+
+    def test_a_grant_citing_another_verifiers_record_for_the_same_path_is_inert(self):
+        """Chainlink #286: the id->path mapping let a hand-appended grant by
+        one verifier borrow another verifier's passing record for the same
+        path. The record's verifier must be the grant's issuer."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["authorized_verifiers"] = [VERIFIER, "verifier-02"]
+        self.write_json(self.descriptor_path, descriptor)
+
+        def statuses():
+            ledger = write_authorization.read_grant_ledger(self.workspace)
+            return [
+                status
+                for _, status in ledger.statuses(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER, "verifier-02"}),
+                    verification_ids=write_authorization.passing_verification_ids(self.workspace),
+                )
+            ]
+
+        self.append_grant(
+            path=BOUNDARY_REL, issuer=VERIFIER, verification_id=record["verification_id"]
+        )
+        self.assertEqual(statuses(), ["active"])
+        self.append_grant(
+            path=BOUNDARY_REL, issuer="verifier-02", verification_id=record["verification_id"]
+        )
+        self.assertEqual(statuses(), ["active", "no-verification-record"])
+
+    def test_a_grant_citing_a_human_required_artifact_record_is_inert(self):
+        """The writer refuses a verifier-agent grant for a human-required
+        kind/tier; a hand-appended grant must not read that policy decision
+        away, even with a genuine passing record for the same path."""
+        self.assertEqual(self.sign()[0], 0)
+        concept = (self.workspace / CONCEPT_REL).read_text()
+        (self.workspace / (CONCEPT_REL + ".draft")).write_text(concept)
+        self.assertEqual(self.verify(target=CONCEPT_REL)[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        self.append_grant(
+            path=CONCEPT_REL, issuer=VERIFIER, verification_id=record["verification_id"]
+        )
+        ledger = write_authorization.read_grant_ledger(self.workspace)
+        self.assertEqual(
+            [
+                status
+                for _, status in ledger.statuses(
+                    issue=283,
+                    verifiers=frozenset({VERIFIER}),
+                    verification_ids=write_authorization.passing_verification_ids(self.workspace),
+                )
+            ],
+            ["no-verification-record"],
+        )
+
+    def test_authorize_write_refuses_a_verifier_note_that_omits_the_record_id(self):
+        """Chainlink #286: such a grant is dead on arrival for the reader, so
+        the writer refuses it instead of recording an unusable line."""
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with self.assertRaises(write_authorization.WriteAuthorizationError) as raised:
+            write_authorization.authorize_write(
+                self.workspace,
+                issue=283,
+                path=BOUNDARY_REL,
+                op=write_authorization.OP_WRITE,
+                issuer=VERIFIER,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                one_shot=True,
+                note="acceptance verification=trust-me",
+                descriptor=descriptor,
+                verification_record=record,
+            )
+        self.assertIn(record["verification_id"], str(raised.exception))
+        self.assertFalse(
+            (self.workspace / write_authorization.GRANT_LEDGER_REL).exists()
+        )
+
     def test_verify_stage_refuses_a_tier_lower_than_the_signed_policy(self):
         """F3: the caller cannot choose a lower tier than the policy maps."""
         self.write_json(
@@ -947,3 +1254,33 @@ class GateAndVerificationSelectionUnitTest(unittest.TestCase):
         self.assertEqual([str(finding) for finding in first.findings], [targets[0]])
         self.assertEqual([str(finding) for finding in second.findings], [targets[1]])
         self.assertEqual(calls, ["g18"])
+
+    def test_finding_scoping_compares_normalized_paths_not_substrings(self):
+        """Chainlink #286: a finding naming a different artifact must not be
+        kept for this one because its file name is a substring or shares a
+        stem."""
+
+        class Finding:
+            def __init__(self, subject):
+                self.subject = subject
+                self.severity = "error"
+
+        one = "crates/a/specs/one.json"
+        xone = "crates/a/specs/xone.json"
+        # `one.json` is a substring of `xone.json`.
+        self.assertFalse(pipeline._finding_matches_target(Finding("one.json"), xone, (one, xone)))
+        self.assertTrue(
+            pipeline._finding_matches_target(Finding("./crates/a/specs/one.json"), one, (one, xone))
+        )
+        self.assertTrue(
+            pipeline._finding_matches_target(
+                Finding("crates\\a\\specs\\one.json"), one, (one, xone)
+            )
+        )
+        # A bare id/stem still names the artifact.
+        self.assertTrue(pipeline._finding_matches_target(Finding("one"), one, (one, xone)))
+        # Same file name in another directory is a different artifact.
+        one_b = "crates/b/specs/one.json"
+        self.assertFalse(
+            pipeline._finding_matches_target(Finding(one_b), one, (one, one_b))
+        )

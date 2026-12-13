@@ -941,7 +941,7 @@ def _grant_audit(
         verifiers=verifiers,
         now=now,
         ledger_protected=ledger_protected,
-        verification_ids=write_authorization.passing_verification_ids(workspace),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     audit = GrantAudit(
         ledger=write_authorization.GRANT_LEDGER_REL if ledger.path is not None else None,

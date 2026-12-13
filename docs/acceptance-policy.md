@@ -237,13 +237,16 @@ silently reported as passing:
    * carries the current policy SHA-256;
 5. validates the draft and re-checks the draft/policy hashes *before* issuing
    the one-shot `verifier-agent` write grant for the exact target path
-   (`authorize-write`, TTL ≤ 900 s, `note` carries the verification id, draft
-   hash and policy hash), so a refusal leaves no active grant. It then builds
-   and validates the approval row, promotes through
-   `review_checkpoint.approve()`, and appends the row last. If the promotion
-   fails after the grant exists, a `grant-revoked` event withdraws it; if the
-   row cannot be appended after promotion, the command reports the partial
-   state instead of claiming approval;
+   (`authorize-write`, TTL ≤ 900 s, `note` must cite the verification id the
+   grant relies on), so a refusal leaves no active grant. It then builds and
+   validates the approval row, snapshots the target, promotes through
+   `review_checkpoint.approve()`, and appends the row last. Each step is
+   reported for what it is: a pre-promotion refusal is pending-human, while a
+   failure after `approve()` wrote the target is a promoted-but-unaudited
+   *partial state* (never a refusal); if a concurrent draft edit was
+   promoted, the target is restored to its pre-promotion bytes. A failed
+   revocation is reported with the still-active grant id rather than swallowed
+   or raised (chainlink #286);
 6. appends one approval row to `ci/results/acceptance_approvals.jsonl` with
    artifact SHA-256, verifier identity, verification record id, policy
    hash, grant id and the approval result.
@@ -252,8 +255,10 @@ The one-shot grant is not a second, weaker route into the protected tree:
 `write-set-check` consumes it (and reports it `spent`), and it cannot
 authorize a pattern, another issue, another path, or a longer TTL. The grant
 reader itself re-derives the lane's shape (one-shot, exact `specs/`/`evidence/`
-path) and a passing verification record backed by the note, so a hand-appended
-line that skips the writer still authorizes nothing.
+path) and requires the cited passing record to name the grant's issuer, the
+current signed policy hash, and the current staged-draft hash, so a
+hand-appended line that skips the writer -- or cites an old passing record for
+the same path -- still authorizes nothing (chainlink #286).
 
 `approve-stage` exits 0 when every artifact was approved, 3 when at least
 one is pending a human (the batch still processed the rest), and 1 when an

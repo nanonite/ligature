@@ -91,8 +91,12 @@ ligature sign-acceptance-policy \
 `--print-signing-payload` with no key or signature to print the exact
 canonical row bytes to stdout, sign them externally with
 `ssh-keygen -Y sign -n ligature-policy -f <key>`, and pass the resulting
-armored signature to `--signature`. `--signing-key`, `--signature` and
-`--allowed-signers` resolve against the directory the command was invoked
+armored signature to `--signature`. Print mode also names the `reviewed_at`
+stamp it embedded on stderr: pass that same `--reviewed-at` when submitting
+the signature, because the row pins the date. Combining
+`--print-signing-payload` with `--signing-key` or `--signature` is refused
+(print mode writes nothing and signs nothing). `--signing-key`, `--signature`
+and `--allowed-signers` resolve against the directory the command was invoked
 from. The namespace is fixed to `ligature-policy`; neither the namespace nor
 the signed payload is caller-parameterised.
 
@@ -329,7 +333,11 @@ preconditions:
   ("legacy, needs re-verify"), plus unusable records;
 * whether `SSH_AUTH_SOCK` is visible;
 * whether `ssh-keygen` is installed (missing is a finding: signing and
-  verification fail closed, so the lane cannot be used).
+  verification fail closed, so the lane cannot be used);
+* whether the descriptor's `write_set.acceptance_allowed_signers_sha256`
+  anchor is present, well formed, and equal to the latest signed policy row's
+  pinned signer-list hash (`missing-signers-anchor`,
+  `malformed-signers-anchor`, `mismatched-signers-anchor`).
 
 Without `--strict` the command prints the report and exits 0; `--strict`
 exits 1 when there is any finding. Run it as the verifier account, in the
@@ -454,7 +462,18 @@ Implemented now:
    once per record.
 9. `ligature doctor acceptance [--strict] [--json]`: writable
    policy/descriptor/ledger report, same-user verifier runs, legacy records,
-   `SSH_AUTH_SOCK` visibility and ssh-keygen availability (chainlink #285).
+   `SSH_AUTH_SOCK` visibility, ssh-keygen availability and the
+   allowed-signers anchor state (chainlink #285/#288).
+10. #288 hardening: a re-run with the same derived id but different uid
+    evidence writes a new `VR-…-u<uid>` record instead of returning the stale
+    same-user file (a second conflicting record for that uid is refused with a
+    remove-stale-record message); the legacy raw-uid id is accepted only for a
+    record that predates #287 (no `verification_id_scheme` marker); print mode
+    pins and names `reviewed_at` and rejects signing inputs; separation
+    refusals carry a `legacy`/`same-user`/`wrong-approver` code so the remedy
+    is not chosen by prose; `authorize_write` checks the record stored on
+    disk rather than the caller's dict; and the draft is opened once with
+    `O_NOFOLLOW` and stat/read from the same fd.
 
 Deferred, explicitly (not silently weakened):
 
@@ -545,3 +564,13 @@ themselves is the remaining deferred step (`record-signing`).
    stable across uid-only changes; the policy load is cached per process; and
    a missing ssh-keygen surfaces as the grant status
    `ssh-keygen-unavailable`.
+10. #288: a same-id re-run as another uid writes its own record and becomes
+    approvable; a conflicting same-uid record is refused without overwriting;
+    a new record carrying the legacy id (or an unknown scheme marker) is
+    refused while a marker-less pre-#287 record still validates; print mode
+    names the stamp and rejects `--signing-key`/`--signature`;
+    `os_separation_error` returns the three codes and approve-stage uses them
+    (a same-user step is a re-verify, not `doctor --strict`); `authorize_write`
+    refuses a caller-supplied record that is not the stored one; the draft is
+    opened once with `O_NOFOLLOW` for both owner and bytes; and
+    `doctor acceptance` reports missing/malformed/mismatched signer anchors.

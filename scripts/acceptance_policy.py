@@ -54,6 +54,7 @@ to an older approval.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -275,6 +276,19 @@ def _regular_file_stat(path: Path, *, label: str) -> os.stat_result:
     return info
 
 
+def file_owner_identity(info: os.stat_result) -> dict:
+    """The OS identity recorded by one `fstat`/`lstat` result.
+
+    Chainlink #288: `verify_artifact()` opens the draft once with
+    `O_NOFOLLOW` and uses this on the same fd's stat, so the owner and the
+    bytes the checks read describe one file. Keeping the pure form separate
+    from the path lookup leaves `path_owner_identity()`'s existing contract
+    (and its symlink refusal) intact for other callers.
+    """
+    uid = int(info.st_uid)
+    return {"uid": uid, "username": username_for_uid(uid)}
+
+
 def path_owner_identity(path: Path) -> dict:
     """The OS identity that owns `path` (the staged draft, for an author).
 
@@ -287,6 +301,28 @@ def path_owner_identity(path: Path) -> dict:
     """
     owner = _regular_file_stat(path, label="staged draft").st_uid
     return {"uid": int(owner), "username": username_for_uid(int(owner))}
+
+
+#: Chainlink #288: stable codes for the three OS-separation refusals. Callers
+#: must branch on the code instead of substring-matching the prose, so a
+#: wording change can never silently select the wrong remedy.
+SEPARATION_LEGACY = "legacy"
+SEPARATION_SAME_USER = "same-user"
+SEPARATION_WRONG_APPROVER = "wrong-approver"
+
+
+class SeparationFailure(str):
+    """A refusal message that also carries its structured `code`.
+
+    It is a `str` so existing callers that embedded the reason in a report or
+    passed it to `write_pending_step(reason=...)` keep working unchanged,
+    while `_find_verification()`/`approve-stage` can branch on `.code`.
+    """
+
+    def __new__(cls, code: str, message: str):
+        failure = super().__new__(cls, message)
+        failure.code = code
+        return failure
 
 
 def _uid_value(value) -> int | None:
@@ -315,49 +351,61 @@ def os_separation_error(
     author: dict,
     verifier: dict,
     approver: dict,
-) -> str | None:
+) -> SeparationFailure | None:
     """Why this verification record cannot authorize an approval.
 
     The rule from chainlink #285 is one line: the author and verifier must
     be different OS users, and the approving process must be the verifying
     user. Everything else (identity strings, run ids) is already checked;
     this is the half a single-user deployment cannot fake.
+
+    Chainlink #288 returns a `SeparationFailure` (a `str` carrying `.code`)
+    so `approve-stage` can choose the remedy from `legacy`/`same-user`/
+    `wrong-approver` instead of matching pieces of this prose.
     """
     author_uid = _uid_value(author.get("uid")) if isinstance(author, dict) else None
     verifier_uid = _uid_value(verifier.get("uid")) if isinstance(verifier, dict) else None
     if author_uid is None:
-        return (
+        return SeparationFailure(
+            SEPARATION_LEGACY,
             "the verification record has no recorded author uid; it predates the "
             "OS-separation check and must be re-made by `ligature verify-stage` under "
-            "separate author/verifier users"
+            "separate author/verifier users",
         )
     if verifier_uid is None:
-        return (
+        return SeparationFailure(
+            SEPARATION_LEGACY,
             "the verification record has no recorded verifier uid; it predates the "
             "OS-separation check and must be re-made by `ligature verify-stage` under "
-            "separate author/verifier users"
+            "separate author/verifier users",
         )
     if author_uid == verifier_uid:
-        return (
+        return SeparationFailure(
+            SEPARATION_SAME_USER,
             f"the author and verifier ran as the same OS user "
             f"(uid {author_uid}, {author.get('username')!r}); OS separation is not in "
             "force, so a verifier-agent may not approve this artifact. Run the verifier "
             "under a different OS user (see docs/acceptance-policy.md) or use the "
-            "human-required path"
+            "human-required path",
         )
     approver_uid = _uid_value(approver.get("uid")) if isinstance(approver, dict) else None
     if approver_uid is None:
-        return "the approving process has no effective uid; refusing to approve"
+        return SeparationFailure(
+            SEPARATION_WRONG_APPROVER,
+            "the approving process has no effective uid; refusing to approve",
+        )
     if approver_uid == author_uid:
-        return (
+        return SeparationFailure(
+            SEPARATION_SAME_USER,
             f"the approving process runs as the author's OS user (uid {approver_uid}); "
-            "an authoring user cannot approve its own artifact"
+            "an authoring user cannot approve its own artifact",
         )
     if approver_uid != verifier_uid:
-        return (
+        return SeparationFailure(
+            SEPARATION_WRONG_APPROVER,
             f"the approving process runs as uid {approver_uid}, but the verification "
             f"record names verifier uid {verifier_uid}; approve-stage must run as the "
-            "OS user that made the verification"
+            "OS user that made the verification",
         )
     return None
 
@@ -955,6 +1003,13 @@ def sign_policy(
     signing_key = _resolve_input(signing_key)
     signature_path = _resolve_input(signature_path)
     allowed_signers_path = _resolve_input(allowed_signers_path)
+    if print_payload and (signing_key is not None or signature_path is not None):
+        supplied = "--signing-key" if signing_key is not None else "--signature"
+        raise AcceptanceError(
+            f"--print-signing-payload cannot be combined with {supplied}: it only prints the exact "
+            "bytes to sign and writes nothing. Sign those bytes externally, then submit the "
+            "result with --signature (and the same --reviewed-at)"
+        )
     if not print_payload and (signing_key is None) == (signature_path is None):
         raise AcceptanceError(
             "signing an acceptance policy requires exactly one of --signing-key "
@@ -1475,6 +1530,12 @@ def verification_record_hash(record: dict) -> str:
 
 _OS_EVIDENCE_FIELDS = ("uid", "username")
 
+#: Chainlink #288: marks a record written with the #287 derived id. The
+#: legacy raw-uid id is accepted only when this marker is absent (a record
+#: that predates #287), so a new record cannot choose the old id shape.
+VERIFICATION_ID_SCHEME_FIELD = "verification_id_scheme"
+VERIFICATION_ID_SCHEME = "derived-v2"
+
 
 def has_os_evidence(record: dict) -> bool:
     """Whether both sides of a verification record carry uid/username.
@@ -1507,6 +1568,9 @@ def _verification_id_inputs(record: dict) -> dict:
     remains readable and can be reported as legacy.
     """
     body = json.loads(json.dumps(_record_without(record, "verification_id", "record_sha256", "logged_at")))
+    # The scheme marker is a read-compatibility tag, not identity evidence:
+    # it must not change the id a #287 record already has.
+    body.pop(VERIFICATION_ID_SCHEME_FIELD, None)
     author = body.get("author") if isinstance(body.get("author"), dict) else {}
     verifier = body.get("verifier") if isinstance(body.get("verifier"), dict) else {}
     author_has = any(name in author for name in _OS_EVIDENCE_FIELDS)
@@ -1530,9 +1594,11 @@ def legacy_verification_id_for(record: dict) -> str:
     """The pre-#287 id: canonical body including the raw uid/username fields.
 
     Accepted on read so a record written by #285 keeps its id; new records
-    use the machine-portable `verification_id_for`.
+    use the machine-portable `verification_id_for`. Chainlink #288 only
+    accepts this shape for a record that predates #287 (no scheme marker).
     """
     body = _record_without(record, "verification_id", "record_sha256", "logged_at")
+    body.pop(VERIFICATION_ID_SCHEME_FIELD, None)
     digest = hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
     return "VR-" + digest[:16]
 
@@ -1617,6 +1683,7 @@ def build_verification_record(
     record = {
         "schema_version": SCHEMA_VERSION,
         "kind": RECORD_KIND,
+        VERIFICATION_ID_SCHEME_FIELD: VERIFICATION_ID_SCHEME,
         "stage": stage,
         "artifact": {
             "path": artifact_rel,
@@ -1677,16 +1744,35 @@ def validate_verification_record(record: object) -> tuple[dict | None, str | Non
             f"(recomputed {expected_hash!r}) -- the record was edited after it was written"
         )
     expected_id = verification_id_for(record)
-    if record.get("verification_id") not in (expected_id, legacy_verification_id_for(record)):
-        raise_expected = (
+    legacy_id = legacy_verification_id_for(record)
+    scheme = record.get(VERIFICATION_ID_SCHEME_FIELD)
+    if scheme is not None and scheme != VERIFICATION_ID_SCHEME:
+        return None, (
+            f"{VERIFICATION_ID_SCHEME_FIELD} {scheme!r} is not {VERIFICATION_ID_SCHEME!r}: "
+            "a record written after chainlink #288 must use the derived id scheme"
+        )
+    # Chainlink #288: the raw-uid legacy id is accepted only for a record that
+    # predates #287 (no scheme marker). A new record that carries the marker
+    # must use the derived id, so an edited record cannot opt back into the
+    # old shape.
+    accepted_ids = (expected_id,) if scheme is not None else (expected_id, legacy_id)
+    if record.get("verification_id") not in accepted_ids:
+        expected_message = (
             f"verification_id {record.get('verification_id')!r} does not match its inputs "
             f"(recomputed {expected_id!r}"
         )
-        legacy_id = legacy_verification_id_for(record)
-        if legacy_id != expected_id:
-            raise_expected += f" or legacy {legacy_id!r}"
-        raise_expected += ")"
-        return None, raise_expected
+        if scheme is None and legacy_id != expected_id:
+            expected_message += f" or legacy {legacy_id!r} (pre-#287 records only)"
+        elif (
+            legacy_id != expected_id
+            and record.get("verification_id") == legacy_id
+        ):
+            expected_message += (
+                f"; the legacy {legacy_id!r} shape is accepted only for pre-#287 records "
+                f"that predate #287 (no {VERIFICATION_ID_SCHEME_FIELD})"
+            )
+        expected_message += ")"
+        return None, expected_message
     schema = _load_schema("verification-record-schema.json")
     errors = list(make_validator(schema).iter_errors(record))
     if errors:
@@ -1696,8 +1782,13 @@ def validate_verification_record(record: object) -> tuple[dict | None, str | Non
     return record, None
 
 
-def verification_path(workspace: Path, record: dict) -> Path:
-    return workspace / VERIFICATION_DIR_REL / f"{record['verification_id']}.json"
+def verification_path(workspace: Path, record: dict, *, uid_suffix: bool = False) -> Path:
+    name = record["verification_id"]
+    if uid_suffix:
+        uid = _uid_value((record.get("verifier") or {}).get("uid"))
+        if uid is not None:
+            name = f"{name}-u{uid}"
+    return workspace / VERIFICATION_DIR_REL / f"{name}.json"
 
 
 def write_verification_record(workspace: Path, record: dict) -> Path:
@@ -1707,9 +1798,9 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
     path = verification_path(workspace, record)
     if path.exists():
         # The deterministic body (everything except `logged_at`) defines the
-        # id. An existing record for the same id is the same attestation; do
-        # not overwrite it, and do not reject a re-run just because its write
-        # timestamp differs (chainlink #284).
+        # id. An existing record with the same full body is the same
+        # attestation; do not overwrite it, and do not reject a re-run just
+        # because its write timestamp differs (chainlink #284).
         try:
             existing = read_verification_record(path)
         except AcceptanceError as exc:
@@ -1722,7 +1813,37 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
                 f"verification record {path} already exists for {existing.get('verification_id')!r}, "
                 f"not {record.get('verification_id')!r}: refusing to overwrite an attested record"
             )
-        return path
+        if verification_record_hash(existing) == verification_record_hash(record):
+            return path
+        # Chainlink #288: #287 removed uid/username from the id, so a verifier
+        # re-running the same inputs as a different (separated) OS user has
+        # the same id but different evidence and a different self-hash. The
+        # old code returned the existing file, silently dropping the new
+        # attestation and leaving approve-stage to keep refusing. Write the
+        # new record under a uid-derived filename component instead; a second
+        # collision is refused with an explicit remove-stale-record message.
+        alternative = verification_path(workspace, record, uid_suffix=True)
+        if alternative == path:
+            raise AcceptanceError(
+                f"verification record {path} already exists with different evidence and no "
+                "verifier uid to distinguish it; remove the stale record and re-run "
+                "`ligature verify-stage`"
+            )
+        if alternative.exists():
+            try:
+                existing_alt = read_verification_record(alternative)
+            except AcceptanceError as exc:
+                raise AcceptanceError(
+                    f"verification record {alternative} exists but is unusable: {exc}; refusing "
+                    "to overwrite an attested record"
+                ) from exc
+            if verification_record_hash(existing_alt) == verification_record_hash(record):
+                return alternative
+            raise AcceptanceError(
+                f"verification records {path} and {alternative} already exist with different "
+                "evidence for this id; remove the stale record and re-run `ligature verify-stage`"
+            )
+        path = alternative
     stamped = dict(record)
     stamped["logged_at"] = datetime.now(timezone.utc).isoformat()
     validated, reason = validate_verification_record(stamped)
@@ -1807,14 +1928,44 @@ def verify_artifact(
     # identities. The author is the staged draft's owner; the verifier is
     # this process's effective uid. Approval refuses the record when they
     # are the same uid, so a single-user deployment cannot fake separation
-    # with identity strings alone. Chainlink #287: lstat the draft itself so
-    # a symlink cannot lend its target's owner to the author evidence.
-    if draft.is_symlink():
-        _regular_file_stat(draft, label="staged draft")
-    if not draft.exists():
-        raise AcceptanceError(f"staged draft {draft} does not exist")
-    _regular_file_stat(draft, label="staged draft")
-    author_os = path_owner_identity(draft)
+    # with identity strings alone. Chainlink #288: one open with
+    # O_NOFOLLOW, then fstat and read the same fd, so the owner evidence and
+    # the bytes the checks see always describe one file (no lstat/read race
+    # and no followable link). O_NONBLOCK keeps a FIFO from hanging the open
+    # before the regular-file check; it has no effect on a regular file.
+    try:
+        fd = os.open(
+            draft,
+            os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+        )
+    except FileNotFoundError as exc:
+        raise AcceptanceError(f"staged draft {draft} does not exist") from exc
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise AcceptanceError(
+                f"staged draft {draft} is a symbolic link; the author uid must be the draft's "
+                "own owner, not the owner of a link target. Refusing a symlinked draft"
+            ) from exc
+        raise AcceptanceError(f"cannot read the owner of {draft}: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise AcceptanceError(
+                f"staged draft {draft} is not a regular file; the author uid evidence is only "
+                "defined for a regular staged draft"
+            )
+        author_os = file_owner_identity(info)
+        stream = os.fdopen(fd, "rb")
+        fd = -1
+        with stream:
+            draft_bytes = stream.read()
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    try:
+        draft_data = json.loads(draft_bytes)
+    except json.JSONDecodeError as exc:
+        raise AcceptanceError(f"staged draft {draft} cannot be read as JSON: {exc}") from exc
     verifier_os = current_os_identity()
     # Chainlink #284: a declared verifier-agent/supervisor identity cannot be
     # the author either, and neither can its run id. Without this, an agent
@@ -1842,13 +1993,6 @@ def verify_artifact(
             f"author run id {author_run_id!r} equals verifier run id: a verification must come "
             "from a different run than the authoring one"
         )
-    if not draft.exists():
-        raise AcceptanceError(f"staged draft {draft} does not exist")
-    try:
-        draft_bytes = draft.read_bytes()
-        draft_data = json.loads(draft_bytes)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise AcceptanceError(f"staged draft {draft} cannot be read as JSON: {exc}") from exc
     if not isinstance(draft_data, dict):
         raise AcceptanceError(f"staged draft {draft} must contain a JSON object")
     target_rel = _rel(target, workspace)
@@ -2401,6 +2545,71 @@ def acceptance_doctor(
                 }
             )
 
+    # Chainlink #288: the signer-list anchor is the descriptor's trust root.
+    # Report a missing, malformed or stale anchor here, so an operator sees
+    # the deployment gap before a signature is refused at load time.
+    try:
+        policy_rel = _rel(policy, workspace)
+    except AcceptanceError:
+        policy_rel = str(policy)
+    try:
+        descriptor_rel = _rel(descriptor_path, workspace)
+    except AcceptanceError:
+        descriptor_rel = str(descriptor_path)
+    anchor: str | None = None
+    anchor_state = "anchored"
+    try:
+        anchor = _policy_anchor_config(descriptor)
+    except AcceptanceError as exc:
+        anchor_state = "malformed"
+        findings.append(
+            {
+                "code": "malformed-signers-anchor",
+                "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
+                "path": descriptor_rel,
+                "message": str(exc),
+            }
+        )
+    else:
+        if anchor is None:
+            anchor_state = "missing"
+            findings.append(
+                {
+                    "code": "missing-signers-anchor",
+                    "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
+                    "path": descriptor_rel,
+                    "message": (
+                        f"project-descriptor.json does not declare write_set."
+                        f"{POLICY_SIGNERS_ANCHOR_FIELD}: a signed policy row cannot be anchored "
+                        "to a human-owned signer list, so verifier-agent acceptance cannot be used"
+                    ),
+                }
+            )
+        else:
+            ledger_entries, _ledger_problems, _legacy_lines = read_policy_ledger(workspace)
+            relevant = [
+                entry for entry in ledger_entries if entry.get("policy_path") == policy_rel
+            ]
+            if relevant:
+                row_anchor = relevant[-1].get("allowed_signers_sha256")
+                if row_anchor != anchor:
+                    anchor_state = "mismatched"
+                    findings.append(
+                        {
+                            "code": "mismatched-signers-anchor",
+                            "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
+                            "path": descriptor_rel,
+                            "expected": anchor,
+                            "row": row_anchor,
+                            "message": (
+                                f"the latest signed policy row's allowed_signers hash "
+                                f"({row_anchor}) does not match {descriptor_rel} write_set."
+                                f"{POLICY_SIGNERS_ANCHOR_FIELD} ({anchor}); the row is not "
+                                "authority until it is re-signed against the anchored key set"
+                            ),
+                        }
+                    )
+
     records, problems = read_verification_records(workspace)
     same_user_runs: list[dict] = []
     legacy_records: list[dict] = []
@@ -2491,6 +2700,12 @@ def acceptance_doctor(
         "ssh_keygen": ssh_keygen,
         "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
         "ssh_auth_sock": ssh_auth_sock,
+        "signers_anchor": {
+            "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
+            "policy": policy_rel,
+            "state": anchor_state,
+            "sha256": anchor,
+        },
         "files": files,
         "verification": {
             "checked": len(records),

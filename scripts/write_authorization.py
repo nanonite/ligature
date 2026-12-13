@@ -1291,11 +1291,13 @@ def authorize_write(
         # Lazy import: acceptance_policy imports this module at module scope.
         from acceptance_policy import (
             AUTHORITY_VERIFIER,
+            VERIFICATION_DIR_REL,
             AcceptanceError,
             current_os_identity,
             load_policy,
             os_separation_error,
             policy_decision,
+            read_verification_records,
             validate_verification_record,
         )
 
@@ -1304,6 +1306,29 @@ def authorize_write(
             raise WriteAuthorizationError(
                 f"the supplied verification record is not usable: {reason}"
             )
+        # Chainlink #288: the OS-separation check must run on the attested
+        # record as stored, not on a caller-supplied dict. A caller could
+        # otherwise hand `authorize_write()` a separated record while a
+        # same-user record with the same id is what actually exists on disk.
+        # The supplied record must therefore be exactly the stored one.
+        stored_records, _stored_problems = read_verification_records(workspace_root)
+        stored = next(
+            (
+                item
+                for item in stored_records
+                if item.get("verification_id") == validated.get("verification_id")
+                and item.get("record_sha256") == validated.get("record_sha256")
+            ),
+            None,
+        )
+        if stored is None:
+            raise WriteAuthorizationError(
+                "the supplied verification record is not the stored attestation under "
+                f"{VERIFICATION_DIR_REL}: a verifier-agent grant may only cite a record that "
+                "exists on disk (the same id and self-hash), because that is the evidence "
+                "approve-stage and the grant reader will re-check"
+            )
+        validated = stored
         # Chainlink #287: #285 enforced the OS split only in approve-stage.
         # A verifier-agent grant is itself authority, so the writer holds the
         # same rule: the author and verifier must be different uids, and the

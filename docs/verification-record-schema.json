@@ -30,6 +30,11 @@
       "type": "string",
       "const": "ligature.verification-record"
     },
+    "verification_id_scheme": {
+      "type": "string",
+      "const": "derived-v2",
+      "description": "Chainlink #288: marks a record written with the #287 derived id. Its presence means the legacy raw-uid id shape is refused on read; only a record that predates #287 (no marker) may carry the old id."
+    },
     "verification_id": {
       "type": "string",
       "pattern": "^VR-[0-9a-f]{16}$",

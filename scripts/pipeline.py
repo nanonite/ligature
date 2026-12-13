@@ -3568,7 +3568,7 @@ def _find_verification(
     approver_run: str,
     policy,
     approver_os: dict | None = None,
-) -> tuple[dict | None, str | None]:
+) -> tuple[dict | None, acceptance_policy.SeparationFailure | None]:
     """The newest usable verification record, or the reason none is usable.
 
     The match is deliberately strict: current draft hash, current policy
@@ -3777,26 +3777,37 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             approver_os=approver_os,
         )
         if record is None and separation_error is not None:
-            # Chainlink #287: the rejected candidates are otherwise valid;
-            # the specific reason (legacy record, same OS user, wrong
-            # approving user) is the remedy the human needs.
+            # Chainlink #287/#288: the rejected candidates are otherwise
+            # valid; the specific reason (legacy record, same OS user, wrong
+            # approving user) is the remedy the human needs. Branch on the
+            # structured code, never on the prose: `doctor --strict` only
+            # reports a same-user deployment, it does not fix it.
             pending += 1
-            legacy = "predates" in separation_error or "no recorded" in separation_error
-            command = (
-                f"ligature verify-stage {shlex.quote(args.stage)} "
-                f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
-                f"--verifier-run {shlex.quote(args.approver_run)} "
-                "--author <author-id> --author-run <author-run> "
-                "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
-                if legacy
-                else "ligature doctor acceptance --strict"
-            )
+            code = separation_error.code
+            if code == acceptance_policy.SEPARATION_WRONG_APPROVER:
+                command = (
+                    f"ligature approve-stage {shlex.quote(args.stage)} "
+                    f"--issue {args.issue} --artifact {shlex.quote(target_rel)} "
+                    f"--approver {shlex.quote(args.approver)} "
+                    f"--approver-run {shlex.quote(args.approver_run)}"
+                )
+            else:
+                # legacy/same-user: re-verify as the intended verifier OS
+                # user. For same-user the human must run verify-stage under a
+                # different account from the author; doctor only reports it.
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
             record_path, script_path = acceptance_policy.write_pending_step(
                 workspace,
                 stage=args.stage,
                 artifact_path=target_rel,
                 artifact_sha256=draft_sha,
-                reason=separation_error,
+                reason=str(separation_error),
                 command=command,
                 policy=policy,
             )
@@ -3806,7 +3817,8 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                     "kind": kind,
                     "risk_tier": risk_tier,
                     "status": "pending-human",
-                    "reason": separation_error,
+                    "reason": str(separation_error),
+                    "reason_code": code,
                     "pending_record": str(record_path),
                     "script": str(script_path),
                 }
@@ -4309,6 +4321,18 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
     if args.print_signing_payload:
         # Exactly the bytes `ssh-keygen -Y sign -n ligature-policy` must sign.
         # No trailing newline is added here: the payload already ends with one.
+        # Chainlink #288: the row pins `reviewed_at`, so name the stamp the
+        # payload contains. Signing with a different (or defaulted) date on
+        # the submission run produces a row that cannot verify.
+        print(
+            f"reviewed-at: {entry['reviewed_at']}",
+            file=sys.stderr,
+        )
+        print(
+            "pass the same --reviewed-at "
+            f"{entry['reviewed_at']} when you submit the signature with --signature",
+            file=sys.stderr,
+        )
         payload = acceptance_policy.policy_signature_payload(entry)
         stream = getattr(sys.stdout, "buffer", None)
         if stream is not None:
@@ -4807,12 +4831,27 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     without it the report is informational and exits 0.
     """
     workspace = Path(args.workspace).resolve()
+    descriptor_path = Path(args.descriptor) if args.descriptor else workspace / "project-descriptor.json"
     try:
         descriptor = load_project_descriptor(args.descriptor, workspace)
     except PipelineError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
-    descriptor_path = Path(args.descriptor) if args.descriptor else workspace / "project-descriptor.json"
+        # Chainlink #288: doctor is the place that explains a broken trust
+        # anchor. The descriptor schema rejects a malformed
+        # acceptance_allowed_signers_sha256 before we get here; still read
+        # the raw document so the report can name the malformed anchor
+        # instead of only echoing a schema error.
+        if "acceptance_allowed_signers_sha256" not in str(exc):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        try:
+            raw = json.loads(descriptor_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(raw, dict):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        descriptor = raw
     policy_path = Path(args.policy) if args.policy else None
     if policy_path is not None and not policy_path.is_absolute():
         policy_path = workspace / policy_path

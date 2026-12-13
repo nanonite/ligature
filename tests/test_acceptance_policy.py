@@ -138,7 +138,7 @@ class AcceptanceFixture(unittest.TestCase):
         # test overrides these seams.
         for patcher in (
             mock.patch.object(
-                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+                acceptance_policy, "file_owner_identity", return_value=dict(AUTHOR_OS)
             ),
             mock.patch.object(
                 acceptance_policy, "current_os_identity", return_value=dict(VERIFIER_OS)
@@ -566,14 +566,26 @@ class PolicyUnitTest(unittest.TestCase):
         self.assertNotEqual(first["verification_id"], same_user["verification_id"])
 
         # The pre-#287 id shape (raw uid fields in the id body) is still
-        # accepted on read so records written by #285 keep working.
+        # accepted on read so records written by #285 keep working -- but only
+        # when the record predates #287 (no scheme marker). #288.
         old_shape = build(1000, 1001)
+        old_shape.pop("verification_id_scheme", None)
         old_shape["verification_id"] = acceptance_policy.legacy_verification_id_for(old_shape)
         old_shape["record_sha256"] = acceptance_policy.verification_record_hash(old_shape)
         self.assertNotEqual(old_shape["verification_id"], first["verification_id"])
         validated, reason = acceptance_policy.validate_verification_record(old_shape)
         self.assertIsNone(reason)
         self.assertIsNotNone(validated)
+
+        # A record written after #288 carries the marker and must use the
+        # derived id; opting back into the legacy shape is refused.
+        rewritten = dict(first)
+        rewritten["verification_id"] = acceptance_policy.legacy_verification_id_for(rewritten)
+        rewritten["record_sha256"] = acceptance_policy.verification_record_hash(rewritten)
+        validated, reason = acceptance_policy.validate_verification_record(rewritten)
+        self.assertIsNone(validated)
+        self.assertIn("legacy", reason)
+        self.assertIn("pre-#287", reason)
 
     def test_os_identity_helpers_use_effective_uid_and_file_owner(self):
         with tempfile.NamedTemporaryFile() as handle:
@@ -1488,7 +1500,7 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(self.sign()[0], 0)
         with (
             mock.patch.object(
-                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+                acceptance_policy, "file_owner_identity", return_value=dict(AUTHOR_OS)
             ),
             mock.patch.object(
                 acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
@@ -1503,6 +1515,12 @@ class StageAcceptanceCliTest(AcceptanceFixture):
             code, out, err = self.approve()
         self.assertEqual(code, 3, out + err)
         self.assertIn("same OS user", out)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["reason_code"], "same-user")
+        # #288: doctor --strict reports the deployment, it does not fix a
+        # same-user verification; the pending action must be a re-verify.
+        self.assertNotIn("doctor acceptance --strict", Path(result["script"]).read_text())
+        self.assertIn("verify-stage", Path(result["script"]).read_text())
         self.assertFalse((self.workspace / BOUNDARY_REL).exists())
         self.assertFalse(
             (self.workspace / "ci" / "results" / "acceptance_approvals.jsonl").exists()
@@ -1764,6 +1782,229 @@ class Acceptance287HardeningTest(AcceptanceFixture):
 
 
 @unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
+class Acceptance288HardeningTest(AcceptanceFixture):
+    """Chainlink #288: a re-run as another uid writes its own record, the
+    legacy id shape is bounded, print mode pins its stamp, separation
+    refusals carry a code, and the write path trusts the stored record."""
+
+    def test_rerun_as_separated_uid_writes_a_new_record(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        same_user = self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1002,
+            verifier_username="verifier-other",
+        )
+        self.assertEqual(len(self.verification_files()), 1)
+
+        separated = self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1001,
+            verifier_username="verifier",
+        )
+        # #287 removed the uid fields from the id, so two separated verifier
+        # uids share an id; the evidence still changes the self-hash. The old
+        # writer returned the existing file and dropped this run.
+        self.assertEqual(same_user["verification_id"], separated["verification_id"])
+        self.assertNotEqual(same_user["record_sha256"], separated["record_sha256"])
+        files = self.verification_files()
+        self.assertEqual(len(files), 2)
+        self.assertEqual(
+            {json.loads(path.read_text())["record_sha256"] for path in files},
+            {same_user["record_sha256"], separated["record_sha256"]},
+        )
+
+        # The separated record is the authority, so approve-stage succeeds.
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        self.assertTrue((self.workspace / BOUNDARY_REL).exists())
+
+    def test_second_conflicting_record_for_one_uid_refuses_to_overwrite(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        first = self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            verifier_uid=1001,
+            verifier_username="verifier",
+        )
+        # A different username is outside the derived id but inside the
+        # record hash, so this collides with the same uid-derived filename
+        # while carrying different evidence.
+        second = json.loads(json.dumps(first))
+        second.pop("logged_at", None)
+        second["verifier"]["username"] = "another-name"
+        second["record_sha256"] = acceptance_policy.verification_record_hash(second)
+        self.assertEqual(first["verification_id"], second["verification_id"])
+        acceptance_policy.write_verification_record(self.workspace, second)
+        # A third, different body for the same id and uid hits the written
+        # alternative and must refuse with the stale-record remedy.
+        third = json.loads(json.dumps(second))
+        third["verifier"]["username"] = "third-name"
+        third["record_sha256"] = acceptance_policy.verification_record_hash(third)
+        with self.assertRaises(acceptance_policy.AcceptanceError) as raised:
+            acceptance_policy.write_verification_record(self.workspace, third)
+        self.assertIn("remove the stale record", str(raised.exception))
+
+    def test_print_signing_payload_pins_the_stamp_and_rejects_signing_inputs(self):
+        common = [
+            "sign-acceptance-policy",
+            "--reviewer",
+            "alice",
+            "--policy",
+            POLICY_REL,
+            "--allowed-signers",
+            str(self.allowed_signers_path),
+            "--signer",
+            "alice",
+            "--print-signing-payload",
+        ]
+        code, out, err = self.run_cli(*common)
+        self.assertEqual(code, 0, err)
+        self.assertIn("reviewed-at:", err)
+        self.assertIn("pass the same --reviewed-at", err)
+        import re
+
+        stamp = re.search(r"reviewed-at: (\d{4}-\d{2}-\d{2})", err).group(1)
+        self.assertIn(f'"reviewed_at":"{stamp}"', out)
+        self.assertFalse(
+            (self.workspace / acceptance_policy.POLICY_LEDGER_REL).exists()
+        )
+
+        code, _out, err = self.run_cli(
+            *common, "--signing-key", str(self.signing_key_path)
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("cannot be combined", err)
+
+        code, _out, err = self.run_cli(*common, "--signature", "/tmp/not-a-signature")
+        self.assertEqual(code, 2, err)
+        self.assertIn("cannot be combined", err)
+
+    def test_os_separation_error_returns_structured_codes(self):
+        legacy = acceptance_policy.os_separation_error({}, {}, {"uid": 1001})
+        self.assertEqual(legacy.code, acceptance_policy.SEPARATION_LEGACY)
+        same_user = acceptance_policy.os_separation_error(
+            {"uid": 1000}, {"uid": 1000}, {"uid": 1000}
+        )
+        self.assertEqual(same_user.code, acceptance_policy.SEPARATION_SAME_USER)
+        approving_as_author = acceptance_policy.os_separation_error(
+            {"uid": 1000}, {"uid": 1001}, {"uid": 1000}
+        )
+        self.assertEqual(
+            approving_as_author.code, acceptance_policy.SEPARATION_SAME_USER
+        )
+        wrong_approver = acceptance_policy.os_separation_error(
+            {"uid": 1000}, {"uid": 1001}, {"uid": 1002}
+        )
+        self.assertEqual(
+            wrong_approver.code, acceptance_policy.SEPARATION_WRONG_APPROVER
+        )
+        self.assertIsNone(
+            acceptance_policy.os_separation_error(
+                {"uid": 1000}, {"uid": 1001}, {"uid": 1001}
+            )
+        )
+
+    def test_authorize_write_refuses_a_record_not_stored_on_disk(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        forged = json.loads(json.dumps(record))
+        forged["verifier"]["uid"] = 1002
+        forged["verifier"]["username"] = "forged-verifier"
+        forged["record_sha256"] = acceptance_policy.verification_record_hash(forged)
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with self.assertRaises(write_authorization.WriteAuthorizationError) as raised:
+            write_authorization.authorize_write(
+                self.workspace,
+                issue=283,
+                path=BOUNDARY_REL,
+                op=write_authorization.OP_WRITE,
+                issuer=VERIFIER,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                one_shot=True,
+                note=f"acceptance verification={forged['verification_id']}",
+                descriptor=descriptor,
+                verification_record=forged,
+            )
+        self.assertIn("not the stored attestation", str(raised.exception))
+        self.assertFalse(
+            (self.workspace / write_authorization.GRANT_LEDGER_REL).exists()
+        )
+
+    def test_verify_artifact_uses_one_nofollow_fd_for_the_draft(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = (self.workspace / (BOUNDARY_REL + ".draft")).resolve()
+        with mock.patch.object(
+            acceptance_policy.os, "open", wraps=os.open
+        ) as opened:
+            code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        draft_calls = [
+            call
+            for call in opened.call_args_list
+            if isinstance(call.args[0], (str, os.PathLike))
+            and Path(call.args[0]).resolve() == draft
+        ]
+        self.assertEqual(len(draft_calls), 1)
+        self.assertTrue(draft_calls[0].args[1] & os.O_NOFOLLOW)
+        self.assertEqual(len(self.verification_files()), 1)
+
+    def test_doctor_reports_missing_malformed_and_mismatched_anchor(self):
+        anchor = "write_set.acceptance_allowed_signers_sha256"
+        descriptor = json.loads(self.descriptor_path.read_text())
+        original = descriptor["write_set"][
+            "acceptance_allowed_signers_sha256"
+        ]
+
+        descriptor["write_set"].pop("acceptance_allowed_signers_sha256")
+        self.write_json(self.descriptor_path, descriptor)
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["signers_anchor"]["state"], "missing")
+        self.assertIn(
+            "missing-signers-anchor",
+            {finding["code"] for finding in report["findings"]},
+        )
+
+        descriptor["write_set"]["acceptance_allowed_signers_sha256"] = "not-a-hash"
+        self.write_json(self.descriptor_path, descriptor)
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["signers_anchor"]["state"], "malformed")
+        self.assertIn(
+            "malformed-signers-anchor",
+            {finding["code"] for finding in report["findings"]},
+        )
+
+        descriptor["write_set"]["acceptance_allowed_signers_sha256"] = original
+        self.write_json(self.descriptor_path, descriptor)
+        self.assertEqual(self.sign()[0], 0)
+        descriptor["write_set"]["acceptance_allowed_signers_sha256"] = (
+            "sha256:" + "0" * 64
+        )
+        self.write_json(self.descriptor_path, descriptor)
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["signers_anchor"]["state"], "mismatched")
+        self.assertIn(
+            "mismatched-signers-anchor",
+            {finding["code"] for finding in report["findings"]},
+        )
+        self.assertEqual(report["signers_anchor"]["field"], anchor)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
 class AcceptanceDoctorTest(AcceptanceFixture):
     """`ligature doctor acceptance` reports the OS-separation preconditions."""
 
@@ -1790,7 +2031,7 @@ class AcceptanceDoctorTest(AcceptanceFixture):
         self.assertEqual(self.sign()[0], 0)
         with (
             mock.patch.object(
-                acceptance_policy, "path_owner_identity", return_value=dict(AUTHOR_OS)
+                acceptance_policy, "file_owner_identity", return_value=dict(AUTHOR_OS)
             ),
             mock.patch.object(
                 acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)

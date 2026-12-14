@@ -54,8 +54,9 @@ def _policy_document(
     version="acceptance-test@1.0",
     default_risk_tier="high",
     artifact_risk_tiers=None,
+    spot_check_rate=None,
 ):
-    return {
+    document = {
         "schema_version": "1.0",
         "policy_id": "AP-acceptance-test",
         "version": version,
@@ -80,6 +81,9 @@ def _policy_document(
             }
         ],
     }
+    if spot_check_rate is not None:
+        document["spot_check_rate"] = spot_check_rate
+    return document
 
 
 class AcceptanceFixture(unittest.TestCase):
@@ -179,6 +183,47 @@ class AcceptanceFixture(unittest.TestCase):
             args.extend(["--signing-key", str(signing_key or self.signing_key_path)])
         return self.run_cli(*args)
 
+    def revoke(self, reviewer="alice", policy=POLICY_REL, *, reason="policy withdrawn for review",
+               signing_key=None, signature=None, allowed_signers=None, signer="alice"):
+        args = [
+            "revoke-acceptance-policy",
+            "--reviewer",
+            reviewer,
+            "--reason",
+            reason,
+            "--policy",
+            policy,
+            "--allowed-signers",
+            str(allowed_signers or self.allowed_signers_path),
+            "--signer",
+            signer,
+        ]
+        if signature is not None:
+            args.extend(["--signature", str(signature)])
+        else:
+            args.extend(["--signing-key", str(signing_key or self.signing_key_path)])
+        return self.run_cli(*args)
+
+    def spot_check(self, verification_id, decision, reviewer="alice"):
+        return self.run_cli(
+            "spot-check-approval",
+            "--verification-id",
+            verification_id,
+            "--decision",
+            decision,
+            "--reviewer",
+            reviewer,
+            "--reviewed-at",
+            "2026-12-12",
+            "--json",
+        )
+
+    def audit(self, policy=POLICY_REL):
+        args = ["acceptance-audit", "--json"]
+        if policy is not None:
+            args.extend(["--policy", policy])
+        return self.run_cli(*args)
+
     def verify(self, target=BOUNDARY_REL, *, author=AUTHOR, author_run="run-author", verifier=VERIFIER, verifier_run="run-verifier", policy=POLICY_REL, stage="stage-3", risk_tier=None):
         args = [
             "verify-stage",
@@ -263,6 +308,8 @@ class AcceptanceFixture(unittest.TestCase):
 
     def approval_rows(self):
         path = self.workspace / "ci" / "results" / "acceptance_approvals.jsonl"
+        if not path.exists():
+            return []
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
     def synthetic_verification(
@@ -2188,6 +2235,240 @@ class AcceptanceDoctorTest(AcceptanceFixture):
         with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
             code, out, err = self.run_cli("doctor", "acceptance", "--strict")
         self.assertEqual(code, 1, out + err)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy revocation/spot-check tests")
+class Acceptance291RevokeSpotCheckAuditTest(AcceptanceFixture):
+    """Chainlink #291: revoke, deterministic spot checks and the audit report.
+
+    The negative rules are the point: an agent identity cannot revoke a policy
+    or lower its spot-check rate, a revoked policy approves nothing, a sampled
+    approval is never auto-approved, and sampling does not depend on
+    randomness or process state.
+    """
+
+    def _fresh_draft(self):
+        fixture = (
+            ROOT
+            / "tests"
+            / "fixtures"
+            / "boundary_contracts"
+            / "valid_crate"
+            / "specs"
+            / "_boundaries"
+            / f"{BOUNDARY_ID}.json"
+        )
+        (self.workspace / (BOUNDARY_REL + ".draft")).write_text(fixture.read_text())
+
+    def _policy(self):
+        descriptor = json.loads(self.descriptor_path.read_text())
+        return acceptance_policy.load_policy(
+            self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+        )
+
+    def test_agent_identities_cannot_revoke_a_policy(self):
+        self.assertEqual(self.sign()[0], 0)
+        code, _out, err = self.revoke(reviewer=VERIFIER)
+        self.assertEqual(code, 2)
+        self.assertIn("automation identity", err)
+        ledger = (self.workspace / acceptance_policy.POLICY_LEDGER_REL).read_text()
+        self.assertNotIn(acceptance_policy.POLICY_REVOCATION_KIND, ledger)
+
+    def test_revoke_requires_an_anchored_signature(self):
+        self.assertEqual(self.sign()[0], 0)
+        other_key = self.workspace / "other-signing-key"
+        subprocess.run(
+            [SSH_KEYGEN, "-q", "-t", "ed25519", "-N", "", "-f", str(other_key)],
+            check=True,
+        )
+        code, _out, err = self.revoke(signing_key=other_key)
+        self.assertEqual(code, 2)
+        self.assertIn("does not verify", err)
+        self.assertFalse(self._policy().revoked)
+
+    def test_revoked_policy_fails_closed_and_lists_re_review(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        approval = self.approval_rows()[0]
+        self.assertEqual(self.audit()[0], 0)
+        before = json.loads(self.audit()[1])
+        self.assertEqual(len(before["approvals"]), 1)
+        listed = before["approvals"][0]
+        self.assertEqual(listed["artifact"]["sha256"], approval["artifact"]["sha256"])
+        self.assertEqual(listed["verifier"], VERIFIER)
+        self.assertEqual(listed["verification_id"], approval["verification_record"]["id"])
+        self.assertEqual(listed["policy_sha256"], approval["policy"]["sha256"])
+        self.assertEqual(listed["grant_id"], approval["grant_id"])
+        self.assertFalse(listed["re_review_required"])
+
+        code, out, err = self.revoke(reason="suspected policy weakness")
+        self.assertEqual(code, 0, out + err)
+        policy = self._policy()
+        self.assertTrue(policy.revoked)
+        self.assertEqual(policy.revoked_at, datetime.now(timezone.utc).date().isoformat())
+        self.assertEqual(policy.revocation_reason, "suspected policy weakness")
+        self.assertEqual(
+            acceptance_policy.policy_decision(policy, "boundary", "medium"),
+            acceptance_policy.AUTHORITY_HUMAN,
+        )
+
+        # A revoked policy approves nothing: a fresh staged artifact and a
+        # passing verification record still become a pending-human step, and
+        # the already-promoted target is not rewritten.
+        promoted_before = (self.workspace / BOUNDARY_REL).read_bytes()
+        self._fresh_draft()
+        self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["results"][0]["status"], "pending-human")
+        self.assertEqual((self.workspace / BOUNDARY_REL).read_bytes(), promoted_before)
+
+        code, out, err = self.audit()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["policy"]["revoked"], True)
+        self.assertTrue(report["revocations"][0]["valid"])
+        self.assertEqual(report["re_review_policies"], [approval["policy"]["sha256"]])
+        self.assertTrue(report["approvals"][0]["policy_revoked"])
+        self.assertTrue(report["approvals"][0]["re_review_required"])
+        self.assertIn(
+            {"kind": "approval", "id": approval["approval_id"], "policy_sha256": approval["policy"]["sha256"]},
+            report["re_review_required"],
+        )
+
+    def test_revoked_policy_backs_no_verifier_grant(self):
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        record_path = self.verification_files()[0]
+        record = json.loads(record_path.read_text())
+        self.assertEqual(self.revoke()[0], 0)
+        code, _out, err = self.run_cli(
+            "authorize-write",
+            "--issue",
+            "283",
+            "--path",
+            BOUNDARY_REL,
+            "--op",
+            "write",
+            "--issuer",
+            VERIFIER,
+            "--issuer-kind",
+            "verifier-agent",
+            "--one-shot",
+            "--verification",
+            str(record_path),
+            "--note",
+            f"acceptance verification={record['verification_id']} "
+            f"policy={record['policy']['sha256']}",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("human-required", err)
+
+    def test_re_sign_after_revocation_reactivates_the_policy(self):
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.revoke()[0], 0)
+        self.assertTrue(self._policy().revoked)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+        self.assertFalse(self._policy().revoked)
+
+    def test_spot_check_sampling_is_deterministic(self):
+        policy_sha = "sha256:" + "1" * 64
+        self.assertFalse(acceptance_policy.spot_check_selected("VR-0123456789abcdef", policy_sha, 0))
+        self.assertTrue(acceptance_policy.spot_check_selected("VR-0123456789abcdef", policy_sha, 1))
+        first = acceptance_policy.spot_check_selected("VR-0123456789abcdef", policy_sha, 0.5)
+        second = acceptance_policy.spot_check_selected("VR-0123456789abcdef", policy_sha, 0.5)
+        self.assertEqual(first, second)
+        self.assertEqual(
+            acceptance_policy.spot_check_digest("VR-0123456789abcdef", policy_sha),
+            acceptance_policy.spot_check_digest("VR-0123456789abcdef", policy_sha),
+        )
+
+    def test_spot_check_rate_one_routes_every_approval_to_a_human(self):
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
+        )
+        self.assertEqual(self.sign()[0], 0)
+        self.assertEqual(self.verify()[0], 0)
+        first = self.approve()
+        self.assertEqual(first[0], 3, first[1] + first[2])
+        result = json.loads(first[1])["results"][0]
+        self.assertEqual(result["spot_check"], "pending")
+        self.assertIn("sampled", result["reason"])
+        self.assertEqual(self.approval_rows(), [])
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+        # Re-running does not re-roll the deterministic sample.
+        second = self.approve()
+        self.assertEqual(second[0], 3, second[1] + second[2])
+        self.assertEqual(json.loads(second[1])["results"][0]["spot_check"], "pending")
+
+    def test_spot_check_confirm_allows_the_approval(self):
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
+        )
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        verification_id = json.loads(out)["records"][0]["verification_id"]
+        pending = self.approve()
+        self.assertEqual(pending[0], 3, pending[1] + pending[2])
+
+        code, _out, err = self.spot_check(verification_id, "confirm", reviewer=VERIFIER)
+        self.assertEqual(code, 2)
+        self.assertIn("automation identity", err)
+        code, out, err = self.spot_check(verification_id, "confirm")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(len(self.approval_rows()), 1)
+
+        code, out, err = self.audit()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["approvals"][0]["spot_check"], "confirmed")
+        self.assertTrue(report["approvals"][0]["sampled"])
+        self.assertFalse(report["approvals"][0]["re_review_required"])
+
+    def test_spot_check_reject_blocks_approval_and_lists_the_policy(self):
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
+        )
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        verification_id = json.loads(out)["records"][0]["verification_id"]
+        self.assertEqual(self.approve()[0], 3)
+
+        code, out, err = self.spot_check(verification_id, "reject")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertIn("rejected", json.loads(out)["results"][0]["reason"])
+        self.assertEqual(self.approval_rows(), [])
+
+        code, out, err = self.audit()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        policy_sha = acceptance_policy.sha256_file(self.workspace / POLICY_REL)
+        self.assertEqual(report["re_review_policies"], [policy_sha])
+        self.assertEqual(report["spot_checks"][0]["decision"], "reject")
+
+    def test_lowering_spot_check_rate_without_a_signature_is_refused(self):
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
+        )
+        self.assertEqual(self.sign()[0], 0)
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["spot_check_rate"] = 0.0
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, _out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("changed since it was signed", err)
 
 
 class GateAndVerificationSelectionUnitTest(unittest.TestCase):

@@ -171,7 +171,7 @@ Schema: [`docs/acceptance-policy-schema.json`](acceptance-policy-schema.json).
     {"artifact_kind": "bridge",      "risk_tier": "medium", "authority": "verifier-agent-allowed"},
     {"artifact_kind": "witness",     "risk_tier": "low",    "authority": "verifier-agent-allowed"}
   ],
-  "spot_check": {"percentage": 10},
+  "spot_check_rate": 0.1,
   "review": {"reviewer": "alice", "reviewed_at": "2026-12-12"}
 }
 ```
@@ -204,6 +204,16 @@ the policy rather than ignoring the rule):
   conflict-resolution, closure profiles, callsite decisions, promotion)
   stay human-required even at low tier; widening that list is a later,
   separately tested policy change.
+
+`spot_check_rate` (chainlink #291) is a number in `0..1`, default `0`
+(none). It is part of the signed document, so an agent cannot lower it
+without a fresh human signature. When it is non-zero, `approve-stage`
+deterministically samples each passing verification by hashing its
+verification id and the policy's SHA-256 -- no randomness, no wall clock, no
+process state -- and routes a selected approval to a pending-human step
+rather than approving it. 1 samples every approval; 0 samples none. The
+pre-#291 `spot_check.percentage` (0..100) is still read for compatibility
+(rate = percentage / 100), but a policy may not declare both spellings.
 
 With **no policy file**, the effective policy is `human-required` for
 everything. That is today's behaviour and is the default in
@@ -413,16 +423,43 @@ unexpected check/approval failure occurred. That matches the existing
   Each row is schema-checked by `scripts/acceptance_policy.py` on read and
   carries the four fields the issue requires: artifact hash, verifier
   identity, verification record id, policy hash. The grant id is recorded
-  too, so the protected-writes ledger cross-references it.
+  too, so the protected-writes ledger cross-references it. Spot-check
+  decisions are a separate append-only ledger,
+  `ci/results/acceptance_spot_checks.jsonl`, and `acceptance-audit` joins
+  both with the policy revocation events.
 * **Batch.** Both verbs accept repeated `--artifact`; with none, they
   discover staged drafts (`*.draft`) under `--stage-dir` (default: the
   workspace). Results are per artifact and the command continues after a
   pending/failing artifact, which is what "one auditable operation" means
   here.
-* **Spot-check / revoke.** The schema accepts `spot_check.percentage`, and
-  approval rows are listable by artifact. The sampling workflow and a
-  `revoke` verb are **deferred** (see §8); the policy loader currently
-  records but does not enforce a sampling quota.
+* **Spot-check.** A non-zero signed `spot_check_rate` makes `approve-stage`
+  sample every passing verification deterministically from
+  `sha256(verification_id, policy_sha256)`. A selected approval is written as
+  a pending-human step with a `DRY=1` script, never approved. The human runs
+  `ligature spot-check-approval --verification-id <VR> --decision
+  confirm|reject --reviewer <human>`; the row is appended to
+  `ci/results/acceptance_spot_checks.jsonl` and bound to the verification id,
+  artifact hash, policy hash and reviewer/date. `confirm` lets a re-run of
+  `approve-stage` proceed; `reject` keeps the artifact unapproved and puts
+  every approval and grant under that policy hash on the re-review list.
+  Re-running `approve-stage` cannot re-roll the sample.
+* **Revocation.** `ligature revoke-acceptance-policy --reviewer <human>
+  --reason <text> --allowed-signers <file> --signing-key <key>` appends a
+  signed revocation row to `ci/results/acceptance_policy.jsonl` in the same
+  fixed namespace, with the same descriptor-anchored signer list as
+  `sign-acceptance-policy`. The revocation is the latest event for that path,
+  so `load_policy` returns a policy with no rules: everything is
+  human-required and no verifier-agent grant is backed (`policy_decision`
+  returns `human-required`, so `passing_verification_ids` drops the records).
+  A fresh `sign-acceptance-policy` re-activates the path, but approvals and
+  grants made under the revoked policy hash remain on the audit report's
+  re-review list -- re-signing the path does not silently re-trust them. A
+  declared verifier-agent or supervisor identity cannot revoke.
+* **Audit.** `ligature acceptance-audit [--policy PATH] [--json]` is
+  read-only. It lists every approval with its artifact hash, verifier
+  identity, verification record id, policy hash, grant id and
+  spot-check/revoked/re-review status, plus the verifier-agent grants and the
+  re-review list. It writes nothing and approves nothing.
 
 ## 8. What this slice implements and what it defers
 
@@ -474,6 +511,16 @@ Implemented now:
     is not chosen by prose; `authorize_write` checks the record stored on
     disk rather than the caller's dict; and the draft is opened once with
     `O_NOFOLLOW` and stat/read from the same fd.
+11. #291 revoke, spot-check and audit: a signed `revoke-acceptance-policy`
+    event is the latest human act for its path, so `load_policy` returns no
+    rules (everything human-required) and no verifier-agent grant is backed
+    until a fresh signature re-activates it; `spot_check_rate` deterministically
+    samples passing approvals into pending-human steps that are never
+    auto-approved, and `spot-check-approval` records a human confirm/reject
+    (a reject lists the policy's approvals/grants for re-review);
+    `acceptance-audit` is a read-only report of every approval and grant with
+    artifact hash, verifier identity, verification id, policy hash, grant id
+    and spot-check/revoked status.
 
 Deferred, explicitly (not silently weakened):
 
@@ -484,7 +531,6 @@ Deferred, explicitly (not silently weakened):
   `accept-promotion` under policy. `callsite_decisions.ISSUER_KINDS` remains
   `human` only in this slice; that is stricter than the proposal.
 * Source-level `adversary-table`/constraint coverage beyond G1a/G2+.
-* Spot-check sampling enforcement and the `revoke-policy` / re-review path.
 * Cryptographic signing of the verification/approval **records** (the policy
   itself is now SSH-signed). The repo-wide audit-trail model is retained for
   records; see §9.
@@ -492,8 +538,8 @@ Deferred, explicitly (not silently weakened):
 ## 9. Residual risk, stated plainly
 
 Like `review_log.jsonl`, `human_rulings.jsonl` and
-`protected-writes.jsonl`, the verification and approval rows are an **audit
-trail, not a signature**. Anyone who can write the ledger directory can
+`protected-writes.jsonl`, the verification, approval and spot-check rows are
+an **audit trail, not a signature**. Anyone who can write the ledger directory can
 append a row. The policy is different: its row carries a real
 `ssh-keygen -Y` signature from the policy owner. Four things hold, and are
 the reason the feature is safe to use:
@@ -574,3 +620,14 @@ themselves is the remaining deferred step (`record-signing`).
     refuses a caller-supplied record that is not the stored one; the draft is
     opened once with `O_NOFOLLOW` for both owner and bytes; and
     `doctor acceptance` reports missing/malformed/mismatched signer anchors.
+11. #291: a signed `revoke-acceptance-policy` event makes the path fail
+    closed (no rules, everything human-required) and re-signing restores it;
+    `spot_check_rate` (0..1, signed) deterministically samples passing
+    approvals into pending-human steps that are never auto-approved;
+    `spot-check-approval` records a human confirm/reject (a reject lists the
+    policy's approvals/grants for re-review); and `acceptance-audit` reports
+    every approval/grant with artifact hash, verifier identity, verification
+    id, policy hash, grant id and spot-check/revoked status. Neither new
+    human act weakens a rule: both reuse the `ssh-keygen -Y` signature and
+    the descriptor-anchored `allowed_signers` rules, and refuse a declared
+    automation identity.

@@ -82,9 +82,16 @@
         }
       }
     },
+    "spot_check_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "description": "Chainlink #291: fraction (0..1) of verifier-agent approvals the human wants deterministically spot-checked. 0 means none. approve-stage samples each passing verification by hashing its verification id and this policy's SHA-256 (no randomness), routes a selected approval to a pending-human step, and only a human spot-check confirm lets it proceed. The value is part of the signed policy, so lowering it without a fresh human signature is refused."
+    },
     "spot_check": {
       "type": "object",
-      "description": "Optional sampling declaration. This slice records the value and lists approvals; it does not yet enforce a sampling quota or provide a revoke verb (deferred).",
+      "description": "Deprecated pre-#291 sampling declaration, still accepted for compatibility (rate = percentage / 100). Do not combine it with spot_check_rate: a policy declares exactly one sampling quota.",
       "required": [
         "percentage"
       ],
@@ -94,7 +101,7 @@
           "type": "integer",
           "minimum": 0,
           "maximum": 100,
-          "description": "Percentage of verifier-agent approvals a human should sample. 0 means none."
+          "description": "Percentage of verifier-agent approvals a human wants sampled. 0 means none. Prefer spot_check_rate."
         }
       }
     },

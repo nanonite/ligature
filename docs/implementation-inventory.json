@@ -523,6 +523,21 @@
       "name": "approve-stage",
       "func": "cmd_approve_stage",
       "stable_mapping": "stable policy engine (chainlink #283/#284/#285/#287); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and OS user, a one-shot verifier-agent grant, and the current signed policy; OS separation is filtered before newest-record selection with a reason-specific pending remedy, and the same rule is enforced by authorize-write and the grant reader. Appends the per-approval audit row and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "revoke-acceptance-policy",
+      "func": "cmd_revoke_acceptance_policy",
+      "stable_mapping": "stable human checkpoint (chainlink #291); signs a revocation row with ssh-keygen in the fixed ligature-policy namespace over the policy path, exact bytes hash, id, version, reviewer, date and reason, using the descriptor-anchored allowed_signers list. The signed row becomes the latest event for that path, so load_policy returns no rules (everything human-required) and no verifier-agent grant is backed until a fresh signature re-activates it. A declared automation identity is refused. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "spot-check-approval",
+      "func": "cmd_spot_check_approval",
+      "stable_mapping": "stable human checkpoint (chainlink #291); records a confirm/reject audit row for a verification id whose approval approve-stage deterministically sampled from the signed spot_check_rate. A confirm lets a re-run of approve-stage proceed; a reject keeps the artifact unapproved and lists every approval/grant under that policy hash for re-review. A declared automation identity is refused. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "acceptance-audit",
+      "func": "cmd_acceptance_audit",
+      "stable_mapping": "stable read-only report (chainlink #291); lists every verifier-agent approval with artifact hash, verifier identity, verification record id, policy hash, grant id and spot-check/revoked/re-review status, plus verifier-agent grants and the re-review list. Writes nothing and approves nothing. docs/cli-contract.md \u00a71/\u00a710"
     }
   ],
   "python_modules": [
@@ -1186,7 +1201,7 @@
     {
       "path": "docs/acceptance-policy-schema.json",
       "disposition": "runtime-required",
-      "summary": "chainlink #283: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot-check percentage, and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable."
+      "summary": "chainlink #283/#291: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot_check_rate (0..1; legacy spot_check.percentage still read), and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable; a spot-check quota only changes with a fresh human signature."
     },
     {
       "path": "docs/verification-record-schema.json",
@@ -1881,7 +1896,7 @@
     },
     "total_entries": 257,
     "test_count": 82,
-    "registered_cli_command_count": 63
+    "registered_cli_command_count": 66
   },
   "documentation_and_templates": [
     {

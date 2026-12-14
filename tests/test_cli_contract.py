@@ -134,6 +134,7 @@ class CurrentExitAndJsonContractTest(unittest.TestCase):
                 "generate-work-package", "schema", "contract", "toolchain",
                 "gate-g14", "gate-r1-g16", "gate", "run-verifier",
                 "check-verifier-run", "verify-stage", "approve-stage", "doctor",
+                "spot-check-approval", "acceptance-audit",
             },
         )
 

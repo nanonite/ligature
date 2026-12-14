@@ -3881,6 +3881,70 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             )
             continue
 
+        # Chainlink #291: deterministic spot-check sampling. The sample is a
+        # pure function of the verification id and the signed policy hash, so
+        # re-running approve-stage cannot re-roll it. A selected approval is a
+        # pending-human step until a human spot-check says `confirm`; `reject`
+        # (or no decision) never auto-approves and keeps the artifact pending.
+        if policy.signed and not policy.revoked:
+            sampled = acceptance_policy.spot_check_selected(
+                record["verification_id"],
+                policy.sha256 or "",
+                policy.spot_check_rate,
+            )
+        else:
+            sampled = False
+        if sampled:
+            spot = acceptance_policy.spot_check_decision_for(
+                workspace,
+                verification_id=record["verification_id"],
+                policy_sha256=policy.sha256 or "",
+                artifact_sha256=draft_sha,
+            )
+            spot_decision = spot.get("decision") if spot else None
+            if spot_decision != "confirm":
+                pending += 1
+                if spot_decision == "reject":
+                    reason = (
+                        f"human spot-check rejected approval {record['verification_id']} under "
+                        f"{policy.rel_path}; the policy's approvals and grants are listed for "
+                        "re-review and this artifact is not approved"
+                    )
+                else:
+                    reason = (
+                        f"approval {record['verification_id']} was deterministically sampled for "
+                        f"human spot-check under {policy.rel_path} (spot_check_rate "
+                        f"{policy.spot_check_rate:g}); confirm or reject it before approval"
+                    )
+                command = (
+                    "ligature spot-check-approval "
+                    f"--verification-id {shlex.quote(record['verification_id'])} "
+                    '--decision confirm --reviewer "$REVIEWER"'
+                )
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "spot_check": spot_decision or "pending",
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
+
         # Chainlink #284, F2: validate the draft and re-check both hashes
         # BEFORE a grant is issued. A refusal must leave no active grant, so
         # the capability is only minted once the approval will proceed.
@@ -4376,6 +4440,145 @@ def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
     )
     print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
     return 0
+
+
+def cmd_revoke_acceptance_policy(args: argparse.Namespace) -> int:
+    """`ligature revoke-acceptance-policy --reviewer <human> --reason ...` (#291).
+
+    The human-only withdrawal of one signed policy pin. It uses the same
+    `ssh-keygen -Y` signature, fixed namespace and descriptor-anchored
+    `allowed_signers` rules as `sign-acceptance-policy`; a declared
+    automation identity is refused. The signed revocation becomes the latest
+    ledger event for the path, so `load_policy` returns a policy with no rules
+    (everything human-required) until a fresh human signature re-activates it.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    try:
+        policy, entry = acceptance_policy.revoke_policy(
+            workspace,
+            descriptor,
+            reviewer=args.reviewer,
+            reason=args.reason,
+            policy_path=policy_path,
+            revoked_at=args.revoked_at,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
+            print_payload=args.print_signing_payload,
+        )
+    except AcceptanceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.print_signing_payload:
+        print(f"revoked-at: {entry['revoked_at']}", file=sys.stderr)
+        print(
+            "pass the same --revoked-at "
+            f"{entry['revoked_at']} when you submit the signature with --signature",
+            file=sys.stderr,
+        )
+        payload = acceptance_policy.policy_revocation_signature_payload(entry)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:  # redirected text stream (tests)
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
+    print(f"revoked: {policy.rel_path} {policy.sha256} by {args.reviewer}")
+    print(f"reason: {entry['reason']}")
+    print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
+    print("effective policy: human-required for every artifact until a fresh signature")
+    print("re-review list: run `ligature acceptance-audit`")
+    return 0
+
+
+def cmd_spot_check_approval(args: argparse.Namespace) -> int:
+    """`ligature spot-check-approval --verification-id VR-... --decision ...` (#291).
+
+    A human-only audit act over a deterministically sampled agent approval. A
+    `confirm` lets a re-run of `approve-stage` proceed; a `reject` keeps the
+    artifact unapproved and puts every approval/grant under that policy hash on
+    the `acceptance-audit` re-review list.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    try:
+        row = acceptance_policy.record_spot_check(
+            workspace,
+            descriptor,
+            verification_id=args.verification_id,
+            decision=args.decision,
+            reviewer=args.reviewer,
+            reviewed_at=args.reviewed_at,
+        )
+    except (AcceptanceError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(json.dumps(row, indent=2, sort_keys=True))
+    else:
+        print(
+            f"spot-check: {row['decision']} {row['verification_id']} "
+            f"by {args.reviewer} under {row['policy']['sha256']}"
+        )
+        if row["decision"] == "reject":
+            print(
+                "re-review required: every approval and grant under this policy hash is listed "
+                "by `ligature acceptance-audit`"
+            )
+    return 0
+
+
+def cmd_acceptance_audit(args: argparse.Namespace) -> int:
+    """`ligature acceptance-audit [--policy PATH] [--json]` (chainlink #291).
+
+    Read-only: lists every verifier-agent approval with its artifact hash,
+    verifier identity, verification record id, policy hash, grant id and
+    spot-check/revoked status, plus the verifier-agent grants and the
+    re-review list. It writes nothing and approves nothing.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    report = acceptance_policy.acceptance_audit(
+        workspace, descriptor, policy_path=policy_path
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"acceptance audit: {len(report['approvals'])} approval(s), "
+            f"{len(report['grants'])} verifier-agent grant(s)"
+        )
+        for row in report["approvals"]:
+            artifact = row["artifact"]
+            print(
+                f"  {row['approval_id']} {artifact['path']} "
+                f"artifact={artifact['sha256']} verifier={row['verifier']} "
+                f"verification={row['verification_id']} policy={row['policy_sha256']} "
+                f"grant={row['grant_id']} spot-check={row['spot_check']} "
+                f"revoked={'yes' if row['policy_revoked'] else 'no'}"
+            )
+        for rev in report["revocations"]:
+            print(
+                f"  revoked policy {rev['policy_path']} {rev['policy_sha256']} by "
+                f"{rev['reviewer']} at {rev['revoked_at']}: {rev['reason']}"
+            )
+        if report["re_review_required"]:
+            print("re-review required:")
+            for item in report["re_review_required"]:
+                print(f"  {item['kind']} {item['id']} under {item['policy_sha256']}")
+        for problem in report["problems"]:
+            print(f"  problem: {problem}", file=sys.stderr)
+    return 0 if report["ok"] else 1
 
 
 def cmd_promote_evidence(args: argparse.Namespace) -> int:
@@ -5764,6 +5967,110 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     sign_acceptance_policy_p.set_defaults(func=cmd_sign_acceptance_policy)
+
+    revoke_acceptance_policy_p = sub.add_parser(
+        "revoke-acceptance-policy",
+        help=(
+            "Human checkpoint: revoke one signed stage acceptance policy with ssh-keygen; "
+            "the policy then fails closed to human-required until re-signed (chainlink #291)"
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--reviewer", required=True,
+        help=(
+            "the named human revoking the policy -- no default, no LLM-supplied value; a "
+            "declared verifier-agent/supervisor identity is refused"
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--reason", required=True,
+        help="why the policy pin is withdrawn -- required audit context, never inferred",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--policy", default=None,
+        help=f"workspace-relative policy path (default: {acceptance_policy.DEFAULT_POLICY_REL})",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--revoked-at", default=None, help="YYYY-MM-DD date (defaults to today)"
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory. "
+            "Its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--signer", default=None,
+        help=(
+            "the allowed_signers principal/identity to verify (default: --reviewer); a declared "
+            "verifier-agent/supervisor identity is refused"
+        ),
+    )
+    revoke_signature_source = revoke_acceptance_policy_p.add_mutually_exclusive_group(required=False)
+    revoke_signature_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical revocation row with ssh-keygen -Y sign",
+    )
+    revoke_signature_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the canonical revocation row",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical revocation-row bytes to stdout for an external "
+            "`ssh-keygen -Y sign -n ligature-policy`, then exit without writing anything"
+        ),
+    )
+    revoke_acceptance_policy_p.set_defaults(func=cmd_revoke_acceptance_policy)
+
+    spot_check_p = sub.add_parser(
+        "spot-check-approval",
+        help=(
+            "Human checkpoint: record confirm/reject over a deterministically sampled "
+            "verifier-agent approval (chainlink #291)"
+        ),
+    )
+    spot_check_p.add_argument(
+        "--verification-id", required=True, metavar="VR-ID",
+        help="the verification record id whose approval was sampled",
+    )
+    spot_check_p.add_argument(
+        "--decision", required=True, choices=["confirm", "reject"],
+        help=(
+            "`confirm` lets a re-run of approve-stage proceed; `reject` keeps the artifact "
+            "unapproved and lists the policy's approvals/grants for re-review"
+        ),
+    )
+    spot_check_p.add_argument(
+        "--reviewer", required=True,
+        help=(
+            "the named human making the decision -- no default, no LLM-supplied value; a declared "
+            "verifier-agent/supervisor identity is refused"
+        ),
+    )
+    spot_check_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    spot_check_p.add_argument("--json", action="store_true", help="emit the audit row as JSON")
+    spot_check_p.set_defaults(func=cmd_spot_check_approval)
+
+    acceptance_audit_p = sub.add_parser(
+        "acceptance-audit",
+        help=(
+            "Read-only report of every verifier-agent approval and grant with spot-check and "
+            "revocation status (chainlink #291)"
+        ),
+    )
+    acceptance_audit_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy used to report whether a current "
+            "approval falls in the spot-check sample"
+        ),
+    )
+    acceptance_audit_p.add_argument("--json", action="store_true", help="emit the report as JSON")
+    acceptance_audit_p.set_defaults(func=cmd_acceptance_audit)
 
     verify_stage_p = sub.add_parser(
         "verify-stage",

@@ -27,6 +27,12 @@ Three pieces live here:
   one append-only event per verifier-agent approval, carrying the artifact
   hash, verifier identity, verification record id, policy hash and the
   one-shot write-grant id.
+* the **revocation and spot-check events** (chainlink #291) -- a human-signed
+  revocation row appended to the same policy ledger makes the path fail
+  closed, and a human confirm/reject row in
+  `ci/results/acceptance_spot_checks.jsonl` resolves an approval the signed
+  `spot_check_rate` sampled. `acceptance_audit()` is the read-only report that
+  joins approvals, grants, revocations and spot checks.
 
 The rules that are structural rather than flag-driven:
 
@@ -85,11 +91,14 @@ from schema_utils import make_validator
 DEFAULT_POLICY_REL = "docs/acceptance-policy.json"
 POLICY_LEDGER_REL = "ci/results/acceptance_policy.jsonl"
 APPROVAL_LEDGER_REL = "ci/results/acceptance_approvals.jsonl"
+SPOT_CHECK_LEDGER_REL = "ci/results/acceptance_spot_checks.jsonl"
 VERIFICATION_DIR_REL = "ci/results/verifications"
 PENDING_DIR_REL = "ci/results/pending_human_steps"
 
 POLICY_KIND = "ligature.acceptance-policy"
+POLICY_REVOCATION_KIND = "ligature.acceptance-policy-revocation"
 APPROVAL_KIND = "ligature.acceptance-approval"
+SPOT_CHECK_KIND = "ligature.acceptance-spot-check"
 RECORD_KIND = "ligature.verification-record"
 SCHEMA_VERSION = "1.0"
 
@@ -101,6 +110,13 @@ SCHEMA_VERSION = "1.0"
 #: honored.
 POLICY_LEDGER_SCHEMA_VERSION = "1.1"
 LEGACY_POLICY_LEDGER_SCHEMA_VERSION = "1.0"
+
+#: Chainlink #291: the ledger also holds two other event kinds. They are not
+#: policy acceptances and never grant authority by themselves. A revocation is
+#: a human-signed withdrawal of one policy pin; a spot-check row is one human's
+#: confirm/reject decision over a deterministically sampled agent approval.
+POLICY_REVOCATION_SCHEMA_VERSION = "1.0"
+SPOT_CHECK_SCHEMA_VERSION = "1.0"
 
 #: Chainlink #287: the descriptor field that anchors the trusted signer list.
 #: The signed row still pins the exact bytes it was verified against, but a
@@ -439,6 +455,33 @@ _POLICY_ROW_FIELDS = (
     "signature",
 )
 
+#: Chainlink #291: a revocation row is a new, signed ledger event. It reuses
+#: the same `ligature-policy` namespace and the same pinned allowed_signers
+#: content/anchor rules as a policy acceptance, but it has its own binding
+#: (the policy bytes it withdraws, the human, the date and a required reason).
+#: It deliberately does not reuse `_POLICY_SIGNED_FIELDS`: adding fields there
+#: would change the payload every existing policy signature covers.
+_POLICY_REVOCATION_SIGNED_FIELDS = (
+    "kind",
+    "schema_version",
+    "policy_path",
+    "policy_sha256",
+    "policy_id",
+    "policy_version",
+    "reviewer",
+    "revoked_at",
+    "reason",
+    "signer",
+    "signature_namespace",
+    "allowed_signers_sha256",
+)
+
+_POLICY_REVOCATION_ROW_FIELDS = (
+    *_POLICY_REVOCATION_SIGNED_FIELDS,
+    "allowed_signers",
+    "signature",
+)
+
 
 def ssh_keygen_path() -> str | None:
     """The `ssh-keygen` executable, or None when it is not installed."""
@@ -473,6 +516,25 @@ def policy_signature_payload(entry: dict) -> bytes:
     """
     return (canonical_json({name: entry.get(name) for name in _POLICY_SIGNED_FIELDS}) + "\n").encode(
         "utf-8"
+    )
+
+
+def policy_revocation_signature_payload(entry: dict) -> bytes:
+    """The canonical bytes a human signs to revoke one policy pin.
+
+    Chainlink #291. The binding names the exact policy bytes (`policy_sha256`),
+    the reviewer/date and a required reason, so the signature cannot be
+    replayed as a fresh policy acceptance or as a different withdrawal.
+    """
+    return (
+        canonical_json({name: entry.get(name) for name in _POLICY_REVOCATION_SIGNED_FIELDS}) + "\n"
+    ).encode("utf-8")
+
+
+def _policy_revocation_hash(entry: dict) -> str:
+    """Self-hash over the revocation row (logged_at/revocation_hash excluded)."""
+    return sha256_text(
+        canonical_json({name: entry.get(name) for name in _POLICY_REVOCATION_ROW_FIELDS})
     )
 
 
@@ -577,14 +639,15 @@ def policy_allowed_signers_anchor(descriptor: dict | None) -> str:
     return anchor
 
 
-def verify_policy_signature(entry: dict, descriptor: dict | None) -> None:
-    """Verify one policy ledger row with `ssh-keygen -Y verify`.
+def _verify_policy_row_signature(entry: dict, descriptor: dict | None, payload_fn) -> None:
+    """Shared `ssh-keygen -Y verify` check for a signed policy-ledger row.
 
     Checks, in order: the row names the fixed namespace, its pinned
     allowed_signers content matches its own hash *and* the hash the
-    project descriptor anchors, and ssh-keygen accepts the signature over
-    the canonical row with the named signer. Any failure is an
-    AcceptanceError; there is no "hash row only" path.
+    project descriptor anchors, and ssh-keygen accepts `payload_fn(entry)`
+    with the named signer. Any failure is an AcceptanceError; there is no
+    "hash row only" path. Chainlink #291 reuses this for revocation rows so
+    they inherit exactly the same signer-list anchor rules as acceptances.
     """
     for name in ("signer", "signature", "allowed_signers", "allowed_signers_sha256"):
         value = entry.get(name)
@@ -632,7 +695,7 @@ def verify_policy_signature(entry: dict, descriptor: dict | None) -> None:
                 "-s",
                 str(signature_file),
             ],
-            message=policy_signature_payload(entry),
+            message=payload_fn(entry),
         )
     if result.returncode != 0:
         detail = result.stderr.decode("utf-8", "replace").strip() or result.stdout.decode(
@@ -643,6 +706,16 @@ def verify_policy_signature(entry: dict, descriptor: dict | None) -> None:
             f"verify with ssh-keygen against the pinned allowed_signers file"
             + (f": {detail}" if detail else "")
         )
+
+
+def verify_policy_signature(entry: dict, descriptor: dict | None) -> None:
+    """Verify one policy acceptance row with `ssh-keygen -Y verify`."""
+    _verify_policy_row_signature(entry, descriptor, policy_signature_payload)
+
+
+def verify_policy_revocation(entry: dict, descriptor: dict | None) -> None:
+    """Verify one signed policy-revocation row (chainlink #291)."""
+    _verify_policy_row_signature(entry, descriptor, policy_revocation_signature_payload)
 
 
 
@@ -663,6 +736,16 @@ class Policy:
     #: wins) and declares the fallback (`default_risk_tier`, default `high`).
     default_risk_tier: str = "high"
     artifact_risk_tiers: tuple[tuple[str, str], ...] = ()
+    #: Chainlink #291: fraction (0..1) of verifier-agent approvals a human has
+    #: asked to spot-check. 0 means none; the value only comes from the signed
+    #: policy, so an agent cannot lower it without a fresh human signature.
+    spot_check_rate: float = 0.0
+    #: Set when the latest human event for this policy path is a signed
+    #: revocation. A revoked policy keeps its path/id for reporting but has no
+    #: rules, so every artifact is human-required (`policy_decision`).
+    revoked: bool = False
+    revoked_at: str | None = None
+    revocation_reason: str | None = None
 
     @property
     def is_default(self) -> bool:
@@ -689,12 +772,53 @@ def effective_policy() -> Policy:
 # ---------------------------------------------------------------------------
 # Policy rule validation
 # ---------------------------------------------------------------------------
+def spot_check_rate_for(document: dict) -> float:
+    """The signed policy's spot-check rate, or 0 when it declares none.
+
+    Chainlink #291. `spot_check_rate` is the supported field (0..1). The
+    pre-#291 `spot_check.percentage` (0..100) is still read for compatibility,
+    but a policy may not declare both: two spellings of one quota would let a
+    reader and a signer disagree about what the human signed.
+    """
+    rate = document.get("spot_check_rate")
+    legacy = document.get("spot_check")
+    if rate is not None and legacy is not None:
+        raise AcceptanceError(
+            "acceptance policy declares both spot_check_rate and the legacy spot_check.percentage; "
+            "declare one sampling quota"
+        )
+    if rate is not None:
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)):
+            raise AcceptanceError("acceptance policy spot_check_rate must be a number between 0 and 1")
+        if not 0 <= float(rate) <= 1:
+            raise AcceptanceError(
+                f"acceptance policy spot_check_rate {rate!r} is outside 0..1; 0 means no sampling"
+            )
+        return float(rate)
+    if legacy is None:
+        return 0.0
+    if not isinstance(legacy, dict):
+        raise AcceptanceError("acceptance policy spot_check must be an object")
+    percentage = legacy.get("percentage")
+    if isinstance(percentage, bool) or not isinstance(percentage, int):
+        raise AcceptanceError("acceptance policy spot_check.percentage must be an integer 0..100")
+    if not 0 <= percentage <= 100:
+        raise AcceptanceError(
+            f"acceptance policy spot_check.percentage {percentage!r} is outside 0..100"
+        )
+    return percentage / 100.0
+
+
 def validate_policy_rules(document: dict) -> None:
     """Refuse a policy that weakens a structural rule.
 
     Called before signing and again on every load, so a hand-edited file
     cannot bypass it by skipping the signing command.
     """
+    # Chainlink #291: the sampling quota has exactly one signed spelling. This
+    # validates the number, but the *authority* is the human's signature: any
+    # edit is refused by the hash-pin check in load_policy.
+    spot_check_rate_for(document)
     rules = document.get("rules")
     if not isinstance(rules, list):
         raise AcceptanceError("acceptance policy rules must be an array")
@@ -804,27 +928,127 @@ def policy_ledger_path(workspace: Path) -> Path:
     return workspace / POLICY_LEDGER_REL
 
 
-def read_policy_ledger(
-    workspace: Path,
-) -> tuple[list[dict], list[str], list[int]]:
-    """Read the policy ledger.
+def _policy_acceptance_problem(entry: dict, lineno: int, path: Path, version) -> str | None:
+    if version != POLICY_LEDGER_SCHEMA_VERSION:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: schema_version "
+            f"{version!r} is not {POLICY_LEDGER_SCHEMA_VERSION!r}"
+        )
+    if not isinstance(entry.get("policy_path"), str) or not entry["policy_path"]:
+        return f"acceptance-policy ledger {path} line {lineno}: policy_path is missing"
+    if not isinstance(entry.get("policy_sha256"), str) or not _HASH_RE.match(entry["policy_sha256"]):
+        return f"acceptance-policy ledger {path} line {lineno}: policy_sha256 is invalid"
+    if not isinstance(entry.get("policy_id"), str) or not entry["policy_id"].startswith("AP-"):
+        return f"acceptance-policy ledger {path} line {lineno}: policy_id is invalid"
+    if not isinstance(entry.get("policy_version"), str) or not _POLICY_VERSION_RE.match(
+        entry["policy_version"]
+    ):
+        return f"acceptance-policy ledger {path} line {lineno}: policy_version is invalid"
+    if not isinstance(entry.get("reviewer"), str) or not entry["reviewer"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: reviewer is missing"
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry.get("reviewed_at") or ""):
+        return f"acceptance-policy ledger {path} line {lineno}: reviewed_at is invalid"
+    if not isinstance(entry.get("signer"), str) or not entry["signer"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: signer is missing"
+    if entry.get("signature_namespace") != POLICY_SIGNATURE_NAMESPACE:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: signature namespace "
+            f"{entry.get('signature_namespace')!r} is not {POLICY_SIGNATURE_NAMESPACE!r}"
+        )
+    if not isinstance(entry.get("allowed_signers"), str) or not entry["allowed_signers"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: allowed_signers content is missing"
+    if not isinstance(entry.get("signature"), str) or "BEGIN SSH SIGNATURE" not in entry["signature"]:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: signature is missing or not an "
+            "armored SSH signature"
+        )
+    expected = _policy_hash(entry)
+    if entry.get("acceptance_hash") != expected:
+        return (
+            f"acceptance-policy ledger {path} line {lineno} does not hash to its own binding "
+            f"(recorded {entry.get('acceptance_hash')!r}, recomputed {expected!r}) -- the row was "
+            "edited after it was recorded"
+        )
+    return None
 
-    Returns `(signed_entries, problems, legacy_lines)`. A `1.0` row is the
-    old self-hash-only shape; it is not an error (a workspace can migrate by
-    re-signing) but it never appears in `signed_entries`, so it never grants
-    authority.
+
+def _policy_revocation_problem(entry: dict, lineno: int, path: Path) -> str | None:
+    version = entry.get("schema_version")
+    if version != POLICY_REVOCATION_SCHEMA_VERSION:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: revocation schema_version "
+            f"{version!r} is not {POLICY_REVOCATION_SCHEMA_VERSION!r}"
+        )
+    if not isinstance(entry.get("policy_path"), str) or not entry["policy_path"]:
+        return f"acceptance-policy ledger {path} line {lineno}: revocation policy_path is missing"
+    if not isinstance(entry.get("policy_sha256"), str) or not _HASH_RE.match(entry["policy_sha256"]):
+        return f"acceptance-policy ledger {path} line {lineno}: revocation policy_sha256 is invalid"
+    if not isinstance(entry.get("policy_id"), str) or not entry["policy_id"].startswith("AP-"):
+        return f"acceptance-policy ledger {path} line {lineno}: revocation policy_id is invalid"
+    if not isinstance(entry.get("policy_version"), str) or not _POLICY_VERSION_RE.match(
+        entry["policy_version"]
+    ):
+        return f"acceptance-policy ledger {path} line {lineno}: revocation policy_version is invalid"
+    if not isinstance(entry.get("reviewer"), str) or not entry["reviewer"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: revocation reviewer is missing"
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry.get("revoked_at") or ""):
+        return f"acceptance-policy ledger {path} line {lineno}: revocation revoked_at is invalid"
+    if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: revocation reason is missing"
+    if not isinstance(entry.get("signer"), str) or not entry["signer"].strip():
+        return f"acceptance-policy ledger {path} line {lineno}: revocation signer is missing"
+    if entry.get("signature_namespace") != POLICY_SIGNATURE_NAMESPACE:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: revocation signature namespace "
+            f"{entry.get('signature_namespace')!r} is not {POLICY_SIGNATURE_NAMESPACE!r}"
+        )
+    if not isinstance(entry.get("allowed_signers"), str) or not entry["allowed_signers"].strip():
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: revocation allowed_signers content "
+            "is missing"
+        )
+    if not isinstance(entry.get("signature"), str) or "BEGIN SSH SIGNATURE" not in entry["signature"]:
+        return (
+            f"acceptance-policy ledger {path} line {lineno}: revocation signature is missing or "
+            "not an armored SSH signature"
+        )
+    expected = _policy_revocation_hash(entry)
+    if entry.get("revocation_hash") != expected:
+        return (
+            f"acceptance-policy ledger {path} line {lineno} revocation does not hash to its own "
+            f"binding (recorded {entry.get('revocation_hash')!r}, recomputed {expected!r}) -- the "
+            "row was edited after it was recorded"
+        )
+    return None
+
+
+def read_policy_ledger_events(
+    workspace: Path,
+) -> tuple[list[dict], list[dict], list[str], list[int], dict[str, tuple[int, str]]]:
+    """Read every policy-ledger event, in order.
+
+    Returns `(acceptances, revocations, problems, legacy_lines, last_events)`.
+    `last_events` maps a policy path to `(line, "acceptance"|"revocation")`,
+    the latest human event for that path -- a re-signed policy becomes active
+    again, and a signed revocation wins over an older acceptance.
+
+    Chainlink #291: `read_policy_ledger()` remains the acceptance-only view
+    used by existing callers; this function also parses revocations so the
+    loader and the audit report can see the policy's real state.
     """
     path = policy_ledger_path(workspace)
     try:
         text = path.read_text()
     except FileNotFoundError:
-        return [], [], []
+        return [], [], [], [], {}
     except (OSError, UnicodeDecodeError) as exc:
-        return [], [f"acceptance-policy ledger {path} cannot be read: {exc}"], []
+        return [], [], [f"acceptance-policy ledger {path} cannot be read: {exc}"], [], {}
 
-    entries: list[dict] = []
+    acceptances: list[dict] = []
+    revocations: list[dict] = []
     problems: list[str] = []
     legacy: list[int] = []
+    last_events: dict[str, tuple[int, str]] = {}
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
@@ -833,81 +1057,92 @@ def read_policy_ledger(
         except json.JSONDecodeError as exc:
             problems.append(f"acceptance-policy ledger {path} line {lineno} is not valid JSON: {exc}")
             continue
-        if not isinstance(entry, dict) or entry.get("kind") != POLICY_KIND:
+        if not isinstance(entry, dict):
             continue
-        version = entry.get("schema_version")
-        if version == LEGACY_POLICY_LEDGER_SCHEMA_VERSION:
-            legacy.append(lineno)
-            continue
-        required = (
-            "kind",
-            "schema_version",
-            *_POLICY_ROW_FIELDS,
-            "acceptance_hash",
-            "logged_at",
-        )
-        if any(name not in entry for name in required):
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno} is not a well-formed policy acceptance"
+        kind = entry.get("kind")
+        if kind == POLICY_KIND:
+            version = entry.get("schema_version")
+            if version == LEGACY_POLICY_LEDGER_SCHEMA_VERSION:
+                legacy.append(lineno)
+                continue
+            required = (
+                "kind",
+                "schema_version",
+                *_POLICY_ROW_FIELDS,
+                "acceptance_hash",
+                "logged_at",
             )
+            if any(name not in entry for name in required):
+                problems.append(
+                    f"acceptance-policy ledger {path} line {lineno} is not a well-formed policy "
+                    "acceptance"
+                )
+                continue
+            problem = _policy_acceptance_problem(entry, lineno, path, version)
+            if problem:
+                problems.append(problem)
+                continue
+            entry["_ledger_line"] = lineno
+            acceptances.append(entry)
+            last_events[entry["policy_path"]] = (lineno, "acceptance")
             continue
-        if version != POLICY_LEDGER_SCHEMA_VERSION:
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno}: schema_version "
-                f"{version!r} is not {POLICY_LEDGER_SCHEMA_VERSION!r}"
+        if kind == POLICY_REVOCATION_KIND:
+            required = (
+                "kind",
+                "schema_version",
+                *_POLICY_REVOCATION_ROW_FIELDS,
+                "revocation_hash",
+                "logged_at",
             )
+            if any(name not in entry for name in required):
+                problems.append(
+                    f"acceptance-policy ledger {path} line {lineno} is not a well-formed policy "
+                    "revocation"
+                )
+                continue
+            problem = _policy_revocation_problem(entry, lineno, path)
+            if problem:
+                problems.append(problem)
+                continue
+            entry["_ledger_line"] = lineno
+            revocations.append(entry)
+            last_events[entry["policy_path"]] = (lineno, "revocation")
             continue
-        if not isinstance(entry.get("policy_path"), str) or not entry["policy_path"]:
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: policy_path is missing")
-            continue
-        if not isinstance(entry.get("policy_sha256"), str) or not _HASH_RE.match(entry["policy_sha256"]):
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: policy_sha256 is invalid")
-            continue
-        if not isinstance(entry.get("policy_id"), str) or not entry["policy_id"].startswith("AP-"):
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: policy_id is invalid")
-            continue
-        if not isinstance(entry.get("policy_version"), str) or not _POLICY_VERSION_RE.match(entry["policy_version"]):
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: policy_version is invalid")
-            continue
-        if not isinstance(entry.get("reviewer"), str) or not entry["reviewer"].strip():
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: reviewer is missing")
-            continue
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry.get("reviewed_at") or ""):
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: reviewed_at is invalid")
-            continue
-        if not isinstance(entry.get("signer"), str) or not entry["signer"].strip():
-            problems.append(f"acceptance-policy ledger {path} line {lineno}: signer is missing")
-            continue
-        if entry.get("signature_namespace") != POLICY_SIGNATURE_NAMESPACE:
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno}: signature namespace "
-                f"{entry.get('signature_namespace')!r} is not {POLICY_SIGNATURE_NAMESPACE!r}"
-            )
-            continue
-        if not isinstance(entry.get("allowed_signers"), str) or not entry["allowed_signers"].strip():
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno}: allowed_signers content is missing"
-            )
-            continue
-        if not isinstance(entry.get("signature"), str) or "BEGIN SSH SIGNATURE" not in entry["signature"]:
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno}: signature is missing or not an "
-                "armored SSH signature"
-            )
-            continue
-        expected = _policy_hash(entry)
-        if entry.get("acceptance_hash") != expected:
-            problems.append(
-                f"acceptance-policy ledger {path} line {lineno} does not hash to its own binding "
-                f"(recorded {entry.get('acceptance_hash')!r}, recomputed {expected!r}) -- the row was "
-                "edited after it was recorded"
-            )
-            continue
-        entries.append(entry)
-    return entries, problems, legacy
+    return acceptances, revocations, problems, legacy, last_events
+
+
+def read_policy_ledger(
+    workspace: Path,
+) -> tuple[list[dict], list[str], list[int]]:
+    """Read the signed policy acceptances.
+
+    Returns `(signed_entries, problems, legacy_lines)`. A `1.0` row is the
+    old self-hash-only shape; it is not an error (a workspace can migrate by
+    re-signing) but it never appears in `signed_entries`, so it never grants
+    authority. Revocation rows are parsed by `read_policy_ledger_events`;
+    they never appear here.
+    """
+    entries, _revocations, problems, legacy, _last_events = read_policy_ledger_events(workspace)
+    # `_ledger_line` is an internal ordering key used by `load_policy` and the
+    # audit report; keep the public acceptance view exactly the row bytes.
+    clean = [
+        {name: value for name, value in entry.items() if name != "_ledger_line"}
+        for entry in entries
+    ]
+    return clean, problems, legacy
 
 
 def _append_policy_acceptance(workspace: Path, entry: dict) -> None:
+    path = policy_ledger_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _append_policy_revocation(workspace: Path, entry: dict) -> None:
+    """Append one signed revocation event to the policy ledger."""
     path = policy_ledger_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a") as stream:
@@ -1103,7 +1338,7 @@ def sign_policy(
     # file is rewritten. A damaged ledger used to be discovered only after
     # the policy bytes had already changed, leaving an unsigned policy on
     # disk; now a refusal here writes nothing.
-    entries, problems, _legacy = read_policy_ledger(workspace)
+    entries, _revocations, problems, _legacy, last_events = read_policy_ledger_events(workspace)
     if problems:
         raise AcceptanceError("; ".join(problems))
     review_binding = {
@@ -1115,7 +1350,16 @@ def sign_policy(
         "reviewed_at": stamp,
     }
     latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
-    if not print_payload and latest is not None and _policy_review_binding(latest) == review_binding:
+    revoked = last_events.get(rel, (0, ""))[1] == "revocation"
+    # Chainlink #291: a re-sign after a signed revocation is the human's way
+    # back to an active policy, so the "nothing to re-sign" refusal does not
+    # apply when a revocation is the latest event.
+    if (
+        not print_payload
+        and not revoked
+        and latest is not None
+        and _policy_review_binding(latest) == review_binding
+    ):
         # Refuse only when the existing row is genuinely usable. A row whose
         # signature no longer verifies is exactly the case a re-sign must be
         # able to repair.
@@ -1181,8 +1425,185 @@ def sign_policy(
             (mapping["path_glob"], mapping["risk_tier"])
             for mapping in document.get("artifact_risk_tiers", [])
         ),
+        spot_check_rate=spot_check_rate_for(document),
     )
     return policy, entry
+
+
+def revoke_policy(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    reviewer: str,
+    reason: str,
+    policy_path: Path | None = None,
+    revoked_at: str | None = None,
+    signing_key: Path | None = None,
+    signature_path: Path | None = None,
+    allowed_signers_path: Path | None = None,
+    signer: str | None = None,
+    print_payload: bool = False,
+) -> tuple[Policy | None, dict]:
+    """Human-revoke one signed acceptance policy (chainlink #291).
+
+    A revocation is the same class of act as signing: a named human, a real
+    `ssh-keygen -Y` signature in the fixed `ligature-policy` namespace, and a
+    signer list that hashes to the descriptor's anchor. An automation identity
+    cannot perform it. The signed row is appended to the same policy ledger,
+    so `load_policy()` sees the revocation as the latest event for that path
+    and returns a policy with no rules -- everything human-required -- until a
+    fresh human signature makes the policy active again.
+    """
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise AcceptanceError("revoke-acceptance-policy requires a non-empty --reviewer")
+    reviewer = reviewer.strip()
+    if not isinstance(reason, str) or not reason.strip():
+        raise AcceptanceError(
+            "revoke-acceptance-policy requires a non-empty --reason: withdrawing a human-signed "
+            "policy without a stated cause is not an auditable act"
+        )
+    reason = reason.strip()
+    declared_automation = _declared_exception_identities(descriptor)
+    if reviewer in declared_automation:
+        raise AcceptanceError(
+            f"--reviewer {reviewer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); revoking a policy is a "
+            "human act and cannot be performed by an agent identity"
+        )
+    if not print_payload:
+        require_ssh_keygen()
+    signing_key = _resolve_input(signing_key)
+    signature_path = _resolve_input(signature_path)
+    allowed_signers_path = _resolve_input(allowed_signers_path)
+    if print_payload and (signing_key is not None or signature_path is not None):
+        supplied = "--signing-key" if signing_key is not None else "--signature"
+        raise AcceptanceError(
+            f"--print-signing-payload cannot be combined with {supplied}: it only prints the exact "
+            "bytes to sign and writes nothing. Sign those bytes externally, then submit the "
+            "result with --signature (and the same --revoked-at)"
+        )
+    if not print_payload and (signing_key is None) == (signature_path is None):
+        raise AcceptanceError(
+            "revoking an acceptance policy requires exactly one of --signing-key (sign now with "
+            "ssh-keygen) or --signature (a pre-made ssh-keygen -Y signature), because the hash "
+            "row alone is not authority"
+        )
+    if allowed_signers_path is None:
+        raise AcceptanceError(
+            "revoke-acceptance-policy requires --allowed-signers: the SSH public keys that may "
+            "sign a policy must be pinned in the signed row, not inferred from the signer"
+        )
+    try:
+        allowed_signers = allowed_signers_path.read_text()
+    except OSError as exc:
+        raise AcceptanceError(f"cannot read --allowed-signers {allowed_signers_path}: {exc}") from exc
+    if not allowed_signers.strip():
+        raise AcceptanceError(f"--allowed-signers {allowed_signers_path} is empty")
+    anchor = policy_allowed_signers_anchor(descriptor)
+    allowed_signers_hash = sha256_text(allowed_signers)
+    if allowed_signers_hash != anchor:
+        raise AcceptanceError(
+            f"--allowed-signers {allowed_signers_path} hashes to {allowed_signers_hash}, but "
+            f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} anchors {anchor}: "
+            "the signer list must be the human-owned file the descriptor names, not a different "
+            "key set supplied to the command"
+        )
+    signer = (signer or reviewer).strip()
+    if not signer:
+        raise AcceptanceError("revoke-acceptance-policy requires a non-empty --signer")
+    if signer in declared_automation:
+        raise AcceptanceError(
+            f"--signer {signer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); a policy signature is a "
+            "human act and cannot be performed by an agent identity"
+        )
+
+    path = policy_path or (workspace / DEFAULT_POLICY_REL)
+    if not path.exists():
+        raise AcceptanceError(f"acceptance policy {path} does not exist")
+    rel = _rel(path, workspace)
+    protection_error = _policy_protection_error(descriptor, rel)
+    if protection_error:
+        raise AcceptanceError(protection_error)
+    write_set = descriptor.get("write_set") if isinstance(descriptor, dict) else {}
+    write_set = write_set if isinstance(write_set, dict) else {}
+    protected = [p for p in (write_set.get("protected_roots") or []) if isinstance(p, str)]
+    ledger_pattern = write_authorization.ledger_protected_by(protected, POLICY_LEDGER_REL)
+    if ledger_pattern is not None:
+        raise AcceptanceError(
+            f"the acceptance-policy ledger {POLICY_LEDGER_REL} is inside declared protected "
+            f"root {ledger_pattern!r}: recording the revocation would itself be a protected "
+            "write, so this workspace cannot revoke an acceptance policy until ci/results/ is "
+            "outside its protected roots"
+        )
+
+    try:
+        document = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AcceptanceError(f"acceptance policy {path} cannot be read as JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise AcceptanceError("acceptance policy must be a JSON object")
+    # Only a currently valid signed policy can be revoked. Loading it here also
+    # fails closed on an unsigned/edited/revoked policy before a new signed row
+    # is ever written.
+    current = load_policy(workspace, descriptor, policy_path=path)
+    if current.is_default:
+        raise AcceptanceError(
+            f"acceptance policy {path} is not signed, so there is no human policy pin to revoke"
+        )
+    if current.revoked:
+        raise AcceptanceError(
+            f"acceptance policy {rel} is already revoked at {current.revoked_at} by "
+            f"{current.revocation_reason or 'an earlier signed revocation'}"
+        )
+    digest = sha256_file(path)
+
+    stamp = (revoked_at or datetime.now(timezone.utc).date().isoformat()).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+        raise AcceptanceError(f"--revoked-at {stamp!r} must be a YYYY-MM-DD date")
+    entry = {
+        "kind": POLICY_REVOCATION_KIND,
+        "schema_version": POLICY_REVOCATION_SCHEMA_VERSION,
+        "policy_path": rel,
+        "policy_sha256": digest,
+        "policy_id": document["policy_id"],
+        "policy_version": document["version"],
+        "reviewer": reviewer,
+        "revoked_at": stamp,
+        "reason": reason,
+        "signer": signer,
+        "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
+        "allowed_signers": allowed_signers,
+        "allowed_signers_sha256": allowed_signers_hash,
+        "logged_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if print_payload:
+        return None, entry
+    entry["signature"] = sign_policy_payload(
+        policy_revocation_signature_payload(entry),
+        signing_key=signing_key,
+        signature_path=signature_path,
+    )
+    entry["revocation_hash"] = _policy_revocation_hash(entry)
+    verify_policy_revocation(entry, descriptor)
+    _append_policy_revocation(workspace, entry)
+    revoked_policy = Policy(
+        path=path,
+        rel_path=rel,
+        sha256=digest,
+        policy_id=document["policy_id"],
+        version=document["version"],
+        rules={},
+        raw=document,
+        signed=True,
+        default_risk_tier=document.get("default_risk_tier", "high"),
+        artifact_risk_tiers=(),
+        spot_check_rate=0.0,
+        revoked=True,
+        revoked_at=stamp,
+        revocation_reason=reason,
+    )
+    return revoked_policy, entry
 
 
 #: Chainlink #287: a process-local cache of verified policies. The signature
@@ -1192,7 +1613,7 @@ def sign_policy(
 #: so a re-signed policy or a changed anchor misses the cache; a successful
 #: load is immutable, so returning it changes nothing. Failures are never
 #: cached.
-_POLICY_CACHE: dict[tuple[str, str, str, str], Policy] = {}
+_POLICY_CACHE: dict[tuple[str, str, str, str, str, str], Policy] = {}
 
 
 def clear_policy_cache() -> None:
@@ -1258,7 +1679,7 @@ def load_policy(
         )
 
     digest = sha256_file(path)
-    entries, problems, legacy = read_policy_ledger(workspace)
+    entries, revocations, problems, legacy, last_events = read_policy_ledger_events(workspace)
     if problems:
         raise AcceptanceError("; ".join(problems))
     latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
@@ -1307,11 +1728,59 @@ def load_policy(
     # bytes, the anchored signer hash and the ledger row that attested it: a
     # re-signed policy, a changed anchor or a changed ledger all miss.
     anchor = policy_allowed_signers_anchor(descriptor)
-    cache_key = (str(path.resolve()), digest, anchor, latest["acceptance_hash"])
+    last_line, last_kind = last_events.get(rel, (0, ""))
+    cache_key = (
+        str(path.resolve()),
+        digest,
+        anchor,
+        latest["acceptance_hash"],
+        str(last_line),
+        last_kind,
+    )
     cached = _POLICY_CACHE.get(cache_key)
     if cached is not None:
         return cached
     verify_policy_signature(latest, descriptor)
+
+    # Chainlink #291: a revocation is the latest human event for this path.
+    # The acceptance row above proves the policy was genuinely signed (and the
+    # file still matches it); the signed revocation then withdraws that
+    # authority. The returned policy keeps path/id/version for reporting but
+    # carries no rules, so policy_decision() says human-required everywhere and
+    # passing_verification_ids() backs nothing.
+    if last_kind == "revocation":
+        revocation = next(
+            (
+                row
+                for row in reversed(revocations)
+                if row["policy_path"] == rel and row.get("_ledger_line") == last_line
+            ),
+            None,
+        )
+        if revocation is None:  # pragma: no cover -- parser invariant
+            raise AcceptanceError(
+                f"acceptance policy {rel} has a revocation event at line {last_line} that cannot "
+                "be read; refusing to guess the policy's state"
+            )
+        verify_policy_revocation(revocation, descriptor)
+        revoked_policy = Policy(
+            path=path,
+            rel_path=rel,
+            sha256=digest,
+            policy_id=document["policy_id"],
+            version=document["version"],
+            rules={},
+            raw=document,
+            signed=True,
+            default_risk_tier=document.get("default_risk_tier", "high"),
+            artifact_risk_tiers=(),
+            spot_check_rate=0.0,
+            revoked=True,
+            revoked_at=revocation["revoked_at"],
+            revocation_reason=revocation["reason"],
+        )
+        _POLICY_CACHE[cache_key] = revoked_policy
+        return revoked_policy
 
     policy = Policy(
         path=path,
@@ -1330,6 +1799,7 @@ def load_policy(
             (mapping["path_glob"], mapping["risk_tier"])
             for mapping in document.get("artifact_risk_tiers", [])
         ),
+        spot_check_rate=spot_check_rate_for(document),
     )
     _POLICY_CACHE[cache_key] = policy
     return policy
@@ -1347,6 +1817,8 @@ def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
         raise AcceptanceError(f"unknown artifact kind {artifact_kind!r}")
     if risk_tier not in RISK_TIERS:
         raise AcceptanceError(f"unknown risk tier {risk_tier!r}")
+    if policy.revoked:
+        return AUTHORITY_HUMAN
     if artifact_kind in ALWAYS_HUMAN_KINDS or risk_tier in ALWAYS_HUMAN_TIERS:
         return AUTHORITY_HUMAN
     if artifact_kind not in AGENT_ELIGIBLE_KINDS:
@@ -2502,6 +2974,444 @@ def read_approvals(workspace: Path) -> tuple[list[dict], list[str]]:
 
 
 # ---------------------------------------------------------------------------
+# Spot checks (chainlink #291)
+# ---------------------------------------------------------------------------
+_SPOT_CHECK_BINDING_FIELDS = (
+    "verification_id",
+    "artifact",
+    "policy",
+    "decision",
+    "review",
+)
+
+
+def _spot_check_binding(record: dict) -> dict:
+    return {name: record.get(name) for name in _SPOT_CHECK_BINDING_FIELDS}
+
+
+def spot_check_hash(record: dict) -> str:
+    return sha256_text(canonical_json(_spot_check_binding(record)))
+
+
+def spot_check_id_for(record: dict) -> str:
+    digest = hashlib.sha256(
+        canonical_json({"kind": SPOT_CHECK_KIND, **_spot_check_binding(record)}).encode("utf-8")
+    ).hexdigest()
+    return "SC-" + digest[:16]
+
+
+def spot_check_ledger_path(workspace: Path) -> Path:
+    return workspace / SPOT_CHECK_LEDGER_REL
+
+
+def spot_check_digest(verification_id: str, policy_sha256: str) -> str:
+    """The deterministic sample key for one verification under one policy.
+
+    Chainlink #291: no randomness, no wall clock and no process state. The
+    same verification id and policy hash always produce the same digest, so a
+    sampled approval cannot be re-rolled by re-running `approve-stage`, and
+    the decision is reproducible in an audit on another machine.
+    """
+    return hashlib.sha256(
+        canonical_json(
+            {"verification_id": verification_id, "policy_sha256": policy_sha256}
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def spot_check_selected(verification_id: str, policy_sha256: str, rate: float) -> bool:
+    """Whether this verification falls in the signed policy's sample.
+
+    `rate` is the signed policy's `spot_check_rate` (0..1). 0 selects nothing,
+    1 selects everything, and any other value selects exactly the digests
+    below `rate * 2**256`.
+    """
+    if rate <= 0:
+        return False
+    if rate >= 1:
+        return True
+    digest = int(spot_check_digest(verification_id, policy_sha256), 16)
+    return digest < int(rate * (1 << 256))
+
+
+def build_spot_check_record(
+    *,
+    verification_id: str,
+    artifact: dict,
+    policy: dict,
+    decision: str,
+    reviewer: str,
+    reviewed_at: str,
+) -> dict:
+    if decision not in ("confirm", "reject"):
+        raise AcceptanceError(f"spot-check decision {decision!r} is not `confirm` or `reject`")
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise AcceptanceError("a spot-check record requires a non-empty human reviewer")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", reviewed_at or ""):
+        raise AcceptanceError(f"spot-check date {reviewed_at!r} must be YYYY-MM-DD")
+    record = {
+        "kind": SPOT_CHECK_KIND,
+        "schema_version": SPOT_CHECK_SCHEMA_VERSION,
+        "verification_id": verification_id,
+        "artifact": artifact,
+        "policy": policy,
+        "decision": decision,
+        "review": {"reviewer": reviewer.strip(), "reviewed_at": reviewed_at},
+        "logged_at": datetime.now(timezone.utc).isoformat(),
+    }
+    record["spot_check_id"] = spot_check_id_for(record)
+    record["spot_check_hash"] = spot_check_hash(record)
+    return record
+
+
+def validate_spot_check_record(record: object) -> dict:
+    if not isinstance(record, dict):
+        raise AcceptanceError("spot-check row is not a JSON object")
+    if record.get("kind") != SPOT_CHECK_KIND:
+        raise AcceptanceError(f"spot-check row kind {record.get('kind')!r} is not {SPOT_CHECK_KIND!r}")
+    expected = spot_check_hash(record)
+    if record.get("spot_check_hash") != expected:
+        raise AcceptanceError("spot-check row does not hash to its own binding")
+    if record.get("spot_check_id") != spot_check_id_for(record):
+        raise AcceptanceError("spot-check id does not match its binding")
+    return record
+
+
+def append_spot_check(workspace: Path, record: dict) -> Path:
+    validate_spot_check_record(record)
+    path = spot_check_ledger_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        stream.write(json.dumps(record, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
+def read_spot_checks(workspace: Path) -> tuple[list[dict], list[str]]:
+    path = spot_check_ledger_path(workspace)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return [], []
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [f"acceptance spot-check ledger {path} cannot be read: {exc}"]
+
+    entries: list[dict] = []
+    problems: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            problems.append(f"acceptance spot-check ledger {path} line {lineno} is not valid JSON: {exc}")
+            continue
+        if not isinstance(entry, dict) or entry.get("kind") != SPOT_CHECK_KIND:
+            continue
+        try:
+            validate_spot_check_record(entry)
+        except AcceptanceError as exc:
+            problems.append(f"acceptance spot-check ledger {path} line {lineno}: {exc}")
+            continue
+        entries.append(entry)
+    return entries, problems
+
+
+def spot_check_decision_for(
+    workspace: Path,
+    *,
+    verification_id: str,
+    policy_sha256: str,
+    artifact_sha256: str,
+) -> dict | None:
+    """The latest human spot-check decision for this exact approval input.
+
+    A decision is bound to the verification id, the policy hash and the
+    artifact hash; a decision made about different bytes is not reused.
+    """
+    entries, _problems = read_spot_checks(workspace)
+    match = None
+    for entry in entries:
+        if (
+            entry.get("verification_id") == verification_id
+            and (entry.get("policy") or {}).get("sha256") == policy_sha256
+            and (entry.get("artifact") or {}).get("sha256") == artifact_sha256
+        ):
+            match = entry
+    return match
+
+
+def record_spot_check(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    verification_id: str,
+    decision: str,
+    reviewer: str,
+    reviewed_at: str | None = None,
+) -> dict:
+    """Record a human's confirm/reject over one sampled approval.
+
+    Chainlink #291. This is a human-only act: a declared verifier-agent or
+    supervisor identity is refused. The row is an audit record, not a signed
+    authority row; a reject also puts every approval/grant under the policy
+    hash on the audit report's re-review list.
+    """
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise AcceptanceError("spot-check-approval requires a non-empty --reviewer")
+    reviewer = reviewer.strip()
+    declared_automation = _declared_exception_identities(descriptor)
+    if reviewer in declared_automation:
+        raise AcceptanceError(
+            f"--reviewer {reviewer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); a spot-check is a human "
+            "decision and cannot be performed by an agent identity"
+        )
+    if decision not in ("confirm", "reject"):
+        raise AcceptanceError(
+            f"--decision {decision!r} is not `confirm` or `reject`"
+        )
+    records, problems = read_verification_records(workspace)
+    if problems:
+        raise AcceptanceError(
+            "the verification directory contains unusable records, so no spot-check can bind to "
+            "one:\n" + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    record = next((item for item in records if item.get("verification_id") == verification_id), None)
+    if record is None:
+        raise AcceptanceError(
+            f"no verification record with id {verification_id!r} exists in "
+            f"{workspace / VERIFICATION_DIR_REL}"
+        )
+    policy = record.get("policy") or {}
+    if not policy.get("sha256") or not policy.get("path"):
+        raise AcceptanceError(
+            f"verification record {verification_id} pinned no signed acceptance policy; there is "
+            "no policy approval to spot-check"
+        )
+    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+    spot = build_spot_check_record(
+        verification_id=verification_id,
+        artifact=dict(record.get("artifact") or {}),
+        policy={
+            "path": policy.get("path"),
+            "sha256": policy.get("sha256"),
+            "policy_id": policy.get("policy_id"),
+            "version": policy.get("version"),
+        },
+        decision=decision,
+        reviewer=reviewer,
+        reviewed_at=stamp,
+    )
+    append_spot_check(workspace, spot)
+    return spot
+
+
+# ---------------------------------------------------------------------------
+# Acceptance audit report (chainlink #291)
+# ---------------------------------------------------------------------------
+_POLICY_REF_IN_NOTE_RE = re.compile(r"policy=(sha256:[0-9a-f]{64})")
+_VERIFICATION_REF_IN_NOTE_RE = re.compile(r"verification=(VR-[0-9a-f]{16})")
+
+
+def acceptance_audit(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    policy_path: Path | None = None,
+) -> dict:
+    """A read-only view of every verifier-agent approval and grant.
+
+    Chainlink #291. Each approval carries the artifact hash, verifier
+    identity, verification record id, policy hash, grant id, and its
+    spot-check/revoked status. A revoked policy hash (or a policy with a
+    rejected spot check) puts every approval and grant under that hash on the
+    re-review list. Nothing is written and nothing is approved here.
+    """
+    approvals, problems = read_approvals(workspace)
+    spot_checks, spot_problems = read_spot_checks(workspace)
+    problems = list(problems) + list(spot_problems)
+    _acceptances, revocations, ledger_problems, _legacy, last_events = read_policy_ledger_events(
+        workspace
+    )
+    problems.extend(ledger_problems)
+
+    revocations_report: list[dict] = []
+    revoked_by_sha: dict[str, dict] = {}
+    for row in revocations:
+        rel = row.get("policy_path")
+        last_line, last_kind = last_events.get(rel, (0, ""))
+        # A revocation permanently marks its policy hash for re-review, even
+        # if the human later re-signs the path: approvals made while that hash
+        # was revoked do not silently regain trust. `in_force` reports whether
+        # the revocation is also the path's current state (which is what makes
+        # `load_policy` human-required now).
+        in_force = last_kind == "revocation" and row.get("_ledger_line") == last_line
+        report = {
+            "policy_path": rel,
+            "policy_sha256": row.get("policy_sha256"),
+            "policy_id": row.get("policy_id"),
+            "policy_version": row.get("policy_version"),
+            "reviewer": row.get("reviewer"),
+            "revoked_at": row.get("revoked_at"),
+            "reason": row.get("reason"),
+            "in_force": in_force,
+        }
+        try:
+            verify_policy_revocation(row, descriptor)
+        except AcceptanceError as exc:
+            report["valid"] = False
+            report["problem"] = str(exc)
+            problems.append(f"revocation of {rel} does not verify: {exc}")
+        else:
+            report["valid"] = True
+            revoked_by_sha[row["policy_sha256"]] = row
+        revocations_report.append(report)
+
+    current_policy = None
+    current_policy_problem = None
+    try:
+        current_policy = load_policy(workspace, descriptor, policy_path=policy_path)
+    except AcceptanceError as exc:
+        current_policy_problem = str(exc)
+        problems.append(current_policy_problem)
+
+    rejected_shas = {
+        (row.get("policy") or {}).get("sha256")
+        for row in spot_checks
+        if row.get("decision") == "reject" and (row.get("policy") or {}).get("sha256")
+    }
+    re_review_shas = set(revoked_by_sha) | rejected_shas
+
+    approvals_report: list[dict] = []
+    re_review_required: list[dict] = []
+    for row in approvals:
+        policy = row.get("policy") or {}
+        artifact = row.get("artifact") or {}
+        verification = row.get("verification_record") or {}
+        policy_sha = policy.get("sha256")
+        # The verification id already binds the exact staged draft; the
+        # approval row's artifact hash is the promoted target's bytes (the
+        # approved write adds the review block), so comparing it here would
+        # never match the spot-check row's draft hash.
+        decisions = [
+            decision
+            for decision in spot_checks
+            if decision.get("verification_id") == verification.get("id")
+            and (decision.get("policy") or {}).get("sha256") == policy_sha
+        ]
+        decision = decisions[-1]["decision"] if decisions else None
+        sampled: bool | None = None
+        if (
+            current_policy is not None
+            and not current_policy.is_default
+            and current_policy.sha256 == policy_sha
+            and not current_policy.revoked
+        ):
+            sampled = spot_check_selected(
+                verification.get("id") or "",
+                policy_sha or "",
+                current_policy.spot_check_rate,
+            )
+        re_review = policy_sha in re_review_shas or decision == "reject"
+        entry = {
+            "approval_id": row.get("approval_id"),
+            "artifact": {
+                "path": artifact.get("path"),
+                "sha256": artifact.get("sha256"),
+                "kind": artifact.get("kind"),
+                "risk_tier": artifact.get("risk_tier"),
+            },
+            "verifier": (row.get("verifier") or {}).get("identity"),
+            "verification_id": verification.get("id"),
+            "policy_sha256": policy_sha,
+            "policy_path": policy.get("path"),
+            "grant_id": row.get("grant_id"),
+            "spot_check": (
+                "confirmed"
+                if decision == "confirm"
+                else "rejected"
+                if decision == "reject"
+                else "not-sampled"
+            ),
+            "sampled": sampled,
+            "policy_revoked": policy_sha in revoked_by_sha,
+            "re_review_required": re_review,
+            "review": row.get("review"),
+        }
+        approvals_report.append(entry)
+        if re_review:
+            re_review_required.append(
+                {"kind": "approval", "id": row.get("approval_id"), "policy_sha256": policy_sha}
+            )
+
+    verification_records, verification_problems = read_verification_records(workspace)
+    problems.extend(verification_problems)
+    policy_sha_by_verification = {
+        record.get("verification_id"): (record.get("policy") or {}).get("sha256")
+        for record in verification_records
+    }
+    ledger = write_authorization.read_grant_ledger(workspace)
+    if ledger.error is not None:
+        problems.append(ledger.error)
+    grants_report: list[dict] = []
+    for grant in ledger.entries:
+        if grant.issuer_kind != write_authorization.ISSUER_KIND_VERIFIER_AGENT:
+            continue
+        policy_match = _POLICY_REF_IN_NOTE_RE.search(grant.note or "")
+        verification_match = _VERIFICATION_REF_IN_NOTE_RE.search(grant.note or "")
+        verification_id = verification_match.group(1) if verification_match else None
+        policy_sha = policy_match.group(1) if policy_match else None
+        if policy_sha is None and verification_id is not None:
+            policy_sha = policy_sha_by_verification.get(verification_id)
+        re_review = policy_sha in re_review_shas
+        grants_report.append(
+            {
+                "grant_id": grant.grant_id,
+                "path": grant.path,
+                "issuer": grant.issuer,
+                "verification_id": verification_id,
+                "policy_sha256": policy_sha,
+                "issued_at": grant.issued_at,
+                "expires_at": grant.expires_at,
+                "revoked": grant.grant_id in ledger.revoked,
+                "re_review_required": re_review,
+            }
+        )
+        if re_review:
+            re_review_required.append(
+                {"kind": "grant", "id": grant.grant_id, "policy_sha256": policy_sha}
+            )
+
+    return {
+        "kind": "ligature.acceptance-audit",
+        "schema_version": SCHEMA_VERSION,
+        "policy": (
+            {
+                "path": current_policy.rel_path,
+                "sha256": current_policy.sha256,
+                "policy_id": current_policy.policy_id,
+                "version": current_policy.version,
+                "revoked": current_policy.revoked,
+                "spot_check_rate": current_policy.spot_check_rate,
+            }
+            if current_policy is not None and not current_policy.is_default
+            else None
+        ),
+        "policy_problem": current_policy_problem,
+        "approvals": approvals_report,
+        "grants": grants_report,
+        "spot_checks": spot_checks,
+        "revocations": revocations_report,
+        "re_review_policies": sorted(sha for sha in re_review_shas if sha),
+        "re_review_required": re_review_required,
+        "problems": problems,
+        "ok": not problems,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Deployment doctor (chainlink #285)
 # ---------------------------------------------------------------------------
 def _writable_state(path: Path) -> str:
@@ -2563,6 +3473,11 @@ def acceptance_doctor(
             "approval-ledger",
             "the acceptance approval audit ledger",
             workspace / APPROVAL_LEDGER_REL,
+        ),
+        (
+            "spot-check-ledger",
+            "the human spot-check audit ledger",
+            workspace / SPOT_CHECK_LEDGER_REL,
         ),
         (
             "grant-ledger",

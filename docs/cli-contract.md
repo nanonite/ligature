@@ -232,6 +232,17 @@ and ledger entry carry the verification id and policy hash; the signed
 critical call-site decisions, `record-ruling` and `accept-promotion` remain
 human-only regardless of policy.
 
+**Separate policy lanes (#295).** `policy_decision()` requires a
+keyword-only lane. `ARTIFACT_APPROVAL` (used by `approve-stage` and both
+`write_authorization` checks) honours only the five stage-artifact kinds;
+`CALLSITE_DECISION` (used by `decide-callsites --issuer-kind verifier-agent`)
+honours only `callsite-risk-decision` at `low` tier and is never
+`auto-on-mechanical-pass`. Asking in the wrong lane returns
+`human-required`, so a call-site rule cannot approve a draft or back a write
+grant and an artifact rule cannot mint call-site authority. An omitted or
+unknown lane is refused. The signed policy schema and signature format are
+unchanged.
+
 **Unverifiable regions (#232/#238).** `reduce-scope` and `restore-scope`
 own the two audited halves of one operation: narrowing a cluster's verified
 scope when a pinned verifier turns out unable to handle part of it, and

@@ -3829,7 +3829,9 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             continue
         common = {"artifact": target_rel, "stage": args.stage}
 
-        authority = acceptance_policy.policy_decision(policy, kind, risk_tier)
+        authority = acceptance_policy.policy_decision(
+            policy, kind, risk_tier, lane=acceptance_policy.Lane.ARTIFACT_APPROVAL
+        )
         draft_sha = acceptance_policy.sha256_file(draft)
         if authority not in (
             acceptance_policy.AUTHORITY_VERIFIER,

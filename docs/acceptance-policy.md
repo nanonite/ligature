@@ -211,6 +211,17 @@ the policy rather than ignoring the rule):
   kinds above at `low` risk. The loader refuses it for every other kind
   (including evidence and call-site decisions) and for every other tier.
 
+**Policy lanes (chainlink #295).** A rule is not a blanket grant: every
+`policy_decision()` call names one lane. `ARTIFACT_APPROVAL` -- used by
+`approve-stage` and both `write_authorization` checks -- honours only the five
+stage-artifact kinds and the low-tier auto rule. `CALLSITE_DECISION` -- used
+by `decide-callsites --issuer-kind verifier-agent` -- honours only
+`callsite-risk-decision` at `low` tier and never returns
+`auto-on-mechanical-pass`. Asking in the other lane returns
+`human-required`: a call-site rule cannot approve a draft or back a write
+grant, and a stage-artifact rule cannot mint call-site authority. An omitted
+or unknown lane is refused rather than defaulting to an eligible one.
+
 `spot_check_rate` (chainlink #291) is a number in `0..1`, default `0`
 (none). It is part of the signed document, so an agent cannot lower it
 without a fresh human signature. When it is non-zero, `approve-stage`
@@ -367,7 +378,9 @@ environment the verifier agent will use.
 1. loads the signed policy (or the human-required default);
 2. resolves each artifact's kind and derives its risk tier from the signed
    policy (an optional `--risk-tier` may only restate or raise it);
-3. asks `policy_decision()`. Reserved/high-tier/unknown rules produce a
+3. asks `policy_decision()` in the `ARTIFACT_APPROVAL` lane. Reserved/
+   high-tier/unknown rules, and any rule for a non-stage kind (including
+   `callsite-risk-decision`), produce a
    pending-human record and **continue with other artifacts**, so one
    human-required artifact never stalls the batch;
 4. for `verifier-agent-allowed` **and** `auto-on-mechanical-pass`, filters
@@ -415,13 +428,16 @@ the same path -- still authorizes nothing (chainlink #286). For an
 "every implemented check passed" rule, so a grant backed by a `not-applicable`
 gate is inert (chainlink #292).
 
-### Low-tier call-site decisions under policy (chainlink #292)
+### Low-tier call-site decisions under policy (chainlink #292, #295)
 
 `decide-callsites --issuer-kind verifier-agent --verification-id VR-…
 --policy PATH` records **low-tier** call-site decisions only. It requires a
 signed policy rule `callsite-risk-decision/low → verifier-agent-allowed` and a
 passing, OS-separated verification record for a low-tier artifact under that
-same policy; `--reviewer` must be the record's verifier. The report's
+same policy; `--reviewer` must be the record's verifier. The rule is consumed
+in the `CALLSITE_DECISION` policy lane, so a stage-artifact rule cannot
+authorize this lane and this rule cannot approve a draft or issue a write
+grant (the `ARTIFACT_APPROVAL` lane sees `human-required`). The report's
 `risk_review` and the `ci/results/callsite_decisions.jsonl` entry carry the
 verification record id and policy hash, both bound by the entry's hash. A
 batch containing any `medium`, `high` or `critical` decision is refused for
@@ -564,6 +580,13 @@ Implemented now:
     `spot_check_rate` samples the decision for a human confirm. Promotion
     accept, closure, policy edits, risk-tier lowering and medium/high/critical
     call-site decisions remain human-required regardless of policy.
+13. #295 policy lanes: `policy_decision()` requires a keyword-only
+    `Lane.ARTIFACT_APPROVAL` or `Lane.CALLSITE_DECISION`. Artifact approval
+    honours only the five stage-artifact kinds and never a call-site rule;
+    the call-site lane honours only `callsite-risk-decision` at low tier and is
+    never auto. Cross-lane requests return `human-required`; an omitted or
+    unknown lane raises. The signed policy schema and signature format are
+    unchanged.
 
 Deferred, explicitly (not silently weakened):
 

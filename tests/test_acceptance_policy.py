@@ -444,18 +444,25 @@ class AcceptanceFixture(unittest.TestCase):
 class PolicyUnitTest(unittest.TestCase):
     def test_default_policy_is_human_required(self):
         policy = acceptance_policy.effective_policy()
-        for kind in (
-            "concept",
-            "boundary",
-            "interaction",
-            "bridge",
-            "witness",
-            "callsite-risk-decision",
+        for lane in (
+            acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            acceptance_policy.Lane.CALLSITE_DECISION,
         ):
-            self.assertEqual(
-                acceptance_policy.policy_decision(policy, kind, "low"),
-                acceptance_policy.AUTHORITY_HUMAN,
-            )
+            for kind in (
+                "concept",
+                "boundary",
+                "interaction",
+                "bridge",
+                "witness",
+                "callsite-risk-decision",
+            ):
+                with self.subTest(lane=lane.name, kind=kind):
+                    self.assertEqual(
+                        acceptance_policy.policy_decision(
+                            policy, kind, "low", lane=lane
+                        ),
+                        acceptance_policy.AUTHORITY_HUMAN,
+                    )
 
     def test_reserved_kinds_and_high_tiers_cannot_be_agent_approved(self):
         for rules in (
@@ -575,7 +582,12 @@ class PolicyUnitTest(unittest.TestCase):
 
         low_auto = policy_for({("boundary", "low"): acceptance_policy.AUTHORITY_AUTO})
         self.assertEqual(
-            acceptance_policy.policy_decision(low_auto, "boundary", "low"),
+            acceptance_policy.policy_decision(
+                low_auto,
+                "boundary",
+                "low",
+                lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            ),
             acceptance_policy.AUTHORITY_AUTO,
         )
         # The loader refuses these, but a hand-built Policy must not approve.
@@ -591,6 +603,7 @@ class PolicyUnitTest(unittest.TestCase):
                         policy_for({(kind, tier): acceptance_policy.AUTHORITY_AUTO}),
                         kind,
                         tier,
+                        lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
                     ),
                     acceptance_policy.AUTHORITY_HUMAN,
                 )
@@ -621,6 +634,155 @@ class PolicyUnitTest(unittest.TestCase):
                             ]
                         )
                     )
+
+    def test_policy_decision_lanes_do_not_cross(self):
+        """Chainlink #295: artifact rules and call-site rules are separate
+        lanes. Neither lane may borrow the other's verifier authority."""
+
+        def policy_for(rules):
+            return acceptance_policy.Policy(
+                path=Path("/tmp/policy.json"),
+                rel_path="docs/acceptance-policy.json",
+                sha256="sha256:" + "1" * 64,
+                policy_id="AP-test",
+                version="test@1.0",
+                rules=rules,
+                signed=True,
+            )
+
+        artifact_lane = acceptance_policy.Lane.ARTIFACT_APPROVAL
+        callsite_lane = acceptance_policy.Lane.CALLSITE_DECISION
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy_for(
+                    {("boundary", "low"): acceptance_policy.AUTHORITY_VERIFIER}
+                ),
+                "boundary",
+                "low",
+                lane=artifact_lane,
+            ),
+            acceptance_policy.AUTHORITY_VERIFIER,
+        )
+        # A call-site rule must not approve a draft.
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy_for(
+                    {
+                        ("callsite-risk-decision", "low"): (
+                            acceptance_policy.AUTHORITY_VERIFIER
+                        )
+                    }
+                ),
+                "callsite-risk-decision",
+                "low",
+                lane=artifact_lane,
+            ),
+            acceptance_policy.AUTHORITY_HUMAN,
+        )
+        # The call-site lane sees its own rule ...
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy_for(
+                    {
+                        ("callsite-risk-decision", "low"): (
+                            acceptance_policy.AUTHORITY_VERIFIER
+                        )
+                    }
+                ),
+                "callsite-risk-decision",
+                "low",
+                lane=callsite_lane,
+            ),
+            acceptance_policy.AUTHORITY_VERIFIER,
+        )
+        # ... and never a stage-artifact rule.
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy_for(
+                    {("boundary", "low"): acceptance_policy.AUTHORITY_VERIFIER}
+                ),
+                "boundary",
+                "low",
+                lane=callsite_lane,
+            ),
+            acceptance_policy.AUTHORITY_HUMAN,
+        )
+
+    def test_policy_decision_call_site_lane_is_never_auto(self):
+        """Chainlink #295: a call-site decision is a verifier act, never an
+        automatic one, even for a hand-built Policy that names auto."""
+        policy = acceptance_policy.Policy(
+            path=Path("/tmp/policy.json"),
+            rel_path="docs/acceptance-policy.json",
+            sha256="sha256:" + "1" * 64,
+            policy_id="AP-test",
+            version="test@1.0",
+            rules={
+                ("callsite-risk-decision", "low"): acceptance_policy.AUTHORITY_AUTO
+            },
+            signed=True,
+        )
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy,
+                "callsite-risk-decision",
+                "low",
+                lane=acceptance_policy.Lane.CALLSITE_DECISION,
+            ),
+            acceptance_policy.AUTHORITY_HUMAN,
+        )
+        self.assertEqual(
+            acceptance_policy.policy_decision(
+                policy,
+                "callsite-risk-decision",
+                "low",
+                lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            ),
+            acceptance_policy.AUTHORITY_HUMAN,
+        )
+
+    def test_policy_decision_requires_a_known_lane(self):
+        """Chainlink #295: omitting the lane or naming an unknown one is an
+        error, never an implicit fall back to an eligible lane."""
+        policy = acceptance_policy.effective_policy()
+        with self.assertRaises(TypeError):
+            acceptance_policy.policy_decision(policy, "boundary", "low")
+        for lane in ("artifact-approval", None, 1):
+            with self.subTest(lane=lane):
+                with self.assertRaisesRegex(
+                    acceptance_policy.AcceptanceError, "unknown policy lane"
+                ):
+                    acceptance_policy.policy_decision(
+                        policy, "boundary", "low", lane=lane
+                    )
+
+    def test_revoked_policy_is_human_required_in_both_lanes(self):
+        """Chainlink #295: revocation closes both lanes, including one that
+        would otherwise allow a low-tier call-site decision."""
+        policy = acceptance_policy.Policy(
+            path=Path("/tmp/policy.json"),
+            rel_path="docs/acceptance-policy.json",
+            sha256="sha256:" + "1" * 64,
+            policy_id="AP-test",
+            version="test@1.0",
+            rules={
+                ("boundary", "low"): acceptance_policy.AUTHORITY_VERIFIER,
+                ("callsite-risk-decision", "low"): acceptance_policy.AUTHORITY_VERIFIER,
+            },
+            signed=True,
+            revoked=True,
+        )
+        for kind, lane in (
+            ("boundary", acceptance_policy.Lane.ARTIFACT_APPROVAL),
+            ("callsite-risk-decision", acceptance_policy.Lane.CALLSITE_DECISION),
+        ):
+            with self.subTest(kind=kind, lane=lane.name):
+                self.assertEqual(
+                    acceptance_policy.policy_decision(
+                        policy, kind, "low", lane=lane
+                    ),
+                    acceptance_policy.AUTHORITY_HUMAN,
+                )
 
     def test_duplicate_rules_are_refused(self):
         rule = {
@@ -1141,6 +1303,42 @@ class StageAcceptanceCliTest(AcceptanceFixture):
         self.assertEqual(code, 2)
         self.assertIn("always human-required", err)
 
+    def test_a_low_callsite_rule_cannot_approve_a_c_static_draft(self):
+        """Chainlink #295: a `callsite-risk-decision/low` rule is call-site
+        authority only. Approving a staged C_static draft is the artifact
+        lane, so it must stay human-required even at low risk."""
+        c_static_rel = "crates/scheduler/c_static/report.json"
+        draft = self.workspace / (c_static_rel + ".draft")
+        draft.parent.mkdir(parents=True, exist_ok=True)
+        self.write_json(draft, {"schema_version": "1.0", "callsites": []})
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(
+                rules=[
+                    {
+                        "artifact_kind": "callsite-risk-decision",
+                        "risk_tier": "low",
+                        "authority": "verifier-agent-allowed",
+                    }
+                ],
+                artifact_risk_tiers=[
+                    {
+                        "path_glob": "crates/*/c_static/*.json",
+                        "risk_tier": "low",
+                    }
+                ],
+            ),
+        )
+        self.assertEqual(self.sign()[0], 0)
+
+        code, out, err = self.approve(target=c_static_rel)
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertIn("callsite-risk-decision", result["reason"])
+        self.assertIn("human-required", result["reason"])
+        self.assertFalse((self.workspace / c_static_rel).exists())
+
     def test_no_policy_defaults_to_human_and_human_approve_still_works(self):
         (self.workspace / POLICY_REL).unlink()
 
@@ -1483,6 +1681,52 @@ class StageAcceptanceCliTest(AcceptanceFixture):
                 )
             ],
             ["no-verification-record"],
+        )
+
+    def test_a_callsite_rule_cannot_issue_a_direct_verifier_grant(self):
+        """Chainlink #295: write_authorization asks in the artifact lane, so a
+        `callsite-risk-decision/low` rule cannot mint or back a draft grant --
+        even when a hand-built record names that kind for a spec path."""
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(
+                rules=[
+                    {
+                        "artifact_kind": "callsite-risk-decision",
+                        "risk_tier": "low",
+                        "authority": "verifier-agent-allowed",
+                    }
+                ],
+                artifact_risk_tiers=[],
+            ),
+        )
+        self.assertEqual(self.sign()[0], 0)
+        record = self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="callsite-risk-decision",
+            risk_tier="low",
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with self.assertRaisesRegex(
+            write_authorization.WriteAuthorizationError,
+            "not verifier-agent-allowed",
+        ):
+            write_authorization.authorize_write(
+                self.workspace,
+                issue=283,
+                path=BOUNDARY_REL,
+                op=write_authorization.OP_WRITE,
+                issuer=VERIFIER,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                one_shot=True,
+                note=f"acceptance verification={record['verification_id']}",
+                descriptor=descriptor,
+                verification_record=record,
+            )
+        self.assertNotIn(
+            record["verification_id"],
+            write_authorization.passing_verification_ids(self.workspace, descriptor),
         )
 
     def test_authorize_write_refuses_a_verifier_note_that_omits_the_record_id(self):
@@ -2448,7 +2692,9 @@ class Acceptance291RevokeSpotCheckAuditTest(AcceptanceFixture):
         self.assertEqual(policy.revoked_at, datetime.now(timezone.utc).date().isoformat())
         self.assertEqual(policy.revocation_reason, "suspected policy weakness")
         self.assertEqual(
-            acceptance_policy.policy_decision(policy, "boundary", "medium"),
+            acceptance_policy.policy_decision(
+                policy, "boundary", "medium", lane=acceptance_policy.Lane.ARTIFACT_APPROVAL
+            ),
             acceptance_policy.AUTHORITY_HUMAN,
         )
 

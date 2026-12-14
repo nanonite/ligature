@@ -313,6 +313,21 @@ class DecisionWorkspaceTest(unittest.TestCase):
         with self.assertRaisesRegex(CallsiteDecisionError, "not verifier-agent-allowed"):
             self.apply_as_verifier(policy, record)
 
+    def test_a_stage_artifact_rule_cannot_authorize_a_call_site_decision(self):
+        """Chainlink #295: the call-site lane ignores stage-artifact rules."""
+        policy = acceptance_policy.Policy(
+            path=self.workspace / "docs" / "acceptance-policy.json",
+            rel_path="docs/acceptance-policy.json",
+            sha256="sha256:" + "1" * 64,
+            policy_id="AP-test",
+            version="test@1.0",
+            rules={("boundary", "low"): acceptance_policy.AUTHORITY_VERIFIER},
+            signed=True,
+        )
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "not verifier-agent-allowed"):
+            self.apply_as_verifier(policy, record)
+
     def test_a_record_under_a_different_policy_is_refused(self):
         policy = self.verifier_policy()
         record = self.verification_record(policy, policy_sha="sha256:" + "9" * 64)

@@ -54,6 +54,11 @@ The rules that are structural rather than flag-driven:
   verification record whose implemented checks all passed. Low-tier call-site
   decisions may be `verifier-agent-allowed`; medium/high/critical call-site
   decisions stay human-required.
+* Chainlink #295: `policy_decision()` is asked in one lane.
+  `ARTIFACT_APPROVAL` (draft approval and both write-grant checks) sees only
+  the five stage-artifact kinds; `CALLSITE_DECISION` (the low-tier call-site
+  verifier lane) sees only `callsite-risk-decision/low` and never auto.
+  Cross-lane requests are human-required; an omitted or unknown lane raises.
 * The policy path must be inside `protected_roots` and outside
   `allowed_roots`; the policy engine never issues a verifier-agent grant for
   it.
@@ -65,6 +70,7 @@ to an older approval.
 """
 from __future__ import annotations
 
+import enum
 import errno
 import hashlib
 import json
@@ -141,6 +147,29 @@ AUTHORITY_HUMAN = "human-required"
 AUTHORITY_VERIFIER = "verifier-agent-allowed"
 AUTHORITY_AUTO = "auto-on-mechanical-pass"
 AUTHORITIES = (AUTHORITY_HUMAN, AUTHORITY_VERIFIER, AUTHORITY_AUTO)
+
+
+class Lane(enum.Enum):
+    """The policy lane a decision is asked in (chainlink #295).
+
+    The signed policy stores one authority per (artifact kind, risk tier),
+    but the two ways that authority is consumed are not interchangeable:
+
+    * `ARTIFACT_APPROVAL` -- approving a staged artifact for promotion. Only
+      the five stage-artifact kinds are eligible, and `auto-on-mechanical-pass`
+      is available at low risk.
+    * `CALLSITE_DECISION` -- a verifier-agent deciding a low-tier C_static
+      call-site risk tier. Only `callsite-risk-decision/low` is eligible, and
+      the result is never `auto-on-mechanical-pass`.
+
+    Asking in the wrong lane returns `human-required`: a `callsite-risk-decision`
+    rule must not authorize a draft approval, and a stage-artifact rule must
+    not mint call-site authority. Unknown lanes raise rather than guessing.
+    """
+
+    ARTIFACT_APPROVAL = "artifact-approval"
+    CALLSITE_DECISION = "callsite-decision"
+
 
 RISK_TIERS = ("low", "medium", "high", "critical")
 RISK_ORDER = {tier: index for index, tier in enumerate(RISK_TIERS)}
@@ -1846,15 +1875,37 @@ def load_policy(
     return policy
 
 
-def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
+def policy_decision(
+    policy: Policy,
+    artifact_kind: str,
+    risk_tier: str,
+    *,
+    lane: Lane,
+) -> str:
     """Who may approve this artifact: `human-required`,
     `verifier-agent-allowed` or `auto-on-mechanical-pass`.
 
+    The decision is always asked in one policy lane (chainlink #295):
+
+    * `Lane.ARTIFACT_APPROVAL` covers draft/stage approval. Only the five
+      stage-artifact kinds are eligible; `callsite-risk-decision` is
+      human-required here so call-site authority cannot approve a draft.
+    * `Lane.CALLSITE_DECISION` covers low-tier verifier-agent call-site
+      decisions only. It is never `auto-on-mechanical-pass`, and a
+      stage-artifact kind is human-required here so an artifact rule cannot
+      mint call-site authority.
+
     A pair with no rule is human-required. The reserved categories, the
-    high/critical ceiling, the low-tier-only call-site rule and the
+    high/critical ceiling, the lane-only eligibility rules and the
     low-tier-only auto rule are re-applied here as well as in the loader, so
-    a policy object constructed by a caller cannot bypass them.
+    a policy object constructed by a caller cannot bypass them. An unknown
+    or missing lane raises rather than defaulting to an eligible one.
     """
+    if not isinstance(lane, Lane):
+        raise AcceptanceError(
+            f"unknown policy lane {lane!r}; pass Lane.ARTIFACT_APPROVAL or "
+            "Lane.CALLSITE_DECISION"
+        )
     if artifact_kind not in ARTIFACT_KINDS:
         raise AcceptanceError(f"unknown artifact kind {artifact_kind!r}")
     if risk_tier not in RISK_TIERS:
@@ -1864,13 +1915,18 @@ def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
     if artifact_kind in ALWAYS_HUMAN_KINDS or risk_tier in ALWAYS_HUMAN_TIERS:
         return AUTHORITY_HUMAN
     authority = policy.rule(artifact_kind, risk_tier)
-    if artifact_kind in LOW_TIER_AGENT_KINDS:
-        # Chainlink #292: a low-tier call-site decision only; medium/high/
-        # critical stay human even if a constructed Policy names otherwise.
+    if lane is Lane.CALLSITE_DECISION:
+        # Chainlink #292/#295: only a low-tier call-site decision, and only
+        # the verifier authority. Call-site decisions are never auto, even
+        # from a hand-constructed Policy that names auto.
+        if artifact_kind not in LOW_TIER_AGENT_KINDS:
+            return AUTHORITY_HUMAN
         if risk_tier != "low":
             return AUTHORITY_HUMAN
         return AUTHORITY_VERIFIER if authority == AUTHORITY_VERIFIER else AUTHORITY_HUMAN
-    if artifact_kind not in AUTO_ELIGIBLE_KINDS:
+    # Lane.ARTIFACT_APPROVAL: only the five stage-artifact kinds, so a
+    # call-site decision (or any other kind) cannot be approved as a draft.
+    if artifact_kind not in AGENT_ELIGIBLE_KINDS:
         return AUTHORITY_HUMAN
     if authority == AUTHORITY_AUTO:
         # Chainlink #292: auto is a real authority now, but only at low risk

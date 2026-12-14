@@ -386,7 +386,10 @@ def _validate_verifier_lane(
             "with `ligature sign-acceptance-policy --reviewer <human> ...` and pass --policy"
         )
     decision = acceptance_policy.policy_decision(
-        policy, CALLSITE_POLICY_KIND, VERIFIER_AGENT_MAX_TIER
+        policy,
+        CALLSITE_POLICY_KIND,
+        VERIFIER_AGENT_MAX_TIER,
+        lane=acceptance_policy.Lane.CALLSITE_DECISION,
     )
     if decision != acceptance_policy.AUTHORITY_VERIFIER:
         raise CallsiteDecisionError(

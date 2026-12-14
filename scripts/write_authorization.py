@@ -1035,6 +1035,7 @@ def passing_verification_ids(
         AUTHORITY_AUTO,
         AUTHORITY_VERIFIER,
         AcceptanceError,
+        Lane,
         has_os_evidence,
         load_policy,
         mechanical_pass_problem,
@@ -1118,6 +1119,7 @@ def passing_verification_ids(
                 current_policy,
                 artifact.get("kind", ""),
                 artifact.get("risk_tier", ""),
+                lane=Lane.ARTIFACT_APPROVAL,
             )
         except AcceptanceError:
             continue
@@ -1302,6 +1304,7 @@ def authorize_write(
             AUTHORITY_VERIFIER,
             VERIFICATION_DIR_REL,
             AcceptanceError,
+            Lane,
             current_os_identity,
             load_policy,
             mechanical_pass_problem,
@@ -1401,6 +1404,7 @@ def authorize_write(
             current_policy,
             artifact.get("kind", ""),
             artifact.get("risk_tier", ""),
+            lane=Lane.ARTIFACT_APPROVAL,
         )
         if decision not in (AUTHORITY_VERIFIER, AUTHORITY_AUTO):
             raise WriteAuthorizationError(

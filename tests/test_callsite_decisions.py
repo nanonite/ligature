@@ -196,7 +196,7 @@ class DecisionWorkspaceTest(unittest.TestCase):
         )]
 
     # -- chainlink #292 low-tier verifier-agent lane -------------------------
-    def verifier_policy(self, *, authority=None, sha_char="1", tier="low"):
+    def verifier_policy(self, *, authority=None, sha_char="1", tier="low", spot_check_rate=0.0):
         authority = authority or acceptance_policy.AUTHORITY_VERIFIER
         return acceptance_policy.Policy(
             path=self.workspace / "docs" / "acceptance-policy.json",
@@ -206,6 +206,7 @@ class DecisionWorkspaceTest(unittest.TestCase):
             version="test@1.0",
             rules={("callsite-risk-decision", tier): authority},
             signed=True,
+            spot_check_rate=spot_check_rate,
         )
 
     def verification_record(
@@ -312,6 +313,67 @@ class DecisionWorkspaceTest(unittest.TestCase):
         self.assertEqual(record_row["risk_review"]["verification_id"], record["verification_id"])
         self.assertEqual(record_row["risk_review"]["policy_sha256"], policy.sha256)
         self.assertEqual(self.findings(), [])
+
+    # -- chainlink #297: validate the lane before sampling, reject terminal --
+    def append_spot(self, policy, record, decision):
+        row = acceptance_policy.build_spot_check_record(
+            verification_id=record["verification_id"],
+            artifact=dict(record["artifact"]),
+            policy={"path": policy.rel_path, "sha256": policy.sha256},
+            decision=decision,
+            reviewer="alice",
+            reviewed_at="2026-11-18",
+        )
+        acceptance_policy.append_spot_check(self.workspace, row)
+
+    def test_a_sampled_verifier_decision_needs_a_human_spot_check(self):
+        """#297: direct callers share the CLI's spot-check enforcement."""
+        policy = self.verifier_policy(spot_check_rate=1.0)
+        record = self.verification_record(policy)
+        before = self.report_path.read_text()
+        with self.assertRaisesRegex(CallsiteDecisionError, "spot-check"):
+            self.apply_as_verifier(policy, record)
+        self.assertEqual(self.report_path.read_text(), before)
+        self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())
+
+    def test_a_rejected_spot_check_is_refused_by_a_direct_caller(self):
+        policy = self.verifier_policy(spot_check_rate=1.0)
+        record = self.verification_record(policy)
+        self.append_spot(policy, record, "reject")
+        before = self.report_path.read_text()
+        with self.assertRaises(callsite_decisions.SpotCheckRejected):
+            self.apply_as_verifier(policy, record)
+        self.assertEqual(self.report_path.read_text(), before)
+        self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())
+
+    def test_a_later_confirm_does_not_resurrect_rejected_evidence(self):
+        policy = self.verifier_policy(spot_check_rate=1.0)
+        record = self.verification_record(policy)
+        self.append_spot(policy, record, "reject")
+        self.append_spot(policy, record, "confirm")
+        before = self.report_path.read_text()
+        with self.assertRaises(callsite_decisions.SpotCheckRejected):
+            self.apply_as_verifier(policy, record)
+        self.assertEqual(self.report_path.read_text(), before)
+
+    def test_a_corrupt_spot_check_ledger_refuses_a_sampled_decision(self):
+        policy = self.verifier_policy(spot_check_rate=1.0)
+        record = self.verification_record(policy)
+        ledger = acceptance_policy.spot_check_ledger_path(self.workspace)
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("{not json\n")
+        before = self.report_path.read_text()
+        with self.assertRaisesRegex(CallsiteDecisionError, "corrupt"):
+            self.apply_as_verifier(policy, record)
+        self.assertEqual(self.report_path.read_text(), before)
+        self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())
+
+    def test_the_lane_is_validated_before_a_sampled_spot_check(self):
+        """A sampled but ineligible record refuses for the lane, not the sample."""
+        policy = self.verifier_policy(spot_check_rate=1.0)
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "low-tier"):
+            self.apply_as_verifier(policy, record, tier="medium")
 
     def test_a_verifier_agent_may_not_make_a_medium_decision(self):
         policy = self.verifier_policy()

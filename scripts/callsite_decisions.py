@@ -93,6 +93,41 @@ class CallsiteDecisionError(Exception):
     """
 
 
+class SpotCheckRequired(CallsiteDecisionError):
+    """A sampled verifier-agent decision has no human spot-check yet.
+
+    Chainlink #297. Raised by the shared preflight (so a direct caller is
+    refused too, not just the CLI) carrying the exact artifact/policy binding
+    the caller needs to write the pending-human remedy.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        verification_id: str,
+        policy,
+        artifact: dict,
+    ):
+        super().__init__(message)
+        self.verification_id = verification_id
+        self.policy = policy
+        self.artifact = artifact
+
+
+class SpotCheckRejected(CallsiteDecisionError):
+    """A human rejected this exact spot-check binding; the refusal is terminal.
+
+    Chainlink #297. No confirmation remedy is emitted: only a fresh
+    verification (a new ``verify-stage stage-8a`` record) or explicit human
+    adjudication can move the decision forward.
+    """
+
+    def __init__(self, message: str, *, verification_id: str):
+        super().__init__(message)
+        self.verification_id = verification_id
+
+
 def decision_log_path(workspace_root: Path) -> Path:
     """Where recorded call-site risk decisions live.
 
@@ -710,6 +745,107 @@ def _validate_verifier_lane(
     return verification_record["verification_id"], policy.sha256, manifest
 
 
+def _spot_check_gate(
+    workspace_root: Path,
+    verification_record: dict,
+    policy,
+    verification_id: str,
+    policy_sha256: str,
+) -> None:
+    """Refuse a sampled decision until its exact binding is human-confirmed.
+
+    Chainlink #297. Uses the existing ``(verification_id, policy_sha256,
+    artifact_sha256)`` spot-check binding. A missing row is a pending-human
+    refusal (the CLI writes the confirm remedy); a rejected row is terminal
+    and produces no remedy. The ledger read itself fails closed on malformed
+    history through :func:`acceptance_policy.spot_check_decision_for`.
+    """
+    import acceptance_policy
+
+    if not acceptance_policy.spot_check_selected(
+        verification_id, policy_sha256, policy.spot_check_rate
+    ):
+        return
+    artifact = verification_record.get("artifact") or {}
+    try:
+        spot = acceptance_policy.spot_check_decision_for(
+            workspace_root,
+            verification_id=verification_id,
+            policy_sha256=policy_sha256,
+            artifact_sha256=artifact.get("sha256") or "",
+        )
+    except acceptance_policy.AcceptanceError as exc:
+        raise CallsiteDecisionError(str(exc)) from exc
+    if spot is not None and spot.get("decision") == "reject":
+        raise SpotCheckRejected(
+            f"a human spot check rejected verification record {verification_id!r} under "
+            f"{policy.rel_path} for this exact artifact and policy; the rejection is terminal, "
+            "no call-site decision was written, and a later confirm cannot override it -- obtain "
+            "a fresh verification (a new `ligature verify-stage stage-8a --decisions <file>` "
+            "record) or human adjudication",
+            verification_id=verification_id,
+        )
+    if spot is None:
+        raise SpotCheckRequired(
+            f"call-site decision under {policy.rel_path} was deterministically sampled for "
+            f"human spot-check (spot_check_rate {policy.spot_check_rate:g}); confirm or reject "
+            f"verification {verification_id} before recording it",
+            verification_id=verification_id,
+            policy=policy,
+            artifact=artifact,
+        )
+
+
+def _preflight_verifier_lane(
+    workspace_root: Path,
+    reports: list[tuple[Path, dict]],
+    decisions: list[dict],
+    reviewer: str,
+    verification_record: dict | None,
+    policy,
+    log_path: Path,
+) -> tuple[str, str, dict, list[tuple[Path, dict, dict, dict]]]:
+    """Everything the verifier lane must prove before a sample can be taken.
+
+    Chainlink #297: the whole lane (low tier, policy rule, record shape,
+    verifier/OS separation), the one-shot consumption check and target
+    resolution all happen here, *before* the deterministic spot-check sample.
+    A record the lane refuses therefore cannot leave a confirm remedy behind,
+    and direct callers of :func:`apply_decisions` get the same enforcement as
+    the CLI instead of only the CLI's pre-sample copy of it.
+    """
+    verification_id, policy_sha256, batch = _validate_verifier_lane(
+        decisions, reviewer, verification_record, policy
+    )
+
+    # Early, read-only consumption check: a replay gets the honest "already
+    # consumed" refusal even when the first write also changed the reports the
+    # record pins. The authoritative check is repeated under the lock.
+    existing_entries, problems = _read_entries(log_path)
+    if problems:
+        raise CallsiteDecisionError(
+            "the call-site decision ledger is corrupt, so a verification record's "
+            "consumption cannot be proven; fix the ledger before deciding:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    if any(existing.get("verification_id") == verification_id for existing in existing_entries):
+        raise CallsiteDecisionError(
+            f"verification record {verification_id!r} has already been consumed by a "
+            "recorded call-site decision; one verification authorizes exactly one "
+            "decision batch (chainlink #296)"
+        )
+
+    resolved, expected_batch = resolve_decision_batch(workspace_root, reports, decisions)
+    mismatch = manifest_mismatch(expected_batch, batch)
+    if mismatch is not None:
+        raise CallsiteDecisionError(f"{mismatch} (chainlink #296)")
+
+    _spot_check_gate(
+        workspace_root, verification_record, policy, verification_id, policy_sha256
+    )
+    return verification_id, policy_sha256, batch, resolved
+
+
 @contextlib.contextmanager
 def _decision_lock(workspace_root: Path, log_path: Path | None = None):
     """Exclusive lock across the whole consume-a-batch critical section.
@@ -808,46 +944,26 @@ def apply_decisions(
     policy_sha256: str | None = None
     batch: dict | None = None
     if issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
-        verification_id, policy_sha256, batch = _validate_verifier_lane(
-            decisions, reviewer, verification_record, policy
+        # Chainlink #297: one shared preflight runs the whole lane, the
+        # one-shot consumption check and target resolution before the
+        # deterministic spot-check sample. The CLI no longer samples on its
+        # own, so a direct caller gets exactly the same enforcement.
+        verification_id, policy_sha256, batch, resolved = _preflight_verifier_lane(
+            workspace_root,
+            reports,
+            decisions,
+            reviewer,
+            verification_record,
+            policy,
+            log_path,
         )
     elif verification_record is not None or policy is not None:
         raise CallsiteDecisionError(
             "--verification-id/--policy are only meaningful with --issuer-kind verifier-agent; "
             "a human call-site decision does not claim an agent verification"
         )
-
-    # Resolve the targets and build the manifest the verification record must
-    # exactly authorize. This runs before mutation; for the agent lane the
-    # recorded manifest is compared here, and again from freshly read reports
-    # under the lock before anything is written (chainlink #296).
-    if batch is not None:
-        # An early read-only consumption check gives a replay the honest
-        # "already consumed" refusal even when the first write also changed the
-        # reports the record pins. The authoritative check is repeated under
-        # the lock below, so a race cannot slip through.
-        existing_entries, problems = _read_entries(log_path)
-        if problems:
-            raise CallsiteDecisionError(
-                "the call-site decision ledger is corrupt, so a verification record's "
-                "consumption cannot be proven; fix the ledger before deciding:\n"
-                + "\n".join(f"  - {problem}" for problem in problems)
-            )
-        if any(
-            existing.get("verification_id") == verification_id
-            for existing in existing_entries
-        ):
-            raise CallsiteDecisionError(
-                f"verification record {verification_id!r} has already been consumed by a "
-                "recorded call-site decision; one verification authorizes exactly one "
-                "decision batch (chainlink #296)"
-            )
-
-    resolved, expected_batch = resolve_decision_batch(workspace_root, reports, decisions)
-    if batch is not None:
-        mismatch = manifest_mismatch(expected_batch, batch)
-        if mismatch is not None:
-            raise CallsiteDecisionError(f"{mismatch} (chainlink #296)")
+    else:
+        resolved, _expected_batch = resolve_decision_batch(workspace_root, reports, decisions)
 
     def _stage_decisions(
         current: list[tuple[Path, dict, dict, dict]],
@@ -914,6 +1030,16 @@ def apply_decisions(
             if mismatch is not None:
                 raise CallsiteDecisionError(f"{mismatch} (chainlink #296)")
             resolved = fresh_resolved
+            # Chainlink #297: re-apply the human spot-check gate immediately
+            # before mutation, so a reject recorded while this decision was
+            # preparing cannot be overtaken by the write.
+            _spot_check_gate(
+                workspace_root,
+                verification_record,
+                policy,
+                verification_id,
+                policy_sha256,
+            )
 
         affected, originals = _stage_decisions(resolved)
         log_existed = log_path.exists()

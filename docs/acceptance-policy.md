@@ -509,7 +509,15 @@ unexpected check/approval failure occurred. That matches the existing
   artifact hash, policy hash and reviewer/date. `confirm` lets a re-run of
   `approve-stage` proceed; `reject` keeps the artifact unapproved and puts
   every approval and grant under that policy hash on the re-review list.
-  Re-running `approve-stage` cannot re-roll the sample.
+  Re-running `approve-stage` cannot re-roll the sample. `decide-callsites
+  --issuer-kind verifier-agent` uses the same sample and the same
+  `(verification_id, policy_sha256, artifact_sha256)` binding; it validates
+  the whole lane, the one-shot batch consumption and target resolution
+  *before* taking the sample, so a record the lane refuses never leaves a
+  confirm remedy (chainlink #297). A rejection is terminal for that exact
+  binding: a later `confirm` cannot override it, a corrupt spot-check ledger
+  fails closed instead of reading as "no decision", and moving forward after
+  a reject requires a fresh verification or human adjudication.
 * **Revocation.** `ligature revoke-acceptance-policy --reviewer <human>
   --reason <text> --allowed-signers <file> --signing-key <key>` appends a
   signed revocation row to `ci/results/acceptance_policy.jsonl` in the same

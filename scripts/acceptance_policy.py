@@ -3389,8 +3389,21 @@ def spot_check_decision_for(
 
     A decision is bound to the verification id, the policy hash and the
     artifact hash; a decision made about different bytes is not reused.
+
+    Chainlink #297: a `reject` is terminal for that binding. Returning the
+    latest row would let a later `confirm` (appended by hand, or by a racy
+    writer) resurrect evidence a human already rejected, so any reject for
+    the exact binding wins regardless of its position in the ledger. A
+    malformed ledger fails closed instead of reading as "no decision", which
+    would quietly turn a damaged history into a pending or passing approval.
     """
-    entries, _problems = read_spot_checks(workspace)
+    entries, problems = read_spot_checks(workspace)
+    if problems:
+        raise AcceptanceError(
+            "the acceptance spot-check ledger is corrupt, so no spot-check decision can be "
+            "trusted; fix the ledger before relying on it:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
     match = None
     for entry in entries:
         if (
@@ -3398,6 +3411,8 @@ def spot_check_decision_for(
             and (entry.get("policy") or {}).get("sha256") == policy_sha256
             and (entry.get("artifact") or {}).get("sha256") == artifact_sha256
         ):
+            if entry.get("decision") == "reject":
+                return entry
             match = entry
     return match
 
@@ -3464,6 +3479,37 @@ def record_spot_check(
         reviewer=reviewer,
         reviewed_at=stamp,
     )
+    # Chainlink #297: a rejection is terminal for its exact binding, so a
+    # later confirm is refused here rather than relying only on the read path
+    # (which independently gives a reject priority). A malformed ledger also
+    # refuses, because a new row cannot make a damaged history trustworthy.
+    existing, problems = read_spot_checks(workspace)
+    if problems:
+        raise AcceptanceError(
+            "the acceptance spot-check ledger is corrupt, so a new spot-check decision cannot "
+            "be recorded against it; fix the ledger first:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    if decision == "confirm":
+        binding = (
+            verification_id,
+            spot["policy"]["sha256"],
+            spot["artifact"]["sha256"],
+        )
+        for row in existing:
+            if row.get("decision") != "reject":
+                continue
+            if (
+                row.get("verification_id"),
+                (row.get("policy") or {}).get("sha256"),
+                (row.get("artifact") or {}).get("sha256"),
+            ) == binding:
+                raise AcceptanceError(
+                    f"verification record {verification_id} was rejected by a human spot check "
+                    "for this exact artifact and policy; a rejection is terminal and a later "
+                    "confirm cannot override it -- obtain a fresh verification or human "
+                    "adjudication"
+                )
     append_spot_check(workspace, spot)
     return spot
 

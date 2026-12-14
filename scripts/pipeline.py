@@ -1697,6 +1697,37 @@ def cmd_validate_callsites(args: argparse.Namespace) -> int:
     return 1
 
 
+def _write_callsite_spot_check_remedy(workspace: Path, error) -> None:
+    """Write the pending-human step for a sampled call-site decision (#297).
+
+    The remedy is only ever produced for :class:`SpotCheckRequired`, i.e.
+    after the lane and consumption checks passed, so confirming it does let
+    the unchanged decision proceed. A failure to write the remedy is reported
+    as a warning rather than masking the refusal itself.
+    """
+    artifact = getattr(error, "artifact", None) or {}
+    try:
+        acceptance_policy.write_pending_step(
+            workspace,
+            stage="stage-8a",
+            artifact_path=artifact["path"],
+            artifact_sha256=artifact["sha256"],
+            reason=str(error),
+            command=(
+                "ligature spot-check-approval "
+                f"--verification-id {shlex.quote(error.verification_id)} "
+                '--decision confirm --reviewer "$REVIEWER"'
+            ),
+            policy=error.policy,
+            verification_id=error.verification_id,
+        )
+    except (KeyError, OSError, AcceptanceError) as exc:
+        print(
+            f"warning: could not record the pending spot-check step: {exc}",
+            file=sys.stderr,
+        )
+
+
 def cmd_decide_callsites(args: argparse.Namespace) -> int:
     """`ligature decide-callsites --decisions <file> --reviewer <name>
     [--issuer-kind human|verifier-agent] [--verification-id VR-...]
@@ -1714,7 +1745,10 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
     signed policy rule, with a passing separated verification record under
     that same policy; the entry and review block carry its id and the policy
     hash, and the signed `spot_check_rate` can route the decision to a human
-    spot-check before it is recorded.
+    spot-check before it is recorded. Chainlink #297: the lane, the one-shot
+    consumption check and target resolution run before that deterministic
+    sample, a missing spot-check writes the pending remedy, and a rejected
+    spot-check is terminal (no confirmation remedy) for its exact binding.
 
     Exit codes: 0 recorded; 2 invalid/refused input or a report set that is
     not currently valid (the author must fix or refresh it first)."""
@@ -1805,45 +1839,6 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
                     f"no verification record with id {args.verification_id!r} exists in "
                     f"{acceptance_policy.VERIFICATION_DIR_REL}"
                 )
-            # Chainlink #292/#291: the same deterministic sampling as
-            # approve-stage. A selected decision is not written until a human
-            # confirms the spot check; re-running cannot re-roll it.
-            if acceptance_policy.spot_check_selected(
-                verification_record["verification_id"],
-                policy.sha256 or "",
-                policy.spot_check_rate,
-            ):
-                spot = acceptance_policy.spot_check_decision_for(
-                    workspace,
-                    verification_id=verification_record["verification_id"],
-                    policy_sha256=policy.sha256 or "",
-                    artifact_sha256=verification_record["artifact"]["sha256"],
-                )
-                if spot is None or spot.get("decision") != "confirm":
-                    artifact = verification_record["artifact"]
-                    reason = (
-                        f"call-site decision under {policy.rel_path} was deterministically "
-                        f"sampled for human spot-check (spot_check_rate "
-                        f"{policy.spot_check_rate:g}); confirm or reject verification "
-                        f"{verification_record['verification_id']} before recording it"
-                    )
-                    command = (
-                        "ligature spot-check-approval "
-                        f"--verification-id {shlex.quote(verification_record['verification_id'])} "
-                        '--decision confirm --reviewer "$REVIEWER"'
-                    )
-                    acceptance_policy.write_pending_step(
-                        workspace,
-                        stage="stage-8a",
-                        artifact_path=artifact["path"],
-                        artifact_sha256=artifact["sha256"],
-                        reason=reason,
-                        command=command,
-                        policy=policy,
-                        verification_id=verification_record["verification_id"],
-                    )
-                    print(f"error: {reason}", file=sys.stderr)
-                    return 2
         entry, report_count = callsite_decisions.apply_decisions(
             workspace_root=workspace,
             reports=reports,
@@ -1854,6 +1849,18 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
             verification_record=verification_record,
             policy=policy,
         )
+    except callsite_decisions.SpotCheckRequired as e:
+        # Chainlink #297: the shared preflight refused for a missing human
+        # spot-check *after* validating the whole lane, so this remedy is the
+        # only remaining step and not a promise the command will break.
+        _write_callsite_spot_check_remedy(workspace, e)
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except callsite_decisions.SpotCheckRejected as e:
+        # Terminal: no confirmation remedy, because no human confirm can
+        # legitimately override a rejection of this exact binding.
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     except (CallsiteDecisionError, OSError, AcceptanceError, PipelineError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -4182,12 +4189,27 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
         else:
             sampled = False
         if sampled:
-            spot = acceptance_policy.spot_check_decision_for(
-                workspace,
-                verification_id=record["verification_id"],
-                policy_sha256=policy.sha256 or "",
-                artifact_sha256=draft_sha,
-            )
+            try:
+                spot = acceptance_policy.spot_check_decision_for(
+                    workspace,
+                    verification_id=record["verification_id"],
+                    policy_sha256=policy.sha256 or "",
+                    artifact_sha256=draft_sha,
+                )
+            except AcceptanceError as exc:
+                # Chainlink #297: a corrupt spot-check ledger fails closed; it
+                # never reads as "not sampled" and approves the artifact.
+                failures += 1
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "failed",
+                        "reason": str(exc),
+                    }
+                )
+                continue
             spot_decision = spot.get("decision") if spot else None
             if spot_decision != "confirm":
                 pending += 1

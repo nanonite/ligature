@@ -2842,6 +2842,25 @@ class Acceptance291RevokeSpotCheckAuditTest(AcceptanceFixture):
         self.assertEqual(report["re_review_policies"], [policy_sha])
         self.assertEqual(report["spot_checks"][0]["decision"], "reject")
 
+    def test_a_corrupt_spot_check_ledger_blocks_a_sampled_approval(self):
+        """Chainlink #297: malformed history fails closed, never as "unsampled"."""
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
+        )
+        self.assertEqual(self.sign()[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        ledger = self.workspace / "ci" / "results" / "acceptance_spot_checks.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("{not json\n")
+        code, out, err = self.approve()
+        self.assertEqual(code, 1, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("corrupt", result["reason"])
+        self.assertEqual(self.approval_rows(), [])
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
     def test_lowering_spot_check_rate_without_a_signature_is_refused(self):
         self.write_json(
             self.workspace / POLICY_REL, _policy_document(spot_check_rate=1.0)
@@ -3253,6 +3272,166 @@ class Acceptance292AutoMechanicalPassTest(AcceptanceFixture):
         self.assertEqual(entry["issuer_kind"], "verifier-agent")
         self.assertEqual(entry["verification_id"], verification["verification_id"])
         self.assertEqual(entry["policy_sha256"], verification["policy"]["sha256"])
+
+    # -- #297: validate the lane before sampling; a reject is terminal -------
+    def _callsite_policy(self, rate=1.0):
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            artifact_risk_tiers=[
+                {"path_glob": "ci/results/c_static/*.json", "risk_tier": "low"}
+            ],
+            spot_check_rate=rate,
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def _verify_callsite_decisions(self, decisions_path, report_path):
+        code, out, err = self.run_cli(
+            "verify-stage", "stage-8a",
+            "--decisions", str(decisions_path),
+            "--artifact", str(report_path),
+            "--author", AUTHOR,
+            "--author-run", "run-author",
+            "--verifier", VERIFIER,
+            "--verifier-run", "run-verifier",
+            "--policy", POLICY_REL,
+            "--source-commit", "deadbeef",
+            "--json",
+        )
+        self.assertEqual(code, 0, out + err)
+        return json.loads(self.verification_files()[-1].read_text())
+
+    def _decide_callsite(self, decisions_path, verification_id, *, reviewer=VERIFIER):
+        return self.run_cli(
+            "decide-callsites",
+            "--decisions", str(decisions_path),
+            "--reviewer", reviewer,
+            "--issuer-kind", "verifier-agent",
+            "--verification-id", verification_id,
+            "--policy", POLICY_REL,
+            "--decided-at", "2026-12-12",
+        )
+
+    def _pending_files(self):
+        directory = self.workspace / "ci" / "results" / "pending_human_steps"
+        return sorted(directory.glob("*.json")) if directory.is_dir() else []
+
+    def _append_spot_row(self, verification, decision, reviewer="alice"):
+        """Append a spot-check row without the writer's guard.
+
+        Simulates an attacker or a damaged/rewritten history: the two-row
+        reject-then-confirm case is exactly what the read path must refuse
+        even though the writer refuses to produce it (#297).
+        """
+        row = acceptance_policy.build_spot_check_record(
+            verification_id=verification["verification_id"],
+            artifact=dict(verification["artifact"]),
+            policy={
+                "path": verification["policy"]["path"],
+                "sha256": verification["policy"]["sha256"],
+                "policy_id": verification["policy"].get("policy_id"),
+                "version": verification["policy"].get("version"),
+            },
+            decision=decision,
+            reviewer=reviewer,
+            reviewed_at="2026-12-12",
+        )
+        acceptance_policy.append_spot_check(self.workspace, row)
+
+    def test_an_ineligible_sampled_decision_emits_no_confirm_remedy(self):
+        """Chainlink #297 finding B: the lane is validated before sampling.
+
+        A record the verifier lane refuses (wrong reviewer) must not leave a
+        pending spot-check remedy, because that remedy would name a decision
+        the command will refuse even after a human confirms it.
+        """
+        self._callsite_policy()
+        report_path, decisions_path, _ = self._callsite_report_and_decision()
+        verification = self._verify_callsite_decisions(decisions_path, report_path)
+        before = report_path.read_text()
+        code, out, err = self._decide_callsite(
+            decisions_path, verification["verification_id"], reviewer="someone-else"
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("not the verification record's verifier", err)
+        self.assertNotIn("sampled for human spot-check", out + err)
+        self.assertEqual(self._pending_files(), [])
+        self.assertEqual(report_path.read_text(), before)
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "callsite_decisions.jsonl").exists()
+        )
+
+    def test_a_rejected_spot_check_is_terminal_and_emits_no_confirm_remedy(self):
+        self._callsite_policy()
+        report_path, decisions_path, _ = self._callsite_report_and_decision()
+        verification = self._verify_callsite_decisions(decisions_path, report_path)
+        code, out, err = self.spot_check(verification["verification_id"], "reject")
+        self.assertEqual(code, 0, out + err)
+        before = report_path.read_text()
+        code, out, err = self._decide_callsite(
+            decisions_path, verification["verification_id"]
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("terminal", err)
+        self.assertNotIn("--decision confirm", out + err)
+        self.assertEqual(self._pending_files(), [])
+        self.assertEqual(report_path.read_text(), before)
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "callsite_decisions.jsonl").exists()
+        )
+
+    def test_a_confirm_cannot_be_recorded_after_a_reject(self):
+        self._callsite_policy()
+        report_path, decisions_path, _ = self._callsite_report_and_decision()
+        verification = self._verify_callsite_decisions(decisions_path, report_path)
+        code, out, err = self.spot_check(verification["verification_id"], "reject")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.spot_check(verification["verification_id"], "confirm")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("terminal", err)
+
+    def test_a_reject_then_confirm_history_is_still_terminal(self):
+        self._callsite_policy()
+        report_path, decisions_path, _ = self._callsite_report_and_decision()
+        verification = self._verify_callsite_decisions(decisions_path, report_path)
+        self._append_spot_row(verification, "reject")
+        self._append_spot_row(verification, "confirm")
+        before = report_path.read_text()
+        code, out, err = self._decide_callsite(
+            decisions_path, verification["verification_id"]
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("terminal", err)
+        self.assertNotIn("--decision confirm", out + err)
+        self.assertEqual(self._pending_files(), [])
+        self.assertEqual(report_path.read_text(), before)
+
+    def test_a_corrupt_spot_check_ledger_fails_closed(self):
+        self._callsite_policy()
+        report_path, decisions_path, _ = self._callsite_report_and_decision()
+        verification = self._verify_callsite_decisions(decisions_path, report_path)
+        ledger = self.workspace / "ci" / "results" / "acceptance_spot_checks.jsonl"
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("this is not a spot-check row\n")
+        before = report_path.read_text()
+        code, out, err = self._decide_callsite(
+            decisions_path, verification["verification_id"]
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("corrupt", err)
+        self.assertNotIn("--decision confirm", out + err)
+        self.assertEqual(self._pending_files(), [])
+        self.assertEqual(report_path.read_text(), before)
+        self.assertFalse(
+            (self.workspace / "ci" / "results" / "callsite_decisions.jsonl").exists()
+        )
 
     def test_verify_stage_binds_a_call_site_batch_and_consumes_it_once(self):
         """Chainlink #296: verify-stage records the exact batch; decide-callsites

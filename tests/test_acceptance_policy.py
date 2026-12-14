@@ -4854,6 +4854,10 @@ class Acceptance298HardeningTest(AcceptanceFixture):
         self.assertEqual(code, 1, out + err)
         item = json.loads(out)["artifacts"][0]
         self.assertEqual(item["status"], "blocked")
+        # #299 review: check-stage still names the missing check (it used to
+        # collapse to a stale-record reason with a verify-stage that cannot help).
+        self.assertEqual(item["reasons"][0]["code"], "required-check-missing")
+        self.assertIsNone(item["next_action"])
 
     def test_passing_verification_ids_reads_each_ledger_once_per_call(self):
         self.signed_policy_with_rate()
@@ -4915,6 +4919,25 @@ class Acceptance298HardeningTest(AcceptanceFixture):
         self.assertEqual(by_name["crates/scheduler/specs/linked.draft"]["status"], "blocked")
         self.assertIn(BOUNDARY_REL, by_name)
         self.assertEqual(code, 1, out + err)
+
+    def test_nested_ledger_lock_does_not_deadlock_on_a_symlinked_workspace(self):
+        """#299 review: the re-entrancy key must not change after the mkdir."""
+        real = self.workspace / "real-ws"
+        real.mkdir()
+        link = self.workspace / "link-ws"
+        os.symlink(real, link)
+        with acceptance_policy._sampling_ledger_lock(link):
+            acceptance_policy._append_sampling_event(real, {"x": 1})
+        self.assertTrue((real / acceptance_policy.SAMPLING_LEDGER_REL).exists())
+
+    def test_a_symlinked_source_file_under_a_permitted_glob_does_not_block_the_stage(self):
+        self.pin_manifest(self.manifest_document())
+        src = self.workspace / "crates/scheduler/src"
+        src.mkdir(parents=True, exist_ok=True)
+        os.symlink(self.workspace / "README.md" if (self.workspace / "README.md").exists() else __file__, src / "lib.rs")
+        code, out, err = self.check_stage()
+        names = [item["artifact"] for item in json.loads(out)["artifacts"]]
+        self.assertNotIn("crates/scheduler/src/lib.rs", names)
 
     def test_ledger_appenders_take_the_ledger_lock_themselves(self):
         """#299: a direct caller of the low-level appenders is serialized too."""

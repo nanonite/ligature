@@ -1834,7 +1834,7 @@ def _jsonl_ledger_lock(path: Path):
     held = getattr(_HELD_LEDGER_LOCKS, "paths", None)
     if held is None:
         held = _HELD_LEDGER_LOCKS.paths = set()
-    key = str(path.resolve() if path.parent.exists() else path)
+    key = os.path.realpath(str(path))  # same key before and after the mkdir
     if key in held:
         yield
         return

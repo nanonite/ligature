@@ -5102,6 +5102,10 @@ existing verification/approval evidence. For each discovered stage artifact
                             continue
                         if any(
                             str(pattern).replace("\\", "/").startswith(link_rel + "/")
+                            or write_authorization.protecting_pattern(
+                                [pattern], link_rel + "/x.json"
+                            )
+                            is not None
                             for pattern in permitted_patterns
                         ):
                             skipped_symlinks.append(link_rel)
@@ -5150,6 +5154,11 @@ existing verification/approval evidence. For each discovered stage artifact
                     else:
                         allowed = not stage_declarations
                 if allowed:
+                    # Only a stage-artifact-shaped symlink is worth naming: a
+                    # symlinked source file under a write-allowance glob is
+                    # not a stage artifact and must not block the stage.
+                    if link and not (rel.endswith(".draft") or rel.endswith(".json")):
+                        continue
                     if link:
                         skipped_symlinks.append(rel)
                     else:
@@ -5761,6 +5770,33 @@ existing verification/approval evidence. For each discovered stage artifact
             if (record.get("artifact") or {}).get("path") == rel
             and (record.get("verifier") or {}).get("identity") == verifier_identity
         ]
+        # Chainlink #299: a record stored as `fail` because a manifest-required
+        # check was missing never reaches the matching step above. Name the
+        # missing check; re-running verify-stage cannot fix it by itself.
+        failed_manifest = []
+        for record in same_artifact_records:
+            if (
+                record.get("result") == "fail"
+                and (record.get("artifact") or {}).get("sha256") == draft_sha
+            ):
+                for problem in acceptance_policy.manifest_required_check_problems(
+                    declaration, record
+                ):
+                    item = dict(problem)
+                    item.setdefault("verification_id", record.get("verification_id"))
+                    failed_manifest.append(item)
+        if failed_manifest:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": failed_manifest,
+                    "next_action": None,
+                }
+            )
+            continue
         if same_artifact_records:
             artifact_reports.append(
                 {

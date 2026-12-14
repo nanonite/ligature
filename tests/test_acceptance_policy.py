@@ -4837,12 +4837,23 @@ class Acceptance298HardeningTest(AcceptanceFixture):
         self.assertIn("does not satisfy the signed stage manifest", out + err)
         self.assertIn("callsite-decisions", out + err)
         record = json.loads(self.verification_files()[0].read_text())
-        self.assertEqual(record["result"], "pass")
+        # #299: the stored record must not read `pass` to consumers that
+        # trust the result alone (grant reader, call-site lane, sampling).
+        self.assertEqual(record["result"], "fail")
+        self.assertEqual(
+            record["verification_id"], acceptance_policy.verification_id_for(record)
+        )
+        self.assertEqual(
+            record["record_sha256"], acceptance_policy.verification_record_hash(record)
+        )
+        self.assertNotIn(
+            record["verification_id"],
+            write_authorization.passing_verification_ids(self.workspace, self.descriptor()),
+        )
         code, out, err = self.check_stage()
         self.assertEqual(code, 1, out + err)
         item = json.loads(out)["artifacts"][0]
         self.assertEqual(item["status"], "blocked")
-        self.assertEqual(item["reasons"][0]["code"], "required-check-missing")
 
     def test_passing_verification_ids_reads_each_ledger_once_per_call(self):
         self.signed_policy_with_rate()
@@ -4892,7 +4903,33 @@ class Acceptance298HardeningTest(AcceptanceFixture):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("{}\n")
         code, out, err = self.check_stage()
-        self.assertEqual(code, 0, out + err)
         report = json.loads(out)
-        self.assertEqual([item["artifact"] for item in report["artifacts"]], [BOUNDARY_REL])
+        by_name = {item["artifact"]: item for item in report["artifacts"]}
+        # #299: vendored/target trees no manifest pattern targets stay pruned,
+        # but a symlink is named as blocked instead of vanishing.
+        self.assertFalse(any(name.startswith(("vendor", "target")) for name in by_name))
+        self.assertEqual(
+            by_name["crates/scheduler/specs/linked.draft"]["reasons"][0]["code"],
+            "symlink-not-followed",
+        )
+        self.assertEqual(by_name["crates/scheduler/specs/linked.draft"]["status"], "blocked")
+        self.assertIn(BOUNDARY_REL, by_name)
+        self.assertEqual(code, 1, out + err)
+
+    def test_ledger_appenders_take_the_ledger_lock_themselves(self):
+        """#299: a direct caller of the low-level appenders is serialized too."""
+        import threading as _threading
+
+        done = _threading.Event()
+
+        def append():
+            acceptance_policy._append_sampling_event(self.workspace, {"x": 1})
+            done.set()
+
+        with acceptance_policy._sampling_ledger_lock(self.workspace):
+            worker = _threading.Thread(target=append)
+            worker.start()
+            self.assertFalse(done.wait(0.5), "appender ignored the held ledger lock")
+        worker.join(5)
+        self.assertTrue(done.is_set())
 

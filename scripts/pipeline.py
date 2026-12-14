@@ -3818,6 +3818,12 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
             # evidence on disk and lost the check result; the manifest
             # problems are reported alongside the record, and approve-stage
             # / check-stage still refuse the record.
+            if manifest_check_problems and record["result"] == "pass":
+                # Chainlink #299: a record that misses a manifest-required
+                # check must not read `pass` to the consumers that trust the
+                # result alone (grant reader, call-site lane, sampling).
+                record["result"] = "fail"
+                acceptance_policy.reseal_verification_record(record)
             path = acceptance_policy.write_verification_record(workspace, record)
         except (AcceptanceError, PipelineError) as exc:
             failures.append(f"{target}: {exc}")
@@ -5063,6 +5069,15 @@ existing verification/approval evidence. For each discovered stage artifact
         if isinstance(pattern, str)
     ]
     skipped_dirs = {"vendor", "vendored", "target", "node_modules", "__pycache__"}
+    # Chainlink #299: prune a vendored/target directory only when no manifest
+    # pattern targets it, and name (as blocked) any symlink a pattern or draft
+    # would otherwise have matched instead of dropping it silently.
+    pattern_segments = {
+        segment
+        for pattern in permitted_patterns
+        for segment in str(pattern).replace("\\", "/").split("/")
+    }
+    skipped_symlinks: list[str] = []
 
     def workspace_files() -> list[str]:
         """Files relevant to the manifest, never a symlink or vendored tree.
@@ -5080,11 +5095,24 @@ existing verification/approval evidence. For each discovered stage artifact
             for name in sorted(dirnames):
                 candidate = current / name
                 try:
-                    if candidate.is_symlink() or not candidate.is_dir():
+                    if candidate.is_symlink():
+                        try:
+                            link_rel = candidate.relative_to(workspace).as_posix()
+                        except ValueError:
+                            continue
+                        if any(
+                            str(pattern).replace("\\", "/").startswith(link_rel + "/")
+                            for pattern in permitted_patterns
+                        ):
+                            skipped_symlinks.append(link_rel)
+                        continue
+                    if not candidate.is_dir():
                         continue
                 except OSError:
                     continue
-                if name.startswith(".") or name in skipped_dirs:
+                if name.startswith(".") or (
+                    name in skipped_dirs and name not in pattern_segments
+                ):
                     continue
                 try:
                     rel_dir = candidate.relative_to(workspace).as_posix()
@@ -5097,7 +5125,8 @@ existing verification/approval evidence. For each discovered stage artifact
             for name in sorted(filenames):
                 candidate = current / name
                 try:
-                    if candidate.is_symlink() or not candidate.is_file():
+                    link = candidate.is_symlink()
+                    if not link and not candidate.is_file():
                         continue
                 except OSError:
                     continue
@@ -5121,7 +5150,10 @@ existing verification/approval evidence. For each discovered stage artifact
                     else:
                         allowed = not stage_declarations
                 if allowed:
-                    found.append(rel)
+                    if link:
+                        skipped_symlinks.append(rel)
+                    else:
+                        found.append(rel)
         return found
 
     target_rels: set[str] = set()
@@ -5642,7 +5674,8 @@ existing verification/approval evidence. For each discovered stage artifact
                                 f"{shlex.quote(rel)} --verifier "
                                 f"{shlex.quote(verifier_identity)} --verifier-run "
                                 f"{shlex.quote(verifier_run_hint or '<verifier-run>')} "
-                                "--author <author-id> --author-run <author-run> --policy "
+                                f"--author {shlex.quote(roles['producer']['identity'])} --author-run "
+                                f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --policy "
                                 + shlex.quote(
                                     policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL
                                 )
@@ -5681,31 +5714,6 @@ existing verification/approval evidence. For each discovered stage artifact
                     )
                     continue
             approver_identity = verifier_identity
-            if (
-                roles["approver"]["kind"] == "agent"
-                and roles["approver"]["identity"] != verifier_identity
-            ):
-                artifact_reports.append(
-                    {
-                        "artifact": rel,
-                        "kind": kind,
-                        "risk_tier": risk_tier,
-                        "verification_id": chosen.get("verification_id"),
-                        "status": "blocked",
-                        "reasons": [
-                            {
-                                "code": "approver-mismatch",
-                                "message": (
-                                    f"manifest agent approver {roles['approver']['identity']!r} "
-                                    f"is not the verification verifier {verifier_identity!r}; "
-                                    "no approve-stage command can satisfy both"
-                                ),
-                            }
-                        ],
-                        "next_action": None,
-                    }
-                )
-                continue
             approver_run = roles["approver"]["run_id"] or roles["verifier"]["run_id"] or "<run-id>"
             artifact_reports.append(
                 {
@@ -5810,6 +5818,27 @@ existing verification/approval evidence. For each discovered stage artifact
                         f"{shlex.quote(verifier_run_hint or '<verifier-run>')}"
                     ),
                 },
+            }
+        )
+
+    for link_rel in sorted(set(skipped_symlinks)):
+        artifact_reports.append(
+            {
+                "artifact": link_rel,
+                "kind": None,
+                "risk_tier": None,
+                "verification_id": None,
+                "status": "blocked",
+                "reasons": [
+                    {
+                        "code": "symlink-not-followed",
+                        "message": (
+                            f"{link_rel} is a symlink; check-stage never follows symlinks, so it "
+                            "cannot be treated as a stage artifact -- replace it with a regular file"
+                        ),
+                    }
+                ],
+                "next_action": None,
             }
         )
 

@@ -71,6 +71,7 @@ to an older approval.
 from __future__ import annotations
 
 import contextlib
+import threading
 import enum
 import errno
 import fcntl
@@ -1811,6 +1812,9 @@ def policy_ledger_path(workspace: Path) -> Path:
     return workspace / POLICY_LEDGER_REL
 
 
+_HELD_LEDGER_LOCKS = threading.local()
+
+
 @contextlib.contextmanager
 def _jsonl_ledger_lock(path: Path):
     """Serialize read-validate-append cycles on one append-only JSONL ledger.
@@ -1821,14 +1825,28 @@ def _jsonl_ledger_lock(path: Path):
     same head would otherwise append two events at the same sequence
     (concurrent siblings or a duplicated spot-check read), which is exactly
     the broken state the readers refuse.
+
+    Re-entrant within one thread (chainlink #299): the low-level appenders
+    take the lock themselves, and the callers that validate-then-append
+    already hold it, so a nested acquisition must not deadlock on its own
+    `flock`.
     """
+    held = getattr(_HELD_LEDGER_LOCKS, "paths", None)
+    if held is None:
+        held = _HELD_LEDGER_LOCKS.paths = set()
+    key = str(path.resolve() if path.parent.exists() else path)
+    if key in held:
+        yield
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     with lock_path.open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        held.add(key)
         try:
             yield
         finally:
+            held.discard(key)
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
 
 
@@ -3513,6 +3531,18 @@ def build_verification_record(
     return record
 
 
+def reseal_verification_record(record: dict) -> dict:
+    """Recompute `verification_id` and `record_sha256` after a field changed.
+
+    Chainlink #299: verify-stage downgrades a record's `result` when a
+    signed manifest's required check is not satisfied, so every consumer that
+    trusts `result == "pass"` alone refuses it.
+    """
+    record["verification_id"] = verification_id_for(record)
+    record["record_sha256"] = verification_record_hash(record)
+    return record
+
+
 def validate_verification_record(record: object) -> tuple[dict | None, str | None]:
     if not isinstance(record, dict):
         return None, "verification record is not a JSON object"
@@ -4589,11 +4619,12 @@ def validate_spot_check_record(record: object) -> dict:
 def append_spot_check(workspace: Path, record: dict) -> Path:
     validate_spot_check_record(record)
     path = spot_check_ledger_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        stream.write(json.dumps(record, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    with _spot_check_ledger_lock(workspace):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
     return path
 
 
@@ -5272,11 +5303,12 @@ def sampling_decision_for(
 
 def _append_sampling_event(workspace: Path, entry: dict) -> None:
     path = sampling_ledger_path(workspace)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a") as stream:
-        stream.write(json.dumps(entry, sort_keys=True) + "\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    with _sampling_ledger_lock(workspace):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps(entry, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
 
 
 def _sampling_event(

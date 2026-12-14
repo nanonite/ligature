@@ -1911,7 +1911,7 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
 def read_verification_record(path: Path) -> dict:
     try:
         record = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AcceptanceError(f"verification record {path} cannot be read: {exc}") from exc
     validated, reason = validate_verification_record(record)
     if validated is None:

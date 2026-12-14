@@ -2325,3 +2325,16 @@ class GateAndVerificationSelectionUnitTest(unittest.TestCase):
         self.assertFalse(
             pipeline._finding_matches_target(Finding(one_b), one, (one, one_b))
         )
+
+
+def test_a_non_utf8_verification_record_is_a_problem_not_a_crash(tmp_path):
+    """#290: one binary file in ci/results/verifications/ must be reported as
+    an unusable record, not abort every artifact with UnicodeDecodeError."""
+    import acceptance_policy
+
+    vdir = tmp_path / "ci" / "results" / "verifications"
+    vdir.mkdir(parents=True)
+    (vdir / "VR-bad.json").write_bytes(b"\xff\xfe\x00{")
+    records, problems = acceptance_policy.read_verification_records(tmp_path)
+    assert records == []
+    assert problems and "VR-bad.json" in problems[0]

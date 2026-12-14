@@ -3821,6 +3821,8 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                     "--author <author-id> --author-run <author-run> "
                     "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
                 )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
             record_path, script_path = acceptance_policy.write_pending_step(
                 workspace,
                 stage=args.stage,
@@ -4869,28 +4871,25 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         # a copy with the anchor neutralised; only the anchor may be broken,
         # and any other error is surfaced instead of masked.
         anchor_field = acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
-        if anchor_field not in str(exc):
-            print(f"error: {exc}", file=sys.stderr)
-            return 2
         try:
             raw = json.loads(descriptor_path.read_text())
         except (OSError, json.JSONDecodeError):
             print(f"error: {exc}", file=sys.stderr)
             return 2
-        if not isinstance(raw, dict):
+        if not isinstance(raw, dict) or not isinstance(raw.get("write_set"), dict):
             print(f"error: {exc}", file=sys.stderr)
             return 2
         neutral = json.loads(json.dumps(raw))
-        write_set = neutral.get("write_set")
-        if isinstance(write_set, dict):
-            write_set[anchor_field] = "sha256:" + "0" * 64
+        neutral["write_set"][anchor_field] = "sha256:" + "0" * 64
         with tempfile.TemporaryDirectory() as raw_dir:
             neutral_path = Path(raw_dir) / descriptor_path.name
             neutral_path.write_text(json.dumps(neutral))
             try:
                 load_project_descriptor(neutral_path, workspace)
             except PipelineError as rest_error:
-                print(f"error: {rest_error}", file=sys.stderr)
+                # The anchor was not the (only) problem: report the error with
+                # the real descriptor path, not the deleted temp copy.
+                print(f"error: {str(rest_error).replace(str(neutral_path), str(descriptor_path))}", file=sys.stderr)
                 return 2
         descriptor = raw
     policy_path = Path(args.policy) if args.policy else None

@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.7.1] - 2026-12-14
+
 ### Added
 
 - #294: adds the opt-in stage manifest and read-only `check-stage` orchestration view. `specs/stage-manifest.json` (schema `docs/stage-manifest-schema.json`) declares per stage and artifact kind producer/verifier/approver roles, required checks, permitted paths, predecessor artifacts (optional pinned SHA-256) and hand-off evidence; its digest is pinned in the signed acceptance policy (`stage_manifest: {path, sha256}`), so editing the manifest requires a fresh human policy signature. `verify-stage` and `approve-stage` enforce the manifest through shared validation: descriptor-authorized verifier/agent-approver identities, role separation, producer/verifier run matching, the existing identity/run/OS-uid separation rules, required checks (built-ins and `gate:<id>`, each must pass), prerequisite hashes and opt-in missing-declaration-means-human-required. The manifest can only narrow policy authority, never widen it, and a manifest naming an automation approver for a reserved human decision (promotion, closure, policy, risk-tier lowering, high/critical or non-low call-site decisions) is refused at signing/loading; cyclic predecessor graphs and role impersonation are refused. `ligature check-stage --stage <id> --json` (schema `docs/stage-check-schema.json`) writes nothing and reports per artifact `ready`/`blocked`/`pending-human`/`complete` with machine-readable reason codes and next actions (exit 0 complete/ready, 3 pending-human, 1 blocked/invalid). Docs: stage workflow and verification boundaries in `docs/acceptance-policy.md`; negative tests cover cyclic dependencies, stale predecessor hashes, role impersonation, same-UID approval, reserved-human delegation and policy-authority widening. No product version bump, bundle or vendor edit.
@@ -46,8 +48,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Changed (behavior)
 
 - #287/#288 (breaking): `sign-acceptance-policy`'s file arguments `--signing-key`, `--signature` and `--allowed-signers` now resolve relative to the invoking directory (`cwd`), as normal shell arguments do, instead of relative to `--workspace`/the current directory at process start. A script that relied on the old workspace-relative reading must make those paths absolute or invoke the command from the directory containing them. Print mode now requires passing the same `--reviewed-at` on the submission run.
-
-## [1.7.1] - 2026-12-12
 
 ### Fixed
 - #282: descriptor schema diagnostics build their JSON path in Ligature (`$.a.b[0]`) instead of taking jsonschema's `error.json_path`, whose rendering of non-identifier keys (`clusters['crypto-mixed']` against `clusters.crypto-mixed`) differs between 4.x releases. The same descriptor error now reads the same on every supported jsonschema, and the schema-diagnostics test no longer fails on jsonschema 4.26.

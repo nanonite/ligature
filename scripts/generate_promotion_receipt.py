@@ -949,6 +949,7 @@ def record_ruling(
     descriptor_path: Path | None = None,
     ruled_at: str | None = None,
     ruling_log: Path | None = None,
+    issuer_kind: str = "human",
 ) -> dict:
     """Record an explicit human ruling over an exact accepted-artifact
     set (chainlink #82's human-ruling gate) -- the counterpart
@@ -982,6 +983,16 @@ def record_ruling(
     past G1a/G1b -- a ruling records a decision, never a check result."""
     if not reviewer:
         raise ValueError("record_ruling() requires a non-empty reviewer -- a ruling with no named human is not a ruling")
+    # Chainlink #292: a ruling is the promotion-accept/closure human gate.
+    # It does not record a low-tier call-site decision (decide-callsites does),
+    # so there is no verifier-agent lane here even under a policy; the policy
+    # loader refuses such a rule and this writer refuses the flag.
+    if issuer_kind != "human":
+        raise PromotionReceiptError(
+            f"record-ruling issuer kind {issuer_kind!r} is not supported: a human ruling over "
+            "promotion/closure artifacts is always a human act; low-tier call-site decisions "
+            "use `ligature decide-callsites --issuer-kind verifier-agent` under policy #292"
+        )
     if verdict not in RULING_VERDICTS:
         raise PromotionReceiptError(
             f"ruling verdict {verdict!r} must be one of: {', '.join(RULING_VERDICTS)}"

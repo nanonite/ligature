@@ -1289,6 +1289,13 @@ class HumanRulingGateTest(unittest.TestCase):
             self._rule(verdict="probably-fine")
         self.assertFalse(self.ruling_log.exists())
 
+    def test_record_ruling_has_no_verifier_agent_lane(self):
+        # Chainlink #292: promotion accept/closure stay human even under a
+        # signed policy; a low-tier call-site decision uses decide-callsites.
+        with self.assertRaisesRegex(PromotionReceiptError, "always a human act"):
+            self._rule(issuer_kind="verifier-agent")
+        self.assertFalse(self.ruling_log.exists())
+
     def test_record_ruling_refuses_a_malformed_ruled_at_date(self):
         with self.assertRaises(PromotionReceiptError):
             self._rule(ruled_at="soon")

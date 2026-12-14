@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/acceptance-policy-schema.json",
   "title": "Stage acceptance policy \u2014 v1.0",
-  "description": "The human-signed policy that decides, per artifact kind and risk tier, whether a stage step may be approved by a verifier-agent. One document per project (or per stage) at a protected path such as docs/acceptance-policy.json. The document itself is not authority: `ligature sign-acceptance-policy` stamps the `review` block, signs the canonical policy ledger row with ssh-keygen in the fixed `ligature-policy` namespace, and appends that row to ci/results/acceptance_policy.jsonl with the exact allowed_signers bytes pinned and anchored by project-descriptor write_set.acceptance_allowed_signers_sha256. The loader recomputes the document's SHA-256 and verifies the SSH signature on every read; ssh-keygen is required and a missing binary fails closed. Reserved categories (promotion, closure, risk-tier-lowering, policy) and every high/critical tier are always human-required regardless of the rules here; scripts/acceptance_policy.py enforces that rule set and refuses a policy that tries to override it. With no policy file the effective policy is human-required for everything (today's behaviour).",
+  "description": "The human-signed policy that decides, per artifact kind and risk tier, whether a stage step may be approved by a verifier-agent. One document per project (or per stage) at a protected path such as docs/acceptance-policy.json. The document itself is not authority: `ligature sign-acceptance-policy` stamps the `review` block, signs the canonical policy ledger row with ssh-keygen in the fixed `ligature-policy` namespace, and appends that row to ci/results/acceptance_policy.jsonl with the exact allowed_signers bytes pinned and anchored by project-descriptor write_set.acceptance_allowed_signers_sha256. The loader recomputes the document's SHA-256 and verifies the SSH signature on every read; ssh-keygen is required and a missing binary fails closed. Reserved categories (promotion, closure, risk-tier-lowering, policy) and every high/critical tier are always human-required regardless of the rules here. Chainlink #292 additionally bounds callsite-risk-decision to low risk, and auto-on-mechanical-pass to the five low-risk stage-artifact kinds. scripts/acceptance_policy.py enforces that rule set and refuses a policy that tries to override it. With no policy file the effective policy is human-required for everything (today's behaviour).",
   "type": "object",
   "required": [
     "schema_version",
@@ -58,7 +58,7 @@
               "policy",
               "risk-tier-lowering"
             ],
-            "description": "The stage artifact kind. This slice only honors verifier-agent-allowed for concept, boundary, interaction, bridge and witness; every other kind stays human-required even at low tier."
+            "description": "The stage artifact kind. This slice honors verifier-agent-allowed for concept, boundary, interaction, bridge and witness, and for callsite-risk-decision at low risk only; every other kind stays human-required even at low tier. auto-on-mechanical-pass is honored for the five stage-artifact kinds at low risk only."
           },
           "risk_tier": {
             "type": "string",
@@ -68,7 +68,7 @@
               "high",
               "critical"
             ],
-            "description": "The artifact's risk tier. high and critical are always human-required in this slice, including high-tier call-site decisions."
+            "description": "The artifact's risk tier. high and critical are always human-required in this slice, including high-tier call-site decisions. callsite-risk-decision is agent-eligible only at low; auto-on-mechanical-pass only at low."
           },
           "authority": {
             "type": "string",
@@ -77,7 +77,7 @@
               "verifier-agent-allowed",
               "auto-on-mechanical-pass"
             ],
-            "description": "Who may approve. `auto-on-mechanical-pass` is accepted by the schema but refused by this slice's loader (deferred, and refusing is stricter than silently treating it as verifier-approved)."
+            "description": "Who may approve. `auto-on-mechanical-pass` is honored only for concept/boundary/interaction/bridge/witness at low risk, and only when every implemented verification check passed (no deferred check recorded as passed); the loader refuses it elsewhere (chainlink #292)."
           }
         }
       }

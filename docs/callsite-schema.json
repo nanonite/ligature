@@ -320,6 +320,22 @@
           },
           "then": { "required": ["risk_review"] },
           "else": { "not": { "required": ["risk_review"] } }
+        },
+        {
+          "description": "Chainlink #292: a verifier-agent decision carries both the verification record id and the signed-policy hash, or neither.",
+          "if": {
+            "required": ["risk_review"],
+            "properties": {
+              "risk_review": { "required": ["verification_id"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "risk_review": {
+                "required": ["verification_id", "policy_sha256"]
+              }
+            }
+          }
         }
       ]
     },
@@ -360,6 +376,16 @@
           "type": "string",
           "minLength": 1,
           "description": "Why this site was judged to carry this tier -- e.g. 'Verus open spec fn only in asserts/invariants' or 'intra-concept inherent helper'. Required by G1b for every `risk_tier_source: human` record (chainlink #211): a tier with no stated reason is a decision whose basis is lost from the artifact, which is exactly what made the earlier hand-edited pilot decisions unreviewable in bulk."
+        },
+        "verification_id": {
+          "type": "string",
+          "pattern": "^VR-[0-9a-f]{16}$",
+          "description": "Chainlink #292: present only on a low-tier decision made by a verifier-agent. It names the passing, OS-separated verification record the decision relied on; G1b requires it to match the latest verifier-agent ledger entry."
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Chainlink #292: the signed acceptance policy hash the verifier-agent decision was made under. Present only with `verification_id`; G1b requires it to match the latest verifier-agent ledger entry."
         }
       }
     }

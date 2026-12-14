@@ -1009,8 +1009,9 @@ def passing_verification_ids(
     * the signed acceptance policy it pinned is still the current policy at
       that path,
     * that policy still says the record's kind/tier is
-      `verifier-agent-allowed` (the writer refuses the lane otherwise, and the
-      reader holds the same rule), and
+      `verifier-agent-allowed` (or `auto-on-mechanical-pass` with every
+      implemented check passing; the writer refuses the lane otherwise, and
+      the reader holds the same rule), and
     * the staged draft `<artifact>.draft` still hashes to the artifact hash the
       record pinned, and
     * the record carries author/verifier uid evidence that proves separation
@@ -1031,10 +1032,12 @@ def passing_verification_ids(
     becoming a cycle.
     """
     from acceptance_policy import (
+        AUTHORITY_AUTO,
         AUTHORITY_VERIFIER,
         AcceptanceError,
         has_os_evidence,
         load_policy,
+        mechanical_pass_problem,
         os_separation_error,
         policy_decision,
         read_verification_records,
@@ -1118,7 +1121,12 @@ def passing_verification_ids(
             )
         except AcceptanceError:
             continue
-        if decision != AUTHORITY_VERIFIER:
+        if decision not in (AUTHORITY_VERIFIER, AUTHORITY_AUTO):
+            continue
+        # Chainlink #292: an auto grant is backed only while the record is a
+        # clean mechanical pass; a deferred check or a not-applicable gate is
+        # not enough.
+        if decision == AUTHORITY_AUTO and mechanical_pass_problem(record) is not None:
             continue
         # Chainlink #286: the record pinned the exact staged draft bytes.
         # After a promotion the draft is gone, so a grant is not kept alive by
@@ -1290,11 +1298,13 @@ def authorize_write(
             )
         # Lazy import: acceptance_policy imports this module at module scope.
         from acceptance_policy import (
+            AUTHORITY_AUTO,
             AUTHORITY_VERIFIER,
             VERIFICATION_DIR_REL,
             AcceptanceError,
             current_os_identity,
             load_policy,
+            mechanical_pass_problem,
             os_separation_error,
             policy_decision,
             read_verification_records,
@@ -1392,12 +1402,19 @@ def authorize_write(
             artifact.get("kind", ""),
             artifact.get("risk_tier", ""),
         )
-        if decision != AUTHORITY_VERIFIER:
+        if decision not in (AUTHORITY_VERIFIER, AUTHORITY_AUTO):
             raise WriteAuthorizationError(
                 f"the signed policy says {artifact.get('kind')!r} at "
-                f"{artifact.get('risk_tier')!r} is {decision}, not verifier-agent-allowed; a "
-                "verifier-agent grant cannot override the policy"
+                f"{artifact.get('risk_tier')!r} is {decision}, not verifier-agent-allowed or "
+                "auto-on-mechanical-pass; a verifier-agent grant cannot override the policy"
             )
+        if decision == AUTHORITY_AUTO:
+            mechanical_problem = mechanical_pass_problem(validated)
+            if mechanical_problem is not None:
+                raise WriteAuthorizationError(
+                    "the signed policy allows auto-on-mechanical-pass, but the verification "
+                    f"record is not a clean mechanical pass: {mechanical_problem}"
+                )
 
     # Chainlink #283: a declared automation identity cannot mint a *human*
     # grant. This is the structural half of "an agent cannot mint

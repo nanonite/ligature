@@ -34,6 +34,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import acceptance_policy
 import pipeline
 import write_authorization
+from extract_c_static import extract_crate
 from schema_utils import make_validator
 
 BOUNDARY_ID = "scheduler_dispatch__to__task_queue_pop_ready"
@@ -323,6 +324,7 @@ class AcceptanceFixture(unittest.TestCase):
         author_username: str = "author",
         verifier_uid: int = 1001,
         verifier_username: str = "verifier",
+        checks: list[dict] | None = None,
     ):
         """A hand-built passing verification record for tests that need to get
         past `_find_verification` to exercise a later refusal."""
@@ -357,7 +359,11 @@ class AcceptanceFixture(unittest.TestCase):
             source_commit_value="deadbeef",
             ligature_version="1.7.1",
             ligature_content_hash=None,
-            checks=[{"name": "validate", "status": "pass", "detail": None, "inputs": {}}],
+            checks=(
+                [{"name": "validate", "status": "pass", "detail": None, "inputs": {}}]
+                if checks is None
+                else checks
+            ),
             inputs={
                 "artifact_sha256": draft_sha,
                 "source_commit": "deadbeef",
@@ -438,7 +444,14 @@ class AcceptanceFixture(unittest.TestCase):
 class PolicyUnitTest(unittest.TestCase):
     def test_default_policy_is_human_required(self):
         policy = acceptance_policy.effective_policy()
-        for kind in ("concept", "boundary", "interaction", "bridge", "witness"):
+        for kind in (
+            "concept",
+            "boundary",
+            "interaction",
+            "bridge",
+            "witness",
+            "callsite-risk-decision",
+        ):
             self.assertEqual(
                 acceptance_policy.policy_decision(policy, kind, "low"),
                 acceptance_policy.AUTHORITY_HUMAN,
@@ -467,22 +480,147 @@ class PolicyUnitTest(unittest.TestCase):
                     "authority": "verifier-agent-allowed",
                 }
             ],
+            [
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "high",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "critical",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "closure",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "policy",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            [
+                {
+                    "artifact_kind": "risk-tier-lowering",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
         ):
             with self.subTest(rules=rules), self.assertRaises(acceptance_policy.AcceptanceError):
                 acceptance_policy.validate_policy_rules(_policy_document(rules=rules))
 
-    def test_auto_on_mechanical_pass_is_refused_not_silently_downgraded(self):
-        document = _policy_document(
-            rules=[
-                {
-                    "artifact_kind": "boundary",
-                    "risk_tier": "low",
-                    "authority": "auto-on-mechanical-pass",
-                }
-            ]
+    def test_auto_on_mechanical_pass_is_accepted_only_for_low_tier_stage_kinds(self):
+        for kind in ("concept", "boundary", "interaction", "bridge", "witness"):
+            with self.subTest(kind=kind):
+                acceptance_policy.validate_policy_rules(
+                    _policy_document(
+                        rules=[
+                            {
+                                "artifact_kind": kind,
+                                "risk_tier": "low",
+                                "authority": "auto-on-mechanical-pass",
+                            }
+                        ]
+                    )
+                )
+        for kind, tier in (
+            ("boundary", "medium"),
+            ("boundary", "high"),
+            ("boundary", "critical"),
+            ("evidence", "low"),
+            ("conflict-resolution", "low"),
+            ("closure-profile", "low"),
+            ("degradation-record", "low"),
+            ("callsite-risk-decision", "low"),
+            ("promotion", "low"),
+            ("closure", "low"),
+            ("policy", "low"),
+            ("risk-tier-lowering", "low"),
+        ):
+            with self.subTest(kind=kind, tier=tier):
+                with self.assertRaises(acceptance_policy.AcceptanceError):
+                    acceptance_policy.validate_policy_rules(
+                        _policy_document(
+                            rules=[
+                                {
+                                    "artifact_kind": kind,
+                                    "risk_tier": tier,
+                                    "authority": "auto-on-mechanical-pass",
+                                }
+                            ]
+                        )
+                    )
+
+    def test_policy_decision_is_fail_closed_for_hand_built_auto_rules(self):
+        def policy_for(rules):
+            return acceptance_policy.Policy(
+                path=Path("/tmp/policy.json"),
+                rel_path="docs/acceptance-policy.json",
+                sha256="sha256:" + "1" * 64,
+                policy_id="AP-test",
+                version="test@1.0",
+                rules=rules,
+                signed=True,
+            )
+
+        low_auto = policy_for({("boundary", "low"): acceptance_policy.AUTHORITY_AUTO})
+        self.assertEqual(
+            acceptance_policy.policy_decision(low_auto, "boundary", "low"),
+            acceptance_policy.AUTHORITY_AUTO,
         )
-        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "not implemented"):
-            acceptance_policy.validate_policy_rules(document)
+        # The loader refuses these, but a hand-built Policy must not approve.
+        for kind, tier in (
+            ("boundary", "medium"),
+            ("evidence", "low"),
+            ("callsite-risk-decision", "low"),
+            ("promotion", "low"),
+        ):
+            with self.subTest(kind=kind, tier=tier):
+                self.assertEqual(
+                    acceptance_policy.policy_decision(
+                        policy_for({(kind, tier): acceptance_policy.AUTHORITY_AUTO}),
+                        kind,
+                        tier,
+                    ),
+                    acceptance_policy.AUTHORITY_HUMAN,
+                )
+
+    def test_call_site_verifier_rules_are_low_tier_only(self):
+        acceptance_policy.validate_policy_rules(
+            _policy_document(
+                rules=[
+                    {
+                        "artifact_kind": "callsite-risk-decision",
+                        "risk_tier": "low",
+                        "authority": "verifier-agent-allowed",
+                    }
+                ]
+            )
+        )
+        for tier in ("medium", "high", "critical"):
+            with self.subTest(tier=tier):
+                with self.assertRaises(acceptance_policy.AcceptanceError):
+                    acceptance_policy.validate_policy_rules(
+                        _policy_document(
+                            rules=[
+                                {
+                                    "artifact_kind": "callsite-risk-decision",
+                                    "risk_tier": tier,
+                                    "authority": "verifier-agent-allowed",
+                                }
+                            ]
+                        )
+                    )
 
     def test_duplicate_rules_are_refused(self):
         rule = {
@@ -2619,3 +2757,245 @@ def test_a_non_utf8_verification_record_is_a_problem_not_a_crash(tmp_path):
     records, problems = acceptance_policy.read_verification_records(tmp_path)
     assert records == []
     assert problems and "VR-bad.json" in problems[0]
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required to sign a policy")
+class Acceptance292AutoMechanicalPassTest(AcceptanceFixture):
+    """Chainlink #292: auto-on-mechanical-pass is a real, bounded authority."""
+
+    def write_low_boundary_policy(self, *, authority="auto-on-mechanical-pass", spot_check_rate=None):
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "boundary",
+                    "risk_tier": "low",
+                    "authority": authority,
+                }
+            ],
+            artifact_risk_tiers=[
+                {
+                    "path_glob": "crates/*/specs/_boundaries/*.json",
+                    "risk_tier": "low",
+                }
+            ],
+            spot_check_rate=spot_check_rate,
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def test_a_clean_mechanical_pass_is_approved_and_audited_as_auto(self):
+        self.write_low_boundary_policy()
+        record = self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        row = self.approval_rows()[-1]
+        self.assertEqual(
+            row["policy"]["authority"], acceptance_policy.AUTHORITY_AUTO
+        )
+        self.assertEqual(row["verification_record"]["id"], record["verification_id"])
+        self.assertFalse((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+
+    def test_a_not_applicable_check_is_not_a_mechanical_pass(self):
+        self.write_low_boundary_policy()
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+            checks=[
+                {"name": "validate", "status": "pass", "detail": None, "inputs": {}},
+                {"name": "gate:g18", "status": "not-applicable", "detail": "no prerequisite", "inputs": {}},
+            ],
+        )
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        pending = json.loads(
+            next(
+                (self.workspace / "ci" / "results" / "pending_human_steps").glob("*.json")
+            ).read_text()
+        )
+        self.assertIn("not a clean mechanical pass", pending["reason"])
+        self.assertTrue((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+
+    def test_a_deferred_check_named_as_passed_is_refused(self):
+        self.write_low_boundary_policy()
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+            checks=[
+                {"name": "validate", "status": "pass", "detail": None, "inputs": {}},
+                {"name": "record-signing", "status": "pass", "detail": "claimed", "inputs": {}},
+            ],
+        )
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        pending = json.loads(
+            next(
+                (self.workspace / "ci" / "results" / "pending_human_steps").glob("*.json")
+            ).read_text()
+        )
+        self.assertIn("deferred check(s) were recorded as passed", pending["reason"])
+
+    def test_auto_still_requires_os_separation(self):
+        self.write_low_boundary_policy()
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+            verifier_uid=1000,
+            verifier_username="author",
+        )
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        pending = json.loads(
+            next(
+                (self.workspace / "ci" / "results" / "pending_human_steps").glob("*.json")
+            ).read_text()
+        )
+        self.assertIn("OS", pending["reason"])
+        self.assertTrue((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+
+    def test_the_grant_reader_backs_a_clean_auto_record(self):
+        self.write_low_boundary_policy()
+        record = self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        backing = write_authorization.passing_verification_ids(self.workspace, descriptor)
+        self.assertIn(record["verification_id"], backing)
+
+    def test_the_grant_reader_refuses_a_not_applicable_auto_record(self):
+        self.write_low_boundary_policy()
+        record = self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+            checks=[
+                {"name": "validate", "status": "pass", "detail": None, "inputs": {}},
+                {
+                    "name": "gate:g18",
+                    "status": "not-applicable",
+                    "detail": "no prerequisite",
+                    "inputs": {},
+                },
+            ],
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        backing = write_authorization.passing_verification_ids(self.workspace, descriptor)
+        self.assertNotIn(record["verification_id"], backing)
+
+    def _callsite_report_and_decision(self, tier="low"):
+        fixture = ROOT / "tests" / "fixtures" / "callsites" / "crate_scheduler" / "src" / "lib.rs"
+        crate_root = self.workspace / "crates" / "scheduler"
+        (crate_root / "src").mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(fixture, crate_root / "src" / "lib.rs")
+        report = extract_crate(
+            crate_root,
+            self.workspace,
+            "crates_scheduler",
+            "crates/scheduler",
+            {"target": "x86_64-unknown-linux-gnu", "features": [], "cfg": []},
+        )
+        report_path = (
+            self.workspace / "ci" / "results" / "c_static" / "crates_scheduler.json"
+        )
+        self.write_json(report_path, report)
+        unresolved = [
+            row["callsite_id"]
+            for row in report["callsites"]
+            if row["call_class"] != "definite-direct-call"
+        ][0]
+        decisions_path = self.workspace / "decisions.json"
+        self.write_json(
+            decisions_path,
+            {
+                "schema_version": "1.0",
+                "decisions": [
+                    {
+                        "callsite_id": unresolved,
+                        "risk_tier": tier,
+                        "rationale": "low-risk intra-concept helper",
+                    }
+                ],
+            },
+        )
+        return report_path, decisions_path, unresolved
+
+    def test_a_sampled_call_site_decision_waits_for_a_human_spot_check(self):
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "boundary",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                },
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                },
+            ],
+            artifact_risk_tiers=[
+                {"path_glob": "crates/*/specs/_boundaries/*.json", "risk_tier": "low"}
+            ],
+            spot_check_rate=1.0,
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+        verification = self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        report_path, decisions_path, callsite_id = self._callsite_report_and_decision()
+        before = report_path.read_text()
+        base_args = [
+            "decide-callsites",
+            "--decisions", str(decisions_path),
+            "--reviewer", VERIFIER,
+            "--issuer-kind", "verifier-agent",
+            "--verification-id", verification["verification_id"],
+            "--policy", POLICY_REL,
+            "--decided-at", "2026-12-12",
+        ]
+        code, out, err = self.run_cli(*base_args)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("sampled for human spot-check", err)
+        self.assertEqual(report_path.read_text(), before)
+        self.assertTrue(
+            (self.workspace / "ci" / "results" / "pending_human_steps").is_dir()
+        )
+        # A human confirms, and the re-run records the low-tier decision with
+        # the verification id and policy hash in both the report and ledger.
+        code, out, err = self.spot_check(verification["verification_id"], "confirm")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_cli(*base_args)
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(report_path.read_text())
+        row = next(item for item in report["callsites"] if item["callsite_id"] == callsite_id)
+        self.assertEqual(
+            row["risk_review"]["verification_id"], verification["verification_id"]
+        )
+        self.assertEqual(row["risk_review"]["policy_sha256"], verification["policy"]["sha256"])
+        ledger = (
+            self.workspace / "ci" / "results" / "callsite_decisions.jsonl"
+        ).read_text().splitlines()[-1]
+        entry = json.loads(ledger)
+        self.assertEqual(entry["issuer_kind"], "verifier-agent")
+        self.assertEqual(entry["verification_id"], verification["verification_id"])
+        self.assertEqual(entry["policy_sha256"], verification["policy"]["sha256"])

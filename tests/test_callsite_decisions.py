@@ -16,11 +16,13 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import pipeline  # noqa: E402
+import acceptance_policy  # noqa: E402
 from callsite_decisions import (  # noqa: E402
     CallsiteDecisionError,
     DECISION_LOG_RELATIVE,
@@ -189,6 +191,168 @@ class DecisionWorkspaceTest(unittest.TestCase):
         return [str(f) for f in validate_workspace(
             self.workspace, callsite_report_dir_for(self.workspace)
         )]
+
+    # -- chainlink #292 low-tier verifier-agent lane -------------------------
+    def verifier_policy(self, *, authority=None, sha_char="1", tier="low"):
+        authority = authority or acceptance_policy.AUTHORITY_VERIFIER
+        return acceptance_policy.Policy(
+            path=self.workspace / "docs" / "acceptance-policy.json",
+            rel_path="docs/acceptance-policy.json",
+            sha256="sha256:" + sha_char * 64,
+            policy_id="AP-test",
+            version="test@1.0",
+            rules={("callsite-risk-decision", tier): authority},
+            signed=True,
+        )
+
+    def verification_record(
+        self,
+        policy,
+        *,
+        kind="callsite-risk-decision",
+        risk_tier="low",
+        verifier="verifier-01",
+        verifier_uid=1001,
+        author_uid=1000,
+        policy_sha=None,
+    ):
+        return {
+            "kind": "ligature.verification-record",
+            "verification_id": "VR-" + "a" * 16,
+            "result": "pass",
+            "artifact": {
+                "path": "ci/results/c_static/crates_scheduler.json",
+                "sha256": "sha256:" + "b" * 64,
+                "kind": kind,
+                "risk_tier": risk_tier,
+            },
+            "author": {
+                "identity": "author-01",
+                "run_id": "run-author",
+                "uid": author_uid,
+                "username": "author",
+            },
+            "verifier": {
+                "identity": verifier,
+                "run_id": "run-verifier",
+                "uid": verifier_uid,
+                "username": "verifier",
+            },
+            "policy": {
+                "path": policy.rel_path,
+                "sha256": policy_sha or policy.sha256,
+            },
+        }
+
+    def apply_as_verifier(self, policy, record, *, tier="low", reviewer="verifier-01"):
+        self.write_decisions(
+            *[
+                {"callsite_id": callsite_id, "tier": tier, "rationale": "low-risk helper"}
+                for callsite_id in self.unresolved_ids()
+            ]
+        )
+        with mock.patch.object(
+            acceptance_policy,
+            "current_os_identity",
+            return_value={"uid": 1001, "username": "verifier"},
+        ):
+            return apply_decisions(
+                workspace_root=self.workspace,
+                reports=load_reports(self.workspace, require_decision_provenance=False),
+                decisions=load_decisions_file(self.decisions_path),
+                reviewer=reviewer,
+                issuer_kind="verifier-agent",
+                decided_at="2026-11-18",
+                verification_record=record,
+                policy=policy,
+            )
+
+    def test_a_verifier_agent_low_tier_decision_carries_its_evidence(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        entry, count = self.apply_as_verifier(policy, record)
+        self.assertEqual(count, 1)
+        self.assertEqual(entry["issuer_kind"], "verifier-agent")
+        self.assertEqual(entry["verification_id"], record["verification_id"])
+        self.assertEqual(entry["policy_sha256"], policy.sha256)
+        self.assertEqual(
+            entry["decisions_hash"],
+            decisions_hash(
+                entry["reviewer"],
+                entry["issuer_kind"],
+                entry["decided_at"],
+                entry["decisions"],
+                verification_id=record["verification_id"],
+                policy_sha256=policy.sha256,
+            ),
+        )
+        report = json.loads(self.report_path.read_text())
+        record_row = next(
+            item for item in report["callsites"]
+            if item["callsite_id"] == self.unresolved_ids()[0]
+        )
+        self.assertEqual(record_row["risk_review"]["verification_id"], record["verification_id"])
+        self.assertEqual(record_row["risk_review"]["policy_sha256"], policy.sha256)
+        self.assertEqual(self.findings(), [])
+
+    def test_a_verifier_agent_may_not_make_a_medium_decision(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "low-tier"):
+            self.apply_as_verifier(policy, record, tier="medium")
+
+    def test_a_medium_tier_verification_cannot_authorize_a_low_decision(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy, risk_tier="medium")
+        with self.assertRaisesRegex(CallsiteDecisionError, "not a low-tier artifact"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_policy_that_leaves_call_sites_human_refuses_the_lane(self):
+        policy = self.verifier_policy(authority=acceptance_policy.AUTHORITY_HUMAN)
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "not verifier-agent-allowed"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_record_under_a_different_policy_is_refused(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy, policy_sha="sha256:" + "9" * 64)
+        with self.assertRaisesRegex(CallsiteDecisionError, "different signed policy"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_same_uid_verification_is_refused(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy, verifier_uid=1000)
+        with self.assertRaisesRegex(CallsiteDecisionError, "OS separation"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_reviewer_that_is_not_the_verifier_is_refused(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "not the verification record's verifier"):
+            self.apply_as_verifier(policy, record, reviewer="someone-else")
+
+    def test_a_non_passing_verification_record_is_refused(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        record["result"] = "fail"
+        with self.assertRaisesRegex(CallsiteDecisionError, "not 'pass'"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_report_that_loses_the_verifier_evidence_is_a_gap(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.apply_as_verifier(policy, record)
+        report = json.loads(self.report_path.read_text())
+        row = next(
+            item for item in report["callsites"]
+            if item["callsite_id"] == self.unresolved_ids()[0]
+        )
+        del row["risk_review"]["verification_id"]
+        self.write_report(report)
+        self.assertTrue(
+            any("verification_id" in finding for finding in self.findings()),
+            self.findings(),
+        )
 
     def test_a_recorded_decision_writes_the_tier_rationale_and_ledger(self):
         target = self.unresolved_ids()[0]
@@ -443,6 +607,21 @@ class DecisionWorkspaceTest(unittest.TestCase):
                 "--reviewer", "alice", "--issuer-kind", "supervisor",
             ])
         self.assertEqual(raised.exception.code, 2)
+
+    def test_verifier_agent_requires_a_verification_id(self):
+        self.write_decisions({
+            "callsite_id": self.unresolved_ids()[0],
+            "tier": "low",
+            "rationale": "low-risk helper",
+        })
+        code, _out, err = self.run_cli([
+            "--decisions", str(self.decisions_path),
+            "--reviewer", "verifier-01",
+            "--issuer-kind", "verifier-agent",
+            "--decided-at", "2026-11-18",
+        ])
+        self.assertEqual(code, 2)
+        self.assertIn("requires --verification-id", err)
 
     def test_all_decisions_can_clear_the_gate_r1_g16_decision_tier(self):
         import gate_r1_g16

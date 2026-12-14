@@ -919,6 +919,7 @@ def cmd_record_ruling(args: argparse.Namespace) -> int:
             verdict=args.verdict,
             descriptor_path=args.descriptor,
             ruled_at=args.ruled_at,
+            issuer_kind=args.issuer_kind,
         )
     except (PromotionReceiptError, ValueError, ProjectDescriptorError) as e:
         raise PipelineError(str(e))
@@ -1697,8 +1698,9 @@ def cmd_validate_callsites(args: argparse.Namespace) -> int:
 
 def cmd_decide_callsites(args: argparse.Namespace) -> int:
     """`ligature decide-callsites --decisions <file> --reviewer <name>
-    [--issuer-kind human] [--decided-at YYYY-MM-DD]` (chainlink #211): the
-    sanctioned writer for Stage 8A's human risk tiers.
+    [--issuer-kind human|verifier-agent] [--verification-id VR-...]
+    [--policy PATH] [--decided-at YYYY-MM-DD]` (chainlink #211, #292): the
+    sanctioned writer for Stage 8A's risk tiers.
 
     Every decision's `callsite_id` is resolved against a currently valid
     C_static report before anything is written -- an unknown id, a stale
@@ -1706,6 +1708,12 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
     set. Reports are written atomically and the decision ledger entry is
     appended last, so a failure leaves the workspace either unchanged or in
     the fail-closed state `validate-callsites` names explicitly.
+
+    `--issuer-kind verifier-agent` is bounded to low-tier decisions under a
+    signed policy rule, with a passing separated verification record under
+    that same policy; the entry and review block carry its id and the policy
+    hash, and the signed `spot_check_rate` can route the decision to a human
+    spot-check before it is recorded.
 
     Exit codes: 0 recorded; 2 invalid/refused input or a report set that is
     not currently valid (the author must fix or refresh it first)."""
@@ -1757,6 +1765,84 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
 
     try:
         decisions = callsite_decisions.load_decisions_file(args.decisions)
+        verification_record = None
+        policy = None
+        if args.issuer_kind == callsite_decisions.ISSUER_KIND_VERIFIER_AGENT:
+            if not args.verification_id:
+                print(
+                    "error: --issuer-kind verifier-agent requires --verification-id naming a "
+                    "passing verification record under the signed policy (chainlink #292)",
+                    file=sys.stderr,
+                )
+                return 2
+            descriptor = load_project_descriptor(
+                args.descriptor or (workspace / "project-descriptor.json"), workspace
+            )
+            policy_path = Path(args.policy) if args.policy else None
+            if policy_path is not None and not policy_path.is_absolute():
+                policy_path = workspace / policy_path
+            policy = acceptance_policy.load_policy(
+                workspace, descriptor, policy_path=policy_path
+            )
+            records, problems = acceptance_policy.read_verification_records(workspace)
+            if problems:
+                raise CallsiteDecisionError(
+                    "the verification directory contains unusable records, so no call-site "
+                    "decision can rely on it:\n"
+                    + "\n".join(f"  - {problem}" for problem in problems)
+                )
+            verification_record = next(
+                (
+                    item
+                    for item in records
+                    if item.get("verification_id") == args.verification_id
+                ),
+                None,
+            )
+            if verification_record is None:
+                raise CallsiteDecisionError(
+                    f"no verification record with id {args.verification_id!r} exists in "
+                    f"{acceptance_policy.VERIFICATION_DIR_REL}"
+                )
+            # Chainlink #292/#291: the same deterministic sampling as
+            # approve-stage. A selected decision is not written until a human
+            # confirms the spot check; re-running cannot re-roll it.
+            if acceptance_policy.spot_check_selected(
+                verification_record["verification_id"],
+                policy.sha256 or "",
+                policy.spot_check_rate,
+            ):
+                spot = acceptance_policy.spot_check_decision_for(
+                    workspace,
+                    verification_id=verification_record["verification_id"],
+                    policy_sha256=policy.sha256 or "",
+                    artifact_sha256=verification_record["artifact"]["sha256"],
+                )
+                if spot is None or spot.get("decision") != "confirm":
+                    artifact = verification_record["artifact"]
+                    reason = (
+                        f"call-site decision under {policy.rel_path} was deterministically "
+                        f"sampled for human spot-check (spot_check_rate "
+                        f"{policy.spot_check_rate:g}); confirm or reject verification "
+                        f"{verification_record['verification_id']} before recording it"
+                    )
+                    command = (
+                        "ligature spot-check-approval "
+                        f"--verification-id {shlex.quote(verification_record['verification_id'])} "
+                        '--decision confirm --reviewer "$REVIEWER"'
+                    )
+                    acceptance_policy.write_pending_step(
+                        workspace,
+                        stage="stage-8a",
+                        artifact_path=artifact["path"],
+                        artifact_sha256=artifact["sha256"],
+                        reason=reason,
+                        command=command,
+                        policy=policy,
+                        verification_id=verification_record["verification_id"],
+                    )
+                    print(f"error: {reason}", file=sys.stderr)
+                    return 2
         entry, report_count = callsite_decisions.apply_decisions(
             workspace_root=workspace,
             reports=reports,
@@ -1764,8 +1850,10 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
             reviewer=args.reviewer,
             issuer_kind=args.issuer_kind,
             decided_at=args.decided_at,
+            verification_record=verification_record,
+            policy=policy,
         )
-    except (CallsiteDecisionError, OSError) as e:
+    except (CallsiteDecisionError, OSError, AcceptanceError, PipelineError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -3690,9 +3778,11 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
     when a passing verification record from a different identity/run and the
     current signed policy exist, then promotes it through the ordinary
     `review_checkpoint.approve()` validator path and records the approval.
-    Human-required artifacts become pending-human records with a DRY=1
-    script; the batch continues, so one exception never stalls independent
-    work.
+    Chainlink #292: `auto-on-mechanical-pass` artifacts additionally require
+    every implemented check to have passed (no deferred check claimed as
+    passed). Human-required artifacts become pending-human records with a
+    DRY=1 script; the batch continues, so one exception never stalls
+    independent work.
     """
     workspace = Path(args.workspace).resolve()
     descriptor = load_project_descriptor(args.descriptor, workspace)
@@ -3741,7 +3831,10 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
 
         authority = acceptance_policy.policy_decision(policy, kind, risk_tier)
         draft_sha = acceptance_policy.sha256_file(draft)
-        if authority != acceptance_policy.AUTHORITY_VERIFIER:
+        if authority not in (
+            acceptance_policy.AUTHORITY_VERIFIER,
+            acceptance_policy.AUTHORITY_AUTO,
+        ):
             pending += 1
             reason = (
                 f"{kind} at {risk_tier} risk is human-required under "
@@ -3880,6 +3973,52 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 }
             )
             continue
+
+        # Chainlink #292: `auto-on-mechanical-pass` is stricter than a
+        # verifier approval. The record must show every implemented check
+        # passed (a not-applicable gate is not a pass) and no deferred check
+        # recorded as passed. The one-shot grant and the identity/run/OS
+        # separation above still apply.
+        if authority == acceptance_policy.AUTHORITY_AUTO:
+            mechanical_problem = acceptance_policy.mechanical_pass_problem(record)
+            if mechanical_problem is not None:
+                pending += 1
+                reason = (
+                    f"{kind} at {risk_tier} risk is auto-on-mechanical-pass, but verification "
+                    f"{record['verification_id']} is not a clean mechanical pass: "
+                    f"{mechanical_problem}"
+                )
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
 
         # Chainlink #291: deterministic spot-check sampling. The sample is a
         # pure function of the verification id and the signed policy hash, so
@@ -5890,6 +6029,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--ruled-at", default=None,
         help="YYYY-MM-DD date of the ruling (defaults to today)",
     )
+    record_ruling_p.add_argument(
+        "--issuer-kind", choices=["human"], default="human",
+        help=(
+            "human (the only lane): a ruling over promotion/closure artifacts is the human gate "
+            "accept-promotion and gate g14 enforce. Low-tier call-site decisions are recorded by "
+            "`decide-callsites --issuer-kind verifier-agent` under policy instead (#292)"
+        ),
+    )
     record_ruling_p.set_defaults(func=cmd_record_ruling)
 
     accept_policy_p = sub.add_parser(
@@ -6598,8 +6745,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--issuer-kind", choices=list(callsite_decisions.ISSUER_KINDS),
         default=callsite_decisions.ISSUER_KIND_HUMAN,
         help=(
-            "human (the only lane): G16's medium tier is explicitly a human decision, so no "
-            "supervisor identity can claim it"
+            "human (default) or, under a signed policy that allows low-tier call-site "
+            "decisions, verifier-agent with --verification-id/--policy. Medium/high/critical "
+            "decisions stay human-required (chainlink #292)"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--verification-id", default=None,
+        help=(
+            "passing verification record id that authorizes a verifier-agent low-tier decision; "
+            "required with --issuer-kind verifier-agent"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy governing a verifier-agent decision; "
+            "the default policy path is used when omitted"
         ),
     )
     decide_callsites_p.add_argument(

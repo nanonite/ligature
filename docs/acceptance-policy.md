@@ -169,7 +169,9 @@ Schema: [`docs/acceptance-policy-schema.json`](acceptance-policy-schema.json).
     {"artifact_kind": "boundary",    "risk_tier": "medium", "authority": "verifier-agent-allowed"},
     {"artifact_kind": "interaction", "risk_tier": "low",    "authority": "verifier-agent-allowed"},
     {"artifact_kind": "bridge",      "risk_tier": "medium", "authority": "verifier-agent-allowed"},
-    {"artifact_kind": "witness",     "risk_tier": "low",    "authority": "verifier-agent-allowed"}
+    {"artifact_kind": "witness",     "risk_tier": "low",    "authority": "verifier-agent-allowed"},
+    {"artifact_kind": "boundary",    "risk_tier": "low",    "authority": "auto-on-mechanical-pass"},
+    {"artifact_kind": "callsite-risk-decision", "risk_tier": "low", "authority": "verifier-agent-allowed"}
   ],
   "spot_check_rate": 0.1,
   "review": {"reviewer": "alice", "reviewed_at": "2026-12-12"}
@@ -189,8 +191,8 @@ The authority vocabulary is:
 | authority | meaning in this slice |
 |---|---|
 | `human-required` | The step is emitted as a pending-human record with a `DRY=1` script. It is never approved by an agent. |
-| `verifier-agent-allowed` | A verifier-agent may approve **only** with a passing verification record from a different identity and run, and only through a one-shot grant issued for that artifact and hash. |
-| `auto-on-mechanical-pass` | Accepted by the schema but **deferred**: the loader refuses a policy that uses it. Treating it as "verifier-agent-allowed" would be a silent semantic change; refusing it is stricter and honest. |
+| `verifier-agent-allowed` | A verifier-agent may approve **only** with a passing verification record from a different identity, run and OS user, and only through a one-shot grant issued for that artifact and hash. |
+| `auto-on-mechanical-pass` | Chainlink #292: accepted only for `concept`, `boundary`, `interaction`, `bridge` and `witness` at `low` risk. It still needs a passing, OS-separated verification record and the one-shot grant, but additionally the record's implemented checks must **all** be `pass` (a `not-applicable` gate is not a pass) and no deferred check may be recorded as passed. |
 
 Rules that cannot be overridden, whatever the file says (the loader refuses
 the policy rather than ignoring the rule):
@@ -200,10 +202,14 @@ the policy rather than ignoring the rule):
 * Any rule at `high` or `critical` risk tier is always `human-required`.
   This includes high-tier call-site decisions.
 * Only `concept`, `boundary`, `interaction`, `bridge` and `witness` may be
-  `verifier-agent-allowed` in this slice. Other kinds (evidence,
-  conflict-resolution, closure profiles, callsite decisions, promotion)
-  stay human-required even at low tier; widening that list is a later,
-  separately tested policy change.
+  `verifier-agent-allowed` at any non-high tier. Chainlink #292 also allows
+  `callsite-risk-decision` at `low` only; its `medium` tier is G16's explicit
+  human decision and `high`/`critical` stay human. Other kinds (evidence,
+  conflict-resolution, closure profiles, degradation records, promotion)
+  stay human-required even at low tier.
+* `auto-on-mechanical-pass` is accepted only for the five stage-artifact
+  kinds above at `low` risk. The loader refuses it for every other kind
+  (including evidence and call-site decisions) and for every other tier.
 
 `spot_check_rate` (chainlink #291) is a number in `0..1`, default `0`
 (none). It is part of the signed document, so an agent cannot lower it
@@ -364,8 +370,9 @@ environment the verifier agent will use.
 3. asks `policy_decision()`. Reserved/high-tier/unknown rules produce a
    pending-human record and **continue with other artifacts**, so one
    human-required artifact never stalls the batch;
-4. for `verifier-agent-allowed`, filters candidates on every rule below
-   before choosing the newest, then requires a verification record that
+4. for `verifier-agent-allowed` **and** `auto-on-mechanical-pass`, filters
+   candidates on every rule below before choosing the newest, then requires
+   a verification record that
    * matches this artifact's current draft SHA-256,
    * passed all implemented checks,
    * names the same verifier identity and run id as `--approver`/`--approver-run`,
@@ -377,6 +384,9 @@ environment the verifier agent will use.
      shadow an older separated one; when none survives, the pending reason
      and remedy name the specific condition (legacy record, same OS user, or
      wrong approving user);
+   `auto-on-mechanical-pass` additionally requires every implemented check
+   to have status `pass` and no deferred check to be recorded as passed
+   (chainlink #292); a `not-applicable` gate is not a mechanical pass.
 5. validates the draft and re-checks the draft/policy hashes *before* issuing
    the one-shot `verifier-agent` write grant for the exact target path
    (`authorize-write`, TTL ≤ 900 s, `note` must cite the verification id the
@@ -400,7 +410,26 @@ reader itself re-derives the lane's shape (one-shot, exact `specs/`/`evidence/`
 path) and requires the cited passing record to name the grant's issuer, the
 current signed policy hash, and the current staged-draft hash, so a
 hand-appended line that skips the writer -- or cites an old passing record for
-the same path -- still authorizes nothing (chainlink #286).
+the same path -- still authorizes nothing (chainlink #286). For an
+`auto-on-mechanical-pass` authority the reader also recomputes the
+"every implemented check passed" rule, so a grant backed by a `not-applicable`
+gate is inert (chainlink #292).
+
+### Low-tier call-site decisions under policy (chainlink #292)
+
+`decide-callsites --issuer-kind verifier-agent --verification-id VR-…
+--policy PATH` records **low-tier** call-site decisions only. It requires a
+signed policy rule `callsite-risk-decision/low → verifier-agent-allowed` and a
+passing, OS-separated verification record for a low-tier artifact under that
+same policy; `--reviewer` must be the record's verifier. The report's
+`risk_review` and the `ci/results/callsite_decisions.jsonl` entry carry the
+verification record id and policy hash, both bound by the entry's hash. A
+batch containing any `medium`, `high` or `critical` decision is refused for
+the agent lane, as is a report that later loses the evidence (G1b
+`decision_gaps`). When the signed `spot_check_rate` samples the verification,
+the decision is not written until `spot-check-approval` records a human
+`confirm`, exactly like a sampled `approve-stage` approval. The default
+`--issuer-kind human` lane is unchanged.
 
 `approve-stage` exits 0 when every artifact was approved, 3 when at least
 one is pending a human (the batch still processed the rest), and 1 when an
@@ -521,15 +550,31 @@ Implemented now:
     `acceptance-audit` is a read-only report of every approval and grant with
     artifact hash, verifier identity, verification id, policy hash, grant id
     and spot-check/revoked status.
+12. #292 auto and low-tier call-site decisions:
+    `auto-on-mechanical-pass` is implemented only for
+    concept/boundary/interaction/bridge/witness at `low` risk. It keeps the
+    same two-key path (separated verification record plus one-shot grant) and
+    additionally requires every implemented check to be `pass` (a
+    `not-applicable` gate is not a pass) and no deferred check recorded as
+    passed; the grant reader recomputes the same rule.
+    `decide-callsites --issuer-kind verifier-agent` records low-tier call-site
+    decisions only, under a signed policy rule and a passing, OS-separated
+    low-tier verification under that same policy; the report's `risk_review`
+    and ledger entry carry the verification id and policy hash, and the signed
+    `spot_check_rate` samples the decision for a human confirm. Promotion
+    accept, closure, policy edits, risk-tier lowering and medium/high/critical
+    call-site decisions remain human-required regardless of policy.
 
 Deferred, explicitly (not silently weakened):
 
-* `auto-on-mechanical-pass` (schema value refused by the loader).
-* Verifier-agent approval for evidence, conflict-resolution, callsite
-  decisions, promotion and closure — those stay human-required.
-* `decide-callsites --issuer-kind verifier-agent`, `record-ruling` and
-  `accept-promotion` under policy. `callsite_decisions.ISSUER_KINDS` remains
-  `human` only in this slice; that is stricter than the proposal.
+* Verifier-agent approval for evidence, conflict-resolution, closure
+  profiles, degradation records, promotion and closure — those stay
+  human-required.
+* `record-ruling` and `accept-promotion` under policy; both remain human-only.
+  `record-ruling --issuer-kind` accepts `human` only. Low-tier call-site
+  decisions use `decide-callsites --issuer-kind verifier-agent` (§6).
+* High/critical call-site decisions and every risk-tier-lowering step remain
+  human-required regardless of policy.
 * Source-level `adversary-table`/constraint coverage beyond G1a/G2+.
 * Cryptographic signing of the verification/approval **records** (the policy
   itself is now SSH-signed). The repo-wide audit-trail model is retained for

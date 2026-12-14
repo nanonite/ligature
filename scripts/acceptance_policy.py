@@ -49,6 +49,11 @@ The rules that are structural rather than flag-driven:
 * Reserved kinds (`promotion`, `closure`, `risk-tier-lowering`, `policy`)
   and every high/critical risk tier are always human-required. The loader
   refuses a policy that tries to say otherwise.
+* Chainlink #292: `auto-on-mechanical-pass` is honored only for the five
+  low-tier stage-artifact kinds, and `approve-stage` additionally requires a
+  verification record whose implemented checks all passed. Low-tier call-site
+  decisions may be `verifier-agent-allowed`; medium/high/critical call-site
+  decisions stay human-required.
 * The policy path must be inside `protected_roots` and outside
   `allowed_roots`; the policy engine never issues a verifier-agent grant for
   it.
@@ -157,13 +162,27 @@ ARTIFACT_KINDS = (
     "risk-tier-lowering",
 )
 
-#: The only kinds this slice lets a verifier-agent approve. Everything else
-#: stays human-required even if a policy names it, because approving those
-#: carries a class of judgment this slice has not encoded (and the issue's
-#: hard rules reserve several of them outright).
+#: The kinds this slice lets a verifier-agent approve at any non-high tier.
+#: Everything else stays human-required even if a policy names it, because
+#: approving those carries a class of judgment this slice has not encoded
+#: (and the issue's hard rules reserve several of them outright).
 AGENT_ELIGIBLE_KINDS = frozenset(
     {"concept", "boundary", "interaction", "bridge", "witness"}
 )
+
+#: Chainlink #292: `auto-on-mechanical-pass` is implemented for exactly these
+#: five stage-artifact kinds at `low` risk, and nowhere else. It is stricter
+#: than verifier-agent approval (see `mechanical_pass_problem`). Spelled out
+#: rather than aliased to `AGENT_ELIGIBLE_KINDS`, so a later widening of the
+#: verifier lane cannot silently widen the auto lane.
+AUTO_ELIGIBLE_KINDS = frozenset(
+    {"concept", "boundary", "interaction", "bridge", "witness"}
+)
+
+#: Chainlink #292: low-tier call-site risk decisions may be made by a
+#: verifier-agent under a signed policy rule. G16's medium tier, and every
+#: high/critical decision, remain human choices.
+LOW_TIER_AGENT_KINDS = frozenset({"callsite-risk-decision"})
 
 #: Never agent-approvable, whatever the policy says. The issue names these
 #: explicitly; the loader refuses a policy that tries to override them.
@@ -870,11 +889,23 @@ def validate_policy_rules(document: dict) -> None:
         seen.add(key)
 
         if authority == AUTHORITY_AUTO:
-            raise AcceptanceError(
-                f"{context}: authority {AUTHORITY_AUTO!r} is not implemented in this release "
-                "(deferred, chainlink #283). Silently treating it as verifier-agent approval "
-                "would change the policy's meaning, so it is refused"
-            )
+            # Chainlink #292: auto is implemented, but only for the five
+            # low-tier stage artifact kinds. It never applies to evidence,
+            # call-site decisions, promotion/closure/policy/risk-tier
+            # lowering, or any medium/high/critical tier. Refusing the
+            # policy is stricter than silently downgrading it to a verifier
+            # approval.
+            if kind not in AUTO_ELIGIBLE_KINDS:
+                raise AcceptanceError(
+                    f"{context}: authority {AUTHORITY_AUTO!r} is only implemented for "
+                    f"{', '.join(sorted(AUTO_ELIGIBLE_KINDS))} at low risk; {kind!r} stays "
+                    "human-required"
+                )
+            if tier != "low":
+                raise AcceptanceError(
+                    f"{context}: authority {AUTHORITY_AUTO!r} is only implemented at low risk; "
+                    f"{tier!r} risk stays human-required"
+                )
         if authority == AUTHORITY_VERIFIER:
             if kind in ALWAYS_HUMAN_KINDS:
                 raise AcceptanceError(
@@ -886,10 +917,20 @@ def validate_policy_rules(document: dict) -> None:
                     f"{context}: {tier!r} risk is always human-required and cannot be made "
                     "verifier-agent-allowed"
                 )
-            if kind not in AGENT_ELIGIBLE_KINDS:
+            if kind in LOW_TIER_AGENT_KINDS:
+                # Chainlink #292: only a low-tier call-site decision may be
+                # made by a verifier-agent. Medium is G16's explicit human
+                # decision and high/critical are already refused above.
+                if tier != "low":
+                    raise AcceptanceError(
+                        f"{context}: {kind!r} may only be verifier-agent-allowed at low risk; "
+                        f"{tier!r} risk stays human-required"
+                    )
+            elif kind not in AGENT_ELIGIBLE_KINDS:
                 raise AcceptanceError(
                     f"{context}: {kind!r} is not verifier-agent-eligible in this release; only "
-                    f"{', '.join(sorted(AGENT_ELIGIBLE_KINDS))} may be agent-approved"
+                    f"{', '.join(sorted(AGENT_ELIGIBLE_KINDS))} and low-tier "
+                    f"{', '.join(sorted(LOW_TIER_AGENT_KINDS))} may be agent-approved"
                 )
 
 
@@ -1806,12 +1847,13 @@ def load_policy(
 
 
 def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
-    """Who may approve this artifact: `human-required` or
-    `verifier-agent-allowed`.
+    """Who may approve this artifact: `human-required`,
+    `verifier-agent-allowed` or `auto-on-mechanical-pass`.
 
-    A pair with no rule is human-required. The reserved categories and the
-    high/critical ceiling are re-applied here as well as in the loader, so a
-    policy object constructed by a caller cannot bypass them.
+    A pair with no rule is human-required. The reserved categories, the
+    high/critical ceiling, the low-tier-only call-site rule and the
+    low-tier-only auto rule are re-applied here as well as in the loader, so
+    a policy object constructed by a caller cannot bypass them.
     """
     if artifact_kind not in ARTIFACT_KINDS:
         raise AcceptanceError(f"unknown artifact kind {artifact_kind!r}")
@@ -1821,15 +1863,21 @@ def policy_decision(policy: Policy, artifact_kind: str, risk_tier: str) -> str:
         return AUTHORITY_HUMAN
     if artifact_kind in ALWAYS_HUMAN_KINDS or risk_tier in ALWAYS_HUMAN_TIERS:
         return AUTHORITY_HUMAN
-    if artifact_kind not in AGENT_ELIGIBLE_KINDS:
-        return AUTHORITY_HUMAN
     authority = policy.rule(artifact_kind, risk_tier)
+    if artifact_kind in LOW_TIER_AGENT_KINDS:
+        # Chainlink #292: a low-tier call-site decision only; medium/high/
+        # critical stay human even if a constructed Policy names otherwise.
+        if risk_tier != "low":
+            return AUTHORITY_HUMAN
+        return AUTHORITY_VERIFIER if authority == AUTHORITY_VERIFIER else AUTHORITY_HUMAN
+    if artifact_kind not in AUTO_ELIGIBLE_KINDS:
+        return AUTHORITY_HUMAN
     if authority == AUTHORITY_AUTO:
-        # The loader refuses this, but a hand-constructed Policy must not
-        # pass through as an approval either.
-        raise AcceptanceError(
-            f"authority {AUTHORITY_AUTO!r} is not implemented; treat it as human-required"
-        )
+        # Chainlink #292: auto is a real authority now, but only at low risk
+        # for the five eligible kinds. Anything else is human-required; the
+        # loader refuses the policy outright, and a hand-constructed Policy
+        # gets the fail-closed answer instead of an approval.
+        return AUTHORITY_AUTO if risk_tier == "low" else AUTHORITY_HUMAN
     return AUTHORITY_VERIFIER if authority == AUTHORITY_VERIFIER else AUTHORITY_HUMAN
 
 
@@ -2047,6 +2095,49 @@ def has_os_evidence(record: dict) -> bool:
         and all(name in author for name in _OS_EVIDENCE_FIELDS)
         and all(name in verifier for name in _OS_EVIDENCE_FIELDS)
     )
+
+
+def mechanical_pass_problem(record: dict) -> str | None:
+    """Why a verification record is not a clean mechanical pass (chainlink #292).
+
+    `auto-on-mechanical-pass` is stronger than a verifier-agent approval: the
+    deterministic checks must ALL have status `pass` (a `not-applicable` check
+    did not run, so it is not a pass), and a deferred check may never be
+    recorded as passed. Deferred checks are named in `deferred_checks`; the
+    overlap test catches a record that moved one of them into `checks` to
+    claim a verdict the pipeline did not make.
+
+    Returns None when every implemented check passed, otherwise the one line
+    a pending-human reason can quote.
+    """
+    if not isinstance(record, dict):
+        return "verification record is not an object"
+    if record.get("result") != "pass":
+        return f"verification result is {record.get('result')!r}, not 'pass'"
+    checks = record.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return "verification record carries no checks"
+    not_passed = [
+        f"{check.get('name')}={check.get('status')}"
+        for check in checks
+        if not isinstance(check, dict) or check.get("status") != "pass"
+    ]
+    if not_passed:
+        return "not every deterministic check passed: " + ", ".join(not_passed)
+    deferred = record.get("deferred_checks") or []
+    passed_names = {
+        check.get("name")
+        for check in checks
+        if isinstance(check, dict) and check.get("status") == "pass"
+    }
+    deferred_passed = sorted(name for name in deferred if name in passed_names)
+    if deferred_passed:
+        return (
+            "deferred check(s) were recorded as passed: "
+            + ", ".join(deferred_passed)
+            + "; a deferred check is named, never passed"
+        )
+    return None
 
 
 def _verification_id_inputs(record: dict) -> dict:

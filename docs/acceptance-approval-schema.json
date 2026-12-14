@@ -183,7 +183,11 @@
         },
         "authority": {
           "type": "string",
-          "const": "verifier-agent-allowed"
+          "enum": [
+            "verifier-agent-allowed",
+            "auto-on-mechanical-pass"
+          ],
+          "description": "The signed policy authority this approval used. `auto-on-mechanical-pass` additionally required every implemented verification check to pass (chainlink #292)."
         }
       }
     },

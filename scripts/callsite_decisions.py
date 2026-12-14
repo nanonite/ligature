@@ -30,8 +30,14 @@ The trust model is the same audit-trail model every other checkpoint uses: it
 is not a cryptographic signature, and an agent able to run the command could
 still name a human. What it forecloses is the *silent* path -- a tier moving
 without a named reviewer, a date, a rationale, and a ledger entry bound to the
-exact decision. ``--issuer-kind`` accepts only ``human``: G16's medium tier is
-explicitly a human decision, so there is no supervisor lane to claim.
+exact decision.
+
+Chainlink #292 adds one bounded agent lane: with `--issuer-kind verifier-agent`
+(and `--verification-id`/`--policy`), a verifier-agent may record **low-tier**
+decisions only, under a signed policy that allows `callsite-risk-decision` at
+`low`, with a passing separated verification record under that same policy.
+The ledger entry and the report's review block then carry the verification
+record id and policy hash; medium/high/critical decisions stay human-required.
 """
 from __future__ import annotations
 
@@ -49,7 +55,19 @@ DECISION_ENTRY_KIND = "callsite-risk-decisions"
 DECISION_SCHEMA_VERSION = "1.0"
 DECISION_TIERS = ("critical", "high", "medium", "low")
 ISSUER_KIND_HUMAN = "human"
-ISSUER_KINDS = (ISSUER_KIND_HUMAN,)
+#: Chainlink #292: a low-tier call-site decision may be made by a
+#: verifier-agent under a signed policy rule. Medium/high/critical decisions
+#: stay human.
+ISSUER_KIND_VERIFIER_AGENT = "verifier-agent"
+ISSUER_KINDS = (ISSUER_KIND_HUMAN, ISSUER_KIND_VERIFIER_AGENT)
+
+#: The winning tier a verifier-agent may record. Evaluated per decision, not
+#: per report: a batch that includes a medium/high/critical decision is
+#: refused for the verifier lane.
+VERIFIER_AGENT_MAX_TIER = "low"
+
+#: The accepted-policy artifact kind a call-site decision is governed by.
+CALLSITE_POLICY_KIND = "callsite-risk-decision"
 
 _DECISION_FIELDS = frozenset({"callsite_id", "risk_tier", "tier", "rationale", "report_id"})
 _DOCUMENT_FIELDS = frozenset({"schema_version", "decisions"})
@@ -199,13 +217,23 @@ def _ordered_decisions(decisions: list[dict]) -> list[dict]:
     return sorted(normalized, key=lambda item: (item["report_id"], item["callsite_id"]))
 
 
-def decisions_hash(reviewer: str, issuer_kind: str, decided_at: str, decisions: list[dict]) -> str:
+def decisions_hash(
+    reviewer: str,
+    issuer_kind: str,
+    decided_at: str,
+    decisions: list[dict],
+    *,
+    verification_id: str | None = None,
+    policy_sha256: str | None = None,
+) -> str:
     """SHA-256 over the exact reviewed binding.
 
     The ledger is an audit trail, not a signature (the same model
     ``human_rulings.jsonl`` and ``review_log.jsonl`` use), but binding the
     hash to reviewer/date/tiers/rationales means a damaged or partially
     edited line is detectable on read instead of silently authoritative.
+    Chainlink #292: a verifier-agent entry also binds the verification
+    record id and signed-policy hash it relied on.
     """
     payload = {
         "reviewer": reviewer,
@@ -213,6 +241,10 @@ def decisions_hash(reviewer: str, issuer_kind: str, decided_at: str, decisions: 
         "decided_at": decided_at,
         "decisions": _ordered_decisions(decisions),
     }
+    if verification_id is not None:
+        payload["verification_id"] = verification_id
+    if policy_sha256 is not None:
+        payload["policy_sha256"] = policy_sha256
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -292,6 +324,9 @@ def _ledger_entry(
     issuer_kind: str,
     decided_at: str,
     resolved: list[tuple[Path, dict, dict, dict]],
+    *,
+    verification_id: str | None = None,
+    policy_sha256: str | None = None,
 ) -> dict:
     decisions = [
         {
@@ -303,15 +338,123 @@ def _ledger_entry(
         for _path, report, record, decision in resolved
     ]
     decisions = _ordered_decisions(decisions)
-    return {
+    entry = {
         "kind": DECISION_ENTRY_KIND,
         "reviewer": reviewer,
         "issuer_kind": issuer_kind,
         "decided_at": decided_at,
         "logged_at": datetime.now(timezone.utc).isoformat(),
         "decisions": decisions,
-        "decisions_hash": decisions_hash(reviewer, issuer_kind, decided_at, decisions),
+        "decisions_hash": decisions_hash(
+            reviewer,
+            issuer_kind,
+            decided_at,
+            decisions,
+            verification_id=verification_id,
+            policy_sha256=policy_sha256,
+        ),
     }
+    if verification_id is not None:
+        entry["verification_id"] = verification_id
+    if policy_sha256 is not None:
+        entry["policy_sha256"] = policy_sha256
+    return entry
+
+
+def _validate_verifier_lane(
+    decisions: list[dict],
+    reviewer: str,
+    verification_record: dict | None,
+    policy,
+) -> tuple[str, str]:
+    """Validate the chainlink #292 low-tier call-site verifier lane.
+
+    Returns the ``(verification_id, policy_sha256)`` the decision must carry.
+    Refuses anything that would widen it: a non-low decision, a policy that
+    does not allow low-tier call-site decisions, a missing/non-passing
+    record, a different policy, a record that is not itself a low-tier
+    verification, or an author/verifier split that is not separated.
+    """
+    # Lazy import keeps this module usable by callers that do not load the
+    # whole acceptance-policy engine (and avoids a module-level cycle through
+    # write_authorization).
+    import acceptance_policy
+
+    if policy is None or not policy.signed or policy.revoked:
+        raise CallsiteDecisionError(
+            "--issuer-kind verifier-agent requires a current signed acceptance policy: sign one "
+            "with `ligature sign-acceptance-policy --reviewer <human> ...` and pass --policy"
+        )
+    decision = acceptance_policy.policy_decision(
+        policy, CALLSITE_POLICY_KIND, VERIFIER_AGENT_MAX_TIER
+    )
+    if decision != acceptance_policy.AUTHORITY_VERIFIER:
+        raise CallsiteDecisionError(
+            f"the signed policy says {CALLSITE_POLICY_KIND!r} at "
+            f"{VERIFIER_AGENT_MAX_TIER!r} is {decision}, not verifier-agent-allowed; a "
+            "verifier-agent cannot make this call-site decision"
+        )
+    not_low = sorted(
+        {item["risk_tier"] for item in decisions if item["risk_tier"] != VERIFIER_AGENT_MAX_TIER}
+    )
+    if not_low:
+        raise CallsiteDecisionError(
+            "a verifier-agent may only make low-tier call-site decisions; "
+            f"{', '.join(not_low)} decisions stay human-required"
+        )
+    if verification_record is None:
+        raise CallsiteDecisionError(
+            "--issuer-kind verifier-agent requires --verification-id naming a passing verification "
+            "record (chainlink #292)"
+        )
+    result = verification_record.get("result")
+    if result != "pass":
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} is {result!r}, "
+            "not 'pass'; it cannot authorize a call-site decision"
+        )
+    artifact = verification_record.get("artifact") or {}
+    if not isinstance(artifact, dict) or not artifact.get("path"):
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} carries no "
+            "artifact binding; it cannot authorize a call-site decision"
+        )
+    if artifact.get("risk_tier") != VERIFIER_AGENT_MAX_TIER:
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} is for "
+            f"{artifact.get('risk_tier')!r} risk, not a low-tier artifact; a low-tier call-site "
+            "decision needs a low-tier verification"
+        )
+    recorded_policy = verification_record.get("policy") or {}
+    if policy.sha256 is None or recorded_policy.get("sha256") != policy.sha256:
+        raise CallsiteDecisionError(
+            "the verification record was made under a different signed policy "
+            f"(recorded {recorded_policy.get('sha256')!r}, current {policy.sha256!r}); re-run "
+            "verify-stage under the current policy"
+        )
+    verifier = verification_record.get("verifier") or {}
+    author = verification_record.get("author") or {}
+    if verifier.get("identity") != reviewer:
+        raise CallsiteDecisionError(
+            f"--reviewer {reviewer!r} is not the verification record's verifier "
+            f"{verifier.get('identity')!r}; the verifier that ran the checks makes the decision"
+        )
+    if (
+        author.get("identity") == verifier.get("identity")
+        or author.get("run_id") == verifier.get("run_id")
+    ):
+        raise CallsiteDecisionError(
+            "the verification record does not separate the author from the verifier by identity "
+            "and run id"
+        )
+    separation_error = acceptance_policy.os_separation_error(
+        author, verifier, acceptance_policy.current_os_identity()
+    )
+    if separation_error is not None:
+        raise CallsiteDecisionError(
+            f"the verification record does not prove OS separation: {separation_error}"
+        )
+    return verification_record["verification_id"], policy.sha256
 
 
 def apply_decisions(
@@ -322,6 +465,8 @@ def apply_decisions(
     issuer_kind: str = ISSUER_KIND_HUMAN,
     decided_at: str | None = None,
     log_path: Path | None = None,
+    verification_record: dict | None = None,
+    policy=None,
 ) -> tuple[dict, int]:
     """Apply validated decisions to *currently valid* reports and record them.
 
@@ -332,18 +477,35 @@ def apply_decisions(
     reports are restored: a human tier with no ledger entry would be invalid
     (by design), so the failure direction is "nothing changed", not "reports
     carry a decision the ledger never recorded".
+
+    Chainlink #292: ``issuer_kind="verifier-agent"`` is accepted only for
+    low-tier decisions under a signed policy that allows them, with a passing
+    separated verification record under that same policy. The entry and the
+    written review block then carry the verification record id and policy
+    hash.
     """
     reviewer = _require_nonempty_text(reviewer, "--reviewer", "decide-callsites")
     if issuer_kind not in ISSUER_KINDS:
         raise CallsiteDecisionError(
-            f"--issuer-kind {issuer_kind!r} must be one of {', '.join(ISSUER_KINDS)}; "
-            "G16's medium tier is a human decision, not a supervisor one"
+            f"--issuer-kind {issuer_kind!r} must be one of {', '.join(ISSUER_KINDS)}"
         )
     if not decisions:
         raise CallsiteDecisionError("no decisions to record")
     decided_at = _require_date(decided_at or _today(), "--decided-at")
     if log_path is None:
         log_path = decision_log_path(workspace_root)
+
+    verification_id: str | None = None
+    policy_sha256: str | None = None
+    if issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
+        verification_id, policy_sha256 = _validate_verifier_lane(
+            decisions, reviewer, verification_record, policy
+        )
+    elif verification_record is not None or policy is not None:
+        raise CallsiteDecisionError(
+            "--verification-id/--policy are only meaningful with --issuer-kind verifier-agent; "
+            "a human call-site decision does not claim an agent verification"
+        )
 
     resolved = _resolve_targets(decisions, reports)
 
@@ -360,13 +522,24 @@ def apply_decisions(
                 )
         record["risk_tier"] = decision["risk_tier"]
         record["risk_tier_source"] = "human"
-        record["risk_review"] = {
+        review = {
             "reviewer": reviewer,
             "reviewed_at": decided_at,
             "rationale": decision["rationale"],
         }
+        if verification_id is not None:
+            review["verification_id"] = verification_id
+            review["policy_sha256"] = policy_sha256
+        record["risk_review"] = review
 
-    entry = _ledger_entry(reviewer, issuer_kind, decided_at, resolved)
+    entry = _ledger_entry(
+        reviewer,
+        issuer_kind,
+        decided_at,
+        resolved,
+        verification_id=verification_id,
+        policy_sha256=policy_sha256,
+    )
 
     log_existed = log_path.exists()
     original_size = log_path.stat().st_size if log_existed else 0
@@ -447,6 +620,24 @@ def _read_entries(log_path: Path) -> tuple[list[dict], list[str]]:
                 f"{DECISION_ENTRY_KIND!r} entry"
             )
             continue
+        verification_id = entry.get("verification_id")
+        policy_sha256 = entry.get("policy_sha256")
+        if issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
+            if (
+                not isinstance(verification_id, str) or not verification_id.strip()
+                or not isinstance(policy_sha256, str) or not policy_sha256.strip()
+            ):
+                problems.append(
+                    f"call-site decision ledger {log_path} line {lineno} is a verifier-agent "
+                    "decision without a verification record id and policy hash"
+                )
+                continue
+        elif verification_id is not None or policy_sha256 is not None:
+            problems.append(
+                f"call-site decision ledger {log_path} line {lineno} is a human decision that "
+                "claims an agent verification record; refusing the entry"
+            )
+            continue
         try:
             _require_date(decided_at, "decided_at")
         except CallsiteDecisionError as e:
@@ -475,7 +666,14 @@ def _read_entries(log_path: Path) -> tuple[list[dict], list[str]]:
             )
             continue
 
-        expected = decisions_hash(reviewer, issuer_kind, decided_at, shaped)
+        expected = decisions_hash(
+            reviewer,
+            issuer_kind,
+            decided_at,
+            shaped,
+            verification_id=verification_id,
+            policy_sha256=policy_sha256,
+        )
         if recorded_hash != expected:
             problems.append(
                 f"call-site decision ledger {log_path} line {lineno} does not hash to its own "
@@ -555,6 +753,16 @@ def decision_gaps(workspace_root: Path, report: dict, log_path: Path | None = No
             mismatches.append(
                 f"reviewed_at {review.get('reviewed_at')!r} (ledger {entry['decided_at']!r})"
             )
+        if entry.get("issuer_kind") == ISSUER_KIND_VERIFIER_AGENT:
+            # Chainlink #292: a verifier-agent decision must carry the exact
+            # verification record and signed-policy hash the ledger entry
+            # bound; a hand-edited review block or a lost field is a gap.
+            if review.get("verification_id") != entry.get("verification_id"):
+                mismatches.append("verification_id")
+            if review.get("policy_sha256") != entry.get("policy_sha256"):
+                mismatches.append("policy_sha256")
+        elif review.get("verification_id") is not None or review.get("policy_sha256") is not None:
+            mismatches.append("unexpected verifier-agent reference on a human decision")
         if mismatches:
             gaps.append(
                 f"{callsite_id}: the human tier does not match the latest decision recorded in "

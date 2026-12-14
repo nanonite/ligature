@@ -87,7 +87,7 @@
       "minimum": 0,
       "maximum": 1,
       "default": 0,
-      "description": "Chainlink #291: fraction (0..1) of verifier-agent approvals the human wants deterministically spot-checked. 0 means none. approve-stage samples each passing verification by hashing its verification id and this policy's SHA-256 (no randomness), routes a selected approval to a pending-human step, and only a human spot-check confirm lets it proceed. The value is part of the signed policy, so lowering it without a fresh human signature is refused."
+      "description": "Chainlink #291/#293: fraction (0..1) of verifier-agent approvals the human wants spot-checked. 0 means none. A non-zero value requires approve-stage (and the low-tier call-site lane) to consult a human-sealed commit-reveal sampling batch: a signed commitment to a 256-bit secret, a signed ordered candidate manifest, and a signed secret reveal. Selection is HMAC-SHA256(secret, canonical_candidate) < rate*2^256, so an agent cannot see or steer the sample by re-rolling a draft or verification run. The value is part of the signed policy, so lowering it without a fresh human signature is refused."
     },
     "spot_check": {
       "type": "object",

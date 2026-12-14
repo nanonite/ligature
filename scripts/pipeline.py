@@ -1716,7 +1716,10 @@ def _write_callsite_spot_check_remedy(workspace: Path, error) -> None:
             command=(
                 "ligature spot-check-approval "
                 f"--verification-id {shlex.quote(error.verification_id)} "
-                '--decision confirm --reviewer "$REVIEWER"'
+                f"--batch-id {shlex.quote(getattr(error, 'batch_id', None) or '<batch>')} "
+                '--decision confirm --reviewer "$REVIEWER" '
+                '--signing-key "$POLICY_SIGNING_KEY" '
+                '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
             ),
             policy=error.policy,
             verification_id=error.verification_id,
@@ -1799,7 +1802,25 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        decisions = callsite_decisions.load_decisions_file(args.decisions)
+        raw_decisions = Path(args.decisions)
+        decisions_path = (
+            raw_decisions if raw_decisions.is_absolute() else workspace / raw_decisions
+        )
+        try:
+            decisions_path.resolve().relative_to(workspace.resolve())
+        except ValueError:
+            raise CallsiteDecisionError(
+                f"decisions file {decisions_path} is outside the workspace {workspace} -- "
+                "refusing"
+            )
+        if args.issuer_kind == callsite_decisions.ISSUER_KIND_HUMAN and (
+            args.verification_id is not None or args.policy is not None
+        ):
+            raise CallsiteDecisionError(
+                "--verification-id/--policy are only meaningful with --issuer-kind "
+                "verifier-agent; a human call-site decision does not claim an agent verification"
+            )
+        decisions = callsite_decisions.load_decisions_file(decisions_path)
         verification_record = None
         policy = None
         if args.issuer_kind == callsite_decisions.ISSUER_KIND_VERIFIER_AGENT:
@@ -3547,7 +3568,7 @@ def _verify_callsite_decisions_batch(
 
     try:
         proposals = callsite_decisions.load_decisions_file(decisions_path)
-        current_reports = load_callsite_reports(workspace)
+        current_reports = load_callsite_reports(workspace, require_decision_provenance=False)
         _resolved, batch = callsite_decisions.resolve_decision_batch(
             workspace, current_reports, proposals
         )
@@ -3589,7 +3610,7 @@ def _verify_callsite_decisions_batch(
         # failed check, not a silent pass.
         try:
             documents = callsite_decisions.load_decisions_file(decisions_path)
-            reports_now = load_callsite_reports(workspace)
+            reports_now = load_callsite_reports(workspace, require_decision_provenance=False)
             callsite_decisions.resolve_decision_batch(workspace, reports_now, documents)
             return []
         except (CallsiteDecisionError, OSError) as exc:
@@ -3794,6 +3815,12 @@ def _matching_verifications(
             continue
         recorded_policy = record.get("policy") or {}
         if policy is None or recorded_policy.get("sha256") != policy.sha256:
+            continue
+        # Chainlink #293: the record must name the acceptance event it was
+        # made under. Re-accepting identical bytes is a new event, so an old
+        # record is stale even though its policy hash still matches.
+        expected_event = getattr(policy, "event_hash", None)
+        if expected_event is not None and recorded_policy.get("event_sha256") != expected_event:
             continue
         matches.append(record)
     return matches
@@ -4175,30 +4202,96 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 )
                 continue
 
-        # Chainlink #291: deterministic spot-check sampling. The sample is a
-        # pure function of the verification id and the signed policy hash, so
-        # re-running approve-stage cannot re-roll it. A selected approval is a
-        # pending-human step until a human spot-check says `confirm`; `reject`
-        # (or no decision) never auto-approves and keeps the artifact pending.
-        if policy.signed and not policy.revoked:
-            sampled = acceptance_policy.spot_check_selected(
-                record["verification_id"],
-                policy.sha256 or "",
-                policy.spot_check_rate,
+        # Chainlink #293: commit-reveal sampling replaces the old
+        # `sha256(verification_id, policy_sha256)` selector. A candidate has
+        # no sampling authority until a human-sealed batch is closed, and the
+        # selection is HMAC-SHA256 over the revealed batch secret, so an agent
+        # cannot grind a draft or a verifier-run id to avoid the sample.
+        sampling_status = "not-covered"
+        sampling_batch = None
+        sampling_active = bool(
+            policy.signed and not policy.revoked and policy.spot_check_rate > 0
+        )
+        if sampling_active:
+            try:
+                sampling_status, sampling_batch = acceptance_policy.sampling_decision_for(
+                    workspace,
+                    descriptor,
+                    verification_id=record["verification_id"],
+                    verification_sha256=record["record_sha256"],
+                    artifact_path=record["artifact"]["path"],
+                    artifact_sha256=draft_sha,
+                    policy_path=policy.rel_path or "",
+                    policy_sha256=policy.sha256 or "",
+                    policy_event_sha256=policy.event_hash or "",
+                )
+            except AcceptanceError as exc:
+                failures += 1
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "failed",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+        if sampling_active and sampling_status in ("not-covered", "pending"):
+            pending += 1
+            if sampling_status == "pending":
+                reason = (
+                    f"approval {record['verification_id']} is a candidate in sampling batch "
+                    f"{sampling_batch['batch_id']} but the batch is not closed yet; "
+                    "no candidate has sampling authority before the signed secret reveal"
+                )
+            else:
+                reason = (
+                    f"approval {record['verification_id']} is not covered by any closed "
+                    "commit-reveal sampling batch under "
+                    f"{policy.rel_path} (spot_check_rate {policy.spot_check_rate:g}); a human "
+                    "must open, seal and close a batch with `ligature spot-check-batch` before "
+                    "this approval can proceed"
+                )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command="ligature spot-check-batch --help",
+                policy=policy,
+                verification_id=record["verification_id"],
             )
-        else:
-            sampled = False
-        if sampled:
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "spot_check": "pending",
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+        if sampling_status == "selected":
             try:
                 spot = acceptance_policy.spot_check_decision_for(
                     workspace,
+                    descriptor,
                     verification_id=record["verification_id"],
+                    verification_sha256=record["record_sha256"],
                     policy_sha256=policy.sha256 or "",
+                    policy_event_sha256=policy.event_hash or "",
                     artifact_sha256=draft_sha,
+                    sampling_batch_id=sampling_batch["batch_id"],
+                    sampling_commitment=sampling_batch["commitment"],
                 )
             except AcceptanceError as exc:
-                # Chainlink #297: a corrupt spot-check ledger fails closed; it
-                # never reads as "not sampled" and approves the artifact.
+                # A corrupt spot-check ledger fails closed; it never reads as
+                # "not sampled" and approves the artifact.
                 failures += 1
                 results.append(
                     {
@@ -4215,21 +4308,38 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 pending += 1
                 if spot_decision == "reject":
                     reason = (
-                        f"human spot-check rejected approval {record['verification_id']} under "
-                        f"{policy.rel_path}; the policy's approvals and grants are listed for "
-                        "re-review and this artifact is not approved"
+                        f"a signed human spot-check rejected approval "
+                        f"{record['verification_id']} under {policy.rel_path}; the rejection is "
+                        "terminal, the policy's approvals and grants are listed for re-review, "
+                        "and this artifact is not approved -- a fresh verification and sampling "
+                        "batch (or human adjudication) is required"
+                    )
+                    # Chainlink #297/#293: a rejection is terminal, so never
+                    # emit the `--decision confirm` remedy record_spot_check
+                    # would refuse. Point at fresh evidence instead.
+                    command = (
+                        f"ligature verify-stage {shlex.quote(args.stage)} "
+                        f"--artifact {shlex.quote(target_rel)} --verifier "
+                        f"{shlex.quote(args.approver)} --verifier-run "
+                        f"{shlex.quote(args.approver_run)} --author <author-id> "
+                        "--author-run <author-run> --policy "
+                        + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
                     )
                 else:
                     reason = (
-                        f"approval {record['verification_id']} was deterministically sampled for "
-                        f"human spot-check under {policy.rel_path} (spot_check_rate "
-                        f"{policy.spot_check_rate:g}); confirm or reject it before approval"
+                        f"approval {record['verification_id']} was selected by sampling batch "
+                        f"{sampling_batch['batch_id']} under {policy.rel_path} "
+                        f"(spot_check_rate {policy.spot_check_rate:g}); a signed human confirm or "
+                        "reject is required before approval"
                     )
-                command = (
-                    "ligature spot-check-approval "
-                    f"--verification-id {shlex.quote(record['verification_id'])} "
-                    '--decision confirm --reviewer "$REVIEWER"'
-                )
+                    command = (
+                        "ligature spot-check-approval "
+                        f"--verification-id {shlex.quote(record['verification_id'])} "
+                        f"--batch-id {shlex.quote(sampling_batch['batch_id'])} "
+                        '--decision confirm --reviewer "$REVIEWER" '
+                        '--signing-key "$POLICY_SIGNING_KEY" '
+                        '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
+                    )
                 record_path, script_path = acceptance_policy.write_pending_step(
                     workspace,
                     stage=args.stage,
@@ -4315,7 +4425,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 one_shot=True,
                 note=(
                     f"acceptance verification={record['verification_id']} "
-                    f"draft={draft_sha} policy={policy.sha256}"
+                    f"draft={draft_sha} policy={policy.sha256} event={policy.event_hash}"
                 ),
                 descriptor=descriptor,
                 verification_record=record,
@@ -4808,12 +4918,15 @@ def cmd_revoke_acceptance_policy(args: argparse.Namespace) -> int:
 
 
 def cmd_spot_check_approval(args: argparse.Namespace) -> int:
-    """`ligature spot-check-approval --verification-id VR-... --decision ...` (#291).
+    """`ligature spot-check-approval --verification-id VR-... --batch-id B
+    --decision ... --signing-key ...` (chainlink #291, signed by #293).
 
-    A human-only audit act over a deterministically sampled agent approval. A
-    `confirm` lets a re-run of `approve-stage` proceed; a `reject` keeps the
-    artifact unapproved and puts every approval/grant under that policy hash on
-    the `acceptance-audit` re-review list.
+    A human-only, `ssh-keygen`-signed decision over a sampled agent approval.
+    The row is bound to the sampling batch commitment, the policy acceptance
+    event, the verification id and complete digest, and the artifact. A
+    `confirm` lets a re-run of `approve-stage` proceed; a `reject` is terminal
+    and puts every approval/grant under that policy hash on the
+    `acceptance-audit` re-review list.
     """
     workspace = Path(args.workspace).resolve()
     descriptor = load_project_descriptor(args.descriptor, workspace)
@@ -4825,22 +4938,148 @@ def cmd_spot_check_approval(args: argparse.Namespace) -> int:
             decision=args.decision,
             reviewer=args.reviewer,
             reviewed_at=args.reviewed_at,
+            sampling_batch_id=args.batch_id,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
+            print_payload=args.print_signing_payload,
         )
     except (AcceptanceError, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    if args.print_signing_payload:
+        print(f"reviewed-at: {row['review']['reviewed_at']}", file=sys.stderr)
+        print(
+            "sign these bytes with `ssh-keygen -Y sign -n "
+            f"{acceptance_policy.SPOT_CHECK_SIGNATURE_NAMESPACE}` and submit them with "
+            "--signature (plus the same --reviewed-at)",
+            file=sys.stderr,
+        )
+        payload = acceptance_policy.spot_check_signature_payload(row)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
     if args.json:
         print(json.dumps(row, indent=2, sort_keys=True))
     else:
         print(
             f"spot-check: {row['decision']} {row['verification_id']} "
-            f"by {args.reviewer} under {row['policy']['sha256']}"
+            f"by {args.reviewer} under {row['policy']['sha256']} "
+            f"batch={row['sampling']['batch_id']}"
         )
         if row["decision"] == "reject":
             print(
                 "re-review required: every approval and grant under this policy hash is listed "
                 "by `ligature acceptance-audit`"
             )
+    return 0
+
+
+def cmd_spot_check_batch(args: argparse.Namespace) -> int:
+    """`ligature spot-check-batch --stage open|seal|close` (chainlink #293).
+
+    The human-controlled commit-reveal lifecycle shared by every sampled
+    approval and low-tier call-site decision:
+
+    * `open --secret-file F`: publish a signed commitment to a fresh 256-bit
+      batch secret (the file holds 64 hex characters).
+    * `seal --candidates FILE`: sign the frozen, ordered candidate manifest
+      (a JSON array of verification ids, or `{"verification_ids": [...]}`).
+    * `close --secret-file F`: reveal the secret in a signed event; the
+      printed selection is `HMAC-SHA256(secret, candidate) < rate·2²⁵⁶`.
+
+    No candidate has authority before closure, and an agent that can draft
+    verifications cannot see or steer the selection.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    signing = {
+        "signing_key": Path(args.signing_key) if args.signing_key else None,
+        "signature_path": Path(args.signature) if args.signature else None,
+        "allowed_signers_path": Path(args.allowed_signers) if args.allowed_signers else None,
+        "signer": args.signer,
+        "reviewed_at": args.reviewed_at,
+        "reviewer": args.reviewer,
+    }
+    try:
+        if args.stage == "open":
+            if not args.secret_file:
+                raise AcceptanceError("spot-check-batch --stage open requires --secret-file")
+            row = acceptance_policy.open_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                secret_path=Path(args.secret_file),
+                policy_path=policy_path,
+                **signing,
+            )
+            selected: list[dict] = []
+        elif args.stage == "seal":
+            if not args.candidates:
+                raise AcceptanceError("spot-check-batch --stage seal requires --candidates")
+            row = acceptance_policy.seal_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                candidates_path=Path(args.candidates),
+                **signing,
+            )
+            selected = []
+        else:
+            if not args.secret_file:
+                raise AcceptanceError("spot-check-batch --stage close requires --secret-file")
+            row, selected = acceptance_policy.close_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                secret_path=Path(args.secret_file),
+                **signing,
+            )
+    except (AcceptanceError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "event": row,
+                    "selected": [
+                        {
+                            "verification_id": candidate["verification_id"],
+                            "artifact_path": candidate["artifact_path"],
+                        }
+                        for candidate in selected
+                    ],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(
+            f"sampling batch {row['batch_id']} {row['event']}: sequence {row['sequence']} "
+            f"by {row['reviewer']} ({row['signature_namespace']})"
+        )
+        if row["event"] == "open":
+            print(
+                f"commitment: {row['commitment']} rate={row['rate']:g}; keep the secret file "
+                "private until close"
+            )
+        elif row["event"] == "seal":
+            print(f"candidates sealed: {len(row['candidates'] or [])}")
+        else:
+            print(f"selected: {len(selected)} of {args.batch_id}")
+            for candidate in selected:
+                print(f"  {candidate['verification_id']} {candidate['artifact_path']}")
     return 0
 
 
@@ -6355,10 +6594,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="the verification record id whose approval was sampled",
     )
     spot_check_p.add_argument(
+        "--batch-id", required=True, metavar="BATCH",
+        help=(
+            "the commit-reveal sampling batch that selected this verification; the decision is "
+            "signed against its commitment (chainlink #293)"
+        ),
+    )
+    spot_check_p.add_argument(
         "--decision", required=True, choices=["confirm", "reject"],
         help=(
-            "`confirm` lets a re-run of approve-stage proceed; `reject` keeps the artifact "
-            "unapproved and lists the policy's approvals/grants for re-review"
+            "`confirm` lets a re-run of approve-stage proceed; `reject` is terminal and lists the "
+            "policy's approvals/grants for re-review"
         ),
     )
     spot_check_p.add_argument(
@@ -6369,8 +6615,95 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     spot_check_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    spot_check_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory; "
+            "its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    spot_check_p.add_argument(
+        "--signer", default=None,
+        help="the allowed_signers principal to verify (default: --reviewer); automation identities are refused",
+    )
+    spot_check_source = spot_check_p.add_mutually_exclusive_group(required=False)
+    spot_check_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical decision with ssh-keygen -Y sign",
+    )
+    spot_check_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the canonical decision",
+    )
+    spot_check_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical decision bytes for an external `ssh-keygen -Y sign -n "
+            f"{acceptance_policy.SPOT_CHECK_SIGNATURE_NAMESPACE}`, then exit without writing"
+        ),
+    )
     spot_check_p.add_argument("--json", action="store_true", help="emit the audit row as JSON")
     spot_check_p.set_defaults(func=cmd_spot_check_approval)
+
+    spot_check_batch_p = sub.add_parser(
+        "spot-check-batch",
+        help=(
+            "Human checkpoint: open, seal or close a commit-reveal sampling batch for verifier-"
+            "agent approvals and call-site decisions (chainlink #293)"
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--stage", required=True, choices=["open", "seal", "close"],
+        help=(
+            "open publishes the signed secret commitment; seal signs the frozen candidate "
+            "manifest; close reveals the secret and prints the selected candidates"
+        ),
+    )
+    spot_check_batch_p.add_argument("--batch-id", required=True, metavar="BATCH", help="the batch token")
+    spot_check_batch_p.add_argument(
+        "--secret-file", default=None,
+        help="a file containing the 256-bit batch secret as 64 hex characters (open and close)",
+    )
+    spot_check_batch_p.add_argument(
+        "--candidates", default=None,
+        help=(
+            "a JSON array of verification ids (or {\"verification_ids\": [...]}) to seal; every id "
+            "must name a passing record under the batch's policy acceptance (seal)"
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--policy", default=None,
+        help="workspace-relative signed acceptance policy (default: docs/acceptance-policy.json)",
+    )
+    spot_check_batch_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human performing the batch act; a declared automation identity is refused",
+    )
+    spot_check_batch_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    spot_check_batch_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory; "
+            "its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--signer", default=None,
+        help="the allowed_signers principal to verify (default: --reviewer); automation identities are refused",
+    )
+    spot_check_batch_source = spot_check_batch_p.add_mutually_exclusive_group(required=False)
+    spot_check_batch_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the batch event with ssh-keygen -Y sign",
+    )
+    spot_check_batch_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the batch event",
+    )
+    spot_check_batch_p.add_argument("--json", action="store_true", help="emit the event as JSON")
+    spot_check_batch_p.set_defaults(func=cmd_spot_check_batch)
 
     acceptance_audit_p = sub.add_parser(
         "acceptance-audit",

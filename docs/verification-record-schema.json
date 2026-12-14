@@ -389,6 +389,14 @@
           "type": "string",
           "pattern": "^sha256:[0-9a-f]{64}$"
         },
+        "event_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Chainlink #293: the envelope hash of the acceptance event that backed the policy when the verification ran. Grants and approvals bind to this event, so re-accepting identical policy bytes (a new event) cannot revive a grant made under an earlier acceptance."
+        },
         "policy_id": {
           "type": "string",
           "minLength": 1

@@ -1042,7 +1042,9 @@ def passing_verification_ids(
         os_separation_error,
         policy_decision,
         read_verification_records,
+        sampling_decision_for,
         sha256_file,
+        spot_check_decision_for,
         ssh_keygen_path,
     )
 
@@ -1076,6 +1078,7 @@ def passing_verification_ids(
         verifier_identity = verifier.get("identity")
         policy_rel = recorded_policy.get("path")
         policy_sha = recorded_policy.get("sha256")
+        policy_event = recorded_policy.get("event_sha256")
         if not all(
             isinstance(value, str) and value
             for value in (
@@ -1110,6 +1113,47 @@ def passing_verification_ids(
         current_policy = current_policies[policy_rel]
         if current_policy is None or current_policy.sha256 != policy_sha:
             continue
+        # Chainlink #293: the record must name the acceptance event it was
+        # made under, and that event must still be the one backing the policy.
+        # Re-accepting identical policy bytes creates a new event hash, so an
+        # old grant cannot be revived by the re-acceptance.
+        if not isinstance(policy_event, str) or policy_event != current_policy.event_hash:
+            continue
+        # Chainlink #293: the same terminal spot-check reducer that gates
+        # approval gates the grant read. A sampled record backs a grant only
+        # after a signed confirm; an unclosed/absent batch or a signed reject
+        # leaves it inert.
+        if current_policy.spot_check_rate > 0:
+            try:
+                sampling_status, batch = sampling_decision_for(
+                    workspace_root,
+                    descriptor,
+                    verification_id=verification_id,
+                    verification_sha256=record.get("record_sha256") or "",
+                    artifact_path=path,
+                    artifact_sha256=artifact_sha,
+                    policy_path=policy_rel,
+                    policy_sha256=policy_sha,
+                    policy_event_sha256=policy_event,
+                )
+                if sampling_status == "selected" and batch is not None:
+                    spot = spot_check_decision_for(
+                        workspace_root,
+                        descriptor,
+                        verification_id=verification_id,
+                        verification_sha256=record.get("record_sha256") or "",
+                        policy_sha256=policy_sha,
+                        policy_event_sha256=policy_event,
+                        artifact_sha256=artifact_sha,
+                        sampling_batch_id=batch["batch_id"],
+                        sampling_commitment=batch["commitment"],
+                    )
+                    if spot is None or spot.get("decision") != "confirm":
+                        continue
+                elif sampling_status in ("pending", "not-covered"):
+                    continue
+            except AcceptanceError:
+                continue
         # The writer refuses a verifier-agent grant for a kind/tier the signed
         # policy leaves human-required; the reader holds the same rule for a
         # hand-appended line (chainlink #283's guarantee, not weakened by the
@@ -1311,6 +1355,8 @@ def authorize_write(
             os_separation_error,
             policy_decision,
             read_verification_records,
+            sampling_decision_for,
+            spot_check_decision_for,
             validate_verification_record,
         )
 
@@ -1400,6 +1446,67 @@ def authorize_write(
                 f"(recorded {recorded_policy.get('sha256')}, current {current_policy.sha256}); "
                 "re-run verify-stage under the signed policy before granting a write"
             )
+        if (
+            not isinstance(recorded_policy.get("event_sha256"), str)
+            or recorded_policy.get("event_sha256") != current_policy.event_hash
+        ):
+            raise WriteAuthorizationError(
+                "the verification record does not name the policy acceptance event it was made "
+                f"under (recorded {recorded_policy.get('event_sha256')!r}, current "
+                f"{current_policy.event_hash!r}); re-accepting identical policy bytes is a new "
+                "event, so re-run verify-stage under the current acceptance"
+            )
+        # Chainlink #293: apply the terminal spot-check reducer to the writer
+        # too, so a hand-crafted grant cannot skip the human decision a closed
+        # batch selected.
+        if current_policy.spot_check_rate > 0:
+            try:
+                sampling_status, batch = sampling_decision_for(
+                    workspace_root,
+                    descriptor,
+                    verification_id=validated.get("verification_id") or "",
+                    verification_sha256=validated.get("record_sha256") or "",
+                    artifact_path=artifact.get("path") or "",
+                    artifact_sha256=artifact.get("sha256") or "",
+                    policy_path=recorded_policy.get("path") or "",
+                    policy_sha256=recorded_policy.get("sha256") or "",
+                    policy_event_sha256=recorded_policy.get("event_sha256") or "",
+                )
+            except AcceptanceError as exc:
+                raise WriteAuthorizationError(
+                    f"the sampling history cannot be read, so this grant cannot be backed: {exc}"
+                ) from exc
+            if sampling_status in ("pending", "not-covered"):
+                raise WriteAuthorizationError(
+                    f"verification {validated.get('verification_id')!r} has no closed sampling "
+                    "batch covering it; a sampled approval needs a human-sealed commit-reveal "
+                    "batch before a verifier-agent grant can be issued"
+                )
+            if sampling_status == "selected" and batch is not None:
+                try:
+                    spot = spot_check_decision_for(
+                        workspace_root,
+                        descriptor,
+                        verification_id=validated.get("verification_id") or "",
+                        verification_sha256=validated.get("record_sha256") or "",
+                        policy_sha256=recorded_policy.get("sha256") or "",
+                        policy_event_sha256=recorded_policy.get("event_sha256") or "",
+                        artifact_sha256=artifact.get("sha256") or "",
+                        sampling_batch_id=batch["batch_id"],
+                        sampling_commitment=batch["commitment"],
+                    )
+                except AcceptanceError as exc:
+                    raise WriteAuthorizationError(
+                        f"the spot-check history cannot be read, so this grant cannot be "
+                        f"backed: {exc}"
+                    ) from exc
+                if spot is None or spot.get("decision") != "confirm":
+                    raise WriteAuthorizationError(
+                        f"verification {validated.get('verification_id')!r} was selected by "
+                        "sampling batch "
+                        f"{batch['batch_id']!r} and has no signed human confirm; a verifier-"
+                        "agent grant cannot bypass the spot-check"
+                    )
         decision = policy_decision(
             current_policy,
             artifact.get("kind", ""),

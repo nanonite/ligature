@@ -134,6 +134,45 @@ class SchemaHonestyTest(unittest.TestCase):
         self.assertTrue(findings_for(report))
 
 
+class DecisionReviewSchemaTest(unittest.TestCase):
+    """Chainlink #293: the callsite schema requires the pair both ways.
+
+    A `risk_review.policy_sha256` without the verification record it belongs
+    to is a half-binding an agent could splice onto another record, so the
+    reverse implication is enforced by the schema itself, not only by G1b.
+    """
+
+    @staticmethod
+    def _reviewed_report(review: dict) -> dict:
+        report = valid_report()
+        site = report["callsites"][1]
+        site["risk_tier"] = "low"
+        site["risk_tier_source"] = "verifier-agent"
+        site["risk_review"] = review
+        return report
+
+    def test_policy_hash_without_verification_id_is_refused(self):
+        findings = findings_for(self._reviewed_report({
+            "reviewer": "verifier-01",
+            "reviewed_at": "2026-12-12",
+            "policy_sha256": "sha256:" + "b" * 64,
+        }))
+        self.assertTrue(findings)
+        self.assertTrue(
+            any("verification_id" in finding for finding in findings),
+            findings,
+        )
+
+    def test_both_bindings_together_pass_the_schema(self):
+        findings = findings_for(self._reviewed_report({
+            "reviewer": "verifier-01",
+            "reviewed_at": "2026-12-12",
+            "verification_id": "VR-" + "a" * 16,
+            "policy_sha256": "sha256:" + "b" * 64,
+        }))
+        self.assertEqual(findings, [])
+
+
 class CryptoMixedPilotRegressionTest(unittest.TestCase):
     """The captured 1.4.1 crypto-mixed report was extracted before its
     crate sources existed and claimed an empty call graph. Keep the exact

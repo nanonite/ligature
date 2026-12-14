@@ -108,11 +108,13 @@ class SpotCheckRequired(CallsiteDecisionError):
         verification_id: str,
         policy,
         artifact: dict,
+        batch_id: str | None = None,
     ):
         super().__init__(message)
         self.verification_id = verification_id
         self.policy = policy
         self.artifact = artifact
+        self.batch_id = batch_id
 
 
 class SpotCheckRejected(CallsiteDecisionError):
@@ -570,7 +572,7 @@ def _resolve_targets(
                 f"{callsite_id}: is a definite-direct-call, which has no unresolved risk to "
                 "tier (risk_tier_source is `not-applicable`)"
             )
-        if record.get("risk_tier_source") not in ("extractor-default", "human"):
+        if record.get("risk_tier_source") not in ("extractor-default", "human", "verifier-agent"):
             raise CallsiteDecisionError(
                 f"{callsite_id}: risk_tier_source {record.get('risk_tier_source')!r} is not a "
                 "tier the report assigns to an unresolved call site"
@@ -754,45 +756,96 @@ def _spot_check_gate(
 ) -> None:
     """Refuse a sampled decision until its exact binding is human-confirmed.
 
-    Chainlink #297. Uses the existing ``(verification_id, policy_sha256,
-    artifact_sha256)`` spot-check binding. A missing row is a pending-human
-    refusal (the CLI writes the confirm remedy); a rejected row is terminal
-    and produces no remedy. The ledger read itself fails closed on malformed
-    history through :func:`acceptance_policy.spot_check_decision_for`.
+    Chainlink #297/#293. The candidate is matched against the human-sealed
+    commit-reveal sampling batches. A missing batch (or one that is not closed)
+    is a pending-human refusal; the CLI writes the batch remedy. A rejected
+    signed decision is terminal and produces no remedy. The ledger reads fail
+    closed on malformed history.
     """
     import acceptance_policy
+    from project_descriptor import load_project_descriptor
 
-    if not acceptance_policy.spot_check_selected(
-        verification_id, policy_sha256, policy.spot_check_rate
-    ):
+    if policy.spot_check_rate <= 0:
         return
     artifact = verification_record.get("artifact") or {}
+    if not acceptance_policy.sampling_ledger_path(workspace_root).exists():
+        # No sampling history at all: nothing can have selected this
+        # candidate, so this is a pending batch, not a corrupt ledger.
+        status, batch = "not-covered", None
+    else:
+        try:
+            descriptor = load_project_descriptor(workspace_root / "project-descriptor.json")
+        except Exception as exc:
+            raise CallsiteDecisionError(
+                f"the project descriptor is unreadable, so a sampled call-site decision cannot be "
+                f"validated: {exc}"
+            ) from exc
+        try:
+            status, batch = acceptance_policy.sampling_decision_for(
+                workspace_root,
+                descriptor,
+                verification_id=verification_id,
+                verification_sha256=verification_record.get("record_sha256") or "",
+                artifact_path=artifact.get("path") or "",
+                artifact_sha256=artifact.get("sha256") or "",
+                policy_path=policy.rel_path or "",
+                policy_sha256=policy_sha256,
+                policy_event_sha256=policy.event_hash or "",
+            )
+        except acceptance_policy.AcceptanceError as exc:
+            raise CallsiteDecisionError(str(exc)) from exc
+    batch_id = batch["batch_id"] if batch is not None else None
+    if status in ("not-covered", "pending"):
+        detail = (
+            f"sampling batch {batch_id} is not closed yet" if status == "pending"
+            else "no closed commit-reveal sampling batch covers it"
+        )
+        raise SpotCheckRequired(
+            f"call-site decision under {policy.rel_path} cannot proceed: {detail} "
+            f"(spot_check_rate {policy.spot_check_rate:g}); a human must open, seal and close a "
+            "`ligature spot-check-batch` before verification "
+            f"{verification_id} is recorded",
+            verification_id=verification_id,
+            policy=policy,
+            artifact=artifact,
+            batch_id=batch_id,
+        )
+    if status != "selected":
+        # The batch evaluated the candidate and did not select it: no human
+        # decision is needed and the decision may be recorded.
+        return
     try:
         spot = acceptance_policy.spot_check_decision_for(
             workspace_root,
+            descriptor,
             verification_id=verification_id,
+            verification_sha256=verification_record.get("record_sha256") or "",
             policy_sha256=policy_sha256,
+            policy_event_sha256=policy.event_hash or "",
             artifact_sha256=artifact.get("sha256") or "",
+            sampling_batch_id=batch_id or "",
+            sampling_commitment=batch["commitment"],
         )
     except acceptance_policy.AcceptanceError as exc:
         raise CallsiteDecisionError(str(exc)) from exc
     if spot is not None and spot.get("decision") == "reject":
         raise SpotCheckRejected(
-            f"a human spot check rejected verification record {verification_id!r} under "
-            f"{policy.rel_path} for this exact artifact and policy; the rejection is terminal, "
+            f"a signed human spot check rejected verification record {verification_id!r} under "
+            f"{policy.rel_path} for this exact artifact/policy/batch; the rejection is terminal, "
             "no call-site decision was written, and a later confirm cannot override it -- obtain "
             "a fresh verification (a new `ligature verify-stage stage-8a --decisions <file>` "
-            "record) or human adjudication",
+            "record) and a fresh sampling batch, or human adjudication",
             verification_id=verification_id,
         )
     if spot is None:
         raise SpotCheckRequired(
-            f"call-site decision under {policy.rel_path} was deterministically sampled for "
-            f"human spot-check (spot_check_rate {policy.spot_check_rate:g}); confirm or reject "
-            f"verification {verification_id} before recording it",
+            f"call-site decision under {policy.rel_path} was selected by sampling batch "
+            f"{batch_id} (spot_check_rate {policy.spot_check_rate:g}); a signed human confirm or "
+            f"reject is required before verification {verification_id} is recorded",
             verification_id=verification_id,
             policy=policy,
             artifact=artifact,
+            batch_id=batch_id,
         )
 
 
@@ -980,7 +1033,9 @@ def apply_decisions(
                         f"C_static report {path} cannot be read before writing: {e}"
                     )
             record["risk_tier"] = decision["risk_tier"]
-            record["risk_tier_source"] = "human"
+            record["risk_tier_source"] = (
+                "verifier-agent" if issuer_kind == ISSUER_KIND_VERIFIER_AGENT else "human"
+            )
             review = {
                 "reviewer": reviewer,
                 "reviewed_at": decided_at,
@@ -1039,6 +1094,39 @@ def apply_decisions(
                 policy,
                 verification_id,
                 policy_sha256,
+            )
+        else:
+            # Chainlink #293: the human path loaded its reports before this
+            # lock. If a verifier-agent decision rewrote them meanwhile, the
+            # stale snapshot would overwrite the agent's tiers (and the
+            # agent's record would already be consumed). Re-read and
+            # re-resolve under the lock, and refuse if the bytes changed.
+            fresh_reports: list[tuple[Path, dict]] = []
+            for path, report in reports:
+                try:
+                    current_bytes = path.read_bytes()
+                except OSError as e:
+                    raise CallsiteDecisionError(
+                        f"C_static report {path} cannot be re-read under the decision lock: {e}"
+                    ) from e
+                try:
+                    current = json.loads(current_bytes)
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    raise CallsiteDecisionError(
+                        f"C_static report {path} is no longer valid JSON: {e}"
+                    ) from e
+                if (
+                    json.dumps(current, sort_keys=True, separators=(",", ":"))
+                    != json.dumps(report, sort_keys=True, separators=(",", ":"))
+                ):
+                    raise CallsiteDecisionError(
+                        f"C_static report {path} changed between load and the decision lock; "
+                        "reload the reports and retry so a verifier-agent decision is not "
+                        "overwritten by a stale snapshot"
+                    )
+                fresh_reports.append((path, current))
+            resolved, _fresh_batch = resolve_decision_batch(
+                workspace_root, fresh_reports, decisions
             )
 
         affected, originals = _stage_decisions(resolved)
@@ -1197,7 +1285,7 @@ def decision_gaps(workspace_root: Path, report: dict, log_path: Path | None = No
     """
     human = [
         record for record in report.get("callsites", [])
-        if record.get("risk_tier_source") == "human"
+        if record.get("risk_tier_source") in ("human", "verifier-agent")
     ]
     if not human:
         return []

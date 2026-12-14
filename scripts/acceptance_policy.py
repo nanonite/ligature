@@ -70,9 +70,12 @@ to an older approval.
 """
 from __future__ import annotations
 
+import contextlib
 import enum
 import errno
+import fcntl
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -103,6 +106,7 @@ DEFAULT_POLICY_REL = "docs/acceptance-policy.json"
 POLICY_LEDGER_REL = "ci/results/acceptance_policy.jsonl"
 APPROVAL_LEDGER_REL = "ci/results/acceptance_approvals.jsonl"
 SPOT_CHECK_LEDGER_REL = "ci/results/acceptance_spot_checks.jsonl"
+SAMPLING_LEDGER_REL = "ci/results/acceptance_sampling.jsonl"
 VERIFICATION_DIR_REL = "ci/results/verifications"
 PENDING_DIR_REL = "ci/results/pending_human_steps"
 
@@ -110,24 +114,34 @@ POLICY_KIND = "ligature.acceptance-policy"
 POLICY_REVOCATION_KIND = "ligature.acceptance-policy-revocation"
 APPROVAL_KIND = "ligature.acceptance-approval"
 SPOT_CHECK_KIND = "ligature.acceptance-spot-check"
+SAMPLING_KIND = "ligature.acceptance-sampling"
 RECORD_KIND = "ligature.verification-record"
 SCHEMA_VERSION = "1.0"
 
 #: The policy ledger row schema. `1.0` is the chainlink #283/#284 hash-pin
 #: row: it was only an acceptance hash computed by the same process that
 #: wrote it, so anyone who could write the ledger could mint one. Chainlink
-#: #285 replaces it with a real `ssh-keygen -Y` signature row; old `1.0`
-#: rows are recognised, ignored and reported as needing a re-sign, never
-#: honored.
-POLICY_LEDGER_SCHEMA_VERSION = "1.1"
+#: #285 replaced it with a real `ssh-keygen -Y` signature row (`1.1`).
+#: Chainlink #293 replaces both with a `2.0` hash-chained envelope: every
+#: acceptance and revocation event commits to its predecessor and to the
+#: sequence number, so a row copied after a revocation is a chain break, not
+#: a fresh authority. Legacy `1.0`/`1.1` rows are archived as audit evidence
+#: and never grant authority; the first `2.0` acceptance for a path is a
+#: signed genesis that commits to the digest of the legacy rows it replaces.
+POLICY_LEDGER_SCHEMA_VERSION = "2.0"
 LEGACY_POLICY_LEDGER_SCHEMA_VERSION = "1.0"
+PREVIOUS_SIGNED_POLICY_LEDGER_SCHEMA_VERSION = "1.1"
 
-#: Chainlink #291: the ledger also holds two other event kinds. They are not
-#: policy acceptances and never grant authority by themselves. A revocation is
-#: a human-signed withdrawal of one policy pin; a spot-check row is one human's
-#: confirm/reject decision over a deterministically sampled agent approval.
-POLICY_REVOCATION_SCHEMA_VERSION = "1.0"
-SPOT_CHECK_SCHEMA_VERSION = "1.0"
+#: Chainlink #291/#293: the ledger also holds revocation events. They are
+#: human-signed withdrawals of one policy pin and share the same chained
+#: envelope as an acceptance. A spot-check row is one human's signed
+#: confirm/reject decision over a sampled agent approval.
+POLICY_REVOCATION_SCHEMA_VERSION = "2.0"
+SPOT_CHECK_SCHEMA_VERSION = "2.0"
+#: Chainlink #291 rows (unsigned self-hash only) are retained for display
+#: and are never authority (chainlink #293).
+LEGACY_SPOT_CHECK_SCHEMA_VERSION = "1.0"
+SAMPLING_SCHEMA_VERSION = "2.0"
 
 #: Chainlink #287: the descriptor field that anchors the trusted signer list.
 #: The signed row still pins the exact bytes it was verified against, but a
@@ -142,6 +156,11 @@ POLICY_SIGNERS_ANCHOR_FIELD = "acceptance_allowed_signers_sha256"
 #: message in the SSH signature format, so a signature made for another
 #: purpose cannot be replayed as a policy signature.
 POLICY_SIGNATURE_NAMESPACE = "ligature-policy"
+#: Chainlink #293: a spot-check decision and a sampling-batch event are
+#: separate human acts with their own namespaces, so a policy signature can
+#: never be replayed as a confirmation (or the reverse).
+SPOT_CHECK_SIGNATURE_NAMESPACE = "ligature-spot-check"
+SAMPLING_SIGNATURE_NAMESPACE = "ligature-sampling"
 
 AUTHORITY_HUMAN = "human-required"
 AUTHORITY_VERIFIER = "verifier-agent-allowed"
@@ -478,40 +497,51 @@ def os_separation_error(
 # SSH policy signatures
 # ---------------------------------------------------------------------------
 #: The fields the human's SSH key signs. Everything that decides who signed
-#: the policy and exactly which bytes they signed is here; `logged_at` and
-#: the self-hash are deliberately outside the payload.
+#: the event, exactly which bytes they signed and where the event sits in the
+#: chain is here; `logged_at` and the envelope hash are deliberately outside
+#: the payload. Chainlink #293 adds the event kind, sequence number and
+#: predecessor hash, so a copied or reordered row cannot verify as a fresh
+#: acceptance.
 _POLICY_SIGNED_FIELDS = (
     "kind",
     "schema_version",
+    "event",
     "policy_path",
     "policy_sha256",
     "policy_id",
     "policy_version",
     "reviewer",
     "reviewed_at",
+    "sequence",
+    "previous_event_sha256",
+    "legacy_ledger_sha256",
+    "legacy_state",
     "signer",
     "signature_namespace",
     "allowed_signers_sha256",
 )
 
-#: The full row that `acceptance_hash` covers. It adds the signature and
-#: the pinned allowed_signers content, so editing either in place is visible
-#: even before ssh-keygen runs.
+#: The full row the envelope hash covers. It adds the signature and the
+#: pinned allowed_signers content, so editing either in place is visible
+#: even before ssh-keygen runs, and hashing the complete signed envelope is
+#: what links the next event to this one.
 _POLICY_ROW_FIELDS = (
     *_POLICY_SIGNED_FIELDS,
     "allowed_signers",
     "signature",
 )
 
-#: Chainlink #291: a revocation row is a new, signed ledger event. It reuses
-#: the same `ligature-policy` namespace and the same pinned allowed_signers
-#: content/anchor rules as a policy acceptance, but it has its own binding
-#: (the policy bytes it withdraws, the human, the date and a required reason).
-#: It deliberately does not reuse `_POLICY_SIGNED_FIELDS`: adding fields there
-#: would change the payload every existing policy signature covers.
+#: Chainlink #291/#293: a revocation row is a signed ledger event in the same
+#: chained envelope. It reuses the same `ligature-policy` namespace and the
+#: same pinned allowed_signers content/anchor rules as a policy acceptance,
+#: but it has its own binding (the policy bytes it withdraws, the human, the
+#: date and a required reason). It deliberately does not reuse
+#: `_POLICY_SIGNED_FIELDS`: adding fields there would change the payload every
+#: existing policy signature covers.
 _POLICY_REVOCATION_SIGNED_FIELDS = (
     "kind",
     "schema_version",
+    "event",
     "policy_path",
     "policy_sha256",
     "policy_id",
@@ -519,6 +549,8 @@ _POLICY_REVOCATION_SIGNED_FIELDS = (
     "reviewer",
     "revoked_at",
     "reason",
+    "sequence",
+    "previous_event_sha256",
     "signer",
     "signature_namespace",
     "allowed_signers_sha256",
@@ -580,7 +612,12 @@ def policy_revocation_signature_payload(entry: dict) -> bytes:
 
 
 def _policy_revocation_hash(entry: dict) -> str:
-    """Self-hash over the revocation row (logged_at/revocation_hash excluded)."""
+    """Envelope hash over the complete signed revocation row.
+
+    `logged_at` and the hash itself are excluded; the signature is included,
+    so the next event's `previous_event_sha256` commits to the whole signed
+    envelope (chainlink #293).
+    """
     return sha256_text(
         canonical_json({name: entry.get(name) for name in _POLICY_REVOCATION_ROW_FIELDS})
     )
@@ -604,16 +641,22 @@ def sign_policy_payload(
     *,
     signing_key: Path | None = None,
     signature_path: Path | None = None,
+    namespace: str = POLICY_SIGNATURE_NAMESPACE,
 ) -> str:
     """Produce the armored SSH signature over `payload`.
 
     Exactly one of `signing_key` (sign now) and `signature_path` (use a
     signature made elsewhere) is accepted. The signer supplies the human's
     own key; Ligature never stores or invents one.
+
+    Chainlink #293: `namespace` is a parameter so a spot-check decision or a
+    sampling-batch event is signed under its own purpose, never replayable as
+    a policy signature (the SSH signature format binds the namespace into the
+    signed message).
     """
     if (signing_key is None) == (signature_path is None):
         raise AcceptanceError(
-            "signing an acceptance policy requires exactly one of --signing-key "
+            "signing a human acceptance act requires exactly one of --signing-key "
             "(sign now with ssh-keygen) or --signature (a pre-made ssh-keygen -Y "
             "signature), because the hash row alone is not authority"
         )
@@ -621,15 +664,15 @@ def sign_policy_payload(
         try:
             signature = signature_path.read_text()
         except OSError as exc:
-            raise AcceptanceError(f"cannot read the policy signature {signature_path}: {exc}") from exc
+            raise AcceptanceError(f"cannot read the signature {signature_path}: {exc}") from exc
         if "BEGIN SSH SIGNATURE" not in signature:
             raise AcceptanceError(
                 f"{signature_path} does not contain an armored SSH signature "
                 "(expected a `-----BEGIN SSH SIGNATURE-----` block)"
             )
         return signature
-    with tempfile.TemporaryDirectory(prefix="ligature-policy-sign-") as raw:
-        payload_path = Path(raw) / "policy-row"
+    with tempfile.TemporaryDirectory(prefix="ligature-sign-") as raw:
+        payload_path = Path(raw) / "row"
         payload_path.write_bytes(payload)
         result = _run_ssh_keygen(
             [
@@ -638,7 +681,7 @@ def sign_policy_payload(
                 "-f",
                 str(signing_key),
                 "-n",
-                POLICY_SIGNATURE_NAMESPACE,
+                namespace,
                 str(payload_path),
             ]
         )
@@ -646,7 +689,7 @@ def sign_policy_payload(
         if result.returncode != 0 or not signature_file.exists():
             detail = result.stderr.decode("utf-8", "replace").strip() or "no stderr"
             raise AcceptanceError(
-                f"ssh-keygen could not sign the acceptance-policy row with {signing_key} "
+                f"ssh-keygen could not sign the {namespace!r} row with {signing_key} "
                 f"(exit {result.returncode}): {detail}"
             )
         return signature_file.read_text()
@@ -687,28 +730,36 @@ def policy_allowed_signers_anchor(descriptor: dict | None) -> str:
     return anchor
 
 
-def _verify_policy_row_signature(entry: dict, descriptor: dict | None, payload_fn) -> None:
-    """Shared `ssh-keygen -Y verify` check for a signed policy-ledger row.
+def _verify_policy_row_signature(
+    entry: dict,
+    descriptor: dict | None,
+    payload_fn,
+    *,
+    namespace: str = POLICY_SIGNATURE_NAMESPACE,
+    label: str = "acceptance-policy",
+) -> None:
+    """Shared `ssh-keygen -Y verify` check for an anchored signed row.
 
-    Checks, in order: the row names the fixed namespace, its pinned
-    allowed_signers content matches its own hash *and* the hash the
+    Checks, in order: the row names the fixed namespace for its purpose, its
+    pinned allowed_signers content matches its own hash *and* the hash the
     project descriptor anchors, and ssh-keygen accepts `payload_fn(entry)`
     with the named signer. Any failure is an AcceptanceError; there is no
-    "hash row only" path. Chainlink #291 reuses this for revocation rows so
-    they inherit exactly the same signer-list anchor rules as acceptances.
+    "hash row only" path. Chainlink #293 reuses this for spot-check and
+    sampling rows so they inherit exactly the same signer-list anchor rules
+    as acceptances while staying in their own namespace.
     """
     for name in ("signer", "signature", "allowed_signers", "allowed_signers_sha256"):
         value = entry.get(name)
         if not isinstance(value, str) or not value.strip():
             raise AcceptanceError(
-                f"acceptance-policy row is missing {name}: a hash-pin row without an "
+                f"{label} row is missing {name}: a hash-pin row without an "
                 "ssh-keygen signature is not authority"
             )
-    namespace = entry.get("signature_namespace")
-    if namespace != POLICY_SIGNATURE_NAMESPACE:
+    declared_namespace = entry.get("signature_namespace")
+    if declared_namespace != namespace:
         raise AcceptanceError(
-            f"acceptance-policy signature namespace {namespace!r} is not "
-            f"{POLICY_SIGNATURE_NAMESPACE!r}; a signature made for another purpose is refused"
+            f"{label} signature namespace {declared_namespace!r} is not "
+            f"{namespace!r}; a signature made for another purpose is refused"
         )
     allowed_signers = entry["allowed_signers"]
     expected_allowed = sha256_text(allowed_signers)
@@ -720,14 +771,14 @@ def _verify_policy_row_signature(entry: dict, descriptor: dict | None, payload_f
     anchor = policy_allowed_signers_anchor(descriptor)
     if entry["allowed_signers_sha256"] != anchor:
         raise AcceptanceError(
-            "the policy row's allowed_signers hash does not match the trusted anchor in "
+            f"the {label} row's allowed_signers hash does not match the trusted anchor in "
             f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} (row "
             f"{entry['allowed_signers_sha256']}, anchor {anchor}); a row that carries its own "
             "signer list is not authority"
         )
-    with tempfile.TemporaryDirectory(prefix="ligature-policy-verify-") as raw:
+    with tempfile.TemporaryDirectory(prefix="ligature-verify-") as raw:
         allowed_path = Path(raw) / "allowed_signers"
-        signature_file = Path(raw) / "policy.sig"
+        signature_file = Path(raw) / "row.sig"
         allowed_path.write_text(allowed_signers)
         signature_file.write_text(entry["signature"])
         result = _run_ssh_keygen(
@@ -739,7 +790,7 @@ def _verify_policy_row_signature(entry: dict, descriptor: dict | None, payload_f
                 "-I",
                 entry["signer"],
                 "-n",
-                POLICY_SIGNATURE_NAMESPACE,
+                namespace,
                 "-s",
                 str(signature_file),
             ],
@@ -750,7 +801,7 @@ def _verify_policy_row_signature(entry: dict, descriptor: dict | None, payload_f
             "utf-8", "replace"
         ).strip()
         raise AcceptanceError(
-            f"the acceptance-policy signature from signer {entry['signer']!r} does not "
+            f"the {label} signature from signer {entry['signer']!r} does not "
             f"verify with ssh-keygen against the pinned allowed_signers file"
             + (f": {detail}" if detail else "")
         )
@@ -784,6 +835,12 @@ class Policy:
     #: wins) and declares the fallback (`default_risk_tier`, default `high`).
     default_risk_tier: str = "high"
     artifact_risk_tiers: tuple[tuple[str, str], ...] = ()
+    #: Chainlink #293: the envelope hash of the acceptance event that backs
+    #: this policy. Verifications, approval rows and grants bind to it, so
+    #: re-accepting identical policy bytes (a new event) cannot revive an old
+    #: grant made under the previous acceptance event.
+    event_hash: str | None = None
+    chain_sequence: int | None = None
     #: Chainlink #291: fraction (0..1) of verifier-agent approvals a human has
     #: asked to spot-check. 0 means none; the value only comes from the signed
     #: policy, so an agent cannot lower it without a fresh human signature.
@@ -985,11 +1042,13 @@ def _policy_review_binding(entry: dict) -> dict:
 
 
 def _policy_hash(entry: dict) -> str:
-    """Self-hash over the whole row (excluding `logged_at`/the hash itself).
+    """Envelope hash over the complete signed acceptance row.
 
-    This is an integrity check, not authority: a writer who can rewrite the
-    row can recompute it. `verify_policy_signature()` is what makes the row
-    the human's attestation, and it runs on every load.
+    `logged_at` and the hash itself are excluded; the signature is included,
+    so the next event's `previous_event_sha256` commits to the whole signed
+    envelope (chainlink #293). A writer who can rewrite the row can recompute
+    this, which is why `verify_policy_signature()` -- covering the sequence
+    and predecessor too -- is what makes it authority.
     """
     return sha256_text(canonical_json({name: entry.get(name) for name in _POLICY_ROW_FIELDS}))
 
@@ -998,12 +1057,96 @@ def policy_ledger_path(workspace: Path) -> Path:
     return workspace / POLICY_LEDGER_REL
 
 
+@contextlib.contextmanager
+def _policy_ledger_lock(workspace: Path):
+    """Serialize every read-validate-append on the policy ledger.
+
+    Chainlink #293: the sequence/predecessor of a new event can only be
+    chosen while holding the chain still. Two concurrent signers that both
+    read the same head would otherwise append two events at the same
+    sequence (concurrent siblings), which is exactly the broken chain the
+    validator refuses. The lock is a sibling file, so the append-only ledger
+    itself stays a plain JSONL document.
+    """
+    path = policy_ledger_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _ledger_raw_digest(workspace: Path) -> str:
+    """SHA-256 of the raw policy ledger bytes (the empty file when absent).
+
+    A genesis event commits to this digest, so every legacy row a workspace
+    carried before the chained history is archived under a digest the human
+    signed. It is evidence, never authority ordering.
+    """
+    try:
+        return sha256_bytes(policy_ledger_path(workspace).read_bytes())
+    except FileNotFoundError:
+        return sha256_bytes(b"")
+
+
+def _chain_head(workspace: Path, rel: str) -> dict | None:
+    """The latest chained event for `rel`, or None when the path has none.
+
+    Raises when the ledger has any problem: appending to a damaged chain
+    would legitimise it.
+    """
+    acceptances, revocations, problems, _legacy, last_events = read_policy_ledger_events(workspace)
+    if problems:
+        raise AcceptanceError("; ".join(problems))
+    line, _kind = last_events.get(rel, (0, ""))
+    if not line:
+        return None
+    for entry in (*acceptances, *revocations):
+        if entry.get("_ledger_line") == line:
+            return entry
+    return None  # pragma: no cover -- parser invariant
+
+
+def _chain_fields(
+    workspace: Path,
+    rel: str,
+    *,
+    head: dict | None = None,
+) -> dict:
+    """The sequence/predecessor fields for the next event on `rel`.
+
+    The first event is a signed genesis (`sequence: 1`, no predecessor) that
+    commits to the legacy ledger digest and the state the human chose. All
+    later events name the previous envelope hash.
+    """
+    if head is None:
+        head = _chain_head(workspace, rel)
+    if head is None:
+        return {
+            "sequence": 1,
+            "previous_event_sha256": None,
+            "legacy_ledger_sha256": _ledger_raw_digest(workspace),
+            "legacy_state": "active",
+        }
+    return {
+        "sequence": int(head["sequence"]) + 1,
+        "previous_event_sha256": head["_event_hash"],
+        "legacy_ledger_sha256": None,
+        "legacy_state": None,
+    }
+
+
 def _policy_acceptance_problem(entry: dict, lineno: int, path: Path, version) -> str | None:
     if version != POLICY_LEDGER_SCHEMA_VERSION:
         return (
             f"acceptance-policy ledger {path} line {lineno}: schema_version "
             f"{version!r} is not {POLICY_LEDGER_SCHEMA_VERSION!r}"
         )
+    if entry.get("event") != "accept":
+        return f"acceptance-policy ledger {path} line {lineno}: event is not 'accept'"
     if not isinstance(entry.get("policy_path"), str) or not entry["policy_path"]:
         return f"acceptance-policy ledger {path} line {lineno}: policy_path is missing"
     if not isinstance(entry.get("policy_sha256"), str) or not _HASH_RE.match(entry["policy_sha256"]):
@@ -1018,6 +1161,9 @@ def _policy_acceptance_problem(entry: dict, lineno: int, path: Path, version) ->
         return f"acceptance-policy ledger {path} line {lineno}: reviewer is missing"
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", entry.get("reviewed_at") or ""):
         return f"acceptance-policy ledger {path} line {lineno}: reviewed_at is invalid"
+    problem = _policy_chain_fields_problem(entry, lineno, path, "acceptance")
+    if problem:
+        return problem
     if not isinstance(entry.get("signer"), str) or not entry["signer"].strip():
         return f"acceptance-policy ledger {path} line {lineno}: signer is missing"
     if entry.get("signature_namespace") != POLICY_SIGNATURE_NAMESPACE:
@@ -1042,6 +1188,53 @@ def _policy_acceptance_problem(entry: dict, lineno: int, path: Path, version) ->
     return None
 
 
+def _policy_chain_fields_problem(
+    entry: dict, lineno: int, path: Path, label: str
+) -> str | None:
+    """Validate the chain fields shared by acceptance and revocation rows.
+
+    Sequence 1 is a signed genesis: it has no predecessor and must commit to
+    the digest of the legacy rows it replaces plus the state the human chose.
+    Every later event names its predecessor's envelope hash and the next
+    sequence. Consecutive-sequence and predecessor equality are enforced
+    across the whole chain by `read_policy_ledger_events`, not only here.
+    """
+    sequence = entry.get("sequence")
+    if isinstance(sequence, bool) or not isinstance(sequence, int) or sequence < 1:
+        return f"acceptance-policy ledger {path} line {lineno}: {label} sequence is invalid"
+    previous = entry.get("previous_event_sha256")
+    legacy_digest = entry.get("legacy_ledger_sha256")
+    legacy_state = entry.get("legacy_state")
+    if sequence == 1:
+        if previous is not None:
+            return (
+                f"acceptance-policy ledger {path} line {lineno}: {label} genesis must not name a "
+                "predecessor"
+            )
+        if not isinstance(legacy_digest, str) or not _HASH_RE.match(legacy_digest):
+            return (
+                f"acceptance-policy ledger {path} line {lineno}: {label} genesis does not commit "
+                "to a legacy ledger digest"
+            )
+        if legacy_state not in ("active", "revoked"):
+            return (
+                f"acceptance-policy ledger {path} line {lineno}: {label} genesis does not record "
+                "the chosen legacy state (active or revoked)"
+            )
+    else:
+        if not isinstance(previous, str) or not _HASH_RE.match(previous):
+            return (
+                f"acceptance-policy ledger {path} line {lineno}: {label} does not name a valid "
+                "previous_event_sha256"
+            )
+        if legacy_digest is not None or legacy_state is not None:
+            return (
+                f"acceptance-policy ledger {path} line {lineno}: {label} after the genesis must "
+                "not carry legacy-archive fields"
+            )
+    return None
+
+
 def _policy_revocation_problem(entry: dict, lineno: int, path: Path) -> str | None:
     version = entry.get("schema_version")
     if version != POLICY_REVOCATION_SCHEMA_VERSION:
@@ -1049,6 +1242,8 @@ def _policy_revocation_problem(entry: dict, lineno: int, path: Path) -> str | No
             f"acceptance-policy ledger {path} line {lineno}: revocation schema_version "
             f"{version!r} is not {POLICY_REVOCATION_SCHEMA_VERSION!r}"
         )
+    if entry.get("event") != "revoke":
+        return f"acceptance-policy ledger {path} line {lineno}: revocation event is not 'revoke'"
     if not isinstance(entry.get("policy_path"), str) or not entry["policy_path"]:
         return f"acceptance-policy ledger {path} line {lineno}: revocation policy_path is missing"
     if not isinstance(entry.get("policy_sha256"), str) or not _HASH_RE.match(entry["policy_sha256"]):
@@ -1065,6 +1260,9 @@ def _policy_revocation_problem(entry: dict, lineno: int, path: Path) -> str | No
         return f"acceptance-policy ledger {path} line {lineno}: revocation revoked_at is invalid"
     if not isinstance(entry.get("reason"), str) or not entry["reason"].strip():
         return f"acceptance-policy ledger {path} line {lineno}: revocation reason is missing"
+    problem = _policy_chain_fields_problem(entry, lineno, path, "revocation")
+    if problem:
+        return problem
     if not isinstance(entry.get("signer"), str) or not entry["signer"].strip():
         return f"acceptance-policy ledger {path} line {lineno}: revocation signer is missing"
     if entry.get("signature_namespace") != POLICY_SIGNATURE_NAMESPACE:
@@ -1095,16 +1293,25 @@ def _policy_revocation_problem(entry: dict, lineno: int, path: Path) -> str | No
 def read_policy_ledger_events(
     workspace: Path,
 ) -> tuple[list[dict], list[dict], list[str], list[int], dict[str, tuple[int, str]]]:
-    """Read every policy-ledger event, in order.
+    """Read every policy-ledger event, in order, validating each hash chain.
 
     Returns `(acceptances, revocations, problems, legacy_lines, last_events)`.
     `last_events` maps a policy path to `(line, "acceptance"|"revocation")`,
     the latest human event for that path -- a re-signed policy becomes active
     again, and a signed revocation wins over an older acceptance.
 
-    Chainlink #291: `read_policy_ledger()` remains the acceptance-only view
-    used by existing callers; this function also parses revocations so the
-    loader and the audit report can see the policy's real state.
+    Chainlink #293: acceptance and revocation rows share a `2.0` envelope
+    carrying `sequence` and `previous_event_sha256`. One chain is maintained
+    per normalized policy path. A path's first event must be sequence 1 (a
+    signed genesis committing to the legacy archive digest and the chosen
+    state); each later event must name its predecessor's envelope hash and be
+    exactly one sequence higher. A break (a copied row, a reordered pair, a
+    skipped sequence, two concurrent siblings) is a problem for the whole
+    ledger, so no agent authority is inferred from a damaged chain.
+
+    Legacy `1.0`/`1.1` rows are archived as audit evidence, never parsed as
+    authority, and never ordered against the chain: the genesis digest is
+    what proves the human saw them.
     """
     path = policy_ledger_path(workspace)
     try:
@@ -1118,7 +1325,7 @@ def read_policy_ledger_events(
     revocations: list[dict] = []
     problems: list[str] = []
     legacy: list[int] = []
-    last_events: dict[str, tuple[int, str]] = {}
+    parsed: list[dict] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
@@ -1132,7 +1339,10 @@ def read_policy_ledger_events(
         kind = entry.get("kind")
         if kind == POLICY_KIND:
             version = entry.get("schema_version")
-            if version == LEGACY_POLICY_LEDGER_SCHEMA_VERSION:
+            if version in (
+                LEGACY_POLICY_LEDGER_SCHEMA_VERSION,
+                PREVIOUS_SIGNED_POLICY_LEDGER_SCHEMA_VERSION,
+            ):
                 legacy.append(lineno)
                 continue
             required = (
@@ -1153,8 +1363,9 @@ def read_policy_ledger_events(
                 problems.append(problem)
                 continue
             entry["_ledger_line"] = lineno
-            acceptances.append(entry)
-            last_events[entry["policy_path"]] = (lineno, "acceptance")
+            entry["_event_kind"] = "acceptance"
+            entry["_event_hash"] = _policy_hash(entry)
+            parsed.append(entry)
             continue
         if kind == POLICY_REVOCATION_KIND:
             required = (
@@ -1175,9 +1386,56 @@ def read_policy_ledger_events(
                 problems.append(problem)
                 continue
             entry["_ledger_line"] = lineno
-            revocations.append(entry)
-            last_events[entry["policy_path"]] = (lineno, "revocation")
+            entry["_event_kind"] = "revocation"
+            entry["_event_hash"] = _policy_revocation_hash(entry)
+            parsed.append(entry)
             continue
+
+    # Chainlink #293: one chain per policy path, in ledger order. The ledger
+    # may interleave paths, so each path is walked independently. A broken
+    # chain reports one problem and stops trusting that path.
+    chains: dict[str, list[dict]] = {}
+    for entry in parsed:
+        chains.setdefault(entry["policy_path"], []).append(entry)
+    last_events: dict[str, tuple[int, str]] = {}
+    for policy_path, events in chains.items():
+        expected_sequence = 1
+        previous_hash: str | None = None
+        broken = False
+        for entry in events:
+            sequence = entry["sequence"]
+            if sequence != expected_sequence:
+                problems.append(
+                    f"acceptance-policy ledger {path} line {entry['_ledger_line']}: "
+                    f"{policy_path!r} chain expects sequence {expected_sequence} after "
+                    f"{previous_hash}, found {sequence} -- a replayed, skipped or concurrent "
+                    "policy event is not authority"
+                )
+                broken = True
+                break
+            if entry["previous_event_sha256"] != previous_hash:
+                problems.append(
+                    f"acceptance-policy ledger {path} line {entry['_ledger_line']}: "
+                    f"{policy_path!r} event sequence {sequence} names predecessor "
+                    f"{entry['previous_event_sha256']!r}, expected {previous_hash!r}; the row was "
+                    "reordered or transplanted"
+                )
+                broken = True
+                break
+            previous_hash = entry["_event_hash"]
+            expected_sequence += 1
+        if broken:
+            continue
+        last_events[policy_path] = (
+            events[-1]["_ledger_line"],
+            events[-1]["_event_kind"],
+        )
+
+    for entry in parsed:
+        if entry["_event_kind"] == "acceptance":
+            acceptances.append(entry)
+        else:
+            revocations.append(entry)
     return acceptances, revocations, problems, legacy, last_events
 
 
@@ -1196,7 +1454,11 @@ def read_policy_ledger(
     # `_ledger_line` is an internal ordering key used by `load_policy` and the
     # audit report; keep the public acceptance view exactly the row bytes.
     clean = [
-        {name: value for name, value in entry.items() if name != "_ledger_line"}
+        {
+            name: value
+            for name, value in entry.items()
+            if not name.startswith("_")
+        }
         for entry in entries
     ]
     return clean, problems, legacy
@@ -1404,13 +1666,6 @@ def sign_policy(
     content = json.dumps(document, indent=2) + "\n"
     digest = sha256_bytes(content.encode("utf-8"))
 
-    # Chainlink #284: every ledger read/check happens BEFORE the protected
-    # file is rewritten. A damaged ledger used to be discovered only after
-    # the policy bytes had already changed, leaving an unsigned policy on
-    # disk; now a refusal here writes nothing.
-    entries, _revocations, problems, _legacy, last_events = read_policy_ledger_events(workspace)
-    if problems:
-        raise AcceptanceError("; ".join(problems))
     review_binding = {
         "policy_path": rel,
         "policy_sha256": digest,
@@ -1419,64 +1674,87 @@ def sign_policy(
         "reviewer": reviewer,
         "reviewed_at": stamp,
     }
-    latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
-    revoked = last_events.get(rel, (0, ""))[1] == "revocation"
-    # Chainlink #291: a re-sign after a signed revocation is the human's way
-    # back to an active policy, so the "nothing to re-sign" refusal does not
-    # apply when a revocation is the latest event.
-    if (
-        not print_payload
-        and not revoked
-        and latest is not None
-        and _policy_review_binding(latest) == review_binding
-    ):
-        # Refuse only when the existing row is genuinely usable. A row whose
-        # signature no longer verifies is exactly the case a re-sign must be
-        # able to repair.
-        try:
-            verify_policy_signature(latest, descriptor)
-        except AcceptanceError:
-            pass
-        else:
-            raise AcceptanceError(
-                f"acceptance policy {rel} is already signed by {reviewer!r} at {stamp} with this exact "
-                "content; nothing to re-sign"
-            )
-    entry = {
-        "kind": POLICY_KIND,
-        "schema_version": POLICY_LEDGER_SCHEMA_VERSION,
-        **review_binding,
-        "signer": signer,
-        "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
-        "allowed_signers": allowed_signers,
-        "allowed_signers_sha256": allowed_signers_hash,
-        "logged_at": datetime.now(timezone.utc).isoformat(),
-    }
+
+    def _build_entry() -> dict:
+        return {
+            "kind": POLICY_KIND,
+            "schema_version": POLICY_LEDGER_SCHEMA_VERSION,
+            "event": "accept",
+            **review_binding,
+            **_chain_fields(workspace, rel),
+            "signer": signer,
+            "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
+            "allowed_signers": allowed_signers,
+            "allowed_signers_sha256": allowed_signers_hash,
+            "logged_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     if print_payload:
         # Nothing is written: the caller prints exactly these bytes (without
         # a signature) for an external `ssh-keygen -Y sign`. Chainlink #287.
-        return None, entry
-    entry["signature"] = sign_policy_payload(
-        policy_signature_payload(entry),
-        signing_key=signing_key,
-        signature_path=signature_path,
-    )
-    entry["acceptance_hash"] = _policy_hash(entry)
-    # The human's actual signature is verified before anything is written.
-    # A row that cannot be checked never becomes a policy acceptance.
-    verify_policy_signature(entry, descriptor)
+        # Chainlink #293: the preview names the sequence/predecessor the row
+        # would carry, so the human signs the same chain position they will
+        # submit.
+        entries, _revocations, problems, _legacy, _last_events = read_policy_ledger_events(
+            workspace
+        )
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        return None, _build_entry()
 
-    # Validation, the SSH signature and every ledger check passed; only now
-    # touch the protected file. If the pin append fails after this point,
-    # restore the original bytes so a policy edit never exists without its
-    # signature row.
-    write_atomically(path, content)
-    try:
-        _append_policy_acceptance(workspace, entry)
-    except Exception:
-        # Restore the exact original bytes, not a re-serialization.
-        path.write_bytes(original_bytes)
-        raise
+    # Chainlink #293: the head is chosen and the append performed under one
+    # workspace lock, and the ledger is re-read inside it. Two concurrent
+    # signers can no longer both append the same sequence.
+    with _policy_ledger_lock(workspace):
+        entries, _revocations, problems, _legacy, last_events = read_policy_ledger_events(
+            workspace
+        )
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
+        revoked = last_events.get(rel, (0, ""))[1] == "revocation"
+        # Chainlink #291: a re-sign after a signed revocation is the human's
+        # way back to an active policy, so the "nothing to re-sign" refusal
+        # does not apply when a revocation is the latest event.
+        if (
+            not revoked
+            and latest is not None
+            and _policy_review_binding(latest) == review_binding
+        ):
+            # Refuse only when the existing row is genuinely usable. A row
+            # whose signature no longer verifies is exactly the case a
+            # re-sign must be able to repair.
+            try:
+                verify_policy_signature(latest, descriptor)
+            except AcceptanceError:
+                pass
+            else:
+                raise AcceptanceError(
+                    f"acceptance policy {rel} is already signed by {reviewer!r} at {stamp} "
+                    "with this exact content; nothing to re-sign"
+                )
+        entry = _build_entry()
+        entry["signature"] = sign_policy_payload(
+            policy_signature_payload(entry),
+            signing_key=signing_key,
+            signature_path=signature_path,
+        )
+        entry["acceptance_hash"] = _policy_hash(entry)
+        # The human's actual signature is verified before anything is written.
+        # A row that cannot be checked never becomes a policy acceptance.
+        verify_policy_signature(entry, descriptor)
+
+        # Validation, the SSH signature and every ledger check passed; only
+        # now touch the protected file. If the pin append fails after this
+        # point, restore the original bytes so a policy edit never exists
+        # without its signature row.
+        write_atomically(path, content)
+        try:
+            _append_policy_acceptance(workspace, entry)
+        except Exception:
+            # Restore the exact original bytes, not a re-serialization.
+            path.write_bytes(original_bytes)
+            raise
 
     policy = Policy(
         path=path,
@@ -1496,6 +1774,8 @@ def sign_policy(
             for mapping in document.get("artifact_risk_tiers", [])
         ),
         spot_check_rate=spot_check_rate_for(document),
+        event_hash=entry["acceptance_hash"],
+        chain_sequence=int(entry["sequence"]),
     )
     return policy, entry
 
@@ -1607,68 +1887,123 @@ def revoke_policy(
             "outside its protected roots"
         )
 
-    try:
-        document = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise AcceptanceError(f"acceptance policy {path} cannot be read as JSON: {exc}") from exc
-    if not isinstance(document, dict):
-        raise AcceptanceError("acceptance policy must be a JSON object")
-    # Only a currently valid signed policy can be revoked. Loading it here also
-    # fails closed on an unsigned/edited/revoked policy before a new signed row
-    # is ever written.
-    current = load_policy(workspace, descriptor, policy_path=path)
-    if current.is_default:
-        raise AcceptanceError(
-            f"acceptance policy {path} is not signed, so there is no human policy pin to revoke"
-        )
-    if current.revoked:
-        raise AcceptanceError(
-            f"acceptance policy {rel} is already revoked at {current.revoked_at} by "
-            f"{current.revocation_reason or 'an earlier signed revocation'}"
-        )
-    digest = sha256_file(path)
-
+    # Chainlink #293: the revocation targets the latest *signed acceptance*
+    # row, not the policy file's current bytes. That is what makes revoking a
+    # policy whose file was edited (or is otherwise unreadable) possible: the
+    # human withdraws the pin they signed. The chain head is re-read under the
+    # lock before the event is built.
     stamp = (revoked_at or datetime.now(timezone.utc).date().isoformat()).strip()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
         raise AcceptanceError(f"--revoked-at {stamp!r} must be a YYYY-MM-DD date")
-    entry = {
-        "kind": POLICY_REVOCATION_KIND,
-        "schema_version": POLICY_REVOCATION_SCHEMA_VERSION,
-        "policy_path": rel,
-        "policy_sha256": digest,
-        "policy_id": document["policy_id"],
-        "policy_version": document["version"],
-        "reviewer": reviewer,
-        "revoked_at": stamp,
-        "reason": reason,
-        "signer": signer,
-        "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
-        "allowed_signers": allowed_signers,
-        "allowed_signers_sha256": allowed_signers_hash,
-        "logged_at": datetime.now(timezone.utc).isoformat(),
-    }
+
+    def _build_entry(head: dict, latest_acceptance: dict) -> dict:
+        return {
+            "kind": POLICY_REVOCATION_KIND,
+            "schema_version": POLICY_REVOCATION_SCHEMA_VERSION,
+            "event": "revoke",
+            "policy_path": rel,
+            "policy_sha256": latest_acceptance["policy_sha256"],
+            "policy_id": latest_acceptance["policy_id"],
+            "policy_version": latest_acceptance["policy_version"],
+            "reviewer": reviewer,
+            "revoked_at": stamp,
+            "reason": reason,
+            **_chain_fields(workspace, rel, head=head),
+            "signer": signer,
+            "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
+            "allowed_signers": allowed_signers,
+            "allowed_signers_sha256": allowed_signers_hash,
+            "logged_at": datetime.now(timezone.utc).isoformat(),
+        }
+
     if print_payload:
-        return None, entry
-    entry["signature"] = sign_policy_payload(
-        policy_revocation_signature_payload(entry),
-        signing_key=signing_key,
-        signature_path=signature_path,
-    )
-    entry["revocation_hash"] = _policy_revocation_hash(entry)
-    verify_policy_revocation(entry, descriptor)
-    _append_policy_revocation(workspace, entry)
+        entries, _revocations, problems, _legacy, last_events = read_policy_ledger_events(
+            workspace
+        )
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        latest_acceptance = next(
+            (row for row in reversed(entries) if row["policy_path"] == rel), None
+        )
+        if latest_acceptance is None:
+            raise AcceptanceError(
+                f"acceptance policy {rel} has no chained signed acceptance row to revoke; "
+                "re-sign it with `ligature sign-acceptance-policy` first (legacy rows are "
+                "archived, not authority)"
+            )
+        if last_events.get(rel, (0, ""))[1] == "revocation":
+            raise AcceptanceError(
+                f"acceptance policy {rel} is already revoked; a fresh signed acceptance is "
+                "required before another revocation"
+            )
+        head = _chain_head(workspace, rel)
+        return None, _build_entry(head, latest_acceptance)
+
+    with _policy_ledger_lock(workspace):
+        entries, revocations, problems, _legacy, last_events = read_policy_ledger_events(
+            workspace
+        )
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        latest_acceptance = next(
+            (row for row in reversed(entries) if row["policy_path"] == rel), None
+        )
+        if latest_acceptance is None:
+            raise AcceptanceError(
+                f"acceptance policy {rel} has no chained signed acceptance row to revoke; "
+                "re-sign it with `ligature sign-acceptance-policy` first (legacy rows are "
+                "archived, not authority)"
+            )
+        line, kind = last_events.get(rel, (0, ""))
+        if kind == "revocation":
+            revocation = next(
+                (
+                    row
+                    for row in revocations
+                    if row["policy_path"] == rel and row.get("_ledger_line") == line
+                ),
+                None,
+            )
+            revoked_at_value = revocation["revoked_at"] if revocation else "an unknown date"
+            reason_value = revocation["reason"] if revocation else "an earlier signed revocation"
+            # Chainlink #293 nit: the reason is not the actor. Name the
+            # revocation explicitly instead of printing "revoked by <reason>".
+            raise AcceptanceError(
+                f"acceptance policy {rel} is already revoked at {revoked_at_value} "
+                f"(reason: {reason_value!r}); a fresh signed acceptance is required before "
+                "another revocation"
+            )
+        # Chainlink #293: a valid acceptance row proves the chain (and the
+        # signer) before a withdrawal is appended.
+        verify_policy_signature(latest_acceptance, descriptor)
+        head = next(
+            (row for row in (*entries, *revocations) if row.get("_ledger_line") == line), None
+        )
+        entry = _build_entry(head, latest_acceptance)
+        entry["signature"] = sign_policy_payload(
+            policy_revocation_signature_payload(entry),
+            signing_key=signing_key,
+            signature_path=signature_path,
+        )
+        entry["revocation_hash"] = _policy_revocation_hash(entry)
+        verify_policy_revocation(entry, descriptor)
+        _append_policy_revocation(workspace, entry)
+
+    digest = latest_acceptance["policy_sha256"]
     revoked_policy = Policy(
         path=path,
         rel_path=rel,
         sha256=digest,
-        policy_id=document["policy_id"],
-        version=document["version"],
+        policy_id=latest_acceptance["policy_id"],
+        version=latest_acceptance["policy_version"],
         rules={},
-        raw=document,
+        raw=None,
         signed=True,
-        default_risk_tier=document.get("default_risk_tier", "high"),
+        default_risk_tier="high",
         artifact_risk_tiers=(),
         spot_check_rate=0.0,
+        event_hash=latest_acceptance["_event_hash"],
+        chain_sequence=int(latest_acceptance["sequence"]),
         revoked=True,
         revoked_at=stamp,
         revocation_reason=reason,
@@ -1683,7 +2018,7 @@ def revoke_policy(
 #: so a re-signed policy or a changed anchor misses the cache; a successful
 #: load is immutable, so returning it changes nothing. Failures are never
 #: cached.
-_POLICY_CACHE: dict[tuple[str, str, str, str, str, str], Policy] = {}
+_POLICY_CACHE: dict[tuple, Policy] = {}
 
 
 def clear_policy_cache() -> None:
@@ -1719,6 +2054,78 @@ def load_policy(
     if protection_error:
         raise AcceptanceError(protection_error)
 
+    # Chainlink #293: the ledger decides whether this path is active or
+    # revoked before the file bytes are parsed. A revoked path is reported
+    # from its signed chain even when the policy file was edited (the human
+    # withdrew the *signed* pin, not whatever is on disk now).
+    entries, revocations, problems, legacy, last_events = read_policy_ledger_events(workspace)
+    if problems:
+        raise AcceptanceError("; ".join(problems))
+    latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
+    if latest is None:
+        migration = (
+            f" The ledger has {len(legacy)} legacy or pre-chain row(s) that the loader archives "
+            "as audit evidence and never treats as authority; re-sign to start a chained "
+            "history."
+            if legacy
+            else ""
+        )
+        raise AcceptanceError(
+            f"acceptance policy {path} exists but has no signed acceptance row with a valid "
+            f"hash chain in {policy_ledger_path(workspace)}: a legacy or unsigned policy is not "
+            f"authority.{migration} Run "
+            "`ligature sign-acceptance-policy --reviewer <human> --signing-key <key> "
+            "--allowed-signers <file>`"
+        )
+    anchor = policy_allowed_signers_anchor(descriptor)
+    last_line, last_kind = last_events.get(rel, (0, ""))
+    if last_kind == "revocation":
+        revocation = next(
+            (
+                row
+                for row in reversed(revocations)
+                if row["policy_path"] == rel and row.get("_ledger_line") == last_line
+            ),
+            None,
+        )
+        if revocation is None:  # pragma: no cover -- parser invariant
+            raise AcceptanceError(
+                f"acceptance policy {rel} has a revocation event at line {last_line} that cannot "
+                "be read; refusing to guess the policy's state"
+            )
+        verify_policy_revocation(revocation, descriptor)
+        cache_key = (
+            str(path.resolve()),
+            latest["policy_sha256"],
+            anchor,
+            latest["_event_hash"],
+            str(last_line),
+            last_kind,
+        )
+        cached = _POLICY_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        revoked_policy = Policy(
+            path=path,
+            rel_path=rel,
+            sha256=latest["policy_sha256"],
+            policy_id=latest["policy_id"],
+            version=latest["policy_version"],
+            rules={},
+            raw=None,
+            signed=True,
+            default_risk_tier="high",
+            artifact_risk_tiers=(),
+            spot_check_rate=0.0,
+            event_hash=latest["_event_hash"],
+            chain_sequence=int(latest["sequence"]),
+            revoked=True,
+            revoked_at=revocation["revoked_at"],
+            revocation_reason=revocation["reason"],
+        )
+        _POLICY_CACHE[cache_key] = revoked_policy
+        return revoked_policy
+
     try:
         document = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError) as exc:
@@ -1749,24 +2156,6 @@ def load_policy(
         )
 
     digest = sha256_file(path)
-    entries, revocations, problems, legacy, last_events = read_policy_ledger_events(workspace)
-    if problems:
-        raise AcceptanceError("; ".join(problems))
-    latest = next((entry for entry in reversed(entries) if entry["policy_path"] == rel), None)
-    if latest is None:
-        migration = (
-            f" The ledger has {len(legacy)} legacy hash-only row(s) from before ssh-keygen "
-            "signing; re-sign to migrate them."
-            if legacy
-            else ""
-        )
-        raise AcceptanceError(
-            f"acceptance policy {path} exists but has no signed acceptance row with an "
-            f"ssh-keygen signature in {policy_ledger_path(workspace)}: an unsigned policy is not "
-            f"authority.{migration} Run "
-            "`ligature sign-acceptance-policy --reviewer <human> --signing-key <key> "
-            "--allowed-signers <file>`"
-        )
     if latest["policy_sha256"] != digest:
         raise AcceptanceError(
             f"acceptance policy {path} has changed since it was signed "
@@ -1797,13 +2186,11 @@ def load_policy(
     # The verified policy is cached per process keyed by the exact policy
     # bytes, the anchored signer hash and the ledger row that attested it: a
     # re-signed policy, a changed anchor or a changed ledger all miss.
-    anchor = policy_allowed_signers_anchor(descriptor)
-    last_line, last_kind = last_events.get(rel, (0, ""))
     cache_key = (
         str(path.resolve()),
         digest,
         anchor,
-        latest["acceptance_hash"],
+        latest["_event_hash"],
         str(last_line),
         last_kind,
     )
@@ -1811,46 +2198,6 @@ def load_policy(
     if cached is not None:
         return cached
     verify_policy_signature(latest, descriptor)
-
-    # Chainlink #291: a revocation is the latest human event for this path.
-    # The acceptance row above proves the policy was genuinely signed (and the
-    # file still matches it); the signed revocation then withdraws that
-    # authority. The returned policy keeps path/id/version for reporting but
-    # carries no rules, so policy_decision() says human-required everywhere and
-    # passing_verification_ids() backs nothing.
-    if last_kind == "revocation":
-        revocation = next(
-            (
-                row
-                for row in reversed(revocations)
-                if row["policy_path"] == rel and row.get("_ledger_line") == last_line
-            ),
-            None,
-        )
-        if revocation is None:  # pragma: no cover -- parser invariant
-            raise AcceptanceError(
-                f"acceptance policy {rel} has a revocation event at line {last_line} that cannot "
-                "be read; refusing to guess the policy's state"
-            )
-        verify_policy_revocation(revocation, descriptor)
-        revoked_policy = Policy(
-            path=path,
-            rel_path=rel,
-            sha256=digest,
-            policy_id=document["policy_id"],
-            version=document["version"],
-            rules={},
-            raw=document,
-            signed=True,
-            default_risk_tier=document.get("default_risk_tier", "high"),
-            artifact_risk_tiers=(),
-            spot_check_rate=0.0,
-            revoked=True,
-            revoked_at=revocation["revoked_at"],
-            revocation_reason=revocation["reason"],
-        )
-        _POLICY_CACHE[cache_key] = revoked_policy
-        return revoked_policy
 
     policy = Policy(
         path=path,
@@ -1870,6 +2217,8 @@ def load_policy(
             for mapping in document.get("artifact_risk_tiers", [])
         ),
         spot_check_rate=spot_check_rate_for(document),
+        event_hash=latest["_event_hash"],
+        chain_sequence=int(latest["sequence"]),
     )
     _POLICY_CACHE[cache_key] = policy
     return policy
@@ -2360,6 +2709,7 @@ def build_verification_record(
             {
                 "path": policy.rel_path,
                 "sha256": policy.sha256,
+                "event_sha256": policy.event_hash,
                 "policy_id": policy.policy_id,
                 "version": policy.version,
             }
@@ -3141,6 +3491,7 @@ def build_approval_record(
         "policy": {
             "path": policy.rel_path,
             "sha256": policy.sha256,
+            "event_sha256": policy.event_hash,
             "policy_id": policy.policy_id,
             "version": policy.version,
             "authority": authority,
@@ -3234,23 +3585,59 @@ def read_approvals(workspace: Path) -> tuple[list[dict], list[str]]:
 
 
 # ---------------------------------------------------------------------------
-# Spot checks (chainlink #291)
+# Spot checks (chainlink #291, signed by #293)
 # ---------------------------------------------------------------------------
-_SPOT_CHECK_BINDING_FIELDS = (
+_SPOT_CHECK_SIGNED_FIELDS = (
+    "kind",
+    "schema_version",
     "verification_id",
+    "verification_sha256",
     "artifact",
     "policy",
+    "sampling",
     "decision",
     "review",
+    "signer",
+    "signature_namespace",
+    "allowed_signers_sha256",
+)
+
+_SPOT_CHECK_ROW_FIELDS = (
+    *_SPOT_CHECK_SIGNED_FIELDS,
+    "allowed_signers",
+    "signature",
 )
 
 
 def _spot_check_binding(record: dict) -> dict:
-    return {name: record.get(name) for name in _SPOT_CHECK_BINDING_FIELDS}
+    return {
+        "verification_id": record.get("verification_id"),
+        "verification_sha256": record.get("verification_sha256"),
+        "artifact": record.get("artifact"),
+        "policy": record.get("policy"),
+        "sampling": record.get("sampling"),
+        "decision": record.get("decision"),
+        "review": record.get("review"),
+    }
+
+
+def spot_check_signature_payload(entry: dict) -> bytes:
+    """The exact bytes a human signs for one spot-check decision.
+
+    Chainlink #293: the decision binds the schema, the decision, the reviewer
+    and date, the acceptance event hash, the verification id and complete
+    verification digest, the artifact path/hash and the sampling commitment
+    id. A fabricated confirm, a decision transplanted onto another artifact,
+    or a confirmation replayed across a policy re-acceptance therefore fails
+    the signature even before the terminal-reject reducer runs.
+    """
+    return (canonical_json({name: entry.get(name) for name in _SPOT_CHECK_SIGNED_FIELDS}) + "\n").encode(
+        "utf-8"
+    )
 
 
 def spot_check_hash(record: dict) -> str:
-    return sha256_text(canonical_json(_spot_check_binding(record)))
+    return sha256_text(canonical_json({name: record.get(name) for name in _SPOT_CHECK_ROW_FIELDS}))
 
 
 def spot_check_id_for(record: dict) -> str:
@@ -3264,44 +3651,105 @@ def spot_check_ledger_path(workspace: Path) -> Path:
     return workspace / SPOT_CHECK_LEDGER_REL
 
 
-def spot_check_digest(verification_id: str, policy_sha256: str) -> str:
-    """The deterministic sample key for one verification under one policy.
+def verify_spot_check_signature(entry: dict, descriptor: dict | None) -> None:
+    """Verify one signed spot-check row in `ligature-spot-check`."""
+    _verify_policy_row_signature(
+        entry,
+        descriptor,
+        spot_check_signature_payload,
+        namespace=SPOT_CHECK_SIGNATURE_NAMESPACE,
+        label="spot-check",
+    )
 
-    Chainlink #291: no randomness, no wall clock and no process state. The
-    same verification id and policy hash always produce the same digest, so a
-    sampled approval cannot be re-rolled by re-running `approve-stage`, and
-    the decision is reproducible in an audit on another machine.
+
+def _prepare_human_signature(
+    descriptor: dict,
+    *,
+    reviewer: str,
+    signer: str | None,
+    allowed_signers_path: Path | None,
+    signing_key: Path | None,
+    signature_path: Path | None,
+    print_payload: bool,
+    command: str,
+) -> tuple[str, str, str]:
+    """Shared checks for a human-signed spot-check or sampling event.
+
+    Refuses a declared automation identity, resolves the caller-supplied
+    file arguments, requires the anchored human-owned signer list, and
+    demands exactly one signing route unless the caller only wants the
+    payload printed. Returns `(allowed_signers, allowed_signers_sha256,
+    signer)`.
     """
-    return hashlib.sha256(
-        canonical_json(
-            {"verification_id": verification_id, "policy_sha256": policy_sha256}
-        ).encode("utf-8")
-    ).hexdigest()
-
-
-def spot_check_selected(verification_id: str, policy_sha256: str, rate: float) -> bool:
-    """Whether this verification falls in the signed policy's sample.
-
-    `rate` is the signed policy's `spot_check_rate` (0..1). 0 selects nothing,
-    1 selects everything, and any other value selects exactly the digests
-    below `rate * 2**256`.
-    """
-    if rate <= 0:
-        return False
-    if rate >= 1:
-        return True
-    digest = int(spot_check_digest(verification_id, policy_sha256), 16)
-    return digest < int(rate * (1 << 256))
+    if not isinstance(reviewer, str) or not reviewer.strip():
+        raise AcceptanceError(f"{command} requires a non-empty --reviewer")
+    reviewer = reviewer.strip()
+    declared_automation = _declared_exception_identities(descriptor)
+    if reviewer in declared_automation:
+        raise AcceptanceError(
+            f"--reviewer {reviewer!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); this is a human act and "
+            "cannot be performed by an agent identity"
+        )
+    if not print_payload:
+        require_ssh_keygen()
+    signing_key = _resolve_input(signing_key)
+    signature_path = _resolve_input(signature_path)
+    allowed_signers_path = _resolve_input(allowed_signers_path)
+    if print_payload and (signing_key is not None or signature_path is not None):
+        supplied = "--signing-key" if signing_key is not None else "--signature"
+        raise AcceptanceError(
+            f"--print-signing-payload cannot be combined with {supplied}: it only prints the exact "
+            "bytes to sign and writes nothing"
+        )
+    if not print_payload and (signing_key is None) == (signature_path is None):
+        raise AcceptanceError(
+            f"{command} requires exactly one of --signing-key (sign now with ssh-keygen) or "
+            "--signature (a pre-made ssh-keygen -Y signature)"
+        )
+    if allowed_signers_path is None:
+        raise AcceptanceError(
+            f"{command} requires --allowed-signers: the SSH public keys that may sign must be "
+            "pinned in the signed row, not inferred from the signer"
+        )
+    try:
+        allowed_signers = allowed_signers_path.read_text()
+    except OSError as exc:
+        raise AcceptanceError(f"cannot read --allowed-signers {allowed_signers_path}: {exc}") from exc
+    if not allowed_signers.strip():
+        raise AcceptanceError(f"--allowed-signers {allowed_signers_path} is empty")
+    anchor = policy_allowed_signers_anchor(descriptor)
+    allowed_signers_hash = sha256_text(allowed_signers)
+    if allowed_signers_hash != anchor:
+        raise AcceptanceError(
+            f"--allowed-signers {allowed_signers_path} hashes to {allowed_signers_hash}, but "
+            f"project-descriptor.json write_set.{POLICY_SIGNERS_ANCHOR_FIELD} anchors {anchor}: "
+            "the signer list must be the human-owned file the descriptor names"
+        )
+    signer_value = (signer or reviewer).strip()
+    if not signer_value:
+        raise AcceptanceError(f"{command} requires a non-empty --signer")
+    if signer_value in declared_automation:
+        raise AcceptanceError(
+            f"--signer {signer_value!r} is declared as an automation identity "
+            "(write_set.authorized_verifiers/authorized_supervisors); this is a human act and "
+            "cannot be performed by an agent identity"
+        )
+    return allowed_signers, allowed_signers_hash, signer_value
 
 
 def build_spot_check_record(
     *,
     verification_id: str,
+    verification_sha256: str,
     artifact: dict,
     policy: dict,
+    sampling: dict,
     decision: str,
     reviewer: str,
     reviewed_at: str,
+    signer: str,
+    allowed_signers: str,
 ) -> dict:
     if decision not in ("confirm", "reject"):
         raise AcceptanceError(f"spot-check decision {decision!r} is not `confirm` or `reject`")
@@ -3313,10 +3761,16 @@ def build_spot_check_record(
         "kind": SPOT_CHECK_KIND,
         "schema_version": SPOT_CHECK_SCHEMA_VERSION,
         "verification_id": verification_id,
+        "verification_sha256": verification_sha256,
         "artifact": artifact,
         "policy": policy,
+        "sampling": sampling,
         "decision": decision,
         "review": {"reviewer": reviewer.strip(), "reviewed_at": reviewed_at},
+        "signer": signer,
+        "signature_namespace": SPOT_CHECK_SIGNATURE_NAMESPACE,
+        "allowed_signers": allowed_signers,
+        "allowed_signers_sha256": sha256_text(allowed_signers),
         "logged_at": datetime.now(timezone.utc).isoformat(),
     }
     record["spot_check_id"] = spot_check_id_for(record)
@@ -3329,6 +3783,11 @@ def validate_spot_check_record(record: object) -> dict:
         raise AcceptanceError("spot-check row is not a JSON object")
     if record.get("kind") != SPOT_CHECK_KIND:
         raise AcceptanceError(f"spot-check row kind {record.get('kind')!r} is not {SPOT_CHECK_KIND!r}")
+    if record.get("schema_version") != SPOT_CHECK_SCHEMA_VERSION:
+        raise AcceptanceError(
+            f"spot-check row schema_version {record.get('schema_version')!r} is not "
+            f"{SPOT_CHECK_SCHEMA_VERSION!r}"
+        )
     expected = spot_check_hash(record)
     if record.get("spot_check_hash") != expected:
         raise AcceptanceError("spot-check row does not hash to its own binding")
@@ -3348,7 +3807,17 @@ def append_spot_check(workspace: Path, record: dict) -> Path:
     return path
 
 
-def read_spot_checks(workspace: Path) -> tuple[list[dict], list[str]]:
+def read_spot_checks(
+    workspace: Path, descriptor: dict | None = None
+) -> tuple[list[dict], list[str]]:
+    """Read the spot-check ledger, marking each row's authority.
+
+    Legacy `1.0` rows are retained for display (`_authority: False`) and can
+    never release a sampled approval. A `2.0` row is authority only when its
+    self-hash, id and `ssh-keygen` signature (against the descriptor-anchored
+    signer list) all verify. A malformed or forged v2 row is a problem, not a
+    silent "no decision".
+    """
     path = spot_check_ledger_path(workspace)
     try:
         text = path.read_text()
@@ -3369,51 +3838,106 @@ def read_spot_checks(workspace: Path) -> tuple[list[dict], list[str]]:
             continue
         if not isinstance(entry, dict) or entry.get("kind") != SPOT_CHECK_KIND:
             continue
+        if entry.get("schema_version") == LEGACY_SPOT_CHECK_SCHEMA_VERSION:
+            # Chainlink #293: the #291 row was self-hashed only, so an agent
+            # could fabricate a confirm. Keep it visible, never authority.
+            entry["_authority"] = False
+            entry["_legacy"] = True
+            entries.append(entry)
+            continue
         try:
             validate_spot_check_record(entry)
+            if descriptor is None:
+                raise AcceptanceError(
+                    "cannot verify the spot-check signature without the project descriptor's "
+                    "signers anchor"
+                )
+            verify_spot_check_signature(entry, descriptor)
         except AcceptanceError as exc:
             problems.append(f"acceptance spot-check ledger {path} line {lineno}: {exc}")
             continue
+        entry["_authority"] = True
         entries.append(entry)
     return entries, problems
 
 
+def _spot_check_identity_binding(record: dict) -> dict:
+    """The binding fields that identify *what* was decided.
+
+    `decision` and `review` are deliberately excluded: a reject and a confirm
+    over the same approval share this binding, which is what lets the reducer
+    compare them and lets the terminal-reject check find an earlier reject.
+    """
+    return {
+        "verification_id": record.get("verification_id"),
+        "verification_sha256": record.get("verification_sha256"),
+        "artifact": record.get("artifact"),
+        "policy": record.get("policy"),
+        "sampling": record.get("sampling"),
+    }
+
+
+def _spot_check_matches(entry: dict, binding: dict) -> bool:
+    for name, expected in binding.items():
+        if name in ("policy", "artifact", "sampling"):
+            actual = entry.get(name) or {}
+            if not isinstance(actual, dict):
+                return False
+            if actual.get("sha256" if name != "sampling" else "commitment") != expected.get(
+                "sha256" if name != "sampling" else "commitment"
+            ):
+                return False
+            if name == "policy" and actual.get("event_sha256") != expected.get("event_sha256"):
+                return False
+            if name == "sampling" and actual.get("batch_id") != expected.get("batch_id"):
+                return False
+        elif entry.get(name) != expected:
+            return False
+    return True
+
+
 def spot_check_decision_for(
     workspace: Path,
+    descriptor: dict,
     *,
     verification_id: str,
+    verification_sha256: str,
     policy_sha256: str,
+    policy_event_sha256: str,
     artifact_sha256: str,
+    sampling_batch_id: str,
+    sampling_commitment: str,
 ) -> dict | None:
-    """The latest human spot-check decision for this exact approval input.
+    """The authoritative human spot-check decision for one exact binding.
 
-    A decision is bound to the verification id, the policy hash and the
-    artifact hash; a decision made about different bytes is not reused.
-
-    Chainlink #297: a `reject` is terminal for that binding. Returning the
-    latest row would let a later `confirm` (appended by hand, or by a racy
-    writer) resurrect evidence a human already rejected, so any reject for
-    the exact binding wins regardless of its position in the ledger. A
-    malformed ledger fails closed instead of reading as "no decision", which
-    would quietly turn a damaged history into a pending or passing approval.
+    Chainlink #297/#293: a `reject` is terminal for its exact binding and
+    wins regardless of ledger order; a later confirm cannot resurrect a
+    rejected approval. Only signed v2 rows are considered -- a legacy
+    self-hashed row is display-only. A malformed ledger fails closed.
     """
-    entries, problems = read_spot_checks(workspace)
+    entries, problems = read_spot_checks(workspace, descriptor)
     if problems:
         raise AcceptanceError(
             "the acceptance spot-check ledger is corrupt, so no spot-check decision can be "
             "trusted; fix the ledger before relying on it:\n"
             + "\n".join(f"  - {problem}" for problem in problems)
         )
+    binding = {
+        "verification_id": verification_id,
+        "verification_sha256": verification_sha256,
+        "artifact": {"sha256": artifact_sha256},
+        "policy": {"sha256": policy_sha256, "event_sha256": policy_event_sha256},
+        "sampling": {"batch_id": sampling_batch_id, "commitment": sampling_commitment},
+    }
     match = None
     for entry in entries:
-        if (
-            entry.get("verification_id") == verification_id
-            and (entry.get("policy") or {}).get("sha256") == policy_sha256
-            and (entry.get("artifact") or {}).get("sha256") == artifact_sha256
-        ):
-            if entry.get("decision") == "reject":
-                return entry
-            match = entry
+        if not entry.get("_authority"):
+            continue
+        if not _spot_check_matches(entry, binding):
+            continue
+        if entry.get("decision") == "reject":
+            return entry
+        match = entry
     return match
 
 
@@ -3425,28 +3949,34 @@ def record_spot_check(
     decision: str,
     reviewer: str,
     reviewed_at: str | None = None,
+    sampling_batch_id: str | None = None,
+    signing_key: Path | None = None,
+    signature_path: Path | None = None,
+    allowed_signers_path: Path | None = None,
+    signer: str | None = None,
+    print_payload: bool = False,
 ) -> dict:
-    """Record a human's confirm/reject over one sampled approval.
+    """Record a signed human confirm/reject over one sampled approval.
 
-    Chainlink #291. This is a human-only act: a declared verifier-agent or
-    supervisor identity is refused. The row is an audit record, not a signed
-    authority row; a reject also puts every approval/grant under the policy
-    hash on the audit report's re-review list.
+    Chainlink #291/#293. The row is a human act signed in
+    `ligature-spot-check` against the descriptor-anchored signer list, bound
+    to the sampling batch commitment, the acceptance event, the verification
+    id and complete record digest, and the artifact path/hash. A reject is
+    terminal for its exact binding; a confirm after a reject is refused.
     """
-    if not isinstance(reviewer, str) or not reviewer.strip():
-        raise AcceptanceError("spot-check-approval requires a non-empty --reviewer")
-    reviewer = reviewer.strip()
-    declared_automation = _declared_exception_identities(descriptor)
-    if reviewer in declared_automation:
-        raise AcceptanceError(
-            f"--reviewer {reviewer!r} is declared as an automation identity "
-            "(write_set.authorized_verifiers/authorized_supervisors); a spot-check is a human "
-            "decision and cannot be performed by an agent identity"
-        )
     if decision not in ("confirm", "reject"):
-        raise AcceptanceError(
-            f"--decision {decision!r} is not `confirm` or `reject`"
-        )
+        raise AcceptanceError(f"--decision {decision!r} is not `confirm` or `reject`")
+    allowed_signers, _allowed_hash, signer_value = _prepare_human_signature(
+        descriptor,
+        reviewer=reviewer,
+        signer=signer,
+        allowed_signers_path=allowed_signers_path,
+        signing_key=signing_key,
+        signature_path=signature_path,
+        print_payload=print_payload,
+        command="spot-check-approval",
+    )
+    reviewer = reviewer.strip()
     records, problems = read_verification_records(workspace)
     if problems:
         raise AcceptanceError(
@@ -3460,30 +3990,95 @@ def record_spot_check(
             f"{workspace / VERIFICATION_DIR_REL}"
         )
     policy = record.get("policy") or {}
-    if not policy.get("sha256") or not policy.get("path"):
+    if not policy.get("sha256") or not policy.get("path") or not policy.get("event_sha256"):
         raise AcceptanceError(
-            f"verification record {verification_id} pinned no signed acceptance policy; there is "
-            "no policy approval to spot-check"
+            f"verification record {verification_id} pinned no chained signed acceptance policy; "
+            "there is no policy approval to spot-check"
+        )
+    batch_id = sampling_batch_id
+    if not batch_id:
+        raise AcceptanceError(
+            "spot-check-approval requires --batch-id: the decision is bound to the sampling "
+            "batch commitment that selected the approval"
+        )
+    batches, sampling_problems = read_sampling_events(workspace, descriptor)
+    if sampling_problems:
+        raise AcceptanceError(
+            "the sampling ledger is corrupt, so no spot-check can bind to a commitment:\n"
+            + "\n".join(f"  - {problem}" for problem in sampling_problems)
+        )
+    batch = batches.get(batch_id)
+    if batch is None:
+        raise AcceptanceError(f"no sampling batch {batch_id!r} exists in {SAMPLING_LEDGER_REL}")
+    if not batch["closed"]:
+        raise AcceptanceError(
+            f"sampling batch {batch_id!r} has not been closed; the secret reveal selects "
+            "candidates, and a spot-check cannot be recorded before closure"
+        )
+    if (batch["policy"]["sha256"], batch["policy"].get("event_sha256")) != (
+        policy.get("sha256"),
+        policy.get("event_sha256"),
+    ):
+        raise AcceptanceError(
+            f"sampling batch {batch_id!r} was opened under a different policy acceptance "
+            f"({batch['policy'].get('sha256')}, {batch['policy'].get('event_sha256')}) than the "
+            f"verification ({policy.get('sha256')}, {policy.get('event_sha256')})"
+        )
+    candidate = next(
+        (
+            item
+            for item in batch["candidates"]
+            if item["verification_id"] == verification_id
+            and item["verification_sha256"] == record.get("record_sha256")
+            and item["artifact_sha256"] == (record.get("artifact") or {}).get("sha256")
+            and item["artifact_path"] == (record.get("artifact") or {}).get("path")
+        ),
+        None,
+    )
+    if candidate is None:
+        raise AcceptanceError(
+            f"verification {verification_id} is not a candidate in sampling batch {batch_id!r}"
+        )
+    if candidate["verification_id"] not in batch["selected"]:
+        raise AcceptanceError(
+            f"verification {verification_id} was not selected by sampling batch {batch_id!r} "
+            "(HMAC-SHA256 above the signed rate); there is no sampled approval to confirm"
         )
     stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
     spot = build_spot_check_record(
         verification_id=verification_id,
-        artifact=dict(record.get("artifact") or {}),
+        verification_sha256=record["record_sha256"],
+        artifact={
+            "path": (record.get("artifact") or {}).get("path"),
+            "sha256": (record.get("artifact") or {}).get("sha256"),
+        },
         policy={
             "path": policy.get("path"),
             "sha256": policy.get("sha256"),
+            "event_sha256": policy.get("event_sha256"),
             "policy_id": policy.get("policy_id"),
             "version": policy.get("version"),
         },
+        sampling={"batch_id": batch_id, "commitment": batch["commitment"]},
         decision=decision,
         reviewer=reviewer,
         reviewed_at=stamp,
+        signer=signer_value,
+        allowed_signers=allowed_signers,
     )
-    # Chainlink #297: a rejection is terminal for its exact binding, so a
-    # later confirm is refused here rather than relying only on the read path
-    # (which independently gives a reject priority). A malformed ledger also
-    # refuses, because a new row cannot make a damaged history trustworthy.
-    existing, problems = read_spot_checks(workspace)
+    if print_payload:
+        return spot
+    spot["signature"] = sign_policy_payload(
+        spot_check_signature_payload(spot),
+        signing_key=signing_key,
+        signature_path=signature_path,
+        namespace=SPOT_CHECK_SIGNATURE_NAMESPACE,
+    )
+    spot["spot_check_hash"] = spot_check_hash(spot)
+    verify_spot_check_signature(spot, descriptor)
+    # A rejection is terminal for its exact binding: a later confirm is
+    # refused here, and the read path independently gives a reject priority.
+    existing, problems = read_spot_checks(workspace, descriptor)
     if problems:
         raise AcceptanceError(
             "the acceptance spot-check ledger is corrupt, so a new spot-check decision cannot "
@@ -3491,27 +4086,721 @@ def record_spot_check(
             + "\n".join(f"  - {problem}" for problem in problems)
         )
     if decision == "confirm":
-        binding = (
-            verification_id,
-            spot["policy"]["sha256"],
-            spot["artifact"]["sha256"],
-        )
         for row in existing:
-            if row.get("decision") != "reject":
+            if not row.get("_authority") or row.get("decision") != "reject":
                 continue
-            if (
-                row.get("verification_id"),
-                (row.get("policy") or {}).get("sha256"),
-                (row.get("artifact") or {}).get("sha256"),
-            ) == binding:
+            if _spot_check_matches(row, _spot_check_identity_binding(spot)):
                 raise AcceptanceError(
-                    f"verification record {verification_id} was rejected by a human spot check "
-                    "for this exact artifact and policy; a rejection is terminal and a later "
-                    "confirm cannot override it -- obtain a fresh verification or human "
-                    "adjudication"
+                    f"verification record {verification_id} was rejected by a signed human spot "
+                    "check for this exact artifact/policy/batch; a rejection is terminal and a "
+                    "later confirm cannot override it -- obtain a fresh verification and sampling "
+                    "batch, or human adjudication"
                 )
     append_spot_check(workspace, spot)
     return spot
+
+
+# ---------------------------------------------------------------------------
+# Commit-reveal spot-check sampling (chainlink #293)
+# ---------------------------------------------------------------------------
+#: The batch lifecycle is three signed events: `open` publishes a commitment
+#: to a fresh 256-bit secret, `seal` freezes the ordered candidate manifest,
+#: and `close` reveals the secret. Selection is a pure function of the
+#: revealed secret and each candidate, so an agent cannot see the selection
+#: before the manifest is frozen nor substitute a candidate after the reveal.
+SAMPLING_EVENTS = ("open", "seal", "close")
+
+SAMPLING_CANDIDATE_FIELDS = (
+    "verification_id",
+    "verification_sha256",
+    "artifact_path",
+    "artifact_sha256",
+    "slot",
+)
+
+_SAMPLING_SIGNED_FIELDS = (
+    "kind",
+    "schema_version",
+    "event",
+    "batch_id",
+    "sequence",
+    "previous_event_sha256",
+    "policy_path",
+    "policy_sha256",
+    "policy_event_sha256",
+    "rate",
+    "commitment",
+    "candidates",
+    "secret",
+    "reviewer",
+    "reviewed_at",
+    "signer",
+    "signature_namespace",
+    "allowed_signers_sha256",
+)
+
+_SAMPLING_ROW_FIELDS = (
+    *_SAMPLING_SIGNED_FIELDS,
+    "allowed_signers",
+    "signature",
+)
+
+
+def sampling_ledger_path(workspace: Path) -> Path:
+    return workspace / SAMPLING_LEDGER_REL
+
+
+def sampling_event_signature_payload(entry: dict) -> bytes:
+    return (canonical_json({name: entry.get(name) for name in _SAMPLING_SIGNED_FIELDS}) + "\n").encode(
+        "utf-8"
+    )
+
+
+def sampling_event_hash(entry: dict) -> str:
+    return sha256_text(canonical_json({name: entry.get(name) for name in _SAMPLING_ROW_FIELDS}))
+
+
+def verify_sampling_event(entry: dict, descriptor: dict | None) -> None:
+    _verify_policy_row_signature(
+        entry,
+        descriptor,
+        sampling_event_signature_payload,
+        namespace=SAMPLING_SIGNATURE_NAMESPACE,
+        label="sampling",
+    )
+
+
+def _read_secret(secret_path: Path) -> tuple[bytes, str]:
+    """Read a 256-bit sampling secret from a human-owned file.
+
+    The file is a single hex string (whitespace and a trailing newline are
+    ignored). Ligature never writes or stores it; the same file is supplied
+    once at `open` (as `SHA256(secret)`) and once at `close` (the reveal).
+    """
+    try:
+        text = secret_path.read_text().strip()
+    except OSError as exc:
+        raise AcceptanceError(f"cannot read --secret-file {secret_path}: {exc}") from exc
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", text):
+        raise AcceptanceError(
+            f"--secret-file {secret_path} must contain exactly one 64-hex-character (256-bit) "
+            "sampling secret"
+        )
+    raw = bytes.fromhex(text)
+    return raw, text.lower()
+
+
+def sampling_candidate_digest(secret: bytes, candidate: dict) -> bytes:
+    message = canonical_json(
+        {name: candidate[name] for name in SAMPLING_CANDIDATE_FIELDS}
+    ).encode("utf-8")
+    return hmac.new(secret, message, hashlib.sha256).digest()
+
+
+def sampling_candidate_selected(secret: bytes, candidate: dict, rate: float) -> bool:
+    """Whether HMAC-SHA256(secret, canonical_candidate) is below rate·2²⁵⁶."""
+    if rate <= 0:
+        return False
+    if rate >= 1:
+        return True
+    digest = int.from_bytes(sampling_candidate_digest(secret, candidate), "big")
+    return digest < int(rate * (1 << 256))
+
+
+def _validate_sampling_row(entry: dict, lineno: int, path: Path) -> str | None:
+    if entry.get("kind") != SAMPLING_KIND:
+        return None
+    if entry.get("schema_version") != SAMPLING_SCHEMA_VERSION:
+        return (
+            f"sampling ledger {path} line {lineno}: schema_version "
+            f"{entry.get('schema_version')!r} is not {SAMPLING_SCHEMA_VERSION!r}"
+        )
+    if entry.get("event") not in SAMPLING_EVENTS:
+        return f"sampling ledger {path} line {lineno}: unknown event {entry.get('event')!r}"
+    if not isinstance(entry.get("batch_id"), str) or not entry["batch_id"]:
+        return f"sampling ledger {path} line {lineno}: batch_id is missing"
+    if isinstance(entry.get("sequence"), bool) or not isinstance(entry.get("sequence"), int):
+        return f"sampling ledger {path} line {lineno}: sequence is missing"
+    if entry.get("signature_namespace") != SAMPLING_SIGNATURE_NAMESPACE:
+        return (
+            f"sampling ledger {path} line {lineno}: signature namespace "
+            f"{entry.get('signature_namespace')!r} is not {SAMPLING_SIGNATURE_NAMESPACE!r}"
+        )
+    return None
+
+
+def _sampling_chain_problem(events: list[dict], path: Path) -> str | None:
+    expected = 1
+    previous: str | None = None
+    last_event: str | None = None
+    for entry in events:
+        if entry["sequence"] != expected:
+            return (
+                f"sampling ledger {path}: batch {entry['batch_id']!r} expects sequence {expected}, "
+                f"found {entry['sequence']} -- a replayed, skipped or concurrent sampling event "
+                "is not authority"
+            )
+        if entry["previous_event_sha256"] != previous:
+            return (
+                f"sampling ledger {path}: batch {entry['batch_id']!r} event "
+                f"{entry['sequence']} names predecessor {entry['previous_event_sha256']!r}, "
+                f"expected {previous!r}"
+            )
+        if expected == 1 and entry["event"] != "open":
+            return f"sampling ledger {path}: batch {entry['batch_id']!r} does not start with open"
+        if expected == 2 and entry["event"] != "seal":
+            return f"sampling ledger {path}: batch {entry['batch_id']!r} sequence 2 is not seal"
+        if expected == 3 and entry["event"] != "close":
+            return f"sampling ledger {path}: batch {entry['batch_id']!r} sequence 3 is not close"
+        if expected > 3:
+            return f"sampling ledger {path}: batch {entry['batch_id']!r} has an event after close"
+        previous = entry["_event_hash"]
+        last_event = entry["event"]
+        expected += 1
+    _ = last_event
+    return None
+
+
+def read_sampling_events(
+    workspace: Path, descriptor: dict | None = None
+) -> tuple[dict[str, dict], list[str]]:
+    """Read and verify every sampling batch.
+
+    Returns `{batch_id: summary}, problems`. A summary is
+    `{batch_id, closed, commitment, policy, rate, candidates, selected,
+    reviewer, events}`; `selected` is a set of verification ids. Every event
+    must verify its signature and its per-batch chain. A `close` whose secret
+    does not reproduce the commitment is a problem, never "nothing selected".
+    """
+    path = sampling_ledger_path(workspace)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, UnicodeDecodeError) as exc:
+        return {}, [f"sampling ledger {path} cannot be read: {exc}"]
+
+    events: dict[str, list[dict]] = {}
+    problems: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            problems.append(f"sampling ledger {path} line {lineno} is not valid JSON: {exc}")
+            continue
+        if not isinstance(entry, dict) or entry.get("kind") != SAMPLING_KIND:
+            continue
+        problem = _validate_sampling_row(entry, lineno, path)
+        if problem:
+            problems.append(problem)
+            continue
+        if sampling_event_hash(entry) != entry.get("sampling_hash"):
+            problems.append(
+                f"sampling ledger {path} line {lineno} does not hash to its own binding"
+            )
+            continue
+        try:
+            if descriptor is None:
+                raise AcceptanceError(
+                    "cannot verify a sampling signature without the project descriptor's "
+                    "signers anchor"
+                )
+            verify_sampling_event(entry, descriptor)
+        except AcceptanceError as exc:
+            problems.append(f"sampling ledger {path} line {lineno}: {exc}")
+            continue
+        entry["_ledger_line"] = lineno
+        entry["_event_hash"] = sampling_event_hash(entry)
+        events.setdefault(entry["batch_id"], []).append(entry)
+
+    batches: dict[str, dict] = {}
+    for batch_id, batch_events in events.items():
+        problem = _sampling_chain_problem(batch_events, path)
+        if problem:
+            problems.append(problem)
+            continue
+        opening = batch_events[0]
+        commitment = opening.get("commitment")
+        rate = opening.get("rate")
+        if not isinstance(commitment, str) or not _HASH_RE.match(commitment):
+            problems.append(f"sampling ledger {path}: batch {batch_id!r} has no committed digest")
+            continue
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or not 0 <= float(rate) <= 1:
+            problems.append(f"sampling ledger {path}: batch {batch_id!r} has an invalid rate")
+            continue
+        sealed = batch_events[1] if len(batch_events) >= 2 else None
+        close = batch_events[2] if len(batch_events) >= 3 else None
+        candidates: list[dict] = []
+        if sealed is not None:
+            raw_candidates = sealed.get("candidates")
+            if not isinstance(raw_candidates, list) or not raw_candidates:
+                problems.append(
+                    f"sampling ledger {path}: batch {batch_id!r} sealed no candidate manifest"
+                )
+                continue
+            seen_slots: set[str] = set()
+            seen_ids: set[str] = set()
+            invalid = False
+            for candidate in raw_candidates:
+                if not isinstance(candidate, dict) or any(
+                    not isinstance(candidate.get(name), str) or not candidate.get(name)
+                    for name in (
+                        "verification_id",
+                        "verification_sha256",
+                        "artifact_path",
+                        "artifact_sha256",
+                        "slot",
+                    )
+                ):
+                    problems.append(
+                        f"sampling ledger {path}: batch {batch_id!r} has a malformed candidate"
+                    )
+                    invalid = True
+                    break
+                if candidate["slot"] in seen_slots or candidate["verification_id"] in seen_ids:
+                    problems.append(
+                        f"sampling ledger {path}: batch {batch_id!r} repeats a slot or "
+                        "verification id; replacement and duplicate slots are refused"
+                    )
+                    invalid = True
+                    break
+                seen_slots.add(candidate["slot"])
+                seen_ids.add(candidate["verification_id"])
+                candidates.append({name: candidate[name] for name in SAMPLING_CANDIDATE_FIELDS})
+            if invalid:
+                continue
+        selected: set[str] = set()
+        closed = close is not None
+        if close is not None:
+            secret_hex = close.get("secret")
+            if not isinstance(secret_hex, str) or not re.fullmatch(r"[0-9a-f]{64}", secret_hex):
+                problems.append(
+                    f"sampling ledger {path}: batch {batch_id!r} close carries no revealed secret"
+                )
+                continue
+            secret = bytes.fromhex(secret_hex)
+            if sha256_bytes(secret) != commitment:
+                problems.append(
+                    f"sampling ledger {path}: batch {batch_id!r} revealed secret does not match "
+                    "the committed digest"
+                )
+                continue
+            selected = {
+                candidate["verification_id"]
+                for candidate in candidates
+                if sampling_candidate_selected(secret, candidate, float(rate))
+            }
+        batches[batch_id] = {
+            "batch_id": batch_id,
+            "closed": closed,
+            "commitment": commitment,
+            "rate": float(rate),
+            "policy": {
+                "path": opening.get("policy_path"),
+                "sha256": opening.get("policy_sha256"),
+                "event_sha256": opening.get("policy_event_sha256"),
+            },
+            "candidates": candidates,
+            "selected": selected,
+            "reviewer": opening.get("reviewer"),
+            "events": batch_events,
+        }
+    return batches, problems
+
+
+def sampling_decision_for(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    verification_id: str,
+    verification_sha256: str,
+    artifact_path: str,
+    artifact_sha256: str,
+    policy_path: str,
+    policy_sha256: str,
+    policy_event_sha256: str,
+) -> tuple[str, dict | None]:
+    """How the sampling batches treat one candidate.
+
+    Returns `("selected"|"not-selected"|"pending"|"not-covered", batch)`.
+    `pending` means the candidate is in a batch that has not closed yet; no
+    authority exists before closure. More than one closed batch covering the
+    same candidate is an abandoned retry and raises rather than picking one.
+    """
+    batches, problems = read_sampling_events(workspace, descriptor)
+    if problems:
+        raise AcceptanceError(
+            "the sampling ledger is corrupt, so no sampling decision can be trusted:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    covered_closed: list[dict] = []
+    pending: dict | None = None
+    for batch in batches.values():
+        if (
+            batch["policy"].get("path") != policy_path
+            or batch["policy"].get("sha256") != policy_sha256
+            or batch["policy"].get("event_sha256") != policy_event_sha256
+        ):
+            continue
+        candidate = next(
+            (
+                item
+                for item in batch["candidates"]
+                if item["verification_id"] == verification_id
+                and item["verification_sha256"] == verification_sha256
+                and item["artifact_path"] == artifact_path
+                and item["artifact_sha256"] == artifact_sha256
+            ),
+            None,
+        )
+        if candidate is None:
+            continue
+        if not batch["closed"]:
+            pending = batch
+            continue
+        covered_closed.append(batch)
+    if len(covered_closed) > 1:
+        raise AcceptanceError(
+            f"verification {verification_id} appears in more than one closed sampling batch "
+            f"({', '.join(batch['batch_id'] for batch in covered_closed)}); a retry after "
+            "selection is an abandoned sample and needs explicit human authorization"
+        )
+    if covered_closed:
+        batch = covered_closed[0]
+        if verification_id in batch["selected"]:
+            return "selected", batch
+        return "not-selected", batch
+    if pending is not None:
+        return "pending", pending
+    return "not-covered", None
+
+
+def _append_sampling_event(workspace: Path, entry: dict) -> None:
+    path = sampling_ledger_path(workspace)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a") as stream:
+        stream.write(json.dumps(entry, sort_keys=True) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _sampling_event(
+    workspace: Path,
+    *,
+    event: str,
+    batch_id: str,
+    reviewer: str,
+    reviewed_at: str,
+    signer: str,
+    allowed_signers: str,
+    sequence: int,
+    previous_event_sha256: str | None,
+    extra: dict,
+) -> dict:
+    entry = {
+        "kind": SAMPLING_KIND,
+        "schema_version": SAMPLING_SCHEMA_VERSION,
+        "event": event,
+        "batch_id": batch_id,
+        "sequence": sequence,
+        "previous_event_sha256": previous_event_sha256,
+        "reviewer": reviewer,
+        "reviewed_at": reviewed_at,
+        "signer": signer,
+        "signature_namespace": SAMPLING_SIGNATURE_NAMESPACE,
+        "allowed_signers": allowed_signers,
+        "allowed_signers_sha256": sha256_text(allowed_signers),
+        "logged_at": datetime.now(timezone.utc).isoformat(),
+        **extra,
+    }
+    return entry
+
+
+def open_sampling_batch(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    batch_id: str,
+    secret_path: Path,
+    reviewer: str,
+    policy_path: Path | None = None,
+    reviewed_at: str | None = None,
+    signing_key: Path | None = None,
+    signature_path: Path | None = None,
+    allowed_signers_path: Path | None = None,
+    signer: str | None = None,
+) -> dict:
+    """Publish the signed commitment for a fresh sampling batch."""
+    if not isinstance(batch_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", batch_id or ""):
+        raise AcceptanceError(
+            "--batch-id must be a short token of letters, digits, dot, underscore or dash"
+        )
+    allowed_signers, _allowed_hash, signer_value = _prepare_human_signature(
+        descriptor,
+        reviewer=reviewer,
+        signer=signer,
+        allowed_signers_path=allowed_signers_path,
+        signing_key=signing_key,
+        signature_path=signature_path,
+        print_payload=False,
+        command="spot-check-batch --stage open",
+    )
+    secret, _secret_hex = _read_secret(_resolve_input(secret_path))
+    batches, problems = read_sampling_events(workspace, descriptor)
+    if problems:
+        raise AcceptanceError("; ".join(problems))
+    if batch_id in batches:
+        raise AcceptanceError(f"sampling batch {batch_id!r} already exists")
+    policy = load_policy(workspace, descriptor, policy_path=policy_path)
+    if policy.is_default or not policy.signed or policy.revoked:
+        raise AcceptanceError(
+            "a sampling batch needs a current signed acceptance policy; sign one first"
+        )
+    if policy.spot_check_rate <= 0:
+        raise AcceptanceError(
+            "the signed policy declares spot_check_rate 0, so there is nothing to sample"
+        )
+    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+    entry = _sampling_event(
+        workspace,
+        event="open",
+        batch_id=batch_id,
+        reviewer=reviewer,
+        reviewed_at=stamp,
+        signer=signer_value,
+        allowed_signers=allowed_signers,
+        sequence=1,
+        previous_event_sha256=None,
+        extra={
+            "policy_path": policy.rel_path,
+            "policy_sha256": policy.sha256,
+            "policy_event_sha256": policy.event_hash,
+            "rate": policy.spot_check_rate,
+            "commitment": sha256_bytes(secret),
+            "candidates": None,
+            "secret": None,
+        },
+    )
+    entry["signature"] = sign_policy_payload(
+        sampling_event_signature_payload(entry),
+        signing_key=signing_key,
+        signature_path=signature_path,
+        namespace=SAMPLING_SIGNATURE_NAMESPACE,
+    )
+    entry["sampling_hash"] = sampling_event_hash(entry)
+    verify_sampling_event(entry, descriptor)
+    _append_sampling_event(workspace, entry)
+    return entry
+
+
+def seal_sampling_batch(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    batch_id: str,
+    candidates_path: Path,
+    reviewer: str,
+    reviewed_at: str | None = None,
+    signing_key: Path | None = None,
+    signature_path: Path | None = None,
+    allowed_signers_path: Path | None = None,
+    signer: str | None = None,
+) -> dict:
+    """Freeze the signed, ordered manifest of passing approval candidates."""
+    allowed_signers, _allowed_hash, signer_value = _prepare_human_signature(
+        descriptor,
+        reviewer=reviewer,
+        signer=signer,
+        allowed_signers_path=allowed_signers_path,
+        signing_key=signing_key,
+        signature_path=signature_path,
+        print_payload=False,
+        command="spot-check-batch --stage seal",
+    )
+    batches, problems = read_sampling_events(workspace, descriptor)
+    if problems:
+        raise AcceptanceError("; ".join(problems))
+    batch = batches.get(batch_id)
+    if batch is None:
+        raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
+    if len(batch["events"]) != 1:
+        raise AcceptanceError(f"sampling batch {batch_id!r} is already sealed or closed")
+    try:
+        document = json.loads(_resolve_input(candidates_path).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AcceptanceError(f"cannot read --candidates {candidates_path}: {exc}") from exc
+    ids = document.get("verification_ids") if isinstance(document, dict) else document
+    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) for item in ids):
+        raise AcceptanceError(
+            "--candidates must be a non-empty JSON array of verification ids (or an object with "
+            "a verification_ids array)"
+        )
+    if len(set(ids)) != len(ids):
+        raise AcceptanceError("--candidates repeats a verification id")
+    records, record_problems = read_verification_records(workspace)
+    if record_problems:
+        raise AcceptanceError(
+            "the verification directory contains unusable records, so a candidate manifest "
+            "cannot be sealed:\n" + "\n".join(f"  - {problem}" for problem in record_problems)
+        )
+    by_id = {record.get("verification_id"): record for record in records}
+    candidates: list[dict] = []
+    slots: set[str] = set()
+    for verification_id in sorted(ids):
+        record = by_id.get(verification_id)
+        if record is None:
+            raise AcceptanceError(f"no verification record with id {verification_id!r} exists")
+        if record.get("result") != "pass":
+            raise AcceptanceError(
+                f"verification {verification_id!r} is {record.get('result')!r}, not 'pass'"
+            )
+        recorded_policy = record.get("policy") or {}
+        if (
+            recorded_policy.get("sha256") != batch["policy"].get("sha256")
+            or recorded_policy.get("event_sha256") != batch["policy"].get("event_sha256")
+        ):
+            raise AcceptanceError(
+                f"verification {verification_id!r} was made under a different policy acceptance "
+                "than the sampling batch"
+            )
+        artifact = record.get("artifact") or {}
+        slot = artifact.get("path")
+        if not isinstance(slot, str) or not slot:
+            raise AcceptanceError(f"verification {verification_id!r} carries no artifact path")
+        if slot in slots:
+            raise AcceptanceError(
+                f"artifact slot {slot!r} appears twice in the candidate manifest; duplicate "
+                "slots are refused"
+            )
+        slots.add(slot)
+        candidates.append(
+            {
+                "verification_id": verification_id,
+                "verification_sha256": record["record_sha256"],
+                "artifact_path": slot,
+                "artifact_sha256": artifact.get("sha256"),
+                "slot": slot,
+            }
+        )
+    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+    opening = batch["events"][0]
+    entry = _sampling_event(
+        workspace,
+        event="seal",
+        batch_id=batch_id,
+        reviewer=reviewer,
+        reviewed_at=stamp,
+        signer=signer_value,
+        allowed_signers=allowed_signers,
+        sequence=2,
+        previous_event_sha256=opening["_event_hash"],
+        extra={
+            "policy_path": batch["policy"].get("path"),
+            "policy_sha256": batch["policy"].get("sha256"),
+            "policy_event_sha256": batch["policy"].get("event_sha256"),
+            "rate": batch["rate"],
+            "commitment": None,
+            "candidates": candidates,
+            "secret": None,
+        },
+    )
+    entry["signature"] = sign_policy_payload(
+        sampling_event_signature_payload(entry),
+        signing_key=signing_key,
+        signature_path=signature_path,
+        namespace=SAMPLING_SIGNATURE_NAMESPACE,
+    )
+    entry["sampling_hash"] = sampling_event_hash(entry)
+    verify_sampling_event(entry, descriptor)
+    _append_sampling_event(workspace, entry)
+    return entry
+
+
+def close_sampling_batch(
+    workspace: Path,
+    descriptor: dict,
+    *,
+    batch_id: str,
+    secret_path: Path,
+    reviewer: str,
+    reviewed_at: str | None = None,
+    signing_key: Path | None = None,
+    signature_path: Path | None = None,
+    allowed_signers_path: Path | None = None,
+    signer: str | None = None,
+) -> tuple[dict, list[dict]]:
+    """Reveal the batch secret and return the selected candidates."""
+    allowed_signers, _allowed_hash, signer_value = _prepare_human_signature(
+        descriptor,
+        reviewer=reviewer,
+        signer=signer,
+        allowed_signers_path=allowed_signers_path,
+        signing_key=signing_key,
+        signature_path=signature_path,
+        print_payload=False,
+        command="spot-check-batch --stage close",
+    )
+    batches, problems = read_sampling_events(workspace, descriptor)
+    if problems:
+        raise AcceptanceError("; ".join(problems))
+    batch = batches.get(batch_id)
+    if batch is None:
+        raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
+    if len(batch["events"]) < 2:
+        raise AcceptanceError(f"sampling batch {batch_id!r} has no sealed manifest")
+    if batch["closed"]:
+        raise AcceptanceError(f"sampling batch {batch_id!r} is already closed")
+    secret, secret_hex = _read_secret(_resolve_input(secret_path))
+    if sha256_bytes(secret) != batch["commitment"]:
+        raise AcceptanceError(
+            f"the revealed secret does not reproduce the commitment published for batch "
+            f"{batch_id!r}; that is not the secret this batch committed to"
+        )
+    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+    sealed = batch["events"][1]
+    entry = _sampling_event(
+        workspace,
+        event="close",
+        batch_id=batch_id,
+        reviewer=reviewer,
+        reviewed_at=stamp,
+        signer=signer_value,
+        allowed_signers=allowed_signers,
+        sequence=3,
+        previous_event_sha256=sealed["_event_hash"],
+        extra={
+            "policy_path": batch["policy"].get("path"),
+            "policy_sha256": batch["policy"].get("sha256"),
+            "policy_event_sha256": batch["policy"].get("event_sha256"),
+            "rate": batch["rate"],
+            "commitment": None,
+            "candidates": None,
+            "secret": secret_hex,
+        },
+    )
+    entry["signature"] = sign_policy_payload(
+        sampling_event_signature_payload(entry),
+        signing_key=signing_key,
+        signature_path=signature_path,
+        namespace=SAMPLING_SIGNATURE_NAMESPACE,
+    )
+    entry["sampling_hash"] = sampling_event_hash(entry)
+    verify_sampling_event(entry, descriptor)
+    _append_sampling_event(workspace, entry)
+    selected = [
+        candidate
+        for candidate in batch["candidates"]
+        if sampling_candidate_selected(secret, candidate, batch["rate"])
+    ]
+    return entry, selected
 
 
 # ---------------------------------------------------------------------------
@@ -3536,8 +4825,10 @@ def acceptance_audit(
     re-review list. Nothing is written and nothing is approved here.
     """
     approvals, problems = read_approvals(workspace)
-    spot_checks, spot_problems = read_spot_checks(workspace)
+    spot_checks, spot_problems = read_spot_checks(workspace, descriptor)
     problems = list(problems) + list(spot_problems)
+    sampling_batches, sampling_problems = read_sampling_events(workspace, descriptor)
+    problems.extend(sampling_problems)
     _acceptances, revocations, ledger_problems, _legacy, last_events = read_policy_ledger_events(
         workspace
     )
@@ -3586,9 +4877,19 @@ def acceptance_audit(
     rejected_shas = {
         (row.get("policy") or {}).get("sha256")
         for row in spot_checks
-        if row.get("decision") == "reject" and (row.get("policy") or {}).get("sha256")
+        if row.get("_authority")
+        and row.get("decision") == "reject"
+        and (row.get("policy") or {}).get("sha256")
     }
     re_review_shas = set(revoked_by_sha) | rejected_shas
+
+    verification_records, verification_problems = read_verification_records(workspace)
+    problems.extend(verification_problems)
+    records_by_id = {record.get("verification_id"): record for record in verification_records}
+    policy_sha_by_verification = {
+        record.get("verification_id"): (record.get("policy") or {}).get("sha256")
+        for record in verification_records
+    }
 
     approvals_report: list[dict] = []
     re_review_required: list[dict] = []
@@ -3597,29 +4898,69 @@ def acceptance_audit(
         artifact = row.get("artifact") or {}
         verification = row.get("verification_record") or {}
         policy_sha = policy.get("sha256")
+        policy_event = policy.get("event_sha256")
+        record = records_by_id.get(verification.get("id")) or {}
+        record_artifact = record.get("artifact") or {}
+        record_policy = record.get("policy") or {}
+        if policy_event is None:
+            policy_event = record_policy.get("event_sha256")
         # The verification id already binds the exact staged draft; the
         # approval row's artifact hash is the promoted target's bytes (the
-        # approved write adds the review block), so comparing it here would
-        # never match the spot-check row's draft hash.
+        # approved write adds the review block), so the sampling candidate
+        # and spot-check binding use the verification record's draft hash.
+        binding = {
+            "verification_id": verification.get("id"),
+            "verification_sha256": record.get("record_sha256"),
+            "artifact": {"sha256": record_artifact.get("sha256")},
+            "policy": {"sha256": policy_sha, "event_sha256": policy_event},
+        }
         decisions = [
             decision
             for decision in spot_checks
-            if decision.get("verification_id") == verification.get("id")
-            and (decision.get("policy") or {}).get("sha256") == policy_sha
+            if decision.get("_authority") and _spot_check_matches(decision, binding)
         ]
         decision = decisions[-1]["decision"] if decisions else None
+        sampling_status: str | None = None
         sampled: bool | None = None
+        batch_id = None
         if (
-            current_policy is not None
-            and not current_policy.is_default
-            and current_policy.sha256 == policy_sha
-            and not current_policy.revoked
+            record.get("record_sha256")
+            and record_artifact.get("path")
+            and record_artifact.get("sha256")
+            and policy_sha
+            and policy_event
         ):
-            sampled = spot_check_selected(
-                verification.get("id") or "",
-                policy_sha or "",
-                current_policy.spot_check_rate,
+            try:
+                sampling_status, batch = sampling_decision_for(
+                    workspace,
+                    descriptor,
+                    verification_id=verification.get("id") or "",
+                    verification_sha256=record["record_sha256"],
+                    artifact_path=record_artifact["path"],
+                    artifact_sha256=record_artifact["sha256"],
+                    policy_path=record_policy.get("path") or policy.get("path") or "",
+                    policy_sha256=policy_sha,
+                    policy_event_sha256=policy_event,
+                )
+            except AcceptanceError as exc:
+                problems.append(str(exc))
+                sampling_status = "invalid"
+                batch = None
+            sampled = True if sampling_status == "selected" else (
+                False if sampling_status == "not-selected" else None
             )
+            if batch is not None:
+                batch_id = batch["batch_id"]
+        if decision == "confirm":
+            spot_label = "confirmed"
+        elif decision == "reject":
+            spot_label = "rejected"
+        elif sampling_status == "selected":
+            # Chainlink #293 nit: a sampled approval that is still waiting for
+            # its signed human decision is `pending`, not `not-sampled`.
+            spot_label = "pending"
+        else:
+            spot_label = "not-sampled"
         re_review = policy_sha in re_review_shas or decision == "reject"
         entry = {
             "approval_id": row.get("approval_id"),
@@ -3633,15 +4974,14 @@ def acceptance_audit(
             "verification_id": verification.get("id"),
             "policy_sha256": policy_sha,
             "policy_path": policy.get("path"),
+            "policy_event_sha256": policy_event,
             "grant_id": row.get("grant_id"),
-            "spot_check": (
-                "confirmed"
-                if decision == "confirm"
-                else "rejected"
-                if decision == "reject"
-                else "not-sampled"
-            ),
+            "spot_check": spot_label,
             "sampled": sampled,
+            "sampling": {
+                "status": sampling_status,
+                "batch_id": batch_id,
+            },
             "policy_revoked": policy_sha in revoked_by_sha,
             "re_review_required": re_review,
             "review": row.get("review"),
@@ -3652,12 +4992,6 @@ def acceptance_audit(
                 {"kind": "approval", "id": row.get("approval_id"), "policy_sha256": policy_sha}
             )
 
-    verification_records, verification_problems = read_verification_records(workspace)
-    problems.extend(verification_problems)
-    policy_sha_by_verification = {
-        record.get("verification_id"): (record.get("policy") or {}).get("sha256")
-        for record in verification_records
-    }
     ledger = write_authorization.read_grant_ledger(workspace)
     if ledger.error is not None:
         problems.append(ledger.error)
@@ -3697,6 +5031,7 @@ def acceptance_audit(
             {
                 "path": current_policy.rel_path,
                 "sha256": current_policy.sha256,
+                "event_sha256": current_policy.event_hash,
                 "policy_id": current_policy.policy_id,
                 "version": current_policy.version,
                 "revoked": current_policy.revoked,
@@ -3708,7 +5043,23 @@ def acceptance_audit(
         "policy_problem": current_policy_problem,
         "approvals": approvals_report,
         "grants": grants_report,
-        "spot_checks": spot_checks,
+        "spot_checks": [
+            {name: value for name, value in row.items() if not name.startswith("_")}
+            for row in spot_checks
+        ],
+        "sampling_batches": [
+            {
+                "batch_id": batch["batch_id"],
+                "closed": batch["closed"],
+                "commitment": batch["commitment"],
+                "rate": batch["rate"],
+                "policy": batch["policy"],
+                "candidate_count": len(batch["candidates"]),
+                "selected": sorted(batch["selected"]),
+                "reviewer": batch["reviewer"],
+            }
+            for batch in sorted(sampling_batches.values(), key=lambda item: item["batch_id"])
+        ],
         "revocations": revocations_report,
         "re_review_policies": sorted(sha for sha in re_review_shas if sha),
         "re_review_required": re_review_required,
@@ -3784,6 +5135,11 @@ def acceptance_doctor(
             "spot-check-ledger",
             "the human spot-check audit ledger",
             workspace / SPOT_CHECK_LEDGER_REL,
+        ),
+        (
+            "sampling-ledger",
+            "the commit-reveal sampling ledger",
+            workspace / SAMPLING_LEDGER_REL,
         ),
         (
             "grant-ledger",
@@ -3968,6 +5324,42 @@ def acceptance_doctor(
             }
         )
 
+    # Chainlink #293 nit: the doctor must report a policy whose latest signed
+    # human event is a revocation. Loading it is best-effort: an unsigned or
+    # unreachable policy is reported by the anchor/ledger findings above, not
+    # duplicated here.
+    policy_state: dict | None = None
+    try:
+        loaded_policy = load_policy(
+            workspace,
+            descriptor,
+            policy_path=policy if policy.exists() else None,
+        )
+    except AcceptanceError:
+        loaded_policy = None
+    if loaded_policy is not None:
+        policy_state = {
+            "path": loaded_policy.rel_path,
+            "sha256": loaded_policy.sha256,
+            "event_sha256": loaded_policy.event_hash,
+            "revoked": loaded_policy.revoked,
+            "revoked_at": loaded_policy.revoked_at,
+        }
+        if loaded_policy.revoked:
+            findings.append(
+                {
+                    "code": "revoked-policy",
+                    "path": loaded_policy.rel_path,
+                    "revoked_at": loaded_policy.revoked_at,
+                    "message": (
+                        f"acceptance policy {loaded_policy.rel_path} is revoked ("
+                        f"{loaded_policy.revocation_reason!r} at {loaded_policy.revoked_at}); "
+                        "every artifact is human-required and no verifier-agent grant is backed "
+                        "until a fresh signed acceptance re-activates the path"
+                    ),
+                }
+            )
+
     return {
         "kind": "ligature.acceptance-doctor",
         "schema_version": SCHEMA_VERSION,
@@ -3976,6 +5368,7 @@ def acceptance_doctor(
         "ssh_keygen": ssh_keygen,
         "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
         "ssh_auth_sock": ssh_auth_sock,
+        "policy_state": policy_state,
         "signers_anchor": {
             "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
             "policy": policy_rel,
@@ -4027,10 +5420,12 @@ def _preview_script(command: str, reason: str) -> str:
         "  printf '%s\\n' \"$cmd\"\n"
         "  exit 0\n"
         "fi\n"
-        + (
-            ': "${REVIEWER:?set REVIEWER to your human identity}"\n'
-            if "$REVIEWER" in command
-            else ""
+        + "".join(
+            f': "${{{name}:?set {name} to your human identity}}"\n'
+            if name == "REVIEWER"
+            else f': "${{{name}:?set {name} to the human-owned file path}}"\n'
+            for name in ("REVIEWER", "POLICY_SIGNING_KEY", "POLICY_ALLOWED_SIGNERS")
+            if f"${name}" in command
         )
         + 'exec sh -c "$cmd"\n'
     )

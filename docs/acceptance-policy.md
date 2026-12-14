@@ -138,10 +138,47 @@ re-signing makes the policy unusable; a policy file that exists but was
 never signed is an error, not a silent fallback.
 
 Rows written by the pre-#285 command (`schema_version: "1.0"`, a
-self-computed `acceptance_hash` only) are recognised as **legacy**, never
-treated as authority, and are reported by the loader. Re-running
-`sign-acceptance-policy` appends a `1.1` signed row and migrates the
-workspace; the old row is left in place for audit.
+self-computed `acceptance_hash` only) and the pre-#293 signed `1.1` rows are
+**legacy**: they are archived as audit evidence, never treated as authority,
+and reported by the loader. The first `2.0` acceptance for a path is a signed
+*genesis*: `sequence: 1`, no predecessor, and
+`legacy_ledger_sha256` committing to the digest of every row it replaces plus
+the chosen `legacy_state`. Re-running `sign-acceptance-policy` appends that
+genesis and a new acceptance; the old rows stay in place for audit.
+
+### 3.1 Hash-chained policy history (chainlink #293)
+
+Acceptance and revocation rows share a `2.0` envelope carrying
+`sequence` and `previous_event_sha256`; one chain is maintained per normalized
+policy path. The human's SSH signature in `ligature-policy` covers the
+complete canonical payload, including the event kind, sequence and
+predecessor, and `acceptance_hash`/`revocation_hash` is the SHA-256 of the
+complete signed envelope (signature included). The next event names that hash.
+
+The writer holds a workspace lock, re-reads and validates the head, and only
+then appends, so two concurrent signers cannot both take the same sequence.
+The loader requires `sequence: 1` to be a genesis and every later event to be
+exactly one sequence higher with a matching predecessor; a copied acceptance,
+a reordered pair, a skipped sequence or concurrent siblings is a **problem for
+the whole ledger**, and no agent authority is inferred from a damaged chain.
+This is what makes a copied old acceptance after a signed revocation inert:
+its sequence and predecessor no longer fit the chain. The stated limit is
+truncation or replacement with a valid historical prefix, which needs a
+separately protected latest-head checkpoint to detect.
+
+Verification records, approval rows and grants bind to the **acceptance event
+hash** as well as the policy byte hash. Re-accepting identical policy bytes
+(e.g. after a revocation) is a new event, so a record or grant made under the
+earlier acceptance is stale and cannot be revived. The genesis rule means the
+loader never infers authority from legacy ordering: a workspace with only
+legacy rows fails closed until a human signs a chained acceptance.
+
+The genesis is necessarily the first *acceptance*, so it records
+`legacy_state: "active"`; a human who wants the chain to begin revoked signs
+that genesis and then appends a signed revocation (a genesis revocation would
+have no acceptance to withdraw). This is one deliberate, stated deviation from
+the design wording: it is the smallest way to commit to the legacy digest
+without letting legacy ordering choose the state.
 
 `ci/manifest` is the natural home for a committed copy of the pin, but this
 slice stores the canonical pin under `ci/results/` (the pipeline's canonical
@@ -222,15 +259,16 @@ by `decide-callsites --issuer-kind verifier-agent` -- honours only
 grant, and a stage-artifact rule cannot mint call-site authority. An omitted
 or unknown lane is refused rather than defaulting to an eligible one.
 
-`spot_check_rate` (chainlink #291) is a number in `0..1`, default `0`
+`spot_check_rate` (chainlink #291/#293) is a number in `0..1`, default `0`
 (none). It is part of the signed document, so an agent cannot lower it
 without a fresh human signature. When it is non-zero, `approve-stage`
-deterministically samples each passing verification by hashing its
-verification id and the policy's SHA-256 -- no randomness, no wall clock, no
-process state -- and routes a selected approval to a pending-human step
-rather than approving it. 1 samples every approval; 0 samples none. The
-pre-#291 `spot_check.percentage` (0..100) is still read for compatibility
-(rate = percentage / 100), but a policy may not declare both spellings.
+requires the passing verification to be covered by a **closed commit-reveal
+sampling batch** (rather than recomputing a sample from inputs the agent can
+grind) and routes a selected approval to a pending-human step rather than
+approving it; `1` selects every candidate in a closed batch, `0` samples
+none. See §3.1 and §7 for the batch lifecycle. The pre-#291
+`spot_check.percentage` (0..100) is still read for compatibility (rate =
+percentage / 100), but a policy may not declare both spellings.
 
 With **no policy file**, the effective policy is `human-required` for
 everything. That is today's behaviour and is the default in
@@ -390,7 +428,9 @@ environment the verifier agent will use.
    * passed all implemented checks,
    * names the same verifier identity and run id as `--approver`/`--approver-run`,
    * names an author identity/run id different from the verifier's,
-   * carries the current policy SHA-256, and
+   * carries the current policy SHA-256 and the acceptance event hash
+     (chainlink #293: re-accepting identical bytes is a new event, so an old
+     record is stale), and
    * carries author and verifier uids that prove OS separation: author uid
      ≠ verifier uid, the approving process's effective uid is the
      verifier's, and it is not the author's. A newer same-user record cannot
@@ -499,42 +539,45 @@ unexpected check/approval failure occurred. That matches the existing
   workspace). Results are per artifact and the command continues after a
   pending/failing artifact, which is what "one auditable operation" means
   here.
-* **Spot-check.** A non-zero signed `spot_check_rate` makes `approve-stage`
-  sample every passing verification deterministically from
-  `sha256(verification_id, policy_sha256)`. A selected approval is written as
-  a pending-human step with a `DRY=1` script, never approved. The human runs
-  `ligature spot-check-approval --verification-id <VR> --decision
-  confirm|reject --reviewer <human>`; the row is appended to
-  `ci/results/acceptance_spot_checks.jsonl` and bound to the verification id,
-  artifact hash, policy hash and reviewer/date. `confirm` lets a re-run of
-  `approve-stage` proceed; `reject` keeps the artifact unapproved and puts
-  every approval and grant under that policy hash on the re-review list.
-  Re-running `approve-stage` cannot re-roll the sample. `decide-callsites
-  --issuer-kind verifier-agent` uses the same sample and the same
-  `(verification_id, policy_sha256, artifact_sha256)` binding; it validates
-  the whole lane, the one-shot batch consumption and target resolution
-  *before* taking the sample, so a record the lane refuses never leaves a
-  confirm remedy (chainlink #297). A rejection is terminal for that exact
-  binding: a later `confirm` cannot override it, a corrupt spot-check ledger
-  fails closed instead of reading as "no decision", and moving forward after
-  a reject requires a fresh verification or human adjudication.
+* **Spot-check sampling (chainlink #293).** A non-zero signed
+  `spot_check_rate` means an agent approval must be covered by a
+  human-controlled **commit-reveal sampling batch** before it can proceed:
+  `ligature spot-check-batch --stage open --secret-file F` publishes a signed
+  commitment `SHA256(secret)` for a fresh 256-bit secret; `--stage seal
+  --candidates F` signs the frozen, ordered manifest of passing verification
+  ids (each with its verification digest and a unique artifact slot); `--stage
+  close --secret-file F` reveals the secret and selects candidates when
+  `HMAC-SHA256(secret, canonical_candidate) < rate·2²⁵⁶`. No candidate has
+  authority before closure, and an agent that can draft verifications and
+  re-roll `--verifier-run` cannot see or steer the selection. A missing,
+  unclosed, duplicate or abandoned batch is refused. The human then runs
+  `ligature spot-check-approval --verification-id <VR> --batch-id <batch>
+  --decision confirm|reject --reviewer <human> --allowed-signers <file>
+  --signing-key <key>`; the decision is signed in `ligature-spot-check` and
+  bound to the policy acceptance event, the verification id and complete
+  digest, the artifact and the batch commitment. `confirm` lets a re-run of
+  `approve-stage` proceed; `reject` is terminal for that exact binding and
+  puts every approval and grant under that policy hash on the re-review list.
+  The `decide-callsites --issuer-kind verifier-agent` lane uses the same
+  batches and the same terminal rejection.
 * **Revocation.** `ligature revoke-acceptance-policy --reviewer <human>
   --reason <text> --allowed-signers <file> --signing-key <key>` appends a
-  signed revocation row to `ci/results/acceptance_policy.jsonl` in the same
-  fixed namespace, with the same descriptor-anchored signer list as
-  `sign-acceptance-policy`. The revocation is the latest event for that path,
-  so `load_policy` returns a policy with no rules: everything is
-  human-required and no verifier-agent grant is backed (`policy_decision`
-  returns `human-required`, so `passing_verification_ids` drops the records).
-  A fresh `sign-acceptance-policy` re-activates the path, but approvals and
-  grants made under the revoked policy hash remain on the audit report's
-  re-review list -- re-signing the path does not silently re-trust them. A
-  declared verifier-agent or supervisor identity cannot revoke.
+  signed `2.0` revocation event to `ci/results/acceptance_policy.jsonl` in the
+  same namespace and chain, with the same descriptor-anchored signer list. It
+  withdraws the **latest signed acceptance row**, so a policy whose file was
+  edited (or is unreadable) can still be revoked. The revocation is the latest
+  chained event, so `load_policy` returns a policy with no rules: everything is
+  human-required and no verifier-agent grant is backed. A fresh
+  `sign-acceptance-policy` re-activates the path as a **new event**, but
+  approvals and grants made under the revoked acceptance remain on the audit
+  report's re-review list. A declared verifier-agent or supervisor identity
+  cannot revoke.
 * **Audit.** `ligature acceptance-audit [--policy PATH] [--json]` is
   read-only. It lists every approval with its artifact hash, verifier
-  identity, verification record id, policy hash, grant id and
-  spot-check/revoked/re-review status, plus the verifier-agent grants and the
-  re-review list. It writes nothing and approves nothing.
+  identity, verification record id, policy hash and acceptance event, grant
+  id, signed spot-check/sampling status and revoked/re-review status, plus the
+  verifier-agent grants, sampling batches and the re-review list. It writes
+  nothing and approves nothing.
 
 ## 8. What this slice implements and what it defers
 
@@ -573,9 +616,10 @@ Implemented now:
    policy is cached per process so a grant read does not spawn ssh-keygen
    once per record.
 9. `ligature doctor acceptance [--strict] [--json]`: writable
-   policy/descriptor/ledger report, same-user verifier runs, legacy records,
-   `SSH_AUTH_SOCK` visibility, ssh-keygen availability and the
-   allowed-signers anchor state (chainlink #285/#288).
+   policy/descriptor/ledger report (including the sampling ledger), same-user
+   verifier runs, legacy records, `SSH_AUTH_SOCK` visibility, ssh-keygen
+   availability, a revoked policy and the allowed-signers anchor state
+   (chainlink #285/#288/#293).
 10. #288 hardening: a re-run with the same derived id but different uid
     evidence writes a new `VR-…-u<uid>` record instead of returning the stale
     same-user file (a second conflicting record for that uid is refused with a
@@ -589,13 +633,11 @@ Implemented now:
 11. #291 revoke, spot-check and audit: a signed `revoke-acceptance-policy`
     event is the latest human act for its path, so `load_policy` returns no
     rules (everything human-required) and no verifier-agent grant is backed
-    until a fresh signature re-activates it; `spot_check_rate` deterministically
-    samples passing approvals into pending-human steps that are never
-    auto-approved, and `spot-check-approval` records a human confirm/reject
-    (a reject lists the policy's approvals/grants for re-review);
-    `acceptance-audit` is a read-only report of every approval and grant with
-    artifact hash, verifier identity, verification id, policy hash, grant id
-    and spot-check/revoked status.
+    until a fresh signature re-activates it; `acceptance-audit` is a read-only
+    report of every approval and grant with artifact hash, verifier identity,
+    verification id, policy hash, grant id and spot-check/revoked status.
+    (#293 replaces #291's self-hashed spot-check row and deterministic
+    selector; see item 15.)
 12. #292 auto and low-tier call-site decisions:
     `auto-on-mechanical-pass` is implemented only for
     concept/boundary/interaction/bridge/witness at `low` risk. It keeps the
@@ -628,6 +670,34 @@ Implemented now:
     revalidation, writes and ledger append run under one workspace lock, so
     concurrent callers consume the record exactly once; a corrupt ledger
     fails closed.
+15. #293 chained policy history, signed terminal spot checks and
+    commit-reveal sampling: acceptance and revocation rows share a `2.0`
+    envelope with a per-path sequence and predecessor envelope hash, chosen
+    and appended under a workspace lock; a break disables agent authority.
+    The first row is a signed genesis committing to the legacy ledger digest.
+    Verification records and grants bind to the acceptance event hash, so
+    re-accepting identical bytes cannot revive them. Spot-check decisions are
+    signed in `ligature-spot-check`, bind the acceptance event, complete
+    verification digest, artifact and batch commitment, and a reject is
+    terminal across approval, grant validation and audit. `spot-check-batch`
+    runs the open/seal/close commit-reveal lifecycle; selection is
+    `HMAC-SHA256(secret, candidate) < rate·2²⁵⁶`, and both `approve-stage`
+    and the call-site lane use it. The `spot-check-batch` command, the
+    `--batch-id`/signing flags on `spot-check-approval`, and the
+    `acceptance_sampling.jsonl` ledger are the new surface; no rule is
+    weakened and legacy decisions remain display-only.
+16. #293 review nits: `approve-stage` no longer emits a `--decision confirm`
+    remedy for a rejected spot check (a fresh verification is the remedy);
+    the human `decide-callsites` path re-reads and re-resolves reports under
+    the decision lock and refuses a stale snapshot; `verify-stage --decisions`
+    uses the same provenance-free loader as the writer; `--verification-id`
+    and `--policy` are refused in the human lane; `--decisions` resolves
+    workspace-relative with containment in both commands; verifier-agent
+    call-site rows carry `risk_tier_source: verifier-agent`; the schema
+    requires `verification_id` whenever `policy_sha256` is present; doctor
+    reports a revoked policy; `revoke-acceptance-policy` withdraws the latest
+    signed row even if the file was edited; and the already-revoked message
+    prints the reason as a reason, not an actor.
 
 Deferred, explicitly (not silently weakened):
 
@@ -647,11 +717,13 @@ Deferred, explicitly (not silently weakened):
 ## 9. Residual risk, stated plainly
 
 Like `review_log.jsonl`, `human_rulings.jsonl` and
-`protected-writes.jsonl`, the verification, approval and spot-check rows are
-an **audit trail, not a signature**. Anyone who can write the ledger directory can
-append a row. The policy is different: its row carries a real
-`ssh-keygen -Y` signature from the policy owner. Four things hold, and are
-the reason the feature is safe to use:
+`protected-writes.jsonl`, the verification and approval rows are an **audit
+trail, not a signature**. Anyone who can write the ledger directory can append
+such a row. The policy, revocation, spot-check decision and sampling events
+are different: each carries a real `ssh-keygen -Y` signature from the policy
+owner (in `ligature-policy`, `ligature-spot-check` or `ligature-sampling`),
+and the policy ledger is hash-chained per path. Five things hold, and are the
+reason the feature is safe to use:
 
 1. A verifier-agent is only honored when declared in the descriptor, and the
    descriptor is a user-owned protected document.
@@ -669,13 +741,20 @@ the reason the feature is safe to use:
    evidence are skipped as needing a re-verify.
 4. `ligature doctor acceptance --strict` reports the deployment gaps (a
    writable policy/descriptor/ledger, a same-user verifier run, a legacy
-   record, a visible `SSH_AUTH_SOCK`, a missing ssh-keygen) so the operator
-   can fix them.
+   record, a visible `SSH_AUTH_SOCK`, a missing ssh-keygen, a revoked policy)
+   so the operator can fix them.
+5. Sampling decisions are only authority when a closed, human-sealed batch
+   selected the candidate; the secret is committed before the manifest is
+   sealed and revealed only at closure, so an agent cannot grind its draft or
+   re-roll `--verifier-run` to avoid selection. The stated limit is that a
+   leaked secret, colluding operators or unlimited repeated submissions are
+   outside what a local commit-reveal can prove; a retry after selection is
+   refused, but a human can still authorize a new batch.
 
 A deliberate forgery of a verification or approval row remains a deliberate,
 logged act; the doctor makes the writable-ledger case visible, and OS
-separation makes the same-user case impossible. Signing the records
-themselves is the remaining deferred step (`record-signing`).
+separation makes the same-user case impossible. Signing the verification and
+approval records themselves is the remaining deferred step (`record-signing`).
 
 ## 10. Mandatory negative tests
 
@@ -706,7 +785,7 @@ themselves is the remaining deferred step (`record-signing`).
    file is refused; a missing ssh-keygen fails closed at signing and at load;
    a verification made by the author's own uid is not approvable; and a
    legacy hash-only (`schema_version: "1.0"`) policy row is inert until a
-   re-sign appends the `1.1` SSH-signed row. `doctor acceptance --strict`
+   re-sign appends the `2.0` chained genesis/acceptance row. `doctor acceptance --strict`
    reports writable files, same-user runs and `SSH_AUTH_SOCK`, and exits 1
    on any finding.
 9. #287: a correctly signed row that embeds its own signer list fails the
@@ -729,14 +808,26 @@ themselves is the remaining deferred step (`record-signing`).
     refuses a caller-supplied record that is not the stored one; the draft is
     opened once with `O_NOFOLLOW` for both owner and bytes; and
     `doctor acceptance` reports missing/malformed/mismatched signer anchors.
-11. #291: a signed `revoke-acceptance-policy` event makes the path fail
+11. #291/#293: a signed `revoke-acceptance-policy` event makes the path fail
     closed (no rules, everything human-required) and re-signing restores it;
-    `spot_check_rate` (0..1, signed) deterministically samples passing
-    approvals into pending-human steps that are never auto-approved;
-    `spot-check-approval` records a human confirm/reject (a reject lists the
-    policy's approvals/grants for re-review); and `acceptance-audit` reports
-    every approval/grant with artifact hash, verifier identity, verification
-    id, policy hash, grant id and spot-check/revoked status. Neither new
-    human act weakens a rule: both reuse the `ssh-keygen -Y` signature and
-    the descriptor-anchored `allowed_signers` rules, and refuse a declared
+    `acceptance-audit` reports every approval/grant with artifact hash,
+    verifier identity, verification id, policy hash, acceptance event, grant
+    id and signed spot-check/sampling/revoked status. Neither human act
+    weakens a rule: both reuse the `ssh-keygen -Y` signature and the
+    descriptor-anchored `allowed_signers` rules, and refuse a declared
     automation identity.
+12. #293: a copied acceptance after a signed revocation, a skipped sequence,
+    a wrong predecessor, concurrent siblings and a legacy-only ledger are all
+    refused; a legacy `1.1` row is archived and a new genesis is required;
+    re-accepting identical bytes does not revive an old grant; a forged
+    self-hashed confirm cannot release a sampled approval, a tampered signed
+    row fails closed, a confirm signed in the policy namespace is refused,
+    and a reject emits no `--decision confirm` remedy (approve-stage and
+    decide-callsites); a candidate is pending until the batch closes and an
+    incorrect reveal is refused; a confirm from an earlier acceptance does
+    not carry over; doctor reports a revoked policy; an edited policy can
+    still be revoked via the latest signed row; the already-revoked message
+    names the reason as a reason; and the human call-site lane refuses
+    verifier flags. Schema-level: verifier-agent call-site rows carry
+    `risk_tier_source: verifier-agent`, and `policy_sha256` implies
+    `verification_id` in both directions.

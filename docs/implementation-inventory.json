@@ -532,7 +532,12 @@
     {
       "name": "spot-check-approval",
       "func": "cmd_spot_check_approval",
-      "stable_mapping": "stable human checkpoint (chainlink #291); records a confirm/reject audit row for a verification id whose approval approve-stage deterministically sampled from the signed spot_check_rate. A confirm lets a re-run of approve-stage proceed; a reject keeps the artifact unapproved and lists every approval/grant under that policy hash for re-review. A declared automation identity is refused. docs/cli-contract.md \u00a71/\u00a710"
+      "stable_mapping": "stable human checkpoint (chainlink #291, signed by #293); records a signed confirm/reject row for a verification id selected by a closed commit-reveal sampling batch. The row binds the policy acceptance event hash, verification digest, artifact and batch commitment in the ligature-spot-check namespace; a reject is terminal. Legacy self-hashed rows are display-only. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "spot-check-batch",
+      "func": "cmd_spot_check_batch",
+      "stable_mapping": "stable human checkpoint (chainlink #293); open/seal/close a commit-reveal sampling batch. open publishes SHA256(secret), seal freezes the ordered candidate manifest, close reveals the secret and selects by HMAC-SHA256 below rate*2^256. Every event is signed and chained; no candidate has authority before closure. docs/cli-contract.md \u00a71/\u00a710"
     },
     {
       "name": "acceptance-audit",
@@ -1896,7 +1901,7 @@
     },
     "total_entries": 257,
     "test_count": 82,
-    "registered_cli_command_count": 66
+    "registered_cli_command_count": 67
   },
   "documentation_and_templates": [
     {

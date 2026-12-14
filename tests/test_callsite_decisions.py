@@ -190,6 +190,46 @@ class DecisionWorkspaceTest(unittest.TestCase):
         )
         return entry
 
+    def test_a_human_decision_refuses_a_report_changed_since_it_was_loaded(self):
+        """Chainlink #293 / comment 397 item (2): the human path is locked too.
+
+        The human path loads reports before the decision lock. If another
+        writer (e.g. a verifier-agent decision) changes the report between the
+        load and the lock, staging from the stale snapshot would overwrite the
+        newer tiers while the other writer's ledger entry stays consumed. The
+        writer must refuse instead.
+        """
+        self.write_decisions(*[
+            {
+                "callsite_id": callsite_id,
+                "tier": "low",
+                "rationale": "human review after a concurrent write",
+            }
+            for callsite_id in self.unresolved_ids()
+        ])
+        stale_reports = load_reports(self.workspace, require_decision_provenance=False)
+        decisions = load_decisions_file(self.decisions_path)
+
+        # Simulate the concurrent writer: the bytes on disk now differ from
+        # the snapshot the human loaded.
+        changed = json.loads(self.report_path.read_text())
+        changed["callsites"][0]["source"]["line"] += 1
+        self.write_report(changed)
+        changed_text = self.report_path.read_text()
+
+        with self.assertRaisesRegex(
+            CallsiteDecisionError, "changed between load and the decision lock"
+        ):
+            apply_decisions(
+                workspace_root=self.workspace,
+                reports=stale_reports,
+                decisions=decisions,
+                reviewer="alice",
+                decided_at="2026-11-18",
+            )
+        self.assertEqual(self.report_path.read_text(), changed_text)
+        self.assertFalse(decision_log_path(self.workspace).exists())
+
     def findings(self) -> list[str]:
         return [str(f) for f in validate_workspace(
             self.workspace, callsite_report_dir_for(self.workspace)
@@ -316,54 +356,68 @@ class DecisionWorkspaceTest(unittest.TestCase):
 
     # -- chainlink #297: validate the lane before sampling, reject terminal --
     def append_spot(self, policy, record, decision):
-        row = acceptance_policy.build_spot_check_record(
-            verification_id=record["verification_id"],
-            artifact=dict(record["artifact"]),
-            policy={"path": policy.rel_path, "sha256": policy.sha256},
-            decision=decision,
-            reviewer="alice",
-            reviewed_at="2026-11-18",
-        )
-        acceptance_policy.append_spot_check(self.workspace, row)
+        """Append a legacy #291 self-hashed row (display-only under #293)."""
+        row = {
+            "kind": acceptance_policy.SPOT_CHECK_KIND,
+            "schema_version": acceptance_policy.LEGACY_SPOT_CHECK_SCHEMA_VERSION,
+            "verification_id": record["verification_id"],
+            "artifact": dict(record["artifact"]),
+            "policy": {"path": policy.rel_path, "sha256": policy.sha256},
+            "decision": decision,
+            "review": {"reviewer": "alice", "reviewed_at": "2026-11-18"},
+            "logged_at": "2026-11-18T00:00:00+00:00",
+        }
+        row["spot_check_id"] = acceptance_policy.spot_check_id_for(row)
+        row["spot_check_hash"] = acceptance_policy.spot_check_hash(row)
+        ledger = acceptance_policy.spot_check_ledger_path(self.workspace)
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        with ledger.open("a") as stream:
+            stream.write(json.dumps(row, sort_keys=True) + "\n")
 
     def test_a_sampled_verifier_decision_needs_a_human_spot_check(self):
-        """#297: direct callers share the CLI's spot-check enforcement."""
+        """#297/#293: direct callers share the CLI's spot-check enforcement."""
         policy = self.verifier_policy(spot_check_rate=1.0)
         record = self.verification_record(policy)
         before = self.report_path.read_text()
-        with self.assertRaisesRegex(CallsiteDecisionError, "spot-check"):
+        with self.assertRaisesRegex(CallsiteDecisionError, "sampling batch"):
             self.apply_as_verifier(policy, record)
         self.assertEqual(self.report_path.read_text(), before)
         self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())
 
-    def test_a_rejected_spot_check_is_refused_by_a_direct_caller(self):
+    def test_an_unsigned_legacy_reject_is_display_only(self):
+        """Chainlink #293: a #291 self-hashed reject grants and blocks nothing.
+
+        It cannot be trusted as human authority, so the sample stays pending
+        until a signed decision (and a closed batch) exists.
+        """
         policy = self.verifier_policy(spot_check_rate=1.0)
         record = self.verification_record(policy)
         self.append_spot(policy, record, "reject")
         before = self.report_path.read_text()
-        with self.assertRaises(callsite_decisions.SpotCheckRejected):
+        with self.assertRaises(CallsiteDecisionError):
             self.apply_as_verifier(policy, record)
         self.assertEqual(self.report_path.read_text(), before)
         self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())
 
-    def test_a_later_confirm_does_not_resurrect_rejected_evidence(self):
+    def test_a_later_legacy_confirm_does_not_become_authority(self):
         policy = self.verifier_policy(spot_check_rate=1.0)
         record = self.verification_record(policy)
         self.append_spot(policy, record, "reject")
         self.append_spot(policy, record, "confirm")
         before = self.report_path.read_text()
-        with self.assertRaises(callsite_decisions.SpotCheckRejected):
+        with self.assertRaises(CallsiteDecisionError):
             self.apply_as_verifier(policy, record)
         self.assertEqual(self.report_path.read_text(), before)
 
-    def test_a_corrupt_spot_check_ledger_refuses_a_sampled_decision(self):
+    def test_a_corrupt_spot_check_ledger_is_not_read_before_closure(self):
+        """No candidate has authority before a batch closes (#293)."""
         policy = self.verifier_policy(spot_check_rate=1.0)
         record = self.verification_record(policy)
         ledger = acceptance_policy.spot_check_ledger_path(self.workspace)
         ledger.parent.mkdir(parents=True, exist_ok=True)
         ledger.write_text("{not json\n")
         before = self.report_path.read_text()
-        with self.assertRaisesRegex(CallsiteDecisionError, "corrupt"):
+        with self.assertRaisesRegex(CallsiteDecisionError, "sampling batch"):
             self.apply_as_verifier(policy, record)
         self.assertEqual(self.report_path.read_text(), before)
         self.assertFalse((self.workspace / DECISION_LOG_RELATIVE).exists())

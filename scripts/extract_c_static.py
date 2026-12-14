@@ -2198,7 +2198,7 @@ def _to_records(
             carried = human_tiers.get(callsite_id)
             if carried is not None:
                 record["risk_tier"] = carried["risk_tier"]
-                record["risk_tier_source"] = "human"
+                record["risk_tier_source"] = carried.get("risk_tier_source", "human")
                 record["risk_review"] = carried["risk_review"]
             else:
                 record["risk_tier"] = DEFAULT_RISK_TIER
@@ -2217,12 +2217,13 @@ def _human_tiers(previous: dict | None) -> dict[str, dict]:
     for record in previous.get("callsites") or []:
         if not isinstance(record, dict):
             continue
-        if record.get("risk_tier_source") != "human":
+        if record.get("risk_tier_source") not in ("human", "verifier-agent"):
             continue
         if not isinstance(record.get("risk_review"), dict) or not record.get("risk_tier"):
             continue
         carried[record.get("callsite_id")] = {
             "risk_tier": record["risk_tier"],
+            "risk_tier_source": record["risk_tier_source"],
             "risk_review": record["risk_review"],
         }
     return carried

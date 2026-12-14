@@ -244,8 +244,8 @@
         },
         "risk_tier_source": {
           "type": "string",
-          "enum": ["not-applicable", "extractor-default", "human"],
-          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a human decision and carries its own review block, and it is provenance only when `ligature decide-callsites` recorded the decision in ci/results/callsite_decisions.jsonl (G1b rejects a hand-set `human` tier with no matching ledger entry)."
+          "enum": ["not-applicable", "extractor-default", "human", "verifier-agent"],
+          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a reviewed decision and carries its own review block: `human` for the default decide-callsites lane, or `verifier-agent` for the low-tier lane under a signed policy (chainlink #292/#293). Either source is provenance only when `ligature decide-callsites` recorded the decision in ci/results/callsite_decisions.jsonl (G1b rejects a hand-set tier with no matching ledger entry)."
         },
         "risk_review": { "$ref": "#/$defs/review" },
         "required_bridges": {
@@ -272,7 +272,7 @@
           },
           "else": {
             "required": ["risk_tier", "unresolved_expression"],
-            "properties": { "risk_tier_source": { "enum": ["extractor-default", "human"] } },
+            "properties": { "risk_tier_source": { "enum": ["extractor-default", "human", "verifier-agent"] } },
             "not": { "required": ["callee"] }
           }
         },
@@ -313,9 +313,9 @@
           }
         },
         {
-          "description": "A human-set tier carries its own review block; an extractor default must not carry one, since no human signed off on it.",
+          "description": "A reviewed tier carries its own review block; an extractor default must not carry one, since no reviewer signed off on it. Chainlink #292/#293: both the human and the verifier-agent lanes produce a reviewed tier.",
           "if": {
-            "properties": { "risk_tier_source": { "const": "human" } },
+            "properties": { "risk_tier_source": { "enum": ["human", "verifier-agent"] } },
             "required": ["risk_tier_source"]
           },
           "then": { "required": ["risk_review"] },
@@ -327,6 +327,22 @@
             "required": ["risk_review"],
             "properties": {
               "risk_review": { "required": ["verification_id"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "risk_review": {
+                "required": ["verification_id", "policy_sha256"]
+              }
+            }
+          }
+        },
+        {
+          "description": "Chainlink #293: the reverse implication. A signed-policy hash without the verification record it belongs to would be a half-binding an agent could splice onto another record, so the pair is required together in both directions.",
+          "if": {
+            "required": ["risk_review"],
+            "properties": {
+              "risk_review": { "required": ["policy_sha256"] }
             }
           },
           "then": {

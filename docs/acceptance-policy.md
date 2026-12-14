@@ -468,6 +468,86 @@ the same path -- still authorizes nothing (chainlink #286). For an
 "every implemented check passed" rule, so a grant backed by a `not-applicable`
 gate is inert (chainlink #292).
 
+### Stage manifest and `check-stage` (chainlink #294)
+
+Ligature also offers a light orchestration view layered **on top of** the
+signed policy, never in place of it. A workspace may add
+`specs/stage-manifest.json` (schema:
+[`docs/stage-manifest-schema.json`](stage-manifest-schema.json)) and pin its
+exact digest inside the signed policy document:
+
+```json
+"stage_manifest": {
+  "path": "specs/stage-manifest.json",
+  "sha256": "sha256:<64 hex>"
+}
+```
+
+The manifest is opt-in. With no `stage_manifest` field the pre-#294 policy
+behaviour is unchanged. When it is declared, `sign-acceptance-policy` and
+`load_policy()` validate the file and its digest; editing the manifest
+without a fresh human policy signature is refused exactly like editing the
+policy itself.
+
+The manifest declares, per stage and artifact kind: `permitted_paths`,
+`producer`/`verifier`/`approver` roles (identity, optional `run_id` and
+`agent`/`human` kind), `required_checks`, `predecessors` (optionally with a
+pinned `sha256`) and `handoff_evidence` (path, optional `sha256` and kind).
+The schema is closed: a manifest cannot invent an `authority` field.
+
+**Verification boundaries, stated plainly:**
+
+* A manifest can only **narrow** policy authority, never widen it. The signed
+  policy remains the only source of approval authority; a manifest can turn an
+  otherwise agent-eligible artifact into `human-required` (missing stage/kind/
+  path declaration, or a human approver role), but it can never make a
+  policy-`human-required` artifact agent-approvable. An undeclared artifact is
+  human-required.
+* It cannot delegate a **reserved human decision**: `promotion`, `closure`,
+  `policy`, `risk-tier-lowering`, high/critical risk tiers and non-low
+  call-site decisions must keep a human approver; a manifest naming an
+  automation approver for them is refused at signing/loading.
+* Identities are descriptor-authorized: the verifier and any agent approver
+  must be in `write_set.authorized_verifiers`; a declared verifier/supervisor
+  identity cannot be the producer or a human role. Producer, verifier and
+  approver roles must remain distinct where separation is required, and the
+  existing author/verifier identity, run-id and OS-uid separation rules still
+  apply at verification and approval. A record whose identity does not match
+  the declared role is a `role-impersonation` block.
+* Predecessor hashes and hand-off evidence are replayed from disk; a missing
+  predecessor, a predecessor still only staged as a draft, a stale pinned
+  hash or changed hand-off evidence blocks the dependent artifact.
+* The predecessor graph must be acyclic; a cycle is refused when the manifest
+  is validated.
+* `required_checks` can only add checks (the built-in verification checks or
+  `gate:<id>` gates) and each one must be present and `pass` in the
+  verification record; a `not-applicable` gate is not a pass.
+
+`ligature check-stage --stage <id> --json` is read-only. It replays the
+manifest, verification records, review log and acceptance approval ledger
+using the same validation logic as `verify-stage`/`approve-stage` and reports
+per artifact `ready`, `blocked`, `pending-human` or `complete` with
+machine-readable `reasons` (`code` + `message`) and an optional `next_action`:
+
+* `complete`: the canonical target exists, has a provenanced review entry,
+  and for a verifier-agent approval a current acceptance approval row matches
+  its bytes and policy acceptance event.
+* `ready`: a staged draft has no blocking prerequisite/evidence problem and
+  the next agent step is `verify-stage` or `approve-stage`.
+* `pending-human`: policy or manifest says human-required, including an
+  undeclared artifact or the signed policy's reserved categories.
+* `blocked`: a stale/unprovenanced verification record, a stale or missing
+  predecessor/handoff hash, same-UID or legacy OS evidence, role impersonation
+  or a failed required check. Reasons carry stable codes such as
+  `stale-predecessor-hash`, `stale-verification-record`, `role-impersonation`,
+  `same-user`, `required-check-missing` and `manifest-undeclared`.
+
+`check-stage` writes nothing: no records, grants, approvals or pending steps.
+It exits 0 when no artifact is blocked or pending-human (all complete/ready),
+3 when at least one is pending-human and none blocked, and 1 when blocked,
+corrupt evidence or an invalid/tampered manifest is found. The report shape is
+[`docs/stage-check-schema.json`](stage-check-schema.json).
+
 ### Low-tier call-site decisions under policy (chainlink #292, #295, #296)
 
 `decide-callsites --issuer-kind verifier-agent --verification-id VR-…
@@ -698,6 +778,17 @@ Implemented now:
     reports a revoked policy; `revoke-acceptance-policy` withdraws the latest
     signed row even if the file was edited; and the already-revoked message
     prints the reason as a reason, not an actor.
+17. #294 stage manifest and `check-stage`: an optional
+    `specs/stage-manifest.json` pinned by digest in the signed policy declares
+    per stage/artifact kind producer/verifier/approver roles, required checks,
+    permitted paths, predecessor hashes and hand-off evidence. `verify-stage`
+    and `approve-stage` enforce the declaration (descriptor-authorized roles,
+    role separation, required checks, prerequisite hashes and opt-in
+    missing-declaration => human-required) while never letting it widen
+    policy authority or delegate reserved human decisions. `check-stage --stage
+    <id> --json` is a read-only replay reporting ready/blocked/pending-human/
+    complete with machine-readable reason codes. No product version bump,
+    bundle or vendor edit.
 
 Deferred, explicitly (not silently weakened):
 
@@ -831,3 +922,13 @@ approval records themselves is the remaining deferred step (`record-signing`).
     verifier flags. Schema-level: verifier-agent call-site rows carry
     `risk_tier_source: verifier-agent`, and `policy_sha256` implies
     `verification_id` in both directions.
+13. #294: a cyclic predecessor graph is refused; a stale predecessor hash
+    blocks and refuses verification; role impersonation (producer equal to
+    verifier, a wrong author record, or an undeclared/human-claimed
+    automation identity) is refused or reported blocked; same-UID approval
+    remains refused and reported by `check-stage`; a manifest attempting to
+    delegate a reserved human decision (promotion, closure, policy,
+    risk-tier-lowering or high/critical call-sites) is refused at signing;
+    and a manifest cannot widen a `human-required` policy rule -- approval
+    stays `pending-human`, and a manifest edit without a fresh policy
+    signature is refused by the pinned digest.

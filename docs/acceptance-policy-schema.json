@@ -144,6 +144,27 @@
         }
       }
     },
+    "stage_manifest": {
+      "type": "object",
+      "description": "Chainlink #294: optional pin of the stage manifest (default specs/stage-manifest.json). The digest is part of the signed policy bytes, so a manifest edit requires a fresh human signature. The manifest can only narrow policy authority (missing declaration or human approver role becomes human-required), never widen it, and cannot delegate reserved human decisions. Absent by default: no manifest keeps the pre-#294 opt-in behaviour.",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workspace-relative path of the stage manifest, normally specs/stage-manifest.json."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of the exact manifest bytes; the loader refuses a missing file or digest mismatch."
+        }
+      }
+    },
     "review": {
       "type": "object",
       "description": "Filled by `ligature sign-acceptance-policy`, never by the authoring agent. The acceptance ledger's latest row for this path must name the same reviewer/date and the exact file SHA-256.",

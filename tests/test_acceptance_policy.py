@@ -4175,3 +4175,290 @@ class Acceptance293ChainedPolicyTest(AcceptanceFixture):
         self.assertEqual(code, 2)
         self.assertIn("reason: 'do-not-trust'", err)
         self.assertNotIn("revoked at 2026-12-14 by do-not-trust", err)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
+class Acceptance294StageManifestTest(AcceptanceFixture):
+    """Chainlink #294: stage manifest + check-stage orchestration."""
+
+    MANIFEST_REL = "specs/stage-manifest.json"
+    CONCEPT_REL_ABS = CONCEPT_REL
+
+    def default_declaration(self, **overrides):
+        declaration = {
+            "artifact_kind": "boundary",
+            "permitted_paths": [BOUNDARY_REL],
+            "producer": {"identity": AUTHOR, "run_id": "run-author", "kind": "agent"},
+            "verifier": {"identity": VERIFIER, "run_id": "run-verifier", "kind": "agent"},
+            "approver": {"identity": VERIFIER, "run_id": "run-verifier", "kind": "agent"},
+            "required_checks": ["validate", "gate:g18"],
+            "predecessors": [],
+            "handoff_evidence": [],
+        }
+        declaration.update(overrides)
+        return declaration
+
+    def manifest_document(self, declarations=None, stage="stage-3"):
+        return {
+            "schema_version": "1.0",
+            "kind": "ligature.stage-manifest",
+            "stages": [
+                {
+                    "stage": stage,
+                    "artifacts": declarations
+                    if declarations is not None
+                    else [self.default_declaration()],
+                }
+            ],
+        }
+
+    def pin_manifest(self, document, *, sign_policy=True, mutate_policy=None):
+        manifest_path = self.workspace / self.MANIFEST_REL
+        self.write_json(manifest_path, document)
+        policy_doc = json.loads((self.workspace / POLICY_REL).read_text())
+        policy_doc["stage_manifest"] = {
+            "path": self.MANIFEST_REL,
+            "sha256": acceptance_policy.sha256_file(manifest_path),
+        }
+        if mutate_policy:
+            mutate_policy(policy_doc)
+        self.write_json(self.workspace / POLICY_REL, policy_doc)
+        if sign_policy:
+            return self.sign()
+        return (0, "", "")
+
+    def check_stage(self, stage="stage-3"):
+        return self.run_cli("check-stage", "--stage", stage, "--policy", POLICY_REL, "--json")
+
+    def test_manifest_check_stage_ready_approve_complete(self):
+        self.assertEqual(self.pin_manifest(self.manifest_document())[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["kind"], "ligature.stage-check")
+        self.assertTrue(report["read_only"])
+        self.assertEqual(report["summary"]["ready"], 1)
+        item = report["artifacts"][0]
+        self.assertEqual(item["status"], "ready")
+        self.assertEqual(item["reasons"][0]["code"], "needs-verification")
+
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "ready")
+        self.assertEqual(item["reasons"][0]["code"], "verification-passed")
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        item = report["artifacts"][0]
+        self.assertEqual(item["status"], "complete")
+        self.assertEqual(item["reasons"][0]["code"], "verifier-approved")
+        self.assertEqual(report["summary"]["complete"], 1)
+
+    def test_missing_manifest_declaration_is_human_required(self):
+        # The manifest declares only a different path: the staged boundary is
+        # not declared and must stay pending-human even though policy allows it.
+        declaration = self.default_declaration(
+            permitted_paths=["crates/other/specs/_boundaries/*.json"]
+        )
+        self.assertEqual(self.pin_manifest(self.manifest_document([declaration]))[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("not declared", out + err)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "manifest-undeclared")
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertEqual(json.loads(out)["results"][0]["reason_code"], "manifest-undeclared")
+
+    def test_manifest_cannot_widen_policy_authority(self):
+        self.assertEqual(
+            self.pin_manifest(
+                self.manifest_document(),
+                mutate_policy=lambda doc: doc.update(
+                    {
+                        "rules": [
+                            {
+                                "artifact_kind": "boundary",
+                                "risk_tier": "medium",
+                                "authority": "human-required",
+                            }
+                        ]
+                    }
+                ),
+            )[0],
+            0,
+        )
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "policy-human-required")
+
+    def test_reserved_human_decision_delegation_is_refused(self):
+        for kind, extra in (
+            ("promotion", {}),
+            ("closure", {}),
+            ("policy", {}),
+            ("risk-tier-lowering", {}),
+            (
+                "callsite-risk-decision",
+                {"risk_tiers": ["high"], "permitted_paths": ["specs/_callsites/*.json"]},
+            ),
+        ):
+            with self.subTest(kind=kind):
+                declaration = self.default_declaration(
+                    artifact_kind=kind,
+                    permitted_paths=extra.get(
+                        "permitted_paths", ["specs/_reserved/*.json"]
+                    ),
+                    **({"risk_tiers": extra["risk_tiers"]} if "risk_tiers" in extra else {}),
+                )
+                code, out, err = self.pin_manifest(
+                    self.manifest_document([declaration]), sign_policy=False
+                )
+                code, out, err = self.sign()
+                self.assertEqual(code, 2, out + err)
+                self.assertIn("reserved human decision", out + err)
+
+    def test_role_impersonation_is_refused(self):
+        # Manifest producer must not be the declared verifier identity.
+        bad_manifest = self.manifest_document(
+            [
+                self.default_declaration(
+                    producer={"identity": VERIFIER, "run_id": "run-author", "kind": "agent"}
+                )
+            ]
+        )
+        self.assertEqual(self.pin_manifest(bad_manifest, sign_policy=False)[0], 0)
+        code, out, err = self.sign()
+        self.assertEqual(code, 2, out + err)
+        self.assertTrue(
+            "producer identity" in out + err or "automation identity" in out + err,
+            out + err,
+        )
+
+        # verify-stage refuses a record attempting to act as the verifier role.
+        self.assertEqual(
+            self.pin_manifest(self.manifest_document())[0], 0
+        )
+        code, out, err = self.verify(author="someone-else", author_run="run-author")
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("does not match the manifest role", out + err)
+
+        # A hand-built record naming the wrong author is blocked by check-stage
+        # and not approved.
+        self.assertEqual(self.verify()[0], 0)
+        record_path = self.verification_files()[0]
+        record = json.loads(record_path.read_text())
+        record["author"]["identity"] = "impostor"
+        record["verification_id"] = acceptance_policy.verification_id_for(record)
+        record["record_sha256"] = acceptance_policy.verification_record_hash(record)
+        record_path.unlink()
+        # Re-write under the recomputed id via the normal writer so it validates.
+        record_path = acceptance_policy.write_verification_record(self.workspace, record)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 1, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertIn("role-impersonation", [r["code"] for r in item["reasons"]])
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_same_uid_approval_is_refused(self):
+        self.assertEqual(self.pin_manifest(self.manifest_document())[0], 0)
+        with mock.patch.object(
+            acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+        ):
+            code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 1, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertIn("same-user", [r["code"] for r in item["reasons"]])
+        with mock.patch.object(
+            acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+        ):
+            code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_stale_predecessor_hash_blocks_and_same_uid_both_ways(self):
+        predecessor_rel = "crates/scheduler/specs/predecessor.json"
+        predecessor = self.workspace / predecessor_rel
+        self.write_json(predecessor, {"id": "p1"})
+        digest = acceptance_policy.sha256_file(predecessor)
+        declaration = self.default_declaration(
+            predecessors=[{"path": predecessor_rel, "sha256": digest}]
+        )
+        self.assertEqual(
+            self.pin_manifest(self.manifest_document([declaration]))[0], 0
+        )
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)["artifacts"][0]["status"], "ready")
+
+        self.write_json(predecessor, {"id": "p2"})
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 1, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["reasons"][0]["code"], "stale-predecessor-hash")
+        code, out, err = self.verify()
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("hashes to", out + err)
+
+    def test_cyclic_predecessor_dependencies_are_refused(self):
+        concept = self.default_declaration(
+            artifact_kind="concept",
+            permitted_paths=[CONCEPT_REL],
+            predecessors=[{"path": BOUNDARY_REL}],
+        )
+        boundary = self.default_declaration(
+            predecessors=[{"path": CONCEPT_REL}]
+        )
+        document = self.manifest_document([concept, boundary])
+        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "cyclic"):
+            acceptance_policy.validate_stage_manifest(
+                document,
+                {
+                    "write_set": {
+                        "authorized_verifiers": [VERIFIER],
+                    }
+                },
+            )
+        self.assertEqual(
+            self.pin_manifest(document, sign_policy=False)[0], 0
+        )
+        code, out, err = self.sign()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("cyclic", out + err)
+
+    def test_manifest_digest_tamper_is_refused(self):
+        self.assertEqual(self.pin_manifest(self.manifest_document())[0], 0)
+        manifest_path = self.workspace / self.MANIFEST_REL
+        document = json.loads(manifest_path.read_text())
+        document["stages"][0]["artifacts"][0]["required_checks"] = ["validate"]
+        self.write_json(manifest_path, document)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 1, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["errors"][0]["code"], "manifest-invalid")
+        self.assertIn("pinned", report["errors"][0]["message"])

@@ -133,7 +133,7 @@ class CurrentExitAndJsonContractTest(unittest.TestCase):
                 "scaffold-crate", "configure-crate", "configure-cargo-profile",
                 "generate-work-package", "schema", "contract", "toolchain",
                 "gate-g14", "gate-r1-g16", "gate", "run-verifier",
-                "check-verifier-run", "verify-stage", "approve-stage", "doctor",
+                "check-verifier-run", "verify-stage", "approve-stage", "check-stage", "doctor",
                 "spot-check-approval", "spot-check-batch", "acceptance-audit",
             },
         )

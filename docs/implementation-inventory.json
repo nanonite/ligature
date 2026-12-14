@@ -525,6 +525,11 @@
       "stable_mapping": "stable policy engine (chainlink #283/#284/#285/#287); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and OS user, a one-shot verifier-agent grant, and the current signed policy; OS separation is filtered before newest-record selection with a reason-specific pending remedy, and the same rule is enforced by authorize-write and the grant reader. Appends the per-approval audit row and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
     },
     {
+      "name": "check-stage",
+      "func": "cmd_check_stage",
+      "stable_mapping": "stable read-only stage orchestration view (chainlink #294); replays the signed policy-pinned stage manifest, verification records, review log and acceptance approval ledger through the same validation logic as verify-stage/approve-stage and reports per artifact ready/blocked/pending-human/complete with machine-readable reason codes and next actions. An undeclared artifact is human-required; a manifest can only narrow policy authority, never widen it, and cannot delegate reserved human decisions. Writes nothing. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
       "name": "revoke-acceptance-policy",
       "func": "cmd_revoke_acceptance_policy",
       "stable_mapping": "stable human checkpoint (chainlink #291); signs a revocation row with ssh-keygen in the fixed ligature-policy namespace over the policy path, exact bytes hash, id, version, reviewer, date and reason, using the descriptor-anchored allowed_signers list. The signed row becomes the latest event for that path, so load_policy returns no rules (everything human-required) and no verifier-agent grant is backed until a fresh signature re-activates it. A declared automation identity is refused. docs/cli-contract.md \u00a71/\u00a710"
@@ -1206,7 +1211,7 @@
     {
       "path": "docs/acceptance-policy-schema.json",
       "disposition": "runtime-required",
-      "summary": "chainlink #283/#291: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot_check_rate (0..1; legacy spot_check.percentage still read), and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable; a spot-check quota only changes with a fresh human signature."
+      "summary": "chainlink #283/#291/#294: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot_check_rate (0..1; legacy spot_check.percentage still read), optional stage_manifest path+SHA-256 pin, and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable; a spot-check quota or manifest digest only changes with a fresh human signature."
     },
     {
       "path": "docs/verification-record-schema.json",
@@ -1217,6 +1222,16 @@
       "path": "docs/acceptance-approval-schema.json",
       "disposition": "runtime-required",
       "summary": "chainlink #283: versioned append-only approval audit row in ci/results/acceptance_approvals.jsonl -- artifact hash, verifier identity, verification record id, policy hash, one-shot grant id, review block, self-hash and approval id."
+    },
+    {
+      "path": "docs/stage-manifest-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #294: versioned stage manifest shape -- per stage/artifact kind producer/verifier/approver roles, required checks, permitted paths, predecessor artifacts with optional SHA-256 pins, and hand-off evidence; pinned by digest in the signed acceptance policy."
+    },
+    {
+      "path": "docs/stage-check-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #294: read-only check-stage JSON report shape -- per-artifact ready/blocked/pending-human/complete status, machine-readable reasons, next actions and summary counts."
     }
   ],
   "schema_examples": [
@@ -1892,16 +1907,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 133,
+      "runtime-required": 135,
       "excluded": 2,
       "documentation": 18,
       "installed-template": 4,
       "test-only": 99,
       "vendored-runtime": 1
     },
-    "total_entries": 257,
+    "total_entries": 259,
     "test_count": 82,
-    "registered_cli_command_count": 67
+    "registered_cli_command_count": 68
   },
   "documentation_and_templates": [
     {

@@ -3733,6 +3733,52 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
             kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
             risk_tier = acceptance_policy.resolve_risk_tier(policy, target_rel, args.risk_tier)
             validator = _select_validate_fn(target, workspace, descriptor)
+            target_gates = list(gates)
+            target_reports = list(reports)
+            manifest_declaration = None
+            if policy.stage_manifest is not None:
+                manifest_declaration = acceptance_policy.stage_declaration_for(
+                    policy.stage_manifest, args.stage, kind, target_rel
+                )
+                if manifest_declaration is None:
+                    if not acceptance_policy.manifest_stage_declared(
+                        policy.stage_manifest, args.stage
+                    ):
+                        raise AcceptanceError(
+                            f"stage {args.stage!r} is not declared in the signed stage manifest "
+                            f"({policy.stage_manifest_path}); an undeclared artifact is "
+                            "human-required and cannot be agent-verified"
+                        )
+                    raise AcceptanceError(
+                        f"{kind} at {target_rel!r} is not declared in stage {args.stage!r} of "
+                        f"the signed stage manifest ({policy.stage_manifest_path}); an "
+                        "undeclared artifact is human-required and cannot be agent-verified"
+                    )
+                role_problems = acceptance_policy.manifest_role_problems(
+                    manifest_declaration,
+                    descriptor,
+                    author_identity=args.author,
+                    author_run_id=args.author_run,
+                    verifier_identity=args.verifier,
+                    verifier_run_id=args.verifier_run,
+                )
+                if role_problems:
+                    raise AcceptanceError("; ".join(item["message"] for item in role_problems))
+                prerequisite_problems = acceptance_policy.manifest_prerequisite_problems(
+                    workspace, manifest_declaration
+                )
+                if prerequisite_problems:
+                    raise AcceptanceError("; ".join(item["message"] for item in prerequisite_problems))
+                for check_name in manifest_declaration.get("required_checks") or []:
+                    if check_name.startswith("gate:"):
+                        gate_id = check_name[5:]
+                        if gate_id not in target_gates:
+                            target_gates.append(gate_id)
+                for evidence in manifest_declaration.get("handoff_evidence") or []:
+                    evidence_rel = evidence if isinstance(evidence, str) else str(evidence["path"])
+                    evidence_path = workspace / evidence_rel
+                    if evidence_path not in target_reports:
+                        target_reports.append(evidence_path)
             record = acceptance_policy.verify_artifact(
                 workspace,
                 stage=args.stage,
@@ -3753,12 +3799,18 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
                 ligature_version=adjudicator.PRODUCT_VERSION,
                 ligature_content_hash=ligature_hash,
                 policy=policy,
-                gates=gates,
+                gates=tuple(target_gates),
                 gate_runner=_scoped_gate_runner(
                     raw_gate_runner, gate_cache, target_rel, known_targets
                 ),
-                report_paths=reports,
+                report_paths=target_reports,
             )
+            if manifest_declaration is not None:
+                check_problems = acceptance_policy.manifest_required_check_problems(
+                    manifest_declaration, record
+                )
+                if check_problems:
+                    raise AcceptanceError("; ".join(item["message"] for item in check_problems))
             path = acceptance_policy.write_verification_record(workspace, record)
         except (AcceptanceError, PipelineError) as exc:
             failures.append(f"{target}: {exc}")
@@ -3792,7 +3844,7 @@ def _matching_verifications(
     artifact_kind: str,
     risk_tier: str,
     approver: str,
-    approver_run: str,
+    approver_run: str | None,
     policy,
 ) -> list[dict]:
     """Records that match one approval on every non-OS dimension."""
@@ -3809,7 +3861,9 @@ def _matching_verifications(
             continue
         if record.get("result") != "pass":
             continue
-        if verifier.get("identity") != approver or verifier.get("run_id") != approver_run:
+        if verifier.get("identity") != approver:
+            continue
+        if approver_run is not None and verifier.get("run_id") != approver_run:
             continue
         if author.get("identity") == verifier.get("identity") or author.get("run_id") == verifier.get("run_id"):
             continue
@@ -3834,7 +3888,7 @@ def _find_verification(
     artifact_kind: str,
     risk_tier: str,
     approver: str,
-    approver_run: str,
+    approver_run: str | None,
     policy,
     approver_os: dict | None = None,
 ) -> tuple[dict | None, acceptance_policy.SeparationFailure | None]:
@@ -4009,19 +4063,70 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             continue
         common = {"artifact": target_rel, "stage": args.stage}
 
-        authority = acceptance_policy.policy_decision(
-            policy, kind, risk_tier, lane=acceptance_policy.Lane.ARTIFACT_APPROVAL
+        authority, manifest_reasons = acceptance_policy.effective_policy_authority(
+            policy,
+            args.stage,
+            kind,
+            risk_tier,
+            target_rel,
+            lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            descriptor=descriptor,
         )
         draft_sha = acceptance_policy.sha256_file(draft)
+        manifest_declaration = None
+        manifest_blocking: list[dict] = []
+        if authority in (
+            acceptance_policy.AUTHORITY_VERIFIER,
+            acceptance_policy.AUTHORITY_AUTO,
+        ) and policy.stage_manifest is not None:
+            manifest_declaration = acceptance_policy.stage_declaration_for(
+                policy.stage_manifest, args.stage, kind, target_rel
+            )
+            if manifest_declaration is None:
+                authority = acceptance_policy.AUTHORITY_HUMAN
+                manifest_reasons = [
+                    {
+                        "code": "manifest-undeclared",
+                        "message": (
+                            f"{kind} at {target_rel!r} is not declared in stage {args.stage!r} "
+                            "of the signed stage manifest; an undeclared artifact is "
+                            "human-required"
+                        ),
+                    }
+                ]
+            else:
+                manifest_blocking.extend(
+                    acceptance_policy.manifest_role_problems(
+                        manifest_declaration,
+                        descriptor,
+                        approver_identity=args.approver,
+                        approver_run_id=args.approver_run,
+                    )
+                )
+                manifest_blocking.extend(
+                    acceptance_policy.manifest_prerequisite_problems(
+                        workspace, manifest_declaration
+                    )
+                )
         if authority not in (
             acceptance_policy.AUTHORITY_VERIFIER,
             acceptance_policy.AUTHORITY_AUTO,
-        ):
+        ) or manifest_blocking:
             pending += 1
-            reason = (
-                f"{kind} at {risk_tier} risk is human-required under "
-                f"{policy.rel_path or 'the default policy'}: {authority}"
-            )
+            if manifest_blocking:
+                reason = (
+                    "approval blocked by the signed stage manifest: "
+                    + "; ".join(item["message"] for item in manifest_blocking)
+                )
+                reason_code = manifest_blocking[0]["code"]
+            else:
+                reason = (
+                    manifest_reasons[0]["message"]
+                    if manifest_reasons
+                    else f"{kind} at {risk_tier} risk is human-required under "
+                    f"{policy.rel_path or 'the default policy'}: {authority}"
+                )
+                reason_code = manifest_reasons[0]["code"] if manifest_reasons else None
             command = (
                 f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
             )
@@ -4034,17 +4139,18 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 command=command,
                 policy=policy,
             )
-            results.append(
-                {
-                    **common,
-                    "kind": kind,
-                    "risk_tier": risk_tier,
-                    "status": "pending-human",
-                    "reason": reason,
-                    "pending_record": str(record_path),
-                    "script": str(script_path),
-                }
-            )
+            pending_result = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if reason_code:
+                pending_result["reason_code"] = reason_code
+            results.append(pending_result)
             continue
 
         record, separation_error = _find_verification(
@@ -4155,6 +4261,47 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 }
             )
             continue
+
+        if manifest_declaration is not None:
+            record_problems = acceptance_policy.manifest_record_problems(
+                manifest_declaration, descriptor, record
+            )
+            if record_problems:
+                pending += 1
+                reason = (
+                    "verification record does not satisfy the signed stage manifest: "
+                    + "; ".join(item["message"] for item in record_problems)
+                )
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "reason_code": record_problems[0]["code"],
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
 
         # Chainlink #292: `auto-on-mechanical-pass` is stricter than a
         # verifier approval. The record must show every implemented check
@@ -4795,6 +4942,626 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
     if failures:
         return 1
     return 3 if pending else 0
+
+
+def _stage_check_empty_report(
+    stage: str,
+    *,
+    policy=None,
+    errors: list[dict] | None = None,
+) -> dict:
+    summary = {"ready": 0, "blocked": 0, "pending-human": 0, "complete": 0}
+    return {
+        "schema_version": "1.0",
+        "kind": acceptance_policy.STAGE_CHECK_KIND,
+        "stage": stage,
+        "read_only": True,
+        "manifest": (
+            {
+                "path": policy.stage_manifest_path,
+                "sha256": policy.stage_manifest_sha256,
+            }
+            if policy is not None and policy.stage_manifest is not None
+            else None
+        ),
+        "policy": (
+            {
+                "path": policy.rel_path,
+                "sha256": policy.sha256,
+                "event_sha256": policy.event_hash,
+                "policy_id": policy.policy_id,
+                "version": policy.version,
+            }
+            if policy is not None and policy.signed
+            else None
+        ),
+        "artifacts": [],
+        "summary": summary,
+        "errors": list(errors or []),
+    }
+
+
+def cmd_check_stage(args: argparse.Namespace) -> int:
+    """`ligature check-stage --stage <id> [--json]` (chainlink #294).
+
+    Read-only orchestration view over a signed stage manifest and the
+existing verification/approval evidence. For each discovered stage artifact
+    it replays the same validation and separation rules `verify-stage` and
+    `approve-stage` use and reports ``ready``, ``blocked``, ``pending-human``
+    or ``complete`` with machine-readable reason codes and a next action.
+    Nothing is written: no verification record, grant, approval row or
+    pending-human step.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+    except AcceptanceError as exc:
+        if args.json:
+            report = _stage_check_empty_report(
+                args.stage,
+                errors=[{"code": "manifest-invalid", "message": str(exc)}],
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 1
+        raise PipelineError(str(exc)) from exc
+
+    records, record_problems = acceptance_policy.read_verification_records(workspace)
+    approvals, approval_problems = acceptance_policy.read_approvals(workspace)
+    global_errors: list[dict] = []
+    for problem in record_problems:
+        global_errors.append({"code": "corrupt-verification-record", "message": problem})
+    for problem in approval_problems:
+        global_errors.append({"code": "corrupt-approval-ledger", "message": problem})
+
+    manifest = policy.stage_manifest
+    stage_declarations: list[dict] = []
+    if manifest is not None:
+        want_stage = args.stage.strip().lower().replace("_", "-")
+        for stage_entry in manifest.get("stages") or []:
+            if str(stage_entry.get("stage", "")).strip().lower().replace("_", "-") == want_stage:
+                stage_declarations = list(stage_entry.get("artifacts") or [])
+                break
+
+    def declaration_for(rel: str) -> dict | None:
+        for declaration in stage_declarations:
+            if write_authorization.protecting_pattern(
+                list(declaration.get("permitted_paths") or []), rel
+            ) is not None:
+                return declaration
+        return None
+
+    def workspace_files() -> list[str]:
+        found: list[str] = []
+        for path in sorted(workspace.rglob("*")):
+            try:
+                if not path.is_file():
+                    continue
+            except OSError:
+                continue
+            rel = path.relative_to(workspace).as_posix()
+            parts = rel.split("/")
+            if any(part.startswith(".") for part in parts[:-1]):
+                continue
+            if rel.startswith("ci/results/") or "/__pycache__/" in f"/{rel}":
+                continue
+            found.append(rel)
+        return found
+
+    target_rels: set[str] = set()
+    for raw in getattr(args, "artifact", []) or []:
+        rel = str(raw).replace("\\", "/")
+        rel = rel.removesuffix(".draft")
+        target_rels.add(rel.strip("/"))
+    files = workspace_files()
+    for rel in files:
+        if rel.endswith(".draft"):
+            target_rels.add(rel[: -len(".draft")])
+        if stage_declarations and any(
+            write_authorization.protecting_pattern(
+                list(declaration.get("permitted_paths") or []), rel
+            )
+            is not None
+            for declaration in stage_declarations
+        ):
+            target_rels.add(rel)
+
+    def infer_kind(target: Path, data: object, declaration: dict | None) -> str | None:
+        if declaration is not None:
+            return declaration.get("artifact_kind")
+        try:
+            return acceptance_policy.artifact_kind_for(target, data, workspace, descriptor)
+        except AcceptanceError:
+            return None
+
+    artifact_reports: list[dict] = []
+    for rel in sorted(target_rels):
+        target = workspace / rel
+        draft = draft_path_for(target)
+        if not target.exists() and not draft.exists():
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": None,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "missing-artifact",
+                            "message": f"neither {rel} nor its staged draft exists",
+                        }
+                    ],
+                    "next_action": None,
+                }
+            )
+            continue
+        declaration = declaration_for(rel)
+        draft_data = None
+        if draft.exists():
+            try:
+                draft_data = json.loads(draft.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": declaration.get("artifact_kind") if declaration else None,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "invalid-artifact",
+                                "message": f"staged draft {draft} cannot be read as JSON: {exc}",
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+        target_data = None
+        if target.exists():
+            try:
+                target_data = json.loads(target.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                target_data = None
+        kind = infer_kind(target, draft_data if draft_data is not None else target_data, declaration)
+        if kind is None:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": None,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "unknown-artifact-kind",
+                            "message": f"cannot classify {rel!r} as a stage artifact kind",
+                        }
+                    ],
+                    "next_action": None,
+                }
+            )
+            continue
+        risk_tier = acceptance_policy.derived_risk_tier(policy, rel)
+
+        # Replay manifest prerequisites (predecessor hashes and hand-off
+        # evidence) before looking at draft/approval state.
+        prerequisite_reasons: list[dict] = []
+        if declaration is not None:
+            prerequisite_reasons.extend(
+                acceptance_policy.manifest_prerequisite_problems(workspace, declaration)
+            )
+
+        if not draft.exists() and target.exists():
+            if prerequisite_reasons:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": prerequisite_reasons,
+                        "next_action": None,
+                    }
+                )
+                continue
+            if kind == "evidence":
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "complete",
+                        "reasons": [
+                            {
+                                "code": "artifact-present",
+                                "message": "evidence artifact is present at its canonical path",
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            review = target_data.get("review") if isinstance(target_data, dict) else None
+            if not isinstance(review, dict) or not review.get("reviewer") or not review.get("reviewed_at"):
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "unprovenanced-review",
+                                "message": (
+                                    f"canonical artifact {rel} has no review block; it cannot be "
+                                    "complete without the sanctioned approval path"
+                                ),
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            gaps = review_checkpoint.review_provenance_gaps(
+                workspace,
+                {rel: review},
+                review_checkpoint.review_log_path(workspace),
+            )
+            if gaps:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "unprovenanced-review",
+                                "message": gap,
+                            }
+                            for gap in gaps
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            reviewer = str(review.get("reviewer") or "")
+            reason_code = "human-approved"
+            reason_message = (
+                f"approved by {reviewer} at {review.get('reviewed_at')} and recorded in "
+                "the review log"
+            )
+            if reviewer.startswith("verifier-agent:"):
+                target_sha = acceptance_policy.sha256_file(target)
+                matching_rows = [
+                    row
+                    for row in approvals
+                    if (row.get("artifact") or {}).get("path") == rel
+                    and (row.get("artifact") or {}).get("sha256") == target_sha
+                ]
+                if not matching_rows:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "missing-approval-evidence",
+                                    "message": (
+                                        f"{rel} was approved by {reviewer} but no acceptance "
+                                        "approval row matches its current bytes"
+                                    ),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                row = matching_rows[-1]
+                recorded_policy = row.get("policy") or {}
+                policy_stale = (
+                    policy.signed
+                    and (
+                        recorded_policy.get("sha256") != policy.sha256
+                        or (
+                            policy.event_hash is not None
+                            and recorded_policy.get("event_sha256") != policy.event_hash
+                        )
+                    )
+                )
+                if policy_stale:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "stale-approval-evidence",
+                                    "message": (
+                                        f"approval {row.get('approval_id')} for {rel} was made "
+                                        "under a different policy acceptance event"
+                                    ),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                reason_code = "verifier-approved"
+                reason_message = (
+                    f"approved by {reviewer} at {review.get('reviewed_at')} with acceptance "
+                    f"approval {row.get('approval_id')}"
+                )
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "status": "complete",
+                    "reasons": [{"code": reason_code, "message": reason_message}],
+                    "next_action": None,
+                }
+            )
+            continue
+
+        # A staged draft exists: it is ready, blocked, or waiting on a human.
+        if prerequisite_reasons:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "status": "blocked",
+                    "reasons": prerequisite_reasons,
+                    "next_action": None,
+                }
+            )
+            continue
+
+        authority, authority_reasons = acceptance_policy.effective_policy_authority(
+            policy,
+            args.stage,
+            kind,
+            risk_tier,
+            rel,
+            lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            descriptor=descriptor,
+        )
+        if authority == acceptance_policy.AUTHORITY_HUMAN:
+            reasons = authority_reasons or [
+                {
+                    "code": "policy-human-required",
+                    "message": f"{kind} at {risk_tier} risk is human-required",
+                }
+            ]
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reasons": reasons,
+                    "next_action": {
+                        "kind": "human-required",
+                        "command": (
+                            f"ligature approve {shlex.quote(rel)} --reviewer \"$REVIEWER\""
+                        ),
+                    },
+                }
+            )
+            continue
+        if declaration is None:
+            # No manifest declaration: opt-in stage orchestration treats the
+            # artifact as human-required rather than guessing an agent role.
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reasons": [
+                        {
+                            "code": "manifest-undeclared",
+                            "message": (
+                                f"{kind} at {rel!r} has no stage manifest declaration; "
+                                "missing declaration means human-required"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "human-required",
+                        "command": (
+                            f"ligature approve {shlex.quote(rel)} --reviewer \"$REVIEWER\""
+                        ),
+                    },
+                }
+            )
+            continue
+
+        roles = acceptance_policy.declaration_roles(declaration, descriptor)
+        verifier_identity = roles["verifier"]["identity"]
+        verifier_run_hint = roles["verifier"]["run_id"]
+        draft_sha = acceptance_policy.sha256_file(draft)
+        try:
+            candidates = _matching_verifications(
+                records,
+                target_rel=rel,
+                artifact_sha256=draft_sha,
+                artifact_kind=kind,
+                risk_tier=risk_tier,
+                approver=verifier_identity,
+                approver_run=verifier_run_hint,
+                policy=policy,
+            )
+        except (AcceptanceError, TypeError):
+            candidates = []
+        ordered = sorted(
+            candidates,
+            key=lambda item: (item.get("logged_at") or "", item.get("verification_id") or ""),
+            reverse=True,
+        )
+        chosen = None
+        rejected_reasons: list[dict] = []
+        for record in ordered:
+            record_issues: list[dict] = []
+            separation = acceptance_policy.os_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                record.get("verifier") or {},
+            )
+            if separation is not None:
+                record_issues.append(
+                    {
+                        "code": separation.code,
+                        "verification_id": record.get("verification_id"),
+                        "message": str(separation),
+                    }
+                )
+            for problem in acceptance_policy.manifest_record_problems(
+                declaration, descriptor, record
+            ):
+                item = dict(problem)
+                item.setdefault("verification_id", record.get("verification_id"))
+                record_issues.append(item)
+            if authority == acceptance_policy.AUTHORITY_AUTO:
+                mechanical = acceptance_policy.mechanical_pass_problem(record)
+                if mechanical is not None:
+                    record_issues.append(
+                        {
+                            "code": "not-mechanical-pass",
+                            "verification_id": record.get("verification_id"),
+                            "message": mechanical,
+                        }
+                    )
+            if record_issues:
+                rejected_reasons.extend(record_issues)
+                continue
+            chosen = record
+            break
+        if chosen is not None:
+            approver_identity = roles["approver"]["identity"]
+            approver_run = roles["approver"]["run_id"] or roles["verifier"]["run_id"] or "<run-id>"
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "ready",
+                    "verification_id": chosen.get("verification_id"),
+                    "reasons": [
+                        {
+                            "code": "verification-passed",
+                            "message": (
+                                f"verification {chosen.get('verification_id')} passed for the "
+                                "current draft under the current policy and manifest"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "approve-stage",
+                        "command": (
+                            f"ligature approve-stage {shlex.quote(args.stage)} --artifact "
+                            f"{shlex.quote(rel)} --issue <N> --approver "
+                            f"{shlex.quote(approver_identity)} --approver-run "
+                            f"{shlex.quote(approver_run)}"
+                        ),
+                    },
+                }
+            )
+            continue
+        if rejected_reasons:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": rejected_reasons,
+                    "next_action": None,
+                }
+            )
+            continue
+        same_artifact_records = [
+            record
+            for record in records
+            if (record.get("artifact") or {}).get("path") == rel
+            and (record.get("verifier") or {}).get("identity") == verifier_identity
+        ]
+        if same_artifact_records:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "stale-verification-record",
+                            "verification_id": same_artifact_records[-1].get("verification_id"),
+                            "message": (
+                                "existing verification record no longer matches the current "
+                                "draft hash, policy acceptance event, kind/tier or run"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "verify-stage",
+                        "command": (
+                            f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                            f"{shlex.quote(rel)} --author "
+                            f"{shlex.quote(roles['producer']['identity'])} --author-run "
+                            f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --verifier "
+                            f"{shlex.quote(verifier_identity)} --verifier-run "
+                            f"{shlex.quote(verifier_run_hint or '<verifier-run>')}"
+                        ),
+                    },
+                }
+            )
+            continue
+        artifact_reports.append(
+            {
+                "artifact": rel,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "ready",
+                "reasons": [
+                    {
+                        "code": "needs-verification",
+                        "message": (
+                            "no verification record exists for the current draft; the declared "
+                            "verifier may run verify-stage next"
+                        ),
+                    }
+                ],
+                "next_action": {
+                    "kind": "verify-stage",
+                    "command": (
+                        f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                        f"{shlex.quote(rel)} --author "
+                        f"{shlex.quote(roles['producer']['identity'])} --author-run "
+                        f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --verifier "
+                        f"{shlex.quote(verifier_identity)} --verifier-run "
+                        f"{shlex.quote(verifier_run_hint or '<verifier-run>')}"
+                    ),
+                },
+            }
+        )
+
+    summary = {"ready": 0, "blocked": 0, "pending-human": 0, "complete": 0}
+    for item in artifact_reports:
+        summary[item["status"]] = summary.get(item["status"], 0) + 1
+    report = _stage_check_empty_report(args.stage, policy=policy, errors=global_errors)
+    report["artifacts"] = artifact_reports
+    report["summary"] = summary
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"stage {args.stage}: {summary['complete']} complete, {summary['ready']} ready, "
+              f"{summary['blocked']} blocked, {summary['pending-human']} pending-human")
+        for item in artifact_reports:
+            print(f"{item['status']}: {item['artifact']} ({item.get('kind')})")
+            for reason in item.get("reasons") or []:
+                print(f"  - [{reason['code']}] {reason['message']}")
+        for error in global_errors:
+            print(f"ERROR [{error['code']}]: {error['message']}", file=sys.stderr)
+    if global_errors or summary["blocked"]:
+        return 1
+    if summary["pending-human"]:
+        return 3
+    return 0
 
 
 def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
@@ -6769,6 +7536,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     verify_stage_p.add_argument("--json", action="store_true", help="emit the verification records as JSON")
     verify_stage_p.set_defaults(func=cmd_verify_stage)
+
+    check_stage_p = sub.add_parser(
+        "check-stage",
+        help=(
+            "Read-only stage orchestration check: replay signed stage-manifest evidence and "
+            "report per artifact ready/blocked/pending-human/complete with reason codes "
+            "(chainlink #294)"
+        ),
+    )
+    check_stage_p.add_argument("--stage", required=True, help="stage id declared in the signed stage manifest")
+    check_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="optional explicit artifact path to report (repeatable); by default the manifest permitted paths and staged drafts are discovered",
+    )
+    check_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    check_stage_p.add_argument("--json", action="store_true", help="emit the stage check report as JSON")
+    check_stage_p.set_defaults(func=cmd_check_stage)
 
     approve_stage_p = sub.add_parser(
         "approve-stage",

@@ -163,6 +163,7 @@ generic envelope.
 | `acceptance-audit` | 0 report produced with no ledger/policy problems; 1 an unreadable or tampered approval/spot-check/policy/grant ledger, or a current policy that cannot be verified. The report is read-only and writes nothing. | yes |
 | `verify-stage` | 0 every artifact's verification record passed; 1 any validation/write-set/gate/record failure or refusal. Artifact bytes are never written. | yes |
 | `approve-stage` | 0 every artifact approved under policy; 3 at least one artifact is pending a human step (the rest of the batch was processed); 1 unexpected approval/audit failure. | yes |
+| `check-stage` | 0 no artifact is blocked or pending-human (all complete or ready); 3 at least one artifact is pending-human and none blocked; 1 at least one artifact is blocked, evidence/ledger is corrupt, or the pinned manifest/policy is invalid. Read-only; writes nothing. | yes |
 | `scaffold-crate` | 0 created/already scaffolded; 1 post-generation validation failed; 2 invalid or refused request. | yes |
 | `configure-cargo-profile`, `configure-crate`, `generate-work-package` | 0 completed/unchanged; 2 command-handled invalid input or authorization refusal. | yes |
 

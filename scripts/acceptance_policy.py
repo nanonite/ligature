@@ -103,6 +103,7 @@ from schema_utils import make_validator
 # Locations and vocabulary
 # ---------------------------------------------------------------------------
 DEFAULT_POLICY_REL = "docs/acceptance-policy.json"
+DEFAULT_STAGE_MANIFEST_REL = "specs/stage-manifest.json"
 POLICY_LEDGER_REL = "ci/results/acceptance_policy.jsonl"
 APPROVAL_LEDGER_REL = "ci/results/acceptance_approvals.jsonl"
 SPOT_CHECK_LEDGER_REL = "ci/results/acceptance_spot_checks.jsonl"
@@ -116,6 +117,9 @@ APPROVAL_KIND = "ligature.acceptance-approval"
 SPOT_CHECK_KIND = "ligature.acceptance-spot-check"
 SAMPLING_KIND = "ligature.acceptance-sampling"
 RECORD_KIND = "ligature.verification-record"
+STAGE_MANIFEST_KIND = "ligature.stage-manifest"
+STAGE_MANIFEST_SCHEMA_VERSION = "1.0"
+STAGE_CHECK_KIND = "ligature.stage-check"
 SCHEMA_VERSION = "1.0"
 
 #: The policy ledger row schema. `1.0` is the chainlink #283/#284 hash-pin
@@ -251,6 +255,26 @@ DEFERRED_CHECKS = (
 
 _POLICY_VERSION_RE = re.compile(r"^[a-z][a-z0-9-]*@[0-9]+(?:\.[0-9]+)*$")
 _HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+#: Chainlink #294: the stage manifest is a signed-policy-pinned document that
+#: coordinates agent stages. It can only narrow policy authority, never widen
+#: it, and cannot delegate reserved human decisions.
+STAGE_MANIFEST_ROLES = ("producer", "verifier", "approver")
+STAGE_MANIFEST_CHECK_NAMES = frozenset(
+    {
+        "validate",
+        "write-set",
+        "protected-target",
+        "canonical-body",
+        "ensures-not-weakened",
+        "callsite-decisions",
+        "callsite-policy",
+    }
+)
+STAGE_MANIFEST_GATE_IDS = frozenset({"g18", "g20", "g9", "r1-g16"})
+STAGE_MANIFEST_EVIDENCE_KINDS = frozenset(
+    {"report", "evidence", "artifact", "verification-record", "approval-record", "other"}
+)
 
 
 class AcceptanceError(Exception):
@@ -851,6 +875,13 @@ class Policy:
     revoked: bool = False
     revoked_at: str | None = None
     revocation_reason: str | None = None
+    #: Chainlink #294: optional stage manifest pinned by digest in the signed
+    #: policy document (``stage_manifest: {path, sha256}``). ``None`` keeps
+    #: the pre-#294 opt-in behaviour (policy decides authority without a
+    #: manifest). When present, the manifest may only narrow authority.
+    stage_manifest: dict | None = None
+    stage_manifest_path: str | None = None
+    stage_manifest_sha256: str | None = None
 
     @property
     def is_default(self) -> bool:
@@ -1018,6 +1049,706 @@ def validate_policy_rules(document: dict) -> None:
                     f"{', '.join(sorted(AGENT_ELIGIBLE_KINDS))} and low-tier "
                     f"{', '.join(sorted(LOW_TIER_AGENT_KINDS))} may be agent-approved"
                 )
+
+
+# ---------------------------------------------------------------------------
+# Stage manifest (chainlink #294)
+# ---------------------------------------------------------------------------
+def _manifest_path_problem(raw: object, *, label: str) -> str | None:
+    """Validate one workspace-relative bounded path/glob in a manifest."""
+    if not isinstance(raw, str) or not raw.strip():
+        return f"{label} must be a non-empty workspace-relative path or glob"
+    text = raw.strip()
+    if text.startswith(("/", "~")) or "\\" in text or ".." in text.split("/"):
+        return f"{label} {raw!r} must be workspace-relative and must not escape the workspace"
+    if write_authorization._pattern_is_unbounded(text):
+        return f"{label} {raw!r} is unbounded; name a bounded artifact path or glob"
+    return None
+
+
+def _normalize_manifest_role(
+    raw: object,
+    field_name: str,
+    descriptor: dict,
+    context: str,
+) -> dict:
+    """Normalize one producer/verifier/approver role declaration.
+
+    A role is either a string identity (defaulting to an automation identity
+    for producer/verifier and inferred from the descriptor for approver) or an
+    object with ``identity`` and optional ``kind``/``run_id``.
+    """
+    if isinstance(raw, str):
+        identity = raw.strip()
+        explicit_kind = None
+        run_id = None
+    elif isinstance(raw, dict):
+        identity = raw.get("identity")
+        explicit_kind = raw.get("kind")
+        run_id = raw.get("run_id")
+        if isinstance(identity, str):
+            identity = identity.strip()
+    else:
+        raise AcceptanceError(f"{context}.{field_name} must be an identity string or role object")
+    if not isinstance(identity, str) or not identity:
+        raise AcceptanceError(f"{context}.{field_name} requires a non-empty identity")
+    if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+        raise AcceptanceError(f"{context}.{field_name}.run_id must be a non-empty string when declared")
+    declared_agents = write_authorization.verifier_agents(descriptor)
+    declared_automation = _declared_exception_identities(descriptor)
+    if explicit_kind is None:
+        if field_name in ("producer", "verifier"):
+            kind = "agent"
+        else:
+            kind = "agent" if identity in declared_agents else "human"
+    else:
+        kind = explicit_kind
+    if kind not in ("agent", "human"):
+        raise AcceptanceError(f"{context}.{field_name}.kind {kind!r} must be 'agent' or 'human'")
+    if field_name == "producer" and identity in declared_automation:
+        raise AcceptanceError(
+            f"{context}.producer {identity!r} is a declared verifier-agent/supervisor identity: "
+            "the author of an artifact cannot be an automation identity that verifies or approves it"
+        )
+    if field_name == "verifier":
+        if kind != "agent":
+            raise AcceptanceError(
+                f"{context}.verifier {identity!r} must be a declared verifier-agent identity"
+            )
+        if identity not in declared_agents:
+            raise AcceptanceError(
+                f"{context}.verifier {identity!r} is not declared in "
+                "write_set.authorized_verifiers in project-descriptor.json"
+            )
+    if field_name == "approver":
+        if kind == "agent" and identity not in declared_agents:
+            raise AcceptanceError(
+                f"{context}.approver {identity!r} is not declared in "
+                "write_set.authorized_verifiers in project-descriptor.json"
+            )
+        if kind == "human" and identity in declared_automation:
+            raise AcceptanceError(
+                f"{context}.approver {identity!r} is a declared automation identity and cannot "
+                "occupy the human approver role"
+            )
+    return {"identity": identity, "kind": kind, "run_id": run_id.strip() if isinstance(run_id, str) else None}
+
+
+def _manifest_declarations(stage_entry: dict) -> list[dict]:
+    return list(stage_entry.get("artifacts") or [])
+
+
+def _stage_key(value: str) -> str:
+    return value.strip().lower().replace("_", "-")
+
+
+def _manifest_dependency_cycle(
+    declarations: list[dict], edges: dict[int, set[int]]
+) -> list[int] | None:
+    """Return one cycle of declaration indices in the predecessor graph."""
+    colour: dict[int, int] = {}
+    stack: list[int] = []
+
+    def visit(node: int) -> list[int] | None:
+        colour[node] = 1
+        stack.append(node)
+        for neighbour in sorted(edges.get(node, ())):
+            if colour.get(neighbour, 0) == 1:
+                cycle_start = stack.index(neighbour)
+                return stack[cycle_start:] + [neighbour]
+            if colour.get(neighbour, 0) == 0:
+                found = visit(neighbour)
+                if found is not None:
+                    return found
+        stack.pop()
+        colour[node] = 2
+        return None
+
+    for node in range(len(declarations)):
+        if colour.get(node, 0) == 0:
+            found = visit(node)
+            if found is not None:
+                return found
+    return None
+
+
+def validate_stage_manifest(document: object, descriptor: dict) -> None:
+    """Validate a stage manifest against its schema, descriptor and trust rules.
+
+    Chainlink #294. In addition to the JSON Schema, this refuses:
+
+    * identities not authorized by the descriptor (verifier/agent approver);
+    * role impersonation (producer equal to verifier/approver, or a human
+      role filled by a declared automation identity);
+    * attempts to delegate reserved human decisions (promotion, closure,
+      policy, risk-tier-lowering, high/critical and medium call-sites) to an
+      automation approver;
+    * path patterns that escape or are unbounded;
+    * duplicate stage / artifact-kind declarations and cyclic predecessors.
+    """
+    if not isinstance(document, dict):
+        raise AcceptanceError("stage manifest must be a JSON object")
+    schema = _load_schema("stage-manifest-schema.json")
+    errors = list(make_validator(schema).iter_errors(document))
+    if errors:
+        raise AcceptanceError(
+            "stage manifest is schema-invalid:\n"
+            + "\n".join(f"  - {error.message}" for error in errors)
+        )
+    if document.get("schema_version") != STAGE_MANIFEST_SCHEMA_VERSION:
+        raise AcceptanceError(
+            f"stage manifest schema_version {document.get('schema_version')!r} is not "
+            f"{STAGE_MANIFEST_SCHEMA_VERSION!r}"
+        )
+    if document.get("kind") != STAGE_MANIFEST_KIND:
+        raise AcceptanceError(
+            f"stage manifest kind {document.get('kind')!r} is not {STAGE_MANIFEST_KIND!r}"
+        )
+    seen_stages: set[str] = set()
+    for stage_index, stage_entry in enumerate(document.get("stages") or []):
+        stage = stage_entry.get("stage")
+        if not isinstance(stage, str) or not stage.strip():
+            raise AcceptanceError(f"stage manifest stages[{stage_index}].stage must be non-empty")
+        stage_key = _stage_key(stage)
+        if stage_key in seen_stages:
+            raise AcceptanceError(f"stage manifest declares stage {stage!r} more than once")
+        seen_stages.add(stage_key)
+        seen_kinds: dict[str, int] = {}
+        declarations = _manifest_declarations(stage_entry)
+        for decl_index, declaration in enumerate(declarations):
+            context = f"stage manifest stage {stage!r} artifacts[{decl_index}]"
+            kind = declaration.get("artifact_kind")
+            if kind in seen_kinds:
+                raise AcceptanceError(
+                    f"{context}: duplicate artifact_kind {kind!r}; declare one entry per "
+                    "stage/artifact kind"
+                )
+            seen_kinds[kind] = decl_index
+            permitted = declaration.get("permitted_paths") or []
+            if not permitted:
+                raise AcceptanceError(f"{context}: permitted_paths must not be empty")
+            for pattern in permitted:
+                problem = _manifest_path_problem(pattern, label=f"{context}.permitted_paths")
+                if problem:
+                    raise AcceptanceError(problem)
+            roles = {}
+            for role_name in STAGE_MANIFEST_ROLES:
+                roles[role_name] = _normalize_manifest_role(
+                    declaration.get(role_name), role_name, descriptor, context
+                )
+            producer, verifier, approver = (
+                roles["producer"], roles["verifier"], roles["approver"]
+            )
+            if producer["identity"] == verifier["identity"]:
+                raise AcceptanceError(
+                    f"{context}: producer identity {producer['identity']!r} equals the verifier "
+                    "identity; the authoring agent cannot verify its own artifact"
+                )
+            if producer["identity"] == approver["identity"]:
+                raise AcceptanceError(
+                    f"{context}: producer identity {producer['identity']!r} equals the approver "
+                    "identity; an author cannot approve its own artifact"
+                )
+            if (
+                producer["run_id"] is not None
+                and verifier["run_id"] is not None
+                and producer["run_id"] == verifier["run_id"]
+            ):
+                raise AcceptanceError(
+                    f"{context}: producer run_id {producer['run_id']!r} equals the verifier "
+                    "run_id; verification must come from a different run"
+                )
+            # Reserved human decisions can never be delegated to an agent
+            # approver by a manifest. This is deliberately checked before the
+            # policy is consulted: a manifest is a narrowing layer, not a
+            # second source of policy authority.
+            tiers = list(declaration.get("risk_tiers") or [])
+            approver_is_agent = approver["kind"] == "agent"
+            if approver_is_agent and any(tier in ALWAYS_HUMAN_TIERS for tier in tiers):
+                raise AcceptanceError(
+                    f"{context}: approver {approver['identity']!r} is an automation identity and "
+                    "cannot be delegated a high/critical reserved human decision"
+                )
+            if kind in ALWAYS_HUMAN_KINDS and approver_is_agent:
+                raise AcceptanceError(
+                    f"{context}: {kind!r} is a reserved human decision and cannot be delegated to "
+                    f"automation approver {approver['identity']!r}"
+                )
+            if kind in ALWAYS_HUMAN_KINDS and approver["kind"] != "human":
+                raise AcceptanceError(
+                    f"{context}: {kind!r} is a reserved human decision; the manifest approver "
+                    "must be a human role"
+                )
+            if (
+                kind == "callsite-risk-decision"
+                and approver_is_agent
+                and (not tiers or any(tier != "low" for tier in tiers))
+            ):
+                raise AcceptanceError(
+                    f"{context}: callsite-risk-decision may only have an automation approver "
+                    "for low tier; medium/high/critical call-site decisions are reserved human "
+                    "decisions and cannot be delegated by a manifest"
+                )
+            for check_name in declaration.get("required_checks") or []:
+                if check_name in STAGE_MANIFEST_CHECK_NAMES:
+                    continue
+                if check_name.startswith("gate:") and check_name[5:] in STAGE_MANIFEST_GATE_IDS:
+                    continue
+                raise AcceptanceError(
+                    f"{context}: required check {check_name!r} is not a supported verification "
+                    f"check ({', '.join(sorted(STAGE_MANIFEST_CHECK_NAMES))} or "
+                    f"gate:<{'|'.join(sorted(STAGE_MANIFEST_GATE_IDS))}>)"
+                )
+            for pred_index, predecessor in enumerate(declaration.get("predecessors") or []):
+                pred_context = f"{context}.predecessors[{pred_index}]"
+                if "path" in predecessor:
+                    problem = _manifest_path_problem(predecessor["path"], label=f"{pred_context}.path")
+                    if problem:
+                        raise AcceptanceError(problem)
+                if "artifact_kind" not in predecessor and "path" not in predecessor:
+                    raise AcceptanceError(
+                        f"{pred_context}: must name a predecessor path and/or artifact_kind"
+                    )
+            for evidence_index, evidence in enumerate(declaration.get("handoff_evidence") or []):
+                ev_context = f"{context}.handoff_evidence[{evidence_index}]"
+                if isinstance(evidence, str):
+                    raw_evidence_path = evidence
+                    evidence_kind = "other"
+                else:
+                    raw_evidence_path = evidence.get("path")
+                    evidence_kind = evidence.get("kind", "other")
+                problem = _manifest_path_problem(raw_evidence_path, label=f"{ev_context}.path")
+                if problem:
+                    raise AcceptanceError(problem)
+                if evidence_kind not in STAGE_MANIFEST_EVIDENCE_KINDS:
+                    raise AcceptanceError(
+                        f"{ev_context}.kind {evidence_kind!r} is not one of "
+                        f"{', '.join(sorted(STAGE_MANIFEST_EVIDENCE_KINDS))}"
+                    )
+        # Predecessor graph cycles among declarations of this stage. A
+        # predecessor path may match another declaration through its permitted
+        # paths; an explicit artifact_kind matches that declaration directly.
+        edges: dict[int, set[int]] = {index: set() for index in range(len(declarations))}
+        for decl_index, declaration in enumerate(declarations):
+            for predecessor in declaration.get("predecessors") or []:
+                targets: set[int] = set()
+                pred_kind = predecessor.get("artifact_kind")
+                if pred_kind is not None:
+                    for other_index, other in enumerate(declarations):
+                        if other.get("artifact_kind") == pred_kind:
+                            targets.add(other_index)
+                pred_path = predecessor.get("path")
+                if pred_path is not None:
+                    for other_index, other in enumerate(declarations):
+                        if write_authorization.protecting_pattern(
+                            list(other.get("permitted_paths") or []), pred_path
+                        ) is not None:
+                            targets.add(other_index)
+                edges[decl_index].update(targets)
+        cycle = _manifest_dependency_cycle(declarations, edges)
+        if cycle is not None:
+            kinds = [declarations[index].get("artifact_kind") for index in cycle]
+            raise AcceptanceError(
+                f"stage manifest stage {stage!r} has a cyclic predecessor dependency: "
+                + " -> ".join(str(item) for item in kinds)
+            )
+
+
+def read_stage_manifest_for_policy(
+    workspace: Path,
+    descriptor: dict,
+    document: dict,
+) -> tuple[dict | None, str | None, str | None]:
+    """Read and verify the optional manifest pinned by a policy document.
+
+    Returns ``(manifest, relative_path, sha256)`` or ``(None, None, None)``
+    when the document does not declare a manifest. A declared manifest that is
+    missing, escapes the workspace, does not match the pinned digest, or fails
+    :func:`validate_stage_manifest` is a refusal -- never a silent fallback.
+    """
+    pin = document.get("stage_manifest")
+    if pin is None:
+        return None, None, None
+    if not isinstance(pin, dict):
+        raise AcceptanceError("acceptance policy stage_manifest must be an object with path and sha256")
+    raw_path = pin.get("path")
+    expected = pin.get("sha256")
+    problem = _manifest_path_problem(raw_path, label="acceptance policy stage_manifest.path")
+    if problem:
+        raise AcceptanceError(problem)
+    if not isinstance(expected, str) or not _HASH_RE.match(expected):
+        raise AcceptanceError(
+            "acceptance policy stage_manifest.sha256 must be a sha256:<64 hex> digest"
+        )
+    assert isinstance(raw_path, str)
+    rel = raw_path.strip()
+    path = workspace / rel
+    try:
+        resolved = path.resolve()
+        resolved.relative_to(workspace.resolve())
+    except (OSError, ValueError):
+        raise AcceptanceError(
+            f"stage manifest {rel!r} resolves outside the workspace {workspace} -- refusing"
+        )
+    if not path.exists():
+        raise AcceptanceError(
+            f"acceptance policy pins stage manifest {rel} at {expected}, but the file does not "
+            "exist; add the manifest or remove the pin and re-sign the policy"
+        )
+    if path.is_symlink() or not path.is_file():
+        raise AcceptanceError(f"stage manifest {rel} must be a regular file, not a symlink or special file")
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise AcceptanceError(f"stage manifest {rel} cannot be read: {exc}") from exc
+    actual = sha256_bytes(raw)
+    if actual != expected:
+        raise AcceptanceError(
+            f"stage manifest {rel} has changed since the signed acceptance policy pinned it "
+            f"(pinned {expected}, current {actual}): a manifest edit requires a fresh human "
+            "policy signature"
+        )
+    try:
+        manifest = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise AcceptanceError(f"stage manifest {rel} cannot be read as JSON: {exc}") from exc
+    validate_stage_manifest(manifest, descriptor)
+    return manifest, rel, actual
+
+
+def stage_declaration_for(
+    manifest: dict | None,
+    stage: str,
+    artifact_kind: str,
+    artifact_rel: str,
+) -> dict | None:
+    """The manifest declaration for one stage/kind/path, or None."""
+    if not isinstance(manifest, dict):
+        return None
+    want = _stage_key(stage)
+    for stage_entry in manifest.get("stages") or []:
+        if _stage_key(str(stage_entry.get("stage", ""))) != want:
+            continue
+        for declaration in stage_entry.get("artifacts") or []:
+            if declaration.get("artifact_kind") != artifact_kind:
+                continue
+            if write_authorization.protecting_pattern(
+                list(declaration.get("permitted_paths") or []), artifact_rel
+            ) is not None:
+                return declaration
+        return None
+    return None
+
+
+def manifest_stage_declared(manifest: dict | None, stage: str) -> bool:
+    if not isinstance(manifest, dict):
+        return False
+    want = _stage_key(stage)
+    return any(_stage_key(str(entry.get("stage", ""))) == want for entry in manifest.get("stages") or [])
+
+
+def declaration_roles(declaration: dict, descriptor: dict) -> dict[str, dict]:
+    roles = {}
+    for role_name in STAGE_MANIFEST_ROLES:
+        roles[role_name] = _normalize_manifest_role(
+            declaration.get(role_name), role_name, descriptor, "stage manifest declaration"
+        )
+    return roles
+
+
+def effective_policy_authority(
+    policy: Policy,
+    stage: str,
+    artifact_kind: str,
+    risk_tier: str,
+    artifact_rel: str,
+    *,
+    lane: Lane,
+    descriptor: dict | None = None,
+) -> tuple[str, list[dict]]:
+    """Policy authority narrowed by the signed stage manifest (chainlink #294).
+
+    The signed policy is the only source of authority. A configured manifest
+    can only turn authority into ``human-required`` -- by omitting the stage,
+    kind or path, or by declaring a human approver -- never into a verifier or
+    automatic authority the policy does not grant. A workspace with no pinned
+    manifest keeps the pre-#294 policy behaviour (opt-in).
+    """
+    base = policy_decision(policy, artifact_kind, risk_tier, lane=lane)
+    if policy.stage_manifest is None:
+        return base, []
+    reasons: list[dict] = []
+    if base == AUTHORITY_HUMAN:
+        return AUTHORITY_HUMAN, [
+            {
+                "code": "policy-human-required",
+                "message": (
+                    f"{artifact_kind} at {risk_tier} risk is human-required under "
+                    f"{policy.rel_path or 'the default policy'}"
+                ),
+            }
+        ]
+    if not manifest_stage_declared(policy.stage_manifest, stage):
+        return AUTHORITY_HUMAN, [
+            {
+                "code": "manifest-stage-undeclared",
+                "message": f"stage {stage!r} is not declared in the pinned stage manifest",
+            }
+        ]
+    declaration = stage_declaration_for(
+        policy.stage_manifest, stage, artifact_kind, artifact_rel
+    )
+    if declaration is None:
+        return AUTHORITY_HUMAN, [
+            {
+                "code": "manifest-undeclared",
+                "message": (
+                    f"{artifact_kind} at {artifact_rel!r} is not declared in stage {stage!r} of "
+                    "the pinned stage manifest; an undeclared artifact is human-required"
+                ),
+            }
+        ]
+    # The manifest has no authority field of its own. A human approver role
+    # narrows an otherwise agent-approvable artifact to human-required.
+    raw_approver = declaration.get("approver")
+    if isinstance(raw_approver, dict):
+        approver_kind = raw_approver.get("kind")
+        approver_identity = raw_approver.get("identity")
+    elif isinstance(raw_approver, str):
+        approver_kind = None
+        approver_identity = raw_approver.strip()
+    else:
+        approver_kind = None
+        approver_identity = None
+    if approver_kind is None and descriptor is not None and approver_identity:
+        approver_kind = (
+            "agent"
+            if approver_identity in write_authorization.verifier_agents(descriptor)
+            else "human"
+        )
+    if approver_kind == "human":
+        return AUTHORITY_HUMAN, [
+            {
+                "code": "manifest-human-approver",
+                "message": (
+                    f"stage manifest declares a human approver for {artifact_kind} at "
+                    f"{artifact_rel!r}"
+                ),
+            }
+        ]
+    return base, reasons
+
+
+def manifest_role_problems(
+    declaration: dict,
+    descriptor: dict,
+    *,
+    author_identity: str | None = None,
+    author_run_id: str | None = None,
+    verifier_identity: str | None = None,
+    verifier_run_id: str | None = None,
+    approver_identity: str | None = None,
+    approver_run_id: str | None = None,
+) -> list[dict]:
+    """Machine-readable mismatches between evidence identities and roles."""
+    roles = declaration_roles(declaration, descriptor)
+    problems: list[dict] = []
+    checks = (
+        ("producer", roles["producer"], author_identity, author_run_id),
+        ("verifier", roles["verifier"], verifier_identity, verifier_run_id),
+        ("approver", roles["approver"], approver_identity, approver_run_id),
+    )
+    for role_name, role, identity, run_id in checks:
+        if identity is not None and identity != role["identity"]:
+            problems.append(
+                {
+                    "code": "role-impersonation",
+                    "role": role_name,
+                    "message": (
+                        f"{role_name} identity {identity!r} does not match the manifest role "
+                        f"{role['identity']!r}"
+                    ),
+                }
+            )
+        if (
+            identity is not None
+            and run_id is not None
+            and role["run_id"] is not None
+            and run_id != role["run_id"]
+        ):
+            problems.append(
+                {
+                    "code": "role-impersonation",
+                    "role": role_name,
+                    "message": (
+                        f"{role_name} run id {run_id!r} does not match the manifest role run "
+                        f"{role['run_id']!r}"
+                    ),
+                }
+            )
+    return problems
+
+
+def manifest_required_check_problems(declaration: dict, record: dict) -> list[dict]:
+    """Why a verification record does not satisfy the manifest's checks."""
+    required = list(declaration.get("required_checks") or [])
+    if not required:
+        return []
+    statuses = {
+        check.get("name"): check.get("status")
+        for check in (record.get("checks") or [])
+        if isinstance(check, dict)
+    }
+    problems: list[dict] = []
+    for name in required:
+        if name not in statuses:
+            problems.append(
+                {
+                    "code": "required-check-missing",
+                    "check": name,
+                    "message": f"verification record is missing required check {name!r}",
+                }
+            )
+        elif statuses[name] != "pass":
+            problems.append(
+                {
+                    "code": "required-check-failed",
+                    "check": name,
+                    "message": (
+                        f"verification check {name!r} is {statuses[name]!r}, not 'pass' "
+                        "(a manifest required check must pass)"
+                    ),
+                }
+            )
+    return problems
+
+
+def manifest_record_problems(
+    declaration: dict,
+    descriptor: dict,
+    record: dict,
+) -> list[dict]:
+    author = record.get("author") or {}
+    verifier = record.get("verifier") or {}
+    problems = manifest_role_problems(
+        declaration,
+        descriptor,
+        author_identity=author.get("identity"),
+        author_run_id=author.get("run_id"),
+        verifier_identity=verifier.get("identity"),
+        verifier_run_id=verifier.get("run_id"),
+        approver_identity=verifier.get("identity"),
+        approver_run_id=verifier.get("run_id"),
+    )
+    problems.extend(manifest_required_check_problems(declaration, record))
+    return problems
+
+
+def manifest_prerequisite_problems(
+    workspace: Path,
+    declaration: dict,
+) -> list[dict]:
+    """Replay predecessor hashes and hand-off evidence for one declaration."""
+    problems: list[dict] = []
+    for predecessor in declaration.get("predecessors") or []:
+        raw_path = predecessor.get("path")
+        if raw_path is None:
+            # A kind-only predecessor is resolved by the check-stage driver
+            # against the stage's completed artifacts; no file hash to replay.
+            continue
+        rel = str(raw_path)
+        target = workspace / rel
+        expected = predecessor.get("sha256")
+        draft = target.with_name(target.name + ".draft")
+        if not target.exists():
+            if draft.exists():
+                problems.append(
+                    {
+                        "code": "predecessor-not-complete",
+                        "path": rel,
+                        "message": (
+                            f"predecessor {rel} is only staged as a draft; approve it before "
+                            "this artifact can proceed"
+                        ),
+                    }
+                )
+            else:
+                problems.append(
+                    {
+                        "code": "missing-predecessor",
+                        "path": rel,
+                        "message": f"predecessor artifact {rel} does not exist",
+                    }
+                )
+            continue
+        if expected is not None:
+            try:
+                actual = sha256_file(target)
+            except OSError as exc:
+                problems.append(
+                    {
+                        "code": "missing-predecessor",
+                        "path": rel,
+                        "message": f"predecessor artifact {rel} cannot be read: {exc}",
+                    }
+                )
+                continue
+            if actual != expected:
+                problems.append(
+                    {
+                        "code": "stale-predecessor-hash",
+                        "path": rel,
+                        "expected_sha256": expected,
+                        "actual_sha256": actual,
+                        "message": (
+                            f"predecessor artifact {rel} hashes to {actual}, but the stage manifest "
+                            f"pins {expected}; refresh the manifest (and re-sign the policy)"
+                        ),
+                    }
+                )
+    for evidence in declaration.get("handoff_evidence") or []:
+        if isinstance(evidence, str):
+            rel = evidence
+            expected = None
+        else:
+            rel = str(evidence.get("path"))
+            expected = evidence.get("sha256")
+        path = workspace / rel
+        if not path.exists():
+            problems.append(
+                {
+                    "code": "missing-handoff-evidence",
+                    "path": rel,
+                    "message": f"hand-off evidence {rel} does not exist",
+                }
+            )
+            continue
+        if expected is not None:
+            try:
+                actual = sha256_file(path)
+            except OSError as exc:
+                problems.append(
+                    {
+                        "code": "missing-handoff-evidence",
+                        "path": rel,
+                        "message": f"hand-off evidence {rel} cannot be read: {exc}",
+                    }
+                )
+                continue
+            if actual != expected:
+                problems.append(
+                    {
+                        "code": "stale-handoff-evidence",
+                        "path": rel,
+                        "expected_sha256": expected,
+                        "actual_sha256": actual,
+                        "message": (
+                            f"hand-off evidence {rel} hashes to {actual}, but the stage manifest "
+                            f"pins {expected}"
+                        ),
+                    }
+                )
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -1662,6 +2393,12 @@ def sign_policy(
             "acceptance policy is invalid after stamping:\n"
             + "\n".join(f"  - {error.message}" for error in errors)
         )
+    # Chainlink #294: a pinned stage manifest is validated here so a human
+    # cannot sign a policy that pins a malformed manifest, a stale digest, or
+    # a manifest that tries to delegate a reserved human decision.
+    manifest, manifest_rel, manifest_sha = read_stage_manifest_for_policy(
+        workspace, descriptor, document
+    )
 
     content = json.dumps(document, indent=2) + "\n"
     digest = sha256_bytes(content.encode("utf-8"))
@@ -1776,6 +2513,9 @@ def sign_policy(
         spot_check_rate=spot_check_rate_for(document),
         event_hash=entry["acceptance_hash"],
         chain_sequence=int(entry["sequence"]),
+        stage_manifest=manifest,
+        stage_manifest_path=manifest_rel,
+        stage_manifest_sha256=manifest_sha,
     )
     return policy, entry
 
@@ -2155,6 +2895,10 @@ def load_policy(
             + hint
         )
 
+    manifest, manifest_rel, manifest_sha = read_stage_manifest_for_policy(
+        workspace, descriptor, document
+    )
+
     digest = sha256_file(path)
     if latest["policy_sha256"] != digest:
         raise AcceptanceError(
@@ -2219,6 +2963,9 @@ def load_policy(
         spot_check_rate=spot_check_rate_for(document),
         event_hash=latest["_event_hash"],
         chain_sequence=int(latest["sequence"]),
+        stage_manifest=manifest,
+        stage_manifest_path=manifest_rel,
+        stage_manifest_sha256=manifest_sha,
     )
     _POLICY_CACHE[cache_key] = policy
     return policy

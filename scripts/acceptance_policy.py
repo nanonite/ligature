@@ -109,6 +109,7 @@ POLICY_LEDGER_REL = "ci/results/acceptance_policy.jsonl"
 APPROVAL_LEDGER_REL = "ci/results/acceptance_approvals.jsonl"
 SPOT_CHECK_LEDGER_REL = "ci/results/acceptance_spot_checks.jsonl"
 SAMPLING_LEDGER_REL = "ci/results/acceptance_sampling.jsonl"
+AGENT_REGISTRATIONS_REL = "ci/results/agent_registrations.jsonl"
 VERIFICATION_DIR_REL = "ci/results/verifications"
 PENDING_DIR_REL = "ci/results/pending_human_steps"
 
@@ -117,6 +118,18 @@ POLICY_REVOCATION_KIND = "ligature.acceptance-policy-revocation"
 APPROVAL_KIND = "ligature.acceptance-approval"
 SPOT_CHECK_KIND = "ligature.acceptance-spot-check"
 SAMPLING_KIND = "ligature.acceptance-sampling"
+AGENT_REGISTRATION_KIND = "ligature.agent-registration"
+AGENT_REGISTRATION_SCHEMA_VERSION = "1.0"
+AGENT_ROLES = ("author", "verifier")
+
+#: Chainlink #306: how the author/verifier split is demonstrated. `os-user`
+#: keeps the hardened different-OS-user rule (the default and unchanged
+#: behaviour). `registered-agent` is the explicit single-account mode where
+#: each actor declares its role with `ligature register-agent` before acting;
+#: it is process discipline and an audit trail, not tamper-resistant proof.
+SEPARATION_OS_USER = "os-user"
+SEPARATION_REGISTERED_AGENT = "registered-agent"
+SEPARATION_MODES = (SEPARATION_OS_USER, SEPARATION_REGISTERED_AGENT)
 RECORD_KIND = "ligature.verification-record"
 STAGE_MANIFEST_KIND = "ligature.stage-manifest"
 STAGE_MANIFEST_SCHEMA_VERSION = "1.0"
@@ -417,6 +430,22 @@ def path_owner_identity(path: Path) -> dict:
 SEPARATION_LEGACY = "legacy"
 SEPARATION_SAME_USER = "same-user"
 SEPARATION_WRONG_APPROVER = "wrong-approver"
+#: Chainlink #306 registered-agent separation refusal codes. Each message also
+#: names the exact `ligature register-agent` remedy (or the human/descriptor
+#: condition) so callers never choose a remedy by matching prose.
+REG_AUTHOR_UNREGISTERED = "registered-agent-author-unregistered"
+REG_VERIFIER_UNREGISTERED = "registered-agent-verifier-unregistered"
+REG_AUTHOR_ROLE_MISMATCH = "registered-agent-author-role-mismatch"
+REG_VERIFIER_ROLE_MISMATCH = "registered-agent-verifier-role-mismatch"
+REG_IDENTITY_CONFLICT = "registered-agent-identity-role-conflict"
+REG_IDENTITIES_EQUAL = "registered-agent-author-verifier-identity-equal"
+REG_RUNS_EQUAL = "registered-agent-author-verifier-run-equal"
+REG_AFTER_RECORD = "registered-agent-registration-after-record"
+REG_AUTHOR_HUMAN = "registered-agent-author-is-human-reviewer"
+REG_VERIFIER_HUMAN = "registered-agent-verifier-is-human-reviewer"
+REG_VERIFIER_UNDECLARED = "registered-agent-verifier-undeclared"
+REG_LEDGER_PROBLEM = "registered-agent-registration-ledger-problem"
+REG_INVALID_TIMESTAMP = "registered-agent-invalid-registration-timestamp"
 
 
 class SeparationFailure(str):
@@ -516,6 +545,490 @@ def os_separation_error(
             "OS user that made the verification",
         )
     return None
+
+
+# ---------------------------------------------------------------------------
+# Registered-agent separation mode (chainlink #306)
+# ---------------------------------------------------------------------------
+_AGENT_REGISTRATION_BINDING_FIELDS = (
+    "role",
+    "identity",
+    "run_id",
+    "model",
+    "registered_at",
+    "uid",
+    "username",
+    "pid",
+    "ppid",
+    "process_start_time",
+)
+
+
+def agent_registration_ledger_path(workspace: Path) -> Path:
+    return workspace / AGENT_REGISTRATIONS_REL
+
+
+def agent_registration_binding(record: dict) -> dict:
+    return {name: record.get(name) for name in _AGENT_REGISTRATION_BINDING_FIELDS}
+
+
+def agent_registration_id_for(record: dict) -> str:
+    digest = hashlib.sha256(
+        canonical_json(
+            {"kind": AGENT_REGISTRATION_KIND, **agent_registration_binding(record)}
+        ).encode("utf-8")
+    ).hexdigest()
+    return "AR-" + digest[:16]
+
+
+def agent_registration_hash(record: dict) -> str:
+    body = {
+        key: value
+        for key, value in record.items()
+        if key not in ("registration_hash",)
+    }
+    return sha256_text(canonical_json(body))
+
+
+def _process_start_time_utc(pid: int | None = None) -> str | None:
+    """Best-effort process start instant from Linux /proc, ISO-8601 UTC."""
+    target = os.getpid() if pid is None else pid
+    try:
+        stat_text = Path(f"/proc/{target}/stat").read_text()
+        # The comm field is parenthesized and may contain spaces/parens; the
+        # numeric fields begin after the final ')'.
+        after_comm = stat_text.rsplit(")", 1)[1].split()
+        start_ticks = int(after_comm[19])  # field 22 overall
+        btime = None
+        for line in Path("/proc/stat").read_text().splitlines():
+            if line.startswith("btime "):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+        if not ticks_per_second:
+            return None
+        stamp = datetime.fromtimestamp(
+            btime + start_ticks / float(ticks_per_second), tz=timezone.utc
+        )
+        return stamp.isoformat()
+    except (OSError, ValueError, IndexError, KeyError):
+        return None
+
+
+def build_agent_registration(
+    *,
+    role: str,
+    identity: str,
+    run_id: str,
+    model: str | None = None,
+    os_identity: dict | None = None,
+    registered_at: str | None = None,
+    pid: int | None = None,
+    ppid: int | None = None,
+    process_start_time: str | None = None,
+) -> dict:
+    if role not in AGENT_ROLES:
+        raise AcceptanceError(
+            f"agent registration role {role!r} must be one of {', '.join(AGENT_ROLES)}"
+        )
+    if not isinstance(identity, str) or not identity.strip():
+        raise AcceptanceError("register-agent requires a non-empty --identity")
+    if not isinstance(run_id, str) or not run_id.strip():
+        raise AcceptanceError("register-agent requires a non-empty --run")
+    if model is not None and (not isinstance(model, str) or not model.strip()):
+        raise AcceptanceError("--model, when supplied, must be a non-empty string")
+    identity = identity.strip()
+    run_id = run_id.strip()
+    model = model.strip() if isinstance(model, str) else None
+    identity_info = os_identity or current_os_identity()
+    current_pid = os.getpid() if pid is None else int(pid)
+    current_ppid = os.getppid() if ppid is None else int(ppid)
+    stamp = registered_at or datetime.now(timezone.utc).isoformat()
+    started = process_start_time
+    if started is None and pid is None:
+        started = _process_start_time_utc(current_pid)
+    record = {
+        "kind": AGENT_REGISTRATION_KIND,
+        "schema_version": AGENT_REGISTRATION_SCHEMA_VERSION,
+        "role": role,
+        "identity": identity,
+        "run_id": run_id,
+        "model": model,
+        "registered_at": stamp,
+        "uid": int(identity_info.get("uid", -1)),
+        "username": str(identity_info.get("username") or ""),
+        "pid": current_pid,
+        "ppid": current_ppid,
+        "process_start_time": started,
+    }
+    record["registration_id"] = agent_registration_id_for(record)
+    record["registration_hash"] = agent_registration_hash(record)
+    return record
+
+
+def validate_agent_registration(record: object) -> tuple[dict | None, str | None]:
+    if not isinstance(record, dict):
+        return None, "agent registration is not a JSON object"
+    if record.get("kind") != AGENT_REGISTRATION_KIND:
+        return None, f"not an agent registration (kind={record.get('kind')!r})"
+    if record.get("schema_version") != AGENT_REGISTRATION_SCHEMA_VERSION:
+        return None, (
+            f"agent registration schema_version {record.get('schema_version')!r} is not "
+            f"{AGENT_REGISTRATION_SCHEMA_VERSION!r}"
+        )
+    expected_hash = agent_registration_hash(record)
+    if record.get("registration_hash") != expected_hash:
+        return None, (
+            "agent registration does not hash to its own binding "
+            f"(recorded {record.get('registration_hash')!r}, recomputed {expected_hash!r})"
+        )
+    expected_id = agent_registration_id_for(record)
+    if record.get("registration_id") != expected_id:
+        return None, (
+            "agent registration_id does not match its binding "
+            f"(recorded {record.get('registration_id')!r}, recomputed {expected_id!r})"
+        )
+    schema = _load_schema("agent-registration-schema.json")
+    errors = list(make_validator(schema).iter_errors(record))
+    if errors:
+        return None, "agent registration is schema-invalid: " + "; ".join(
+            error.message for error in errors
+        )
+    return record, None
+
+
+def register_agent(
+    workspace: Path,
+    *,
+    role: str,
+    identity: str,
+    run_id: str,
+    model: str | None = None,
+) -> dict:
+    """Append one self-hashed agent role declaration before the agent acts."""
+    record = build_agent_registration(
+        role=role, identity=identity, run_id=run_id, model=model
+    )
+    validated, reason = validate_agent_registration(record)
+    if validated is None:  # pragma: no cover -- built above
+        raise AcceptanceError(f"refusing to write an invalid agent registration: {reason}")
+    path = agent_registration_ledger_path(workspace)
+    with _jsonl_ledger_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as stream:
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    return record
+
+
+def read_agent_registrations(workspace: Path) -> tuple[list[dict], list[str]]:
+    path = agent_registration_ledger_path(workspace)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return [], []
+    except (OSError, UnicodeDecodeError) as exc:
+        return [], [f"agent registration ledger {path} cannot be read: {exc}"]
+    entries: list[dict] = []
+    problems: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError as exc:
+            problems.append(
+                f"agent registration ledger {path} line {lineno} is not valid JSON: {exc}"
+            )
+            continue
+        if not isinstance(entry, dict) or entry.get("kind") != AGENT_REGISTRATION_KIND:
+            continue
+        validated, reason = validate_agent_registration(entry)
+        if validated is None:
+            problems.append(
+                f"agent registration ledger {path} line {lineno} is unusable: {reason}"
+            )
+            continue
+        validated = dict(validated)
+        validated["_ledger_line"] = lineno
+        entries.append(validated)
+    return entries, problems
+
+
+def _parse_iso_datetime(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _human_reviewer_identities(policy: Policy | None, descriptor: dict | None) -> set[str]:
+    identities: set[str] = set()
+    if policy is not None and isinstance(policy.raw, dict):
+        review = policy.raw.get("review")
+        if isinstance(review, dict) and isinstance(review.get("reviewer"), str):
+            identities.add(review["reviewer"].strip())
+    if isinstance(descriptor, dict):
+        review = descriptor.get("review")
+        if isinstance(review, dict) and isinstance(review.get("reviewer"), str):
+            identities.add(review["reviewer"].strip())
+    identities.discard("")
+    return identities
+
+
+def _registration_remedy(role: str, identity: str, run_id: str) -> str:
+    return (
+        f"ligature register-agent --role {role} --identity "
+        f"{shlex.quote(identity or '<id>')} --run {shlex.quote(run_id or '<run>')}"
+    )
+
+
+def _registration_actor_error(
+    *,
+    role: str,
+    identity: str,
+    run_id: str,
+    registrations: list[dict],
+    descriptor: dict | None,
+    human_reviewers: set[str],
+    cutoff: datetime,
+) -> SeparationFailure | None:
+    label = role
+    if identity in human_reviewers:
+        code = REG_AUTHOR_HUMAN if role == "author" else REG_VERIFIER_HUMAN
+        return SeparationFailure(
+            code,
+            f"{code}: identity {identity!r} is the human reviewer and cannot register or act "
+            f"as the agent {label}; use a separate agent identity declared with "
+            "`ligature register-agent` and keep the review step human-only",
+        )
+    if role == "verifier" and identity not in write_authorization.verifier_agents(descriptor):
+        code = REG_VERIFIER_UNDECLARED
+        return SeparationFailure(
+            code,
+            f"{code}: verifier identity {identity!r} is not declared in "
+            "write_set.authorized_verifiers; add it to the descriptor before registering or "
+            "verifying",
+        )
+    roles_for_identity = {row.get("role") for row in registrations if row.get("identity") == identity}
+    if len(roles_for_identity) > 1:
+        code = REG_IDENTITY_CONFLICT
+        remedy = _registration_remedy(role, identity, run_id)
+        return SeparationFailure(
+            code,
+            f"{code}: identity {identity!r} is registered under more than one role "
+            f"({', '.join(sorted(str(r) for r in roles_for_identity if r))}); one identity "
+            "cannot be both author and verifier. Use a distinct identity and register it with "
+            f"`{remedy}`",
+        )
+    matching = [
+        row
+        for row in registrations
+        if row.get("identity") == identity and row.get("run_id") == run_id
+    ]
+    correct = [row for row in matching if row.get("role") == role]
+    if not correct:
+        if matching:
+            code = REG_AUTHOR_ROLE_MISMATCH if role == "author" else REG_VERIFIER_ROLE_MISMATCH
+            found = ", ".join(sorted({str(row.get("role")) for row in matching}))
+            remedy = _registration_remedy(role, identity, run_id)
+            return SeparationFailure(
+                code,
+                f"{code}: identity {identity!r} run {run_id!r} is registered as {found}, not "
+                f"{role}; register the required role before acting with `{remedy}`",
+            )
+        code = REG_AUTHOR_UNREGISTERED if role == "author" else REG_VERIFIER_UNREGISTERED
+        remedy = _registration_remedy(role, identity, run_id)
+        return SeparationFailure(
+            code,
+            f"{code}: identity {identity!r} run {run_id!r} has no {role} registration; an agent "
+            f"must declare its role with `{remedy}` before making ligature-related changes",
+        )
+    timestamps: list[datetime] = []
+    for row in correct:
+        stamp = _parse_iso_datetime(row.get("registered_at"))
+        if stamp is None:
+            return SeparationFailure(
+                REG_INVALID_TIMESTAMP,
+                f"{REG_INVALID_TIMESTAMP}: {role} registration {row.get('registration_id')!r} "
+                f"for identity {identity!r} run {run_id!r} has an unreadable registered_at "
+                f"{row.get('registered_at')!r}; re-register with `{_registration_remedy(role, identity, run_id)}`",
+            )
+        timestamps.append(stamp)
+    if not any(stamp < cutoff for stamp in timestamps):
+        latest = max(timestamps)
+        remedy = _registration_remedy(role, identity, run_id)
+        return SeparationFailure(
+            REG_AFTER_RECORD,
+            f"{REG_AFTER_RECORD}: {role} registration for identity {identity!r} run {run_id!r} "
+            f"was logged at {latest.isoformat()}, not before the verification record "
+            f"({cutoff.isoformat()}); register with `{remedy}` before the verification runs and "
+            "re-run `ligature verify-stage`",
+        )
+    return None
+
+
+def registered_agent_separation_error(
+    author: dict,
+    verifier: dict,
+    *,
+    policy: Policy | None,
+    descriptor: dict | None,
+    record_logged_at: str | None = None,
+    workspace: Path | None = None,
+    registrations: list[dict] | None = None,
+    registration_problems: list[str] | None = None,
+    now: datetime | None = None,
+) -> SeparationFailure | None:
+    """Why registered-agent separation is not satisfied (chainlink #306).
+
+    Only applies when the signed policy selects `separation: registered-agent`;
+    in `os-user` mode (the default) this returns None and the existing OS-uid
+    rule stays in force. In registered-agent mode both actors must have a
+    self-declared registration of the right role for the exact identity/run,
+    identities and run ids must differ, the verifier must be descriptor
+    declared, neither may be the human reviewer, one identity may not be
+    registered under both roles, and the registration must predate the
+    verification record.
+    """
+    mode = getattr(policy, "separation", SEPARATION_OS_USER)
+    if mode != SEPARATION_REGISTERED_AGENT:
+        return None
+    author = author if isinstance(author, dict) else {}
+    verifier = verifier if isinstance(verifier, dict) else {}
+    author_identity = author.get("identity")
+    verifier_identity = verifier.get("identity")
+    author_run = author.get("run_id")
+    verifier_run = verifier.get("run_id")
+    if not all(isinstance(value, str) and value for value in (author_identity, verifier_identity, author_run, verifier_run)):
+        return SeparationFailure(
+            REG_AUTHOR_UNREGISTERED,
+            "registered-agent separation needs non-empty author and verifier identity and "
+            "run_id values on the verification record; register both actors with "
+            "`ligature register-agent --role author|verifier --identity <id> --run <run>`",
+        )
+    if author_identity == verifier_identity:
+        code = REG_IDENTITIES_EQUAL
+        return SeparationFailure(
+            code,
+            f"{code}: author and verifier identity are both {author_identity!r}; an authoring "
+            "agent cannot verify its own artifact, even if the identity registered under both "
+            "roles. Use distinct identities and register each with `ligature register-agent`",
+        )
+    if author_run == verifier_run:
+        code = REG_RUNS_EQUAL
+        return SeparationFailure(
+            code,
+            f"{code}: author and verifier run_id are both {author_run!r}; a verification must "
+            "come from a different run. Use a distinct run and `ligature register-agent`",
+        )
+    if registrations is None:
+        if workspace is None:
+            return SeparationFailure(
+                REG_LEDGER_PROBLEM,
+                f"{REG_LEDGER_PROBLEM}: cannot read {AGENT_REGISTRATIONS_REL} without a "
+                "workspace; no registered-agent authority can be proven",
+            )
+        registrations, read_problems = read_agent_registrations(workspace)
+        if registration_problems is None:
+            registration_problems = read_problems
+    if registration_problems:
+        return SeparationFailure(
+            REG_LEDGER_PROBLEM,
+            f"{REG_LEDGER_PROBLEM}: the agent registration ledger has unusable rows: "
+            + "; ".join(registration_problems),
+        )
+    cutoff = _parse_iso_datetime(record_logged_at) if record_logged_at else None
+    if cutoff is None:
+        cutoff = now or datetime.now(timezone.utc)
+    human_reviewers = _human_reviewer_identities(policy, descriptor)
+    for role, identity, run_id in (
+        ("author", author_identity, author_run),
+        ("verifier", verifier_identity, verifier_run),
+    ):
+        failure = _registration_actor_error(
+            role=role,
+            identity=identity,
+            run_id=run_id,
+            registrations=registrations,
+            descriptor=descriptor,
+            human_reviewers=human_reviewers,
+            cutoff=cutoff,
+        )
+        if failure is not None:
+            return failure
+    return None
+
+
+def registered_agent_verify_error(
+    author_identity: str,
+    author_run_id: str,
+    verifier_identity: str,
+    verifier_run_id: str,
+    *,
+    workspace: Path,
+    policy: Policy | None,
+    descriptor: dict | None,
+    now: datetime | None = None,
+) -> SeparationFailure | None:
+    return registered_agent_separation_error(
+        {"identity": author_identity, "run_id": author_run_id},
+        {"identity": verifier_identity, "run_id": verifier_run_id},
+        policy=policy,
+        descriptor=descriptor,
+        workspace=workspace,
+        now=now,
+    )
+
+
+def registered_agent_registration_ids(
+    record: dict,
+    *,
+    workspace: Path,
+    policy: Policy | None,
+    descriptor: dict | None,
+    registrations: list[dict] | None = None,
+) -> dict[str, str]:
+    """The author/verifier registration ids backing one approval row."""
+    if registrations is None:
+        registrations, problems = read_agent_registrations(workspace)
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+    author = record.get("author") or {}
+    verifier = record.get("verifier") or {}
+    cutoff = _parse_iso_datetime(record.get("logged_at")) or datetime.now(timezone.utc)
+    ids: dict[str, str] = {}
+    for role, actor in (("author", author), ("verifier", verifier)):
+        identity = actor.get("identity")
+        run_id = actor.get("run_id")
+        candidates = []
+        for row in registrations:
+            if (
+                row.get("role") == role
+                and row.get("identity") == identity
+                and row.get("run_id") == run_id
+            ):
+                stamp = _parse_iso_datetime(row.get("registered_at"))
+                if stamp is not None and stamp < cutoff:
+                    candidates.append((stamp, row))
+        if not candidates:
+            raise AcceptanceError(
+                f"no predating {role} registration with id for {identity!r} run {run_id!r}"
+            )
+        candidates.sort(key=lambda item: (item[0], item[1].get("registration_id") or ""))
+        ids[role] = candidates[-1][1].get("registration_id")
+    return ids
 
 
 # ---------------------------------------------------------------------------
@@ -870,6 +1383,10 @@ class Policy:
     #: asked to spot-check. 0 means none; the value only comes from the signed
     #: policy, so an agent cannot lower it without a fresh human signature.
     spot_check_rate: float = 0.0
+    #: Chainlink #306: `os-user` (default, hardened OS-uid separation) or
+    #: `registered-agent` (single-account mode based on declared
+    #: registrations). Part of the signed policy bytes.
+    separation: str = SEPARATION_OS_USER
     #: Set when the latest human event for this policy path is a signed
     #: revocation. A revoked policy keeps its path/id for reporting but has no
     #: rules, so every artifact is human-required (`policy_decision`).
@@ -955,7 +1472,23 @@ def validate_policy_rules(document: dict) -> None:
     # Chainlink #291: the sampling quota has exactly one signed spelling. This
     # validates the number, but the *authority* is the human's signature: any
     # edit is refused by the hash-pin check in load_policy.
-    spot_check_rate_for(document)
+    spot_check_rate = spot_check_rate_for(document)
+    # Chainlink #306: the separation mode is part of the signed document.
+    # `registered-agent` is the single-account mode; it only reaches
+    # verifier-agent approval when a human spot-check rate is strictly above
+    # zero, so the policy loader refuses a zero floor rather than silently
+    # clamping it.
+    separation = document.get("separation", SEPARATION_OS_USER)
+    if separation not in SEPARATION_MODES:
+        raise AcceptanceError(
+            f"acceptance policy separation {separation!r} must be one of "
+            f"{', '.join(SEPARATION_MODES)}"
+        )
+    if separation == SEPARATION_REGISTERED_AGENT and spot_check_rate <= 0:
+        raise AcceptanceError(
+            "acceptance policy separation 'registered-agent' requires spot_check_rate > 0: "
+            "single-account agent approvals must keep a human spot-check floor"
+        )
     rules = document.get("rules")
     if not isinstance(rules, list):
         raise AcceptanceError("acceptance policy rules must be an array")
@@ -2572,6 +3105,7 @@ def sign_policy(
             for mapping in document.get("artifact_risk_tiers", [])
         ),
         spot_check_rate=spot_check_rate_for(document),
+        separation=document.get("separation", SEPARATION_OS_USER),
         event_hash=entry["acceptance_hash"],
         chain_sequence=int(entry["sequence"]),
         stage_manifest=manifest,
@@ -2918,6 +3452,7 @@ def load_policy(
             default_risk_tier="high",
             artifact_risk_tiers=(),
             spot_check_rate=0.0,
+            separation=SEPARATION_OS_USER,
             event_hash=latest["_event_hash"],
             chain_sequence=int(latest["sequence"]),
             revoked=True,
@@ -2936,6 +3471,19 @@ def load_policy(
     if document.get("schema_version") != SCHEMA_VERSION:
         raise AcceptanceError(
             f"acceptance policy schema_version {document.get('schema_version')!r} is not {SCHEMA_VERSION!r}"
+        )
+    # Chainlink #306: check the signed byte hash before semantic validation so
+    # any unsigned edit (including a separation-mode flip combined with a zero
+    # spot-check rate) is refused as a policy change since signing, not as a
+    # mere rule error.
+    digest = sha256_file(path)
+    if latest["policy_sha256"] != digest:
+        raise AcceptanceError(
+            f"acceptance policy {path} has changed since it was signed "
+            f"(signed {latest['policy_sha256']}, current {digest}): the hash pin no longer matches, "
+            "so a policy edit without a fresh human signature is refused. Re-run "
+            "`ligature sign-acceptance-policy --reviewer <human> --signing-key <key> "
+            "--allowed-signers <file>` after reviewing the change"
         )
     validate_policy_rules(document)
 
@@ -2960,15 +3508,6 @@ def load_policy(
         workspace, descriptor, document
     )
 
-    digest = sha256_file(path)
-    if latest["policy_sha256"] != digest:
-        raise AcceptanceError(
-            f"acceptance policy {path} has changed since it was signed "
-            f"(signed {latest['policy_sha256']}, current {digest}): the hash pin no longer matches, "
-            "so a policy edit without a fresh human signature is refused. Re-run "
-            "`ligature sign-acceptance-policy --reviewer <human> --signing-key <key> "
-            "--allowed-signers <file>` after reviewing the change"
-        )
     review = document.get("review") or {}
     for field_name, recorded in (
         ("policy_id", latest["policy_id"]),
@@ -3022,6 +3561,7 @@ def load_policy(
             for mapping in document.get("artifact_risk_tiers", [])
         ),
         spot_check_rate=spot_check_rate_for(document),
+        separation=document.get("separation", SEPARATION_OS_USER),
         event_hash=latest["_event_hash"],
         chain_sequence=int(latest["sequence"]),
         stage_manifest=manifest,
@@ -3071,6 +3611,16 @@ def policy_decision(
         return AUTHORITY_HUMAN
     if artifact_kind in ALWAYS_HUMAN_KINDS or risk_tier in ALWAYS_HUMAN_TIERS:
         return AUTHORITY_HUMAN
+    separation = getattr(policy, "separation", SEPARATION_OS_USER)
+    if separation == SEPARATION_REGISTERED_AGENT:
+        # Chainlink #306: the single-account registration mode is allowed only
+        # at LOW tier for artifact approval (never medium+), and only with a
+        # positive human spot-check rate. Call-site decisions already have
+        # their existing low-tier-only rule; auto is low-only as before.
+        if lane is Lane.ARTIFACT_APPROVAL and risk_tier != "low":
+            return AUTHORITY_HUMAN
+        if getattr(policy, "spot_check_rate", 0.0) <= 0:
+            return AUTHORITY_HUMAN
     authority = policy.rule(artifact_kind, risk_tier)
     if lane is Lane.CALLSITE_DECISION:
         # Chainlink #292/#295: only a low-tier call-site decision, and only
@@ -3845,6 +4395,21 @@ def verify_artifact(
             f"author run id {author_run_id!r} equals verifier run id: a verification must come "
             "from a different run than the authoring one"
         )
+    # Chainlink #306: under registered-agent separation the author and verifier
+    # must have declared their roles before verification; unregistered,
+    # role-mismatched, human-reviewer or later-registered actors are refused
+    # with a structured code and a register-agent remedy.
+    registered_failure = registered_agent_verify_error(
+        author_identity,
+        author_run_id,
+        verifier_identity,
+        verifier_run_id,
+        workspace=workspace,
+        policy=policy,
+        descriptor=descriptor,
+    )
+    if registered_failure is not None:
+        raise AcceptanceError(str(registered_failure))
     if not isinstance(draft_data, dict):
         raise AcceptanceError(f"staged draft {draft} must contain a JSON object")
     target_rel = _rel(target, workspace)
@@ -4237,7 +4802,12 @@ _APPROVAL_BINDING_FIELDS = (
 
 
 def _approval_binding(record: dict) -> dict:
-    return {name: record.get(name) for name in _APPROVAL_BINDING_FIELDS}
+    binding = {name: record.get(name) for name in _APPROVAL_BINDING_FIELDS}
+    # Chainlink #306: preserve the exact pre-#306 approval id/hash for
+    # os-user rows (no key), while binding the registration ids when present.
+    if "agent_registrations" in record:
+        binding["agent_registrations"] = record.get("agent_registrations")
+    return binding
 
 
 def approval_hash(record: dict) -> str:
@@ -4278,6 +4848,7 @@ def build_approval_record(
     grant_id: str,
     reviewer: str,
     reviewed_at: str,
+    agent_registrations: dict | None = None,
 ) -> dict:
     if policy.path is None or policy.sha256 is None or policy.policy_id is None or policy.version is None:
         raise AcceptanceError("an approval row requires a signed acceptance policy")
@@ -4321,6 +4892,8 @@ def build_approval_record(
         "result": "approved",
         "logged_at": datetime.now(timezone.utc).isoformat(),
     }
+    if agent_registrations is not None:
+        record["agent_registrations"] = agent_registrations
     record["approval_id"] = approval_id_for(record)
     record["approval_hash"] = approval_hash(record)
     return record
@@ -5799,6 +6372,7 @@ def acceptance_audit(
         else:
             spot_label = "not-sampled"
         re_review = policy_sha in re_review_shas or decision == "reject"
+        registrations = row.get("agent_registrations")
         entry = {
             "approval_id": row.get("approval_id"),
             "artifact": {
@@ -5809,6 +6383,18 @@ def acceptance_audit(
             },
             "verifier": (row.get("verifier") or {}).get("identity"),
             "verification_id": verification.get("id"),
+            "agent_registrations": registrations,
+            "registration_ids": (
+                [registrations.get("author"), registrations.get("verifier")]
+                if isinstance(registrations, dict)
+                else []
+            ),
+            "author_registration_id": (
+                registrations.get("author") if isinstance(registrations, dict) else None
+            ),
+            "verifier_registration_id": (
+                registrations.get("verifier") if isinstance(registrations, dict) else None
+            ),
             "policy_sha256": policy_sha,
             "policy_path": policy.get("path"),
             "policy_event_sha256": policy_event,
@@ -5864,6 +6450,11 @@ def acceptance_audit(
     return {
         "kind": "ligature.acceptance-audit",
         "schema_version": SCHEMA_VERSION,
+        "separation_mode": (
+            current_policy.separation
+            if current_policy is not None
+            else SEPARATION_OS_USER
+        ),
         "policy": (
             {
                 "path": current_policy.rel_path,
@@ -5873,6 +6464,7 @@ def acceptance_audit(
                 "version": current_policy.version,
                 "revoked": current_policy.revoked,
                 "spot_check_rate": current_policy.spot_check_rate,
+                "separation": current_policy.separation,
             }
             if current_policy is not None and not current_policy.is_default
             else None
@@ -6079,9 +6671,27 @@ def acceptance_doctor(
                         }
                     )
 
+    # Chainlink #306: load the policy and registration ledger best-effort so
+    # the doctor can report the separation mode, actor registrations, and
+    # unregistered/role-mismatched records.
+    try:
+        loaded_policy = load_policy(
+            workspace,
+            descriptor,
+            policy_path=policy if policy.exists() else None,
+        )
+    except AcceptanceError:
+        loaded_policy = None
+    separation_mode = (
+        loaded_policy.separation if loaded_policy is not None else SEPARATION_OS_USER
+    )
+    registrations, registration_problems = read_agent_registrations(workspace)
     records, problems = read_verification_records(workspace)
     same_user_runs: list[dict] = []
     legacy_records: list[dict] = []
+    unregistered_records: list[dict] = []
+    role_mismatched_records: list[dict] = []
+    registration_record_failures: list[dict] = []
     for record in records:
         author = record.get("author") or {}
         verifier = record.get("verifier") or {}
@@ -6135,6 +6745,83 @@ def acceptance_doctor(
                 "message": problem,
             }
         )
+    for problem in registration_problems:
+        findings.append(
+            {
+                "code": "unusable-agent-registration",
+                "message": problem,
+            }
+        )
+    if separation_mode == SEPARATION_REGISTERED_AGENT:
+        for record in records:
+            failure = registered_agent_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                policy=loaded_policy,
+                descriptor=descriptor,
+                record_logged_at=record.get("logged_at"),
+                workspace=workspace,
+                registrations=registrations,
+                registration_problems=registration_problems,
+            )
+            if failure is None:
+                continue
+            detail = {
+                "verification_id": record.get("verification_id"),
+                "artifact": (record.get("artifact") or {}).get("path"),
+                "code": failure.code,
+                "message": str(failure),
+            }
+            if "role" in failure.code:
+                role_mismatched_records.append(detail)
+            elif "unregistered" in failure.code:
+                unregistered_records.append(detail)
+            else:
+                registration_record_failures.append(detail)
+            findings.append(
+                {
+                    "code": failure.code,
+                    "verification_id": record.get("verification_id"),
+                    "path": (record.get("artifact") or {}).get("path"),
+                    "message": str(failure),
+                }
+            )
+    # Registrations with no matching verification activity (either role).
+    activity: set[tuple[str, str, str]] = set()
+    for record in records:
+        author = record.get("author") or {}
+        verifier = record.get("verifier") or {}
+        if isinstance(author.get("identity"), str) and isinstance(author.get("run_id"), str):
+            activity.add(("author", author["identity"], author["run_id"]))
+        if isinstance(verifier.get("identity"), str) and isinstance(verifier.get("run_id"), str):
+            activity.add(("verifier", verifier["identity"], verifier["run_id"]))
+    without_activity = [
+        {
+            "registration_id": row.get("registration_id"),
+            "role": row.get("role"),
+            "identity": row.get("identity"),
+            "run_id": row.get("run_id"),
+            "registered_at": row.get("registered_at"),
+        }
+        for row in registrations
+        if (row.get("role"), row.get("identity"), row.get("run_id")) not in activity
+    ]
+    if separation_mode == SEPARATION_REGISTERED_AGENT:
+        for row in without_activity:
+            findings.append(
+                {
+                    "code": "registered-agent-without-activity",
+                    "registration_id": row["registration_id"],
+                    "role": row["role"],
+                    "identity": row["identity"],
+                    "run_id": row["run_id"],
+                    "message": (
+                        f"{row['role']} registration {row['registration_id']} for "
+                        f"{row['identity']!r} run {row['run_id']!r} has no matching verification "
+                        "record activity"
+                    ),
+                }
+            )
 
     ssh_auth_sock = os.environ.get("SSH_AUTH_SOCK")
     if ssh_auth_sock:
@@ -6162,18 +6849,9 @@ def acceptance_doctor(
         )
 
     # Chainlink #293 nit: the doctor must report a policy whose latest signed
-    # human event is a revocation. Loading it is best-effort: an unsigned or
-    # unreachable policy is reported by the anchor/ledger findings above, not
-    # duplicated here.
+    # human event is a revocation. The best-effort load happened above so the
+    # separation mode could be evaluated with the same policy.
     policy_state: dict | None = None
-    try:
-        loaded_policy = load_policy(
-            workspace,
-            descriptor,
-            policy_path=policy if policy.exists() else None,
-        )
-    except AcceptanceError:
-        loaded_policy = None
     if loaded_policy is not None:
         policy_state = {
             "path": loaded_policy.rel_path,
@@ -6181,6 +6859,7 @@ def acceptance_doctor(
             "event_sha256": loaded_policy.event_hash,
             "revoked": loaded_policy.revoked,
             "revoked_at": loaded_policy.revoked_at,
+            "separation": loaded_policy.separation,
         }
         if loaded_policy.revoked:
             findings.append(
@@ -6205,7 +6884,42 @@ def acceptance_doctor(
         "ssh_keygen": ssh_keygen,
         "signature_namespace": POLICY_SIGNATURE_NAMESPACE,
         "ssh_auth_sock": ssh_auth_sock,
+        "signing_key_exposure": {
+            "ssh_auth_sock": ssh_auth_sock,
+            "exposed": bool(ssh_auth_sock),
+            "note": (
+                "SSH_AUTH_SOCK is visible: an agent in this account can ask the human's "
+                "ssh-agent to sign policy/spot-check rows. Use a passphrase-protected key, "
+                "ssh-agent confirmation, or a hardware token, and clear SSH_AUTH_SOCK for agent runs"
+            ),
+        },
+        "separation_mode": separation_mode,
+        "separation_mode_note": (
+            "(self-declared, not tamper-resistant): an agent in the same account can forge a "
+            "registration; this provides process discipline, an audit trail, accident prevention "
+            "and detection of unregistered actors, not protection against a hostile agent"
+            if separation_mode == SEPARATION_REGISTERED_AGENT
+            else "(hardened): author and verifier must be different OS users"
+        ),
         "policy_state": policy_state,
+        "registrations": {
+            "path": AGENT_REGISTRATIONS_REL,
+            "checked": len(registrations),
+            "records": [
+                {
+                    "registration_id": row.get("registration_id"),
+                    "role": row.get("role"),
+                    "identity": row.get("identity"),
+                    "run_id": row.get("run_id"),
+                    "registered_at": row.get("registered_at"),
+                }
+                for row in registrations
+            ],
+            "problems": list(registration_problems),
+            "unregistered": unregistered_records,
+            "role_mismatched": role_mismatched_records,
+            "without_activity": without_activity,
+        },
         "signers_anchor": {
             "field": f"write_set.{POLICY_SIGNERS_ANCHOR_FIELD}",
             "policy": policy_rel,

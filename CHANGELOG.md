@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- #306: adds the explicit `separation: registered-agent` single-user mode for stage acceptance alongside the hardened default `os-user`, selectable only through human-signed policy bytes. New `ligature register-agent --role author|verifier --identity ID --run RUN [--model M]` appends a self-hashed row (`registration_id`, role, identity, run_id, model, registered_at, uid/username, pid, ppid, process_start_time) to `ci/results/agent_registrations.jsonl` (schema `docs/agent-registration-schema.json`). Under `registered-agent`, `verify-stage`, `approve-stage`, the low-tier `decide-callsites` lane, the grant reader and `check-stage` require registered author/verifier roles predating the verification record, distinct identities and run ids, a descriptor-declared verifier and no human-reviewer identity; unregistered or role-mismatched actors are refused with structured `registered-agent-*` codes and a `register-agent` remedy. Verifier-agent approval is allowed only at `low` risk tier (medium+ goes human), the loader refuses `spot_check_rate` 0 under `registered-agent`, call-site and `auto-on-mechanical-pass` keep their existing limits, and reserved/high/critical/promotion/closure stay human. Approval rows record the author/verifier registration ids (absent in os-user mode, leaving pre-#306 approval ids/hashes and os-user behaviour byte-identical) and `acceptance-audit` lists them. `doctor acceptance` reports the separation mode, unregistered/role-mismatched records, registrations without activity and the signing-key exposure. Docs state the honest limit: registered-agent is self-declared, not tamper-resistant, and the human key remains the hard boundary (protect it with a passphrase, ssh-agent confirmation or hardware token). No product version bump, bundle or vendor edit.
+
 ## [1.7.1] - 2026-12-14
 
 ### Added

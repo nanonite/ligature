@@ -278,6 +278,17 @@ none. See §3.1 and §7 for the batch lifecycle. The pre-#291
 `spot_check.percentage` (0..100) is still read for compatibility (rate =
 percentage / 100), but a policy may not declare both spellings.
 
+`separation` (chainlink #306) is `os-user` (default, today's hardened
+behaviour) or `registered-agent` (the single-account mode in §5.2). It is
+part of the human-signed policy bytes, so flipping it without a fresh
+signature is refused by the hash pin. Under `registered-agent` the loader
+requires `spot_check_rate > 0` (a zero rate is refused at load) and
+`policy_decision()` permits verifier-agent approval only at `low` risk tier;
+medium and above stay human-required. Call-site decisions keep their
+existing low-tier-only lane, `auto-on-mechanical-pass` keeps its existing
+low-tier limits, and reserved kinds, high/critical tiers, promotion and
+closure remain human.
+
 With **no policy file**, the effective policy is `human-required` for
 everything. That is today's behaviour and is the default in
 `effective_policy()`.
@@ -415,6 +426,64 @@ preconditions:
 Without `--strict` the command prints the report and exits 0; `--strict`
 exits 1 when there is any finding. Run it as the verifier account, in the
 environment the verifier agent will use.
+
+### 5.2 Registered-agent separation mode (single-user setups, chainlink #306)
+
+Ligature normally runs inside one logged-in user account, so the OS cannot
+tell an author agent from a verifier agent. `os-user` separation therefore
+refuses every record whose author and verifier ran as the same uid, leaving
+the agent-approval lane unusable in a single-account setup. The explicit
+alternative is the human-signed policy field:
+
+```json
+{"separation": "registered-agent", "spot_check_rate": 0.1, ...}
+```
+
+Under `registered-agent`:
+
+* Each agent declares its role **before** making ligature-related changes:
+  `ligature register-agent --role author|verifier --identity ID --run RUN
+  [--model M]`. The command appends one self-hashed row to
+  `ci/results/agent_registrations.jsonl` (schema
+  [`agent-registration-schema.json`](agent-registration-schema.json)) carrying
+  `registration_id`, `role`, `identity`, `run_id`, `model`, `registered_at`,
+  `uid`/`username`, `pid`, `ppid` and `process_start_time`.
+* `verify-stage`, `approve-stage`, the low-tier `decide-callsites` lane, the
+  grant reader and `check-stage` require: the author run is registered with
+  role `author`, the verifier run with role `verifier`; identities **and**
+  run ids differ; the verifier is a descriptor-declared verifier
+  (`write_set.authorized_verifiers`); the registration predates the
+  verification record (a registration written after the record is refused);
+  neither identity is the human reviewer (the signed policy's
+  `review.reviewer` or the descriptor's); and one identity may not be
+  registered under both roles. Unregistered or role-mismatched actors are
+  refused with a structured `registered-agent-*` code and an exact
+  `ligature register-agent` remedy. The original OS-uid split is not
+  consulted in this mode; the record still carries the uid evidence for
+  audit.
+* Verifier-agent approval is allowed only at **`low`** risk tier, never
+  medium or above, and `spot_check_rate` must be **> 0** (the loader refuses
+  a zero rate rather than clamping it). Call-site decisions keep their
+  existing low-tier-only limits, `auto-on-mechanical-pass` keeps its existing
+  low-tier limits, and high/critical tiers, promotion, closure and policy
+  changes stay human.
+* Every approval row records the author and verifier registration ids;
+  `acceptance-audit` lists those ids with each approval.
+* `ligature doctor acceptance` reports `separation-mode: registered-agent`
+  (or `os-user`), unregistered or role-mismatched verification records,
+  registrations without matching verification activity, and the signing-key
+  exposure (`SSH_AUTH_SOCK` visibility).
+
+**Honest limit.** Registered-agent separation is **self-declared and not
+tamper-resistant**: an agent running in the same account can forge a
+registration row (and can edit the self-hash). It gives process discipline,
+an audit trail, accident prevention and detection of unregistered actors —
+**not** protection against a hostile agent. The hard boundary stays the
+**HUMAN key**: the policy signature, spot-check confirms and revocation. Run
+that signing key under a passphrase prompt, an `ssh-agent` confirmation
+(`ssh-add -c`) or a hardware token, and keep `SSH_AUTH_SOCK` out of agent
+environments, so an agent in the same account cannot sign as the human.
+`os-user` remains the hardened option when separate accounts are available.
 
 ## 6. Two-key approval
 
@@ -672,8 +741,9 @@ unexpected check/approval failure occurred. That matches the existing
   read-only. It lists every approval with its artifact hash, verifier
   identity, verification record id, policy hash and acceptance event, grant
   id, signed spot-check/sampling status and revoked/re-review status, plus the
-  verifier-agent grants, sampling batches and the re-review list. It writes
-  nothing and approves nothing.
+  author/verifier registration ids when the approval ran under
+  `registered-agent` separation, and the verifier-agent grants, sampling
+  batches and the re-review list. It writes nothing and approves nothing.
 
 ## 8. What this slice implements and what it defers
 
@@ -805,6 +875,18 @@ Implemented now:
     <id> --json` is a read-only replay reporting ready/blocked/pending-human/
     complete with machine-readable reason codes. No product version bump,
     bundle or vendor edit.
+18. #306 registered-agent separation mode: the signed policy's `separation`
+    field (`os-user` default or `registered-agent`) selects the single-account
+    mode without changing os-user behaviour. `ligature register-agent` appends
+    a self-hashed role declaration to `ci/results/agent_registrations.jsonl`;
+    verify-stage, approve-stage, the call-site lane, grant reader and
+    check-stage require registered author/verifier roles predating the
+    record, distinct identities/runs, a declared verifier and no human
+    reviewer identity. Registered-agent mode permits verifier-agent approval
+    only at low tier, refuses spot_check_rate 0 at load, keeps call-site/auto
+    limits and reserved/high/critical human decisions, records registration
+    ids in approval rows and `acceptance-audit`, and is reported honestly by
+    `doctor acceptance` as self-declared, not tamper-resistant.
 
 Deferred, explicitly (not silently weakened):
 
@@ -866,7 +948,13 @@ reason the feature is safe to use:
 
 A deliberate forgery of a verification or approval row remains a deliberate,
 logged act; the doctor makes the writable-ledger case visible, and OS
-separation makes the same-user case impossible. Signing the verification and
+separation makes the same-user case impossible. In `registered-agent` mode
+the same-account boundary is deliberately softer: registration is
+self-declared and an agent in the account can forge it, so the mode provides
+process discipline, audit trail, accident prevention and detection of
+unregistered actors, not protection against a hostile agent; the human key
+remains the hard boundary and should be protected by a passphrase,
+`ssh-agent` confirmation or a hardware token. Signing the verification and
 approval records themselves is the remaining deferred step (`record-signing`).
 
 ## 10. Mandatory negative tests
@@ -954,3 +1042,11 @@ approval records themselves is the remaining deferred step (`record-signing`).
     and a manifest cannot widen a `human-required` policy rule -- approval
     stays `pending-human`, and a manifest edit without a fresh policy
     signature is refused by the pinned digest.
+14. #306: registered-agent separation refuses an unregistered author or
+    verifier, a role-mismatched actor, a same identity registered under both
+    roles, a registration made after the verification record, a policy flip
+    to `registered-agent` without a human signature, `spot_check_rate: 0`
+    at load, and a medium-tier approval (which goes human); os-user mode
+    behaves byte-identically to before, no policy still means
+    human-required, and doctor/audit report the separation mode, registration
+    ids and unregistered/unused registrations.

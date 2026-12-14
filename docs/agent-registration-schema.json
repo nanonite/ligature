@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/agent-registration-schema.json",
+  "title": "Registered agent role declaration \u2014 v1.0",
+  "description": "One append-only self-hashed row in ci/results/agent_registrations.jsonl, written by `ligature register-agent --role author|verifier --identity ID --run RUN [--model M]` before an agent makes ligature-related changes (chainlink #306). A registration is evidence of a declared role, not proof: in a single-account setup an agent can forge a row. It records registration_id, role, identity, run_id, model, registered_at, effective uid/username, pid, ppid and process_start_time; registration_id and registration_hash are recomputed on read so an existing row cannot be edited in place.",
+  "type": "object",
+  "required": [
+    "kind",
+    "schema_version",
+    "registration_id",
+    "role",
+    "identity",
+    "run_id",
+    "model",
+    "registered_at",
+    "uid",
+    "username",
+    "pid",
+    "ppid",
+    "process_start_time",
+    "registration_hash"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "kind": {
+      "type": "string",
+      "const": "ligature.agent-registration"
+    },
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "registration_id": {
+      "type": "string",
+      "pattern": "^AR-[0-9a-f]{16}$",
+      "description": "`AR-` plus the first 16 hex digits of SHA-256 over the canonical binding (kind, role, identity, run_id, model, registered_at, uid, username, pid, ppid, process_start_time). Recomputed on read."
+    },
+    "role": {
+      "type": "string",
+      "enum": [
+        "author",
+        "verifier"
+      ]
+    },
+    "identity": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "model": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1
+    },
+    "registered_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ISO-8601 UTC registration instant; must predate the verification record it backs."
+    },
+    "uid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "username": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pid": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ppid": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "process_start_time": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "description": "Best-effort process start instant derived from Linux /proc, or null when unavailable."
+    },
+    "registration_hash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "SHA-256 over the canonical JSON of every field except registration_hash; recomputed on read."
+    }
+  }
+}

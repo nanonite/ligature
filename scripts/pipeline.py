@@ -1824,6 +1824,7 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
         decisions = callsite_decisions.load_decisions_file(decisions_path)
         verification_record = None
         policy = None
+        descriptor = None
         if args.issuer_kind == callsite_decisions.ISSUER_KIND_VERIFIER_AGENT:
             if not args.verification_id:
                 print(
@@ -1870,6 +1871,7 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
             decided_at=args.decided_at,
             verification_record=verification_record,
             policy=policy,
+            descriptor=descriptor,
         )
     except callsite_decisions.SpotCheckRequired as e:
         # Chainlink #297: the shared preflight refused for a missing human
@@ -3910,6 +3912,10 @@ def _find_verification(
     approver_run: str | None,
     policy,
     approver_os: dict | None = None,
+    descriptor: dict | None = None,
+    workspace: Path | None = None,
+    registrations: list[dict] | None = None,
+    registration_problems: list[str] | None = None,
 ) -> tuple[dict | None, acceptance_policy.SeparationFailure | None]:
     """The newest usable verification record, or the reason none is usable.
 
@@ -3918,7 +3924,9 @@ def _find_verification(
     result, and an author that is not the verifier. Chainlink #287 filters
     the OS-separation rule *before* choosing the newest record, so a newer
     same-user record cannot shadow an older separated one; when nothing
-    survives, the returned reason names that specific remedy.
+    survives, the returned reason names that specific remedy. Chainlink #306:
+    in the signed policy's registered-agent mode the declared-role
+    registrations replace the OS-uid split and are filtered the same way.
     """
     candidates = _matching_verifications(
         records,
@@ -3939,16 +3947,30 @@ def _find_verification(
     )
     separated: list[dict] = []
     refusal: str | None = None
+    registered_mode = (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    )
     for record in ordered:
-        separation_error = (
-            acceptance_policy.os_separation_error(
+        if registered_mode:
+            separation_error = acceptance_policy.registered_agent_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                policy=policy,
+                descriptor=descriptor,
+                record_logged_at=record.get("logged_at"),
+                workspace=workspace,
+                registrations=registrations,
+                registration_problems=registration_problems,
+            )
+        elif approver_os is not None:
+            separation_error = acceptance_policy.os_separation_error(
                 record.get("author") or {},
                 record.get("verifier") or {},
                 approver_os,
             )
-            if approver_os is not None
-            else None
-        )
+        else:
+            separation_error = None
         if separation_error is None:
             separated.append(record)
         elif refusal is None:
@@ -4057,6 +4079,21 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             + "\n".join(f"  - {problem}" for problem in problems)
         )
     approver_os = acceptance_policy.current_os_identity()
+    registrations = None
+    registration_problems = None
+    if (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    ):
+        registrations, registration_problems = acceptance_policy.read_agent_registrations(
+            workspace
+        )
+        if registration_problems:
+            raise PipelineError(
+                "the agent registration ledger contains unusable rows, so no registered-agent "
+                "approval can rely on it:\n"
+                + "\n".join(f"  - {problem}" for problem in registration_problems)
+            )
     targets = _acceptance_artifact_targets(args, workspace)
 
     results: list[dict] = []
@@ -4184,6 +4221,10 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             approver_run=args.approver_run,
             policy=policy,
             approver_os=approver_os,
+            descriptor=descriptor,
+            workspace=workspace,
+            registrations=registrations,
+            registration_problems=registration_problems,
         )
         if record is None and separation_error is not None:
             # Chainlink #287/#288: the rejected candidates are otherwise
@@ -4194,7 +4235,33 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             pending += 1
             code = separation_error.code
             reason = str(separation_error)
-            if code == acceptance_policy.SEPARATION_WRONG_APPROVER:
+            if code.startswith("registered-agent-"):
+                role = "author" if "author" in code else "verifier"
+                if code in (
+                    acceptance_policy.REG_AUTHOR_UNREGISTERED,
+                    acceptance_policy.REG_AUTHOR_ROLE_MISMATCH,
+                    acceptance_policy.REG_VERIFIER_UNREGISTERED,
+                    acceptance_policy.REG_VERIFIER_ROLE_MISMATCH,
+                    acceptance_policy.REG_IDENTITY_CONFLICT,
+                    acceptance_policy.REG_IDENTITIES_EQUAL,
+                    acceptance_policy.REG_RUNS_EQUAL,
+                ):
+                    command = (
+                        f"ligature register-agent --role {role} --identity <{role}-id> "
+                        f"--run <{role}-run>"
+                    )
+                else:
+                    command = (
+                        f"ligature verify-stage {shlex.quote(args.stage)} "
+                        f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                        f"--verifier-run {shlex.quote(args.approver_run)} "
+                        "--author <author-id> --author-run <author-run> "
+                        "--policy "
+                        + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                    )
+                    if args.risk_tier:
+                        command += " --risk-tier " + shlex.quote(args.risk_tier)
+            elif code == acceptance_policy.SEPARATION_WRONG_APPROVER:
                 command = (
                     f"ligature approve-stage {shlex.quote(args.stage)} "
                     f"--issue {args.issue} --artifact {shlex.quote(target_rel)} "
@@ -4618,6 +4685,18 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             verification_file = acceptance_policy.stored_verification_path(
                 workspace, record
             )
+            approval_registrations = None
+            if (
+                getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+                == acceptance_policy.SEPARATION_REGISTERED_AGENT
+            ):
+                approval_registrations = acceptance_policy.registered_agent_registration_ids(
+                    record,
+                    workspace=workspace,
+                    policy=policy,
+                    descriptor=descriptor,
+                    registrations=registrations,
+                )
             approval_row = acceptance_policy.build_approval_record(
                 stage=args.stage,
                 artifact_path=target_rel,
@@ -4640,6 +4719,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 grant_id=grant.grant_id,
                 reviewer=reviewer,
                 reviewed_at=reviewed_at,
+                agent_registrations=approval_registrations,
             )
             acceptance_policy.validate_approval_record(approval_row)
         except (
@@ -5044,6 +5124,19 @@ existing verification/approval evidence. For each discovered stage artifact
         global_errors.append({"code": "corrupt-verification-record", "message": problem})
     for problem in approval_problems:
         global_errors.append({"code": "corrupt-approval-ledger", "message": problem})
+    stage_registrations = None
+    stage_registration_problems = None
+    if (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    ):
+        stage_registrations, stage_registration_problems = (
+            acceptance_policy.read_agent_registrations(workspace)
+        )
+        for problem in stage_registration_problems:
+            global_errors.append(
+                {"code": "corrupt-agent-registration-ledger", "message": problem}
+            )
 
     manifest = policy.stage_manifest
     stage_declarations: list[dict] = []
@@ -5516,11 +5609,26 @@ existing verification/approval evidence. For each discovered stage artifact
         rejected_reasons: list[dict] = []
         for record in ordered:
             record_issues: list[dict] = []
-            separation = acceptance_policy.os_separation_error(
-                record.get("author") or {},
-                record.get("verifier") or {},
-                record.get("verifier") or {},
-            )
+            if (
+                getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+                == acceptance_policy.SEPARATION_REGISTERED_AGENT
+            ):
+                separation = acceptance_policy.registered_agent_separation_error(
+                    record.get("author") or {},
+                    record.get("verifier") or {},
+                    policy=policy,
+                    descriptor=descriptor,
+                    record_logged_at=record.get("logged_at"),
+                    workspace=workspace,
+                    registrations=stage_registrations,
+                    registration_problems=stage_registration_problems,
+                )
+            else:
+                separation = acceptance_policy.os_separation_error(
+                    record.get("author") or {},
+                    record.get("verifier") or {},
+                    record.get("verifier") or {},
+                )
             if separation is not None:
                 record_issues.append(
                     {
@@ -5902,6 +6010,38 @@ existing verification/approval evidence. For each discovered stage artifact
     return 0
 
 
+def cmd_register_agent(args: argparse.Namespace) -> int:
+    """`ligature register-agent --role author|verifier --identity ID --run RUN`
+    (chainlink #306).
+
+    Append one self-hashed declaration of an agent's declared role before it
+    makes ligature-related changes, in ci/results/agent_registrations.jsonl.
+    This is evidence of a declared role, not tamper-resistant proof.
+    Exit codes: 0 recorded; 2 refused (invalid role/identity/run or
+    unreadable/unwritable registration ledger)."""
+    workspace = Path(args.workspace).resolve()
+    if not workspace.is_dir():
+        print(f"error: workspace {workspace} does not exist", file=sys.stderr)
+        return 2
+    try:
+        record = acceptance_policy.register_agent(
+            workspace,
+            role=args.role,
+            identity=args.identity,
+            run_id=args.run,
+            model=args.model,
+        )
+    except (acceptance_policy.AcceptanceError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"registered agent: role={record['role']} identity={record['identity']} "
+        f"run={record['run_id']} registration_id={record['registration_id']}"
+    )
+    print(f"ledger: {acceptance_policy.AGENT_REGISTRATIONS_REL}")
+    return 0
+
+
 def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
     """`ligature sign-acceptance-policy --reviewer <human>` (chainlink #283).
 
@@ -6213,12 +6353,20 @@ def cmd_acceptance_audit(args: argparse.Namespace) -> int:
         )
         for row in report["approvals"]:
             artifact = row["artifact"]
+            registration_text = ""
+            if row.get("agent_registrations"):
+                registrations = row["agent_registrations"]
+                registration_text = (
+                    f" registrations=author:{registrations.get('author')},"
+                    f"verifier:{registrations.get('verifier')}"
+                )
             print(
                 f"  {row['approval_id']} {artifact['path']} "
                 f"artifact={artifact['sha256']} verifier={row['verifier']} "
                 f"verification={row['verification_id']} policy={row['policy_sha256']} "
                 f"grant={row['grant_id']} spot-check={row['spot_check']} "
                 f"revoked={'yes' if row['policy_revoked'] else 'no'}"
+                f"{registration_text}"
             )
         for rev in report["revocations"]:
             print(
@@ -6765,6 +6913,7 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     print("Acceptance separation:")
     identity = report["effective_identity"]
     print(f"  effective identity: uid {identity['uid']} ({identity['username']})")
+    print(f"  separation-mode: {report['separation_mode']} {report['separation_mode_note']}")
     print(
         "  ssh-keygen: "
         + (report["ssh_keygen"] or "MISSING -- signing/verification fail closed")
@@ -6773,6 +6922,9 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     print(
         "  SSH_AUTH_SOCK: "
         + (f"VISIBLE ({report['ssh_auth_sock']})" if report["ssh_auth_sock"] else "not visible")
+        + " (signing-key exposure: "
+        + ("EXPOSED" if report["signing_key_exposure"]["exposed"] else "not exposed")
+        + ")"
     )
     print("  files:")
     for item in report["files"]:
@@ -6789,6 +6941,25 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         )
     for problem in verification["problems"]:
         print(f"    - unusable: {problem}")
+    registrations = report.get("registrations") or {}
+    print(
+        f"  agent registrations: {registrations.get('checked', 0)} readable"
+    )
+    for row in registrations.get("unregistered") or []:
+        print(
+            f"    - unregistered: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("role_mismatched") or []:
+        print(
+            f"    - role-mismatched: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("without_activity") or []:
+        print(
+            f"    - without activity: {row['registration_id']} "
+            f"({row['role']} {row['identity']} run {row['run_id']})"
+        )
+    for problem in registrations.get("problems") or []:
+        print(f"    - unusable registration: {problem}")
     if report["findings"]:
         print(f"  findings: {len(report['findings'])}")
         for finding in report["findings"]:
@@ -7826,6 +7997,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     acceptance_audit_p.add_argument("--json", action="store_true", help="emit the report as JSON")
     acceptance_audit_p.set_defaults(func=cmd_acceptance_audit)
+
+    register_agent_p = sub.add_parser(
+        "register-agent",
+        help=(
+            "Declare an agent's author/verifier role before it acts; appends a self-hashed row "
+            "to ci/results/agent_registrations.jsonl (chainlink #306)"
+        ),
+    )
+    register_agent_p.add_argument(
+        "--role", required=True, choices=list(acceptance_policy.AGENT_ROLES),
+        help="the declared role: author or verifier",
+    )
+    register_agent_p.add_argument("--identity", required=True, help="agent identity being registered")
+    register_agent_p.add_argument("--run", required=True, help="the agent run id being registered")
+    register_agent_p.add_argument("--model", default=None, help="optional model identifier for audit")
+    register_agent_p.set_defaults(func=cmd_register_agent)
 
     verify_stage_p = sub.add_parser(
         "verify-stage",

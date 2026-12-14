@@ -628,6 +628,9 @@ def _validate_verifier_lane(
     reviewer: str,
     verification_record: dict | None,
     policy,
+    *,
+    workspace_root: Path | None = None,
+    descriptor: dict | None = None,
 ) -> tuple[str, str, dict]:
     """Validate the chainlink #292/#296 low-tier call-site verifier lane.
 
@@ -737,13 +740,44 @@ def _validate_verifier_lane(
             "the verification record does not separate the author from the verifier by identity "
             "and run id"
         )
-    separation_error = acceptance_policy.os_separation_error(
-        author, verifier, acceptance_policy.current_os_identity()
-    )
-    if separation_error is not None:
-        raise CallsiteDecisionError(
-            f"the verification record does not prove OS separation: {separation_error}"
+    if getattr(policy, "separation", "os-user") == "registered-agent":
+        if workspace_root is None:
+            raise CallsiteDecisionError(
+                "registered-agent separation requires the workspace to read "
+                f"{acceptance_policy.AGENT_REGISTRATIONS_REL}"
+            )
+        if descriptor is None:
+            from project_descriptor import load_project_descriptor
+            try:
+                descriptor = load_project_descriptor(
+                    workspace_root / "project-descriptor.json"
+                )
+            except Exception as exc:
+                raise CallsiteDecisionError(
+                    f"the project descriptor is unreadable, so registered-agent separation "
+                    f"cannot be validated: {exc}"
+                ) from exc
+        separation_error = acceptance_policy.registered_agent_separation_error(
+            author,
+            verifier,
+            policy=policy,
+            descriptor=descriptor,
+            record_logged_at=verification_record.get("logged_at"),
+            workspace=workspace_root,
         )
+        if separation_error is not None:
+            raise CallsiteDecisionError(
+                f"the verification record does not prove registered-agent separation: "
+                f"{separation_error}"
+            )
+    else:
+        separation_error = acceptance_policy.os_separation_error(
+            author, verifier, acceptance_policy.current_os_identity()
+        )
+        if separation_error is not None:
+            raise CallsiteDecisionError(
+                f"the verification record does not prove OS separation: {separation_error}"
+            )
     return verification_record["verification_id"], policy.sha256, manifest
 
 
@@ -857,6 +891,8 @@ def _preflight_verifier_lane(
     verification_record: dict | None,
     policy,
     log_path: Path,
+    *,
+    descriptor: dict | None = None,
 ) -> tuple[str, str, dict, list[tuple[Path, dict, dict, dict]]]:
     """Everything the verifier lane must prove before a sample can be taken.
 
@@ -868,7 +904,12 @@ def _preflight_verifier_lane(
     the CLI instead of only the CLI's pre-sample copy of it.
     """
     verification_id, policy_sha256, batch = _validate_verifier_lane(
-        decisions, reviewer, verification_record, policy
+        decisions,
+        reviewer,
+        verification_record,
+        policy,
+        workspace_root=workspace_root,
+        descriptor=descriptor,
     )
 
     # Early, read-only consumption check: a replay gets the honest "already
@@ -965,6 +1006,7 @@ def apply_decisions(
     log_path: Path | None = None,
     verification_record: dict | None = None,
     policy=None,
+    descriptor: dict | None = None,
 ) -> tuple[dict, int]:
     """Apply validated decisions to *currently valid* reports and record them.
 
@@ -1009,6 +1051,7 @@ def apply_decisions(
             verification_record,
             policy,
             log_path,
+            descriptor=descriptor,
         )
     elif verification_record is not None or policy is not None:
         raise CallsiteDecisionError(

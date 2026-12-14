@@ -59,6 +59,7 @@ def _policy_document(
     default_risk_tier="high",
     artifact_risk_tiers=None,
     spot_check_rate=None,
+    separation=None,
 ):
     document = {
         "schema_version": "1.0",
@@ -87,6 +88,8 @@ def _policy_document(
     }
     if spot_check_rate is not None:
         document["spot_check_rate"] = spot_check_rate
+    if separation is not None:
+        document["separation"] = separation
     return document
 
 
@@ -344,6 +347,20 @@ class AcceptanceFixture(unittest.TestCase):
         ]
         if risk_tier is not None:
             args.extend(["--risk-tier", risk_tier])
+        return self.run_cli(*args)
+
+    def register(self, role, identity, run, *, model=None):
+        args = [
+            "register-agent",
+            "--role",
+            role,
+            "--identity",
+            identity,
+            "--run",
+            run,
+        ]
+        if model is not None:
+            args.extend(["--model", model])
         return self.run_cli(*args)
 
     def approve(self, target=BOUNDARY_REL, *, approver=VERIFIER, approver_run="run-verifier", policy=POLICY_REL, stage="stage-3", issue="283", risk_tier=None):
@@ -4956,3 +4973,226 @@ class Acceptance298HardeningTest(AcceptanceFixture):
         worker.join(5)
         self.assertTrue(done.is_set())
 
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required to sign a policy")
+class Acceptance306RegisteredAgentTest(AcceptanceFixture):
+    """Chainlink #306: explicit registered-agent separation mode."""
+
+    def write_registered_policy(
+        self,
+        *,
+        tier="low",
+        authority="verifier-agent-allowed",
+        spot_check_rate=0.1,
+        separation="registered-agent",
+    ):
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "boundary",
+                    "risk_tier": tier,
+                    "authority": authority,
+                }
+            ],
+            artifact_risk_tiers=[
+                {
+                    "path_glob": "crates/*/specs/_boundaries/*.json",
+                    "risk_tier": tier,
+                }
+            ],
+            spot_check_rate=spot_check_rate,
+            separation=separation,
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def register_both(self):
+        self.assertEqual(self.register("author", AUTHOR, "run-author", model="author-model")[0], 0)
+        self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
+
+    def registrations(self):
+        path = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_register_agent_appends_a_self_hashed_row(self):
+        code, out, err = self.register("author", AUTHOR, "run-author", model="m1")
+        self.assertEqual(code, 0, out + err)
+        rows = self.registrations()
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
+        self.assertEqual(row["role"], "author")
+        self.assertEqual(row["identity"], AUTHOR)
+        self.assertEqual(row["run_id"], "run-author")
+        self.assertEqual(row["model"], "m1")
+        self.assertEqual(row["pid"], os.getpid())
+        self.assertIn("ppid", row)
+        self.assertIn("registered_at", row)
+        self.assertIn("process_start_time", row)
+        self.assertEqual(row["registration_id"], acceptance_policy.agent_registration_id_for(row))
+        self.assertEqual(row["registration_hash"], acceptance_policy.agent_registration_hash(row))
+        # Editing the row in place breaks the self-hash on read.
+        row["role"] = "verifier"
+        path = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        path.write_text(json.dumps(row) + "\n")
+        entries, problems = acceptance_policy.read_agent_registrations(self.workspace)
+        self.assertEqual(entries, [])
+        self.assertTrue(problems)
+
+    def test_registered_agent_single_user_verify_approve_audit(self):
+        self.write_registered_policy()
+        with mock.patch.object(
+            acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+        ):
+            self.register_both()
+            code, out, err = self.verify()
+            self.assertEqual(code, 0, out + err)
+            record = json.loads(self.verification_files()[0].read_text())
+            # A same-OS-user record is usable in registered-agent mode.
+            self.assertEqual(record["author"]["uid"], record["verifier"]["uid"])
+            batch = self.run_batch([record["verification_id"]])
+            if record["verification_id"] in (batch.get("selected") or []):
+                self.assertEqual(self.spot_check(record["verification_id"], "confirm")[0], 0)
+            code, out, err = self.approve()
+            self.assertEqual(code, 0, out + err)
+        row = self.approval_rows()[-1]
+        self.assertIn("agent_registrations", row)
+        regs = {r["role"]: r["registration_id"] for r in self.registrations()}
+        self.assertEqual(row["agent_registrations"], {"author": regs["author"], "verifier": regs["verifier"]})
+        audit_code, audit_out, audit_err = self.audit()
+        self.assertEqual(audit_code, 0, audit_out + audit_err)
+        audit = json.loads(audit_out)
+        self.assertEqual(audit["separation_mode"], "registered-agent")
+        approval = audit["approvals"][-1]
+        self.assertEqual(approval["agent_registrations"], row["agent_registrations"])
+        self.assertEqual(approval["author_registration_id"], regs["author"])
+        self.assertEqual(approval["verifier_registration_id"], regs["verifier"])
+        doctor_code, doctor_out, doctor_err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(doctor_code, 0, doctor_out + doctor_err)
+        report = json.loads(doctor_out)
+        self.assertEqual(report["separation_mode"], "registered-agent")
+        self.assertIn("self-declared", report["separation_mode_note"])
+        self.assertIn("signing_key_exposure", report)
+        self.assertEqual(report["registrations"]["without_activity"], [])
+
+    def test_unregistered_author_and_verifier_are_refused_with_remedy(self):
+        self.write_registered_policy()
+        code, out, err = self.register("verifier", VERIFIER, "run-verifier")
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.verify()
+        self.assertEqual(code, 1)
+        text = out + err
+        self.assertIn(acceptance_policy.REG_AUTHOR_UNREGISTERED, text)
+        self.assertIn("register-agent", text)
+
+        # Now register the author but point the verifier at a different run
+        # so it is unregistered.
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        code, out, err = self.verify(verifier_run="run-unregistered")
+        self.assertEqual(code, 1)
+        text = out + err
+        self.assertIn(acceptance_policy.REG_VERIFIER_UNREGISTERED, text)
+        self.assertIn("register-agent", text)
+
+    def test_role_mismatch_is_refused(self):
+        self.write_registered_policy()
+        # Register the verifier identity as an author for its run.
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        self.assertEqual(self.register("author", VERIFIER, "run-verifier")[0], 0)
+        code, out, err = self.verify()
+        self.assertEqual(code, 1)
+        text = out + err
+        self.assertIn(acceptance_policy.REG_VERIFIER_ROLE_MISMATCH, text)
+        self.assertIn("register-agent", text)
+
+    def test_same_identity_registered_under_both_roles_is_refused(self):
+        self.write_registered_policy()
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        self.assertEqual(self.register("verifier", AUTHOR, "run-verifier")[0], 0)
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["authorized_verifiers"] = [VERIFIER, AUTHOR]
+        self.write_json(self.descriptor_path, descriptor)
+        code, out, err = self.verify(verifier=AUTHOR)
+        self.assertEqual(code, 1)
+        text = out + err
+        self.assertTrue(
+            acceptance_policy.REG_IDENTITY_CONFLICT in text
+            or "equals verifier identity" in text
+            or "declared verifier-agent" in text
+        )
+
+    def test_registration_after_the_record_is_refused(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        # Replace the ledger with registrations written after the record.
+        time.sleep(0.02)
+        path = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        path.unlink()
+        self.register_both()
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertEqual(result["reason_code"], acceptance_policy.REG_AFTER_RECORD)
+        self.assertIn("register-agent", result["reason"])
+        pending_file = next(
+            (self.workspace / "ci/results/pending_human_steps").glob("*.json")
+        )
+        self.assertIn("verify-stage", json.loads(pending_file.read_text())["command"])
+        self.assertTrue((self.workspace / (BOUNDARY_REL + ".draft")).exists())
+
+    def test_medium_tier_under_registered_agent_goes_human(self):
+        self.write_registered_policy(tier="medium")
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.approve()
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["status"], "pending-human")
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_policy_flip_without_human_signature_is_refused(self):
+        self.write_registered_policy()
+        document = json.loads((self.workspace / POLICY_REL).read_text())
+        document["separation"] = "os-user"
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("changed since it was signed", out + err)
+
+    def test_spot_check_rate_zero_under_registered_agent_is_refused(self):
+        document = _policy_document(
+            separation="registered-agent", spot_check_rate=0
+        )
+        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "spot_check_rate"):
+            acceptance_policy.validate_policy_rules(document)
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("spot_check_rate", err)
+
+    def test_doctor_reports_unregistered_role_mismatch_and_unused_registrations(self):
+        self.write_registered_policy()
+        # Only an extra registration that never acts; the record's actors are
+        # therefore unregistered.
+        self.assertEqual(self.register("verifier", VERIFIER, "run-extra")[0], 0)
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["separation_mode"], "registered-agent")
+        self.assertTrue(report["registrations"]["unregistered"])
+        self.assertTrue(report["registrations"]["without_activity"])
+        self.assertTrue(
+            any(
+                f["code"] == "registered-agent-without-activity"
+                for f in report["findings"]
+            )
+        )

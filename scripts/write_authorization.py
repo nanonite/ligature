@@ -1041,6 +1041,7 @@ def passing_verification_ids(
         mechanical_pass_problem,
         os_separation_error,
         policy_decision,
+        registered_agent_separation_error,
         read_sampling_events,
         read_spot_checks,
         read_verification_records,
@@ -1101,11 +1102,10 @@ def passing_verification_ids(
             continue
         # Chainlink #287: a record without uid evidence predates the
         # separation check. It is skipped (needs a re-verify), never allowed
-        # to brick the whole grant read, and a same-user record backs nothing
-        # even if it passed verification.
+        # to brick the whole grant read. The actual separation rule is applied
+        # after the signed policy is loaded so chainlink #306 can select
+        # os-user versus registered-agent mode.
         if not has_os_evidence(record):
-            continue
-        if os_separation_error(author, verifier, verifier) is not None:
             continue
         if Path(path).is_absolute() or ".." in Path(path).parts:
             continue
@@ -1126,6 +1126,19 @@ def passing_verification_ids(
         # Re-accepting identical policy bytes creates a new event hash, so an
         # old grant cannot be revived by the re-acceptance.
         if not isinstance(policy_event, str) or policy_event != current_policy.event_hash:
+            continue
+        if getattr(current_policy, "separation", "os-user") == "registered-agent":
+            separation_error = registered_agent_separation_error(
+                author,
+                verifier,
+                policy=current_policy,
+                descriptor=descriptor,
+                record_logged_at=record.get("logged_at"),
+                workspace=workspace_root,
+            )
+        else:
+            separation_error = os_separation_error(author, verifier, verifier)
+        if separation_error is not None:
             continue
         # Chainlink #293: the same terminal spot-check reducer that gates
         # approval gates the grant read. A sampled record backs a grant only
@@ -1368,6 +1381,7 @@ def authorize_write(
             mechanical_pass_problem,
             os_separation_error,
             policy_decision,
+            registered_agent_separation_error,
             read_verification_records,
             sampling_decision_for,
             spot_check_decision_for,
@@ -1402,19 +1416,9 @@ def authorize_write(
                 "approve-stage and the grant reader will re-check"
             )
         validated = stored
-        # Chainlink #287: #285 enforced the OS split only in approve-stage.
-        # A verifier-agent grant is itself authority, so the writer holds the
-        # same rule: the author and verifier must be different uids, and the
-        # process issuing the grant must be the verifying user.
-        separation_error = os_separation_error(
-            validated.get("author") or {},
-            validated.get("verifier") or {},
-            current_os_identity(),
-        )
-        if separation_error is not None:
-            raise WriteAuthorizationError(
-                f"the verification record cannot authorize a grant: {separation_error}"
-            )
+        # Chainlink #287/#306: the separation rule is checked after the signed
+        # policy is loaded below, so os-user keeps the OS-uid split while
+        # registered-agent uses the declared-role registrations.
         # Chainlink #286: the reader honors a verifier-agent grant only for the
         # verification record its note cites. A grant whose note omits the id
         # is dead on arrival, so refuse it here instead of recording a line no
@@ -1469,6 +1473,29 @@ def authorize_write(
                 f"under (recorded {recorded_policy.get('event_sha256')!r}, current "
                 f"{current_policy.event_hash!r}); re-accepting identical policy bytes is a new "
                 "event, so re-run verify-stage under the current acceptance"
+            )
+        if getattr(current_policy, "separation", "os-user") == "registered-agent":
+            separation_error = registered_agent_separation_error(
+                validated.get("author") or {},
+                validated.get("verifier") or {},
+                policy=current_policy,
+                descriptor=descriptor,
+                record_logged_at=validated.get("logged_at"),
+                workspace=workspace_root,
+            )
+        else:
+            # Chainlink #287: #285 enforced the OS split only in approve-stage.
+            # A verifier-agent grant is itself authority, so the writer holds
+            # the same rule: author and verifier must be different uids, and
+            # the process issuing the grant must be the verifying user.
+            separation_error = os_separation_error(
+                validated.get("author") or {},
+                validated.get("verifier") or {},
+                current_os_identity(),
+            )
+        if separation_error is not None:
+            raise WriteAuthorizationError(
+                f"the verification record cannot authorize a grant: {separation_error}"
             )
         # Chainlink #293: apply the terminal spot-check reducer to the writer
         # too, so a hand-crafted grant cannot skip the human decision a closed

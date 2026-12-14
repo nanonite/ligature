@@ -548,6 +548,11 @@
       "name": "acceptance-audit",
       "func": "cmd_acceptance_audit",
       "stable_mapping": "stable read-only report (chainlink #291); lists every verifier-agent approval with artifact hash, verifier identity, verification record id, policy hash, grant id and spot-check/revoked/re-review status, plus verifier-agent grants and the re-review list. Writes nothing and approves nothing. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "register-agent",
+      "func": "cmd_register_agent",
+      "stable_mapping": "chainlink #306: appends one self-hashed declared-role row (author|verifier) to ci/results/agent_registrations.jsonl before an agent acts; used by the signed policy's registered-agent separation mode (single-account), which is self-declared, not tamper-resistant. docs/cli-contract.md \u00a71/\u00a710"
     }
   ],
   "python_modules": [
@@ -1222,6 +1227,11 @@
       "path": "docs/acceptance-approval-schema.json",
       "disposition": "runtime-required",
       "summary": "chainlink #283: versioned append-only approval audit row in ci/results/acceptance_approvals.jsonl -- artifact hash, verifier identity, verification record id, policy hash, one-shot grant id, review block, self-hash and approval id."
+    },
+    {
+      "path": "docs/agent-registration-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #306: versioned self-hashed registered-agent row in ci/results/agent_registrations.jsonl -- registration id/role/identity/run/model/registered_at plus uid/username/pid/ppid/process_start_time and registration_hash, recomputed on read. Self-declared evidence, not tamper-resistant proof."
     },
     {
       "path": "docs/stage-manifest-schema.json",
@@ -1907,16 +1917,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 135,
+      "runtime-required": 136,
       "excluded": 2,
       "documentation": 18,
       "installed-template": 4,
       "test-only": 99,
       "vendored-runtime": 1
     },
-    "total_entries": 259,
+    "total_entries": 260,
     "test_count": 82,
-    "registered_cli_command_count": 68
+    "registered_cli_command_count": 69
   },
   "documentation_and_templates": [
     {

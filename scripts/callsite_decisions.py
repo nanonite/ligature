@@ -1277,11 +1277,13 @@ def _read_entries(log_path: Path) -> tuple[list[dict], list[str]]:
 def decision_gaps(workspace_root: Path, report: dict, log_path: Path | None = None) -> list[str]:
     """Every reason this report's human tiers are not provenanced.
 
-    Empty means each ``risk_tier_source: human`` record carries a rationale and
-    matches the latest ledger decision for (report_id, callsite_id): same tier,
-    same rationale, same reviewer, same date. A latest-entry-wins rule lets a
-    human supersede an earlier decision in either direction without editing the
-    append-only ledger, exactly as ``ruling_gaps`` does.
+    Empty means each ``risk_tier_source: human|verifier-agent`` record carries
+    a rationale and matches the latest ledger decision for (report_id,
+    callsite_id): same source (``verifier-agent`` exactly when the ledger
+    entry's ``issuer_kind`` is ``verifier-agent``, ``human`` otherwise), same
+    tier, same rationale, same reviewer, same date. A latest-entry-wins rule
+    lets a human supersede an earlier decision in either direction without
+    editing the append-only ledger, exactly as ``ruling_gaps`` does.
     """
     human = [
         record for record in report.get("callsites", [])
@@ -1328,6 +1330,16 @@ def decision_gaps(workspace_root: Path, report: dict, log_path: Path | None = No
 
         decision, entry = hit
         mismatches: list[str] = []
+        expected_source = (
+            "verifier-agent"
+            if entry.get("issuer_kind") == ISSUER_KIND_VERIFIER_AGENT
+            else "human"
+        )
+        if record.get("risk_tier_source") != expected_source:
+            mismatches.append(
+                f"risk_tier_source {record.get('risk_tier_source')!r} "
+                f"(ledger issuer_kind {entry.get('issuer_kind')!r})"
+            )
         if decision["risk_tier"] != record.get("risk_tier"):
             mismatches.append(
                 f"tier {record.get('risk_tier')!r} (ledger {decision['risk_tier']!r})"
@@ -1354,7 +1366,7 @@ def decision_gaps(workspace_root: Path, report: dict, log_path: Path | None = No
             mismatches.append("unexpected verifier-agent reference on a human decision")
         if mismatches:
             gaps.append(
-                f"{callsite_id}: the human tier does not match the latest decision recorded in "
+                f"{callsite_id}: the recorded tier does not match the latest decision recorded in "
                 f"{log_path} ({'; '.join(mismatches)}) -- re-record it with "
                 "`ligature decide-callsites` rather than editing the report"
             )

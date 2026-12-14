@@ -1041,6 +1041,8 @@ def passing_verification_ids(
         mechanical_pass_problem,
         os_separation_error,
         policy_decision,
+        read_sampling_events,
+        read_spot_checks,
         read_verification_records,
         sampling_decision_for,
         sha256_file,
@@ -1064,6 +1066,12 @@ def passing_verification_ids(
         # the binary that makes the signature check possible.
         return VerificationBackings(ssh_keygen_unavailable=True)
     current_policies: dict[str, object | None] = {}
+    # Chainlink #298: the sampling and spot-check ledgers are read and
+    # signature-verified once per reader call, not once per verification
+    # record. Each row's ssh-keygen verification is otherwise repeated for
+    # every record in the directory.
+    sampling_ledger: tuple[dict, list[str]] | None = None
+    spot_check_ledger: tuple[list[dict], list[str]] | None = None
     mapping = VerificationBackings()
     for record in records:
         if record.get("result") != "pass":
@@ -1125,6 +1133,8 @@ def passing_verification_ids(
         # leaves it inert.
         if current_policy.spot_check_rate > 0:
             try:
+                if sampling_ledger is None:
+                    sampling_ledger = read_sampling_events(workspace_root, descriptor)
                 sampling_status, batch = sampling_decision_for(
                     workspace_root,
                     descriptor,
@@ -1135,8 +1145,11 @@ def passing_verification_ids(
                     policy_path=policy_rel,
                     policy_sha256=policy_sha,
                     policy_event_sha256=policy_event,
+                    _loaded=sampling_ledger,
                 )
                 if sampling_status == "selected" and batch is not None:
+                    if spot_check_ledger is None:
+                        spot_check_ledger = read_spot_checks(workspace_root, descriptor)
                     spot = spot_check_decision_for(
                         workspace_root,
                         descriptor,
@@ -1147,6 +1160,7 @@ def passing_verification_ids(
                         artifact_sha256=artifact_sha,
                         sampling_batch_id=batch["batch_id"],
                         sampling_commitment=batch["commitment"],
+                        _loaded=spot_check_ledger,
                     )
                     if spot is None or spot.get("decision") != "confirm":
                         continue

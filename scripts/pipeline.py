@@ -392,6 +392,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import shlex
 import re
 import subprocess
@@ -3805,17 +3806,29 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
                 ),
                 report_paths=target_reports,
             )
+            manifest_check_problems: list[dict] = []
             if manifest_declaration is not None:
-                check_problems = acceptance_policy.manifest_required_check_problems(
-                    manifest_declaration, record
+                manifest_check_problems = (
+                    acceptance_policy.manifest_required_check_problems(
+                        manifest_declaration, record
+                    )
                 )
-                if check_problems:
-                    raise AcceptanceError("; ".join(item["message"] for item in check_problems))
+            # Chainlink #298: write the verification record even when it does
+            # not satisfy a manifest-required check. Dropping it left no
+            # evidence on disk and lost the check result; the manifest
+            # problems are reported alongside the record, and approve-stage
+            # / check-stage still refuse the record.
             path = acceptance_policy.write_verification_record(workspace, record)
         except (AcceptanceError, PipelineError) as exc:
             failures.append(f"{target}: {exc}")
             continue
         summaries.append(_acceptance_record_summary(record, path))
+        if manifest_check_problems:
+            failures.append(
+                f"{target}: verification record {record.get('verification_id')} does not "
+                "satisfy the signed stage manifest: "
+                + "; ".join(item["message"] for item in manifest_check_problems)
+            )
         if record["result"] != "pass":
             failures.append(f"{target}: verification result is {record['result']}")
 
@@ -4043,6 +4056,8 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
     results: list[dict] = []
     failures = 0
     pending = 0
+    sampling_ledger = None
+    spot_check_ledger = None
     for target in targets:
         try:
             _require_target_in_workspace(target, workspace, descriptor)
@@ -4361,6 +4376,10 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
         )
         if sampling_active:
             try:
+                if sampling_ledger is None:
+                    sampling_ledger = acceptance_policy.read_sampling_events(
+                        workspace, descriptor
+                    )
                 sampling_status, sampling_batch = acceptance_policy.sampling_decision_for(
                     workspace,
                     descriptor,
@@ -4371,6 +4390,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                     policy_path=policy.rel_path or "",
                     policy_sha256=policy.sha256 or "",
                     policy_event_sha256=policy.event_hash or "",
+                    _loaded=sampling_ledger,
                 )
             except AcceptanceError as exc:
                 failures += 1
@@ -4425,6 +4445,10 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             continue
         if sampling_status == "selected":
             try:
+                if spot_check_ledger is None:
+                    spot_check_ledger = acceptance_policy.read_spot_checks(
+                        workspace, descriptor
+                    )
                 spot = acceptance_policy.spot_check_decision_for(
                     workspace,
                     descriptor,
@@ -4435,6 +4459,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                     artifact_sha256=draft_sha,
                     sampling_batch_id=sampling_batch["batch_id"],
                     sampling_commitment=sampling_batch["commitment"],
+                    _loaded=spot_check_ledger,
                 )
             except AcceptanceError as exc:
                 # A corrupt spot-check ledger fails closed; it never reads as
@@ -5031,21 +5056,72 @@ existing verification/approval evidence. For each discovered stage artifact
                 return declaration
         return None
 
+    permitted_patterns = [
+        pattern
+        for declaration in stage_declarations
+        for pattern in (declaration.get("permitted_paths") or [])
+        if isinstance(pattern, str)
+    ]
+    skipped_dirs = {"vendor", "vendored", "target", "node_modules", "__pycache__"}
+
     def workspace_files() -> list[str]:
+        """Files relevant to the manifest, never a symlink or vendored tree.
+
+        Chainlink #298: walking the whole workspace on every check-stage made
+        a large checkout expensive and let a symlinked file or vendored copy
+        masquerade as a stage artifact. Descend only regular, non-hidden
+        directories, prune vendored/target trees, and keep only files that
+        match a manifest permitted_paths pattern or are staged drafts.
+        """
         found: list[str] = []
-        for path in sorted(workspace.rglob("*")):
-            try:
-                if not path.is_file():
+        for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for name in sorted(dirnames):
+                candidate = current / name
+                try:
+                    if candidate.is_symlink() or not candidate.is_dir():
+                        continue
+                except OSError:
                     continue
-            except OSError:
-                continue
-            rel = path.relative_to(workspace).as_posix()
-            parts = rel.split("/")
-            if any(part.startswith(".") for part in parts[:-1]):
-                continue
-            if rel.startswith("ci/results/") or "/__pycache__/" in f"/{rel}":
-                continue
-            found.append(rel)
+                if name.startswith(".") or name in skipped_dirs:
+                    continue
+                try:
+                    rel_dir = candidate.relative_to(workspace).as_posix()
+                except ValueError:
+                    continue
+                if rel_dir == "ci/results" or rel_dir.startswith("ci/results/"):
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in sorted(filenames):
+                candidate = current / name
+                try:
+                    if candidate.is_symlink() or not candidate.is_file():
+                        continue
+                except OSError:
+                    continue
+                try:
+                    rel = candidate.relative_to(workspace).as_posix()
+                except ValueError:
+                    continue
+                parts = rel.split("/")
+                if any(part.startswith(".") for part in parts[:-1]):
+                    continue
+                if rel.startswith("ci/results/") or "/__pycache__/" in f"/{rel}":
+                    continue
+                allowed = rel.endswith(".draft")
+                if not allowed:
+                    if permitted_patterns:
+                        allowed = any(
+                            write_authorization.protecting_pattern([pattern], rel)
+                            is not None
+                            for pattern in permitted_patterns
+                        )
+                    else:
+                        allowed = not stage_declarations
+                if allowed:
+                    found.append(rel)
         return found
 
     target_rels: set[str] = set()
@@ -5075,6 +5151,8 @@ existing verification/approval evidence. For each discovered stage artifact
             return None
 
     artifact_reports: list[dict] = []
+    stage_sampling_ledger = None
+    stage_spot_check_ledger = None
     for rel in sorted(target_rels):
         target = workspace / rel
         draft = draft_path_for(target)
@@ -5432,7 +5510,202 @@ existing verification/approval evidence. For each discovered stage artifact
             chosen = record
             break
         if chosen is not None:
-            approver_identity = roles["approver"]["identity"]
+            # Chainlink #298: replay the same commit-reveal sampling and
+            # spot-check gate approve-stage applies. Reporting ready while a
+            # sampled approval still awaits a batch or a human confirm would
+            # advertise a next action that can never approve the artifact.
+            sampling_active = bool(
+                policy.signed and not policy.revoked and policy.spot_check_rate > 0
+            )
+            sampling_status = "not-covered"
+            sampling_batch = None
+            if sampling_active:
+                try:
+                    if stage_sampling_ledger is None:
+                        stage_sampling_ledger = acceptance_policy.read_sampling_events(
+                            workspace, descriptor
+                        )
+                    sampling_status, sampling_batch = acceptance_policy.sampling_decision_for(
+                        workspace,
+                        descriptor,
+                        verification_id=chosen["verification_id"],
+                        verification_sha256=chosen["record_sha256"],
+                        artifact_path=chosen["artifact"]["path"],
+                        artifact_sha256=draft_sha,
+                        policy_path=policy.rel_path or "",
+                        policy_sha256=policy.sha256 or "",
+                        policy_event_sha256=policy.event_hash or "",
+                        _loaded=stage_sampling_ledger,
+                    )
+                except AcceptanceError as exc:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "sampling-ledger-invalid",
+                                    "message": str(exc),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+            if sampling_active and sampling_status in ("not-covered", "pending"):
+                if sampling_status == "pending":
+                    sampling_reason = (
+                        f"approval {chosen['verification_id']} is a candidate in sampling batch "
+                        f"{sampling_batch['batch_id']} but the batch is not closed yet; "
+                        "no candidate has sampling authority before the signed secret reveal"
+                    )
+                else:
+                    sampling_reason = (
+                        f"approval {chosen['verification_id']} is not covered by any closed "
+                        "commit-reveal sampling batch under "
+                        f"{policy.rel_path} (spot_check_rate {policy.spot_check_rate:g}); a human "
+                        "must open, seal and close a batch with `ligature spot-check-batch` before "
+                        "this approval can proceed"
+                    )
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "verification_id": chosen.get("verification_id"),
+                        "status": "pending-human",
+                        "reasons": [
+                            {
+                                "code": f"sampling-{sampling_status}",
+                                "message": sampling_reason,
+                            }
+                        ],
+                        "next_action": {
+                            "kind": "spot-check-batch",
+                            "command": "ligature spot-check-batch --help",
+                        },
+                    }
+                )
+                continue
+            if sampling_active and sampling_status == "selected":
+                try:
+                    if stage_spot_check_ledger is None:
+                        stage_spot_check_ledger = acceptance_policy.read_spot_checks(
+                            workspace, descriptor
+                        )
+                    spot = acceptance_policy.spot_check_decision_for(
+                        workspace,
+                        descriptor,
+                        verification_id=chosen["verification_id"],
+                        verification_sha256=chosen["record_sha256"],
+                        policy_sha256=policy.sha256 or "",
+                        policy_event_sha256=policy.event_hash or "",
+                        artifact_sha256=draft_sha,
+                        sampling_batch_id=sampling_batch["batch_id"],
+                        sampling_commitment=sampling_batch["commitment"],
+                        _loaded=stage_spot_check_ledger,
+                    )
+                except AcceptanceError as exc:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "spot-check-ledger-invalid",
+                                    "message": str(exc),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                spot_decision = spot.get("decision") if spot else None
+                if spot_decision != "confirm":
+                    if spot_decision == "reject":
+                        spot_reason = (
+                            f"a signed human spot-check rejected approval "
+                            f"{chosen['verification_id']} under {policy.rel_path}; the rejection "
+                            "is terminal, and this artifact is not approved -- a fresh "
+                            "verification and sampling batch (or human adjudication) is required"
+                        )
+                        spot_action = {
+                            "kind": "verify-stage",
+                            "command": (
+                                f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                                f"{shlex.quote(rel)} --verifier "
+                                f"{shlex.quote(verifier_identity)} --verifier-run "
+                                f"{shlex.quote(verifier_run_hint or '<verifier-run>')} "
+                                "--author <author-id> --author-run <author-run> --policy "
+                                + shlex.quote(
+                                    policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL
+                                )
+                            ),
+                        }
+                        spot_code = "spot-check-rejected"
+                    else:
+                        spot_reason = (
+                            f"approval {chosen['verification_id']} was selected by sampling batch "
+                            f"{sampling_batch['batch_id']} under {policy.rel_path} "
+                            f"(spot_check_rate {policy.spot_check_rate:g}); a signed human "
+                            "confirm or reject is required before approval"
+                        )
+                        spot_action = {
+                            "kind": "spot-check-approval",
+                            "command": (
+                                "ligature spot-check-approval "
+                                f"--verification-id {shlex.quote(chosen['verification_id'])} "
+                                f"--batch-id {shlex.quote(sampling_batch['batch_id'])} "
+                                '--decision confirm --reviewer "$REVIEWER" '
+                                '--signing-key "$POLICY_SIGNING_KEY" '
+                                '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
+                            ),
+                        }
+                        spot_code = "spot-check-pending"
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "pending-human",
+                            "reasons": [{"code": spot_code, "message": spot_reason}],
+                            "next_action": spot_action,
+                        }
+                    )
+                    continue
+            approver_identity = verifier_identity
+            if (
+                roles["approver"]["kind"] == "agent"
+                and roles["approver"]["identity"] != verifier_identity
+            ):
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "verification_id": chosen.get("verification_id"),
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "approver-mismatch",
+                                "message": (
+                                    f"manifest agent approver {roles['approver']['identity']!r} "
+                                    f"is not the verification verifier {verifier_identity!r}; "
+                                    "no approve-stage command can satisfy both"
+                                ),
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
             approver_run = roles["approver"]["run_id"] or roles["verifier"]["run_id"] or "<run-id>"
             artifact_reports.append(
                 {

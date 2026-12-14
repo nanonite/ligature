@@ -961,6 +961,49 @@ class DecisionWorkspaceTest(unittest.TestCase):
         # genuinely undeclared cross-concept calls still block, unchanged.
         self.assertEqual({str(f) for f in findings if f.severity == "error"}, errors_before)
 
+    def test_a_verifier_agent_source_on_a_human_entry_is_a_gap(self):
+        target = self.unresolved_ids()[0]
+        self.write_decisions(
+            {"callsite_id": target, "tier": "low", "rationale": "human decision"}
+        )
+        self.assertEqual(self.run_cli()[0], 0)
+        report = json.loads(self.report_path.read_text())
+        row = next(item for item in report["callsites"] if item["callsite_id"] == target)
+        row["risk_tier_source"] = "verifier-agent"
+        self.write_report(report)
+        findings = self.findings()
+        self.assertTrue(
+            any(
+                "risk_tier_source" in finding
+                and "does not match the latest decision" in finding
+                for finding in findings
+            ),
+            findings,
+        )
+
+    def test_a_human_source_on_a_verifier_agent_entry_is_a_gap(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.apply_as_verifier(policy, record)
+        report = json.loads(self.report_path.read_text())
+        row = next(
+            item for item in report["callsites"]
+            if item["callsite_id"] == self.unresolved_ids()[0]
+        )
+        self.assertEqual(row["risk_tier_source"], "verifier-agent")
+        self.assertEqual(self.findings(), [])
+        row["risk_tier_source"] = "human"
+        self.write_report(report)
+        findings = self.findings()
+        self.assertTrue(
+            any(
+                "risk_tier_source" in finding
+                and "does not match the latest decision" in finding
+                for finding in findings
+            ),
+            findings,
+        )
+
 
 class DecisionDocumentPathTest(unittest.TestCase):
     def test_the_ledger_is_workspace_scoped(self):

@@ -104,7 +104,7 @@
                 },
                 "approver": {
                   "$ref": "#/$defs/role",
-                  "description": "Approver identity/run. An agent approver must be declared in write_set.authorized_verifiers; a human role narrows a policy-eligible artifact to human-required. Reserved kinds and non-low call-site decisions cannot name an agent approver."
+                  "description": "Approver identity/run. An agent approver must be declared in write_set.authorized_verifiers and must match the verifier identity/run (it approves the verification record). A human role narrows a policy-eligible artifact to human-required. Reserved kinds and non-low call-site decisions cannot name an agent approver."
                 },
                 "required_checks": {
                   "type": "array",

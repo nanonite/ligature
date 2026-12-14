@@ -1258,6 +1258,29 @@ def validate_stage_manifest(document: object, descriptor: dict) -> None:
                     f"{context}: producer run_id {producer['run_id']!r} equals the verifier "
                     "run_id; verification must come from a different run"
                 )
+            # Chainlink #298: an agent approver acts through the verifier's
+            # verification record (manifest_record_problems and approve-stage
+            # compare the record's verifier to the approver role), so an agent
+            # approver that names a different identity/run can never be
+            # satisfied. Refuse it when the manifest is validated instead of
+            # letting check-stage advertise an impossible approval.
+            if approver["kind"] == "agent":
+                if approver["identity"] != verifier["identity"]:
+                    raise AcceptanceError(
+                        f"{context}: agent approver identity {approver['identity']!r} does not "
+                        f"match the verifier identity {verifier['identity']!r}; an agent "
+                        "approver acts on the verifier's verification record and must be the "
+                        "same identity"
+                    )
+                if (
+                    approver["run_id"] is not None
+                    and approver["run_id"] != verifier["run_id"]
+                ):
+                    raise AcceptanceError(
+                        f"{context}: agent approver run_id {approver['run_id']!r} does not "
+                        f"match the verifier run_id {verifier['run_id']!r}; an agent approver "
+                        "must use the same run as the verifier"
+                    )
             # Reserved human decisions can never be delegated to an agent
             # approver by a manifest. This is deliberately checked before the
             # policy is consulted: a manifest is a narrowing layer, not a
@@ -1789,17 +1812,16 @@ def policy_ledger_path(workspace: Path) -> Path:
 
 
 @contextlib.contextmanager
-def _policy_ledger_lock(workspace: Path):
-    """Serialize every read-validate-append on the policy ledger.
+def _jsonl_ledger_lock(path: Path):
+    """Serialize read-validate-append cycles on one append-only JSONL ledger.
 
-    Chainlink #293: the sequence/predecessor of a new event can only be
-    chosen while holding the chain still. Two concurrent signers that both
-    read the same head would otherwise append two events at the same
-    sequence (concurrent siblings), which is exactly the broken chain the
-    validator refuses. The lock is a sibling file, so the append-only ledger
-    itself stays a plain JSONL document.
+    The lock is a sibling file, so the ledger itself stays a plain JSONL
+    document. The sequence/predecessor of a new event can only be chosen
+    while holding the chain still; two concurrent writers that both read the
+    same head would otherwise append two events at the same sequence
+    (concurrent siblings or a duplicated spot-check read), which is exactly
+    the broken state the readers refuse.
     """
-    path = policy_ledger_path(workspace)
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(path.name + ".lock")
     with lock_path.open("a") as lock:
@@ -1808,6 +1830,27 @@ def _policy_ledger_lock(workspace: Path):
             yield
         finally:
             fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def _policy_ledger_lock(workspace: Path):
+    """Serialize every read-validate-append on the policy ledger."""
+    with _jsonl_ledger_lock(policy_ledger_path(workspace)):
+        yield
+
+
+@contextlib.contextmanager
+def _sampling_ledger_lock(workspace: Path):
+    """Serialize read-validate-append on the commit-reveal sampling ledger."""
+    with _jsonl_ledger_lock(sampling_ledger_path(workspace)):
+        yield
+
+
+@contextlib.contextmanager
+def _spot_check_ledger_lock(workspace: Path):
+    """Serialize read-validate-append on the spot-check decision ledger."""
+    with _jsonl_ledger_lock(spot_check_ledger_path(workspace)):
+        yield
 
 
 def _ledger_raw_digest(workspace: Path) -> str:
@@ -4654,6 +4697,7 @@ def spot_check_decision_for(
     artifact_sha256: str,
     sampling_batch_id: str,
     sampling_commitment: str,
+    _loaded: tuple[list[dict], list[str]] | None = None,
 ) -> dict | None:
     """The authoritative human spot-check decision for one exact binding.
 
@@ -4662,7 +4706,7 @@ def spot_check_decision_for(
     rejected approval. Only signed v2 rows are considered -- a legacy
     self-hashed row is display-only. A malformed ledger fails closed.
     """
-    entries, problems = read_spot_checks(workspace, descriptor)
+    entries, problems = _loaded if _loaded is not None else read_spot_checks(workspace, descriptor)
     if problems:
         raise AcceptanceError(
             "the acceptance spot-check ledger is corrupt, so no spot-check decision can be "
@@ -4723,128 +4767,129 @@ def record_spot_check(
         print_payload=print_payload,
         command="spot-check-approval",
     )
-    reviewer = reviewer.strip()
-    records, problems = read_verification_records(workspace)
-    if problems:
-        raise AcceptanceError(
-            "the verification directory contains unusable records, so no spot-check can bind to "
-            "one:\n" + "\n".join(f"  - {problem}" for problem in problems)
+    with _spot_check_ledger_lock(workspace):
+        reviewer = reviewer.strip()
+        records, problems = read_verification_records(workspace)
+        if problems:
+            raise AcceptanceError(
+                "the verification directory contains unusable records, so no spot-check can bind to "
+                "one:\n" + "\n".join(f"  - {problem}" for problem in problems)
+            )
+        record = next((item for item in records if item.get("verification_id") == verification_id), None)
+        if record is None:
+            raise AcceptanceError(
+                f"no verification record with id {verification_id!r} exists in "
+                f"{workspace / VERIFICATION_DIR_REL}"
+            )
+        policy = record.get("policy") or {}
+        if not policy.get("sha256") or not policy.get("path") or not policy.get("event_sha256"):
+            raise AcceptanceError(
+                f"verification record {verification_id} pinned no chained signed acceptance policy; "
+                "there is no policy approval to spot-check"
+            )
+        batch_id = sampling_batch_id
+        if not batch_id:
+            raise AcceptanceError(
+                "spot-check-approval requires --batch-id: the decision is bound to the sampling "
+                "batch commitment that selected the approval"
+            )
+        batches, sampling_problems = read_sampling_events(workspace, descriptor)
+        if sampling_problems:
+            raise AcceptanceError(
+                "the sampling ledger is corrupt, so no spot-check can bind to a commitment:\n"
+                + "\n".join(f"  - {problem}" for problem in sampling_problems)
+            )
+        batch = batches.get(batch_id)
+        if batch is None:
+            raise AcceptanceError(f"no sampling batch {batch_id!r} exists in {SAMPLING_LEDGER_REL}")
+        if not batch["closed"]:
+            raise AcceptanceError(
+                f"sampling batch {batch_id!r} has not been closed; the secret reveal selects "
+                "candidates, and a spot-check cannot be recorded before closure"
+            )
+        if (batch["policy"]["sha256"], batch["policy"].get("event_sha256")) != (
+            policy.get("sha256"),
+            policy.get("event_sha256"),
+        ):
+            raise AcceptanceError(
+                f"sampling batch {batch_id!r} was opened under a different policy acceptance "
+                f"({batch['policy'].get('sha256')}, {batch['policy'].get('event_sha256')}) than the "
+                f"verification ({policy.get('sha256')}, {policy.get('event_sha256')})"
+            )
+        candidate = next(
+            (
+                item
+                for item in batch["candidates"]
+                if item["verification_id"] == verification_id
+                and item["verification_sha256"] == record.get("record_sha256")
+                and item["artifact_sha256"] == (record.get("artifact") or {}).get("sha256")
+                and item["artifact_path"] == (record.get("artifact") or {}).get("path")
+            ),
+            None,
         )
-    record = next((item for item in records if item.get("verification_id") == verification_id), None)
-    if record is None:
-        raise AcceptanceError(
-            f"no verification record with id {verification_id!r} exists in "
-            f"{workspace / VERIFICATION_DIR_REL}"
+        if candidate is None:
+            raise AcceptanceError(
+                f"verification {verification_id} is not a candidate in sampling batch {batch_id!r}"
+            )
+        if candidate["verification_id"] not in batch["selected"]:
+            raise AcceptanceError(
+                f"verification {verification_id} was not selected by sampling batch {batch_id!r} "
+                "(HMAC-SHA256 above the signed rate); there is no sampled approval to confirm"
+            )
+        stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+        spot = build_spot_check_record(
+            verification_id=verification_id,
+            verification_sha256=record["record_sha256"],
+            artifact={
+                "path": (record.get("artifact") or {}).get("path"),
+                "sha256": (record.get("artifact") or {}).get("sha256"),
+            },
+            policy={
+                "path": policy.get("path"),
+                "sha256": policy.get("sha256"),
+                "event_sha256": policy.get("event_sha256"),
+                "policy_id": policy.get("policy_id"),
+                "version": policy.get("version"),
+            },
+            sampling={"batch_id": batch_id, "commitment": batch["commitment"]},
+            decision=decision,
+            reviewer=reviewer,
+            reviewed_at=stamp,
+            signer=signer_value,
+            allowed_signers=allowed_signers,
         )
-    policy = record.get("policy") or {}
-    if not policy.get("sha256") or not policy.get("path") or not policy.get("event_sha256"):
-        raise AcceptanceError(
-            f"verification record {verification_id} pinned no chained signed acceptance policy; "
-            "there is no policy approval to spot-check"
+        if print_payload:
+            return spot
+        spot["signature"] = sign_policy_payload(
+            spot_check_signature_payload(spot),
+            signing_key=signing_key,
+            signature_path=signature_path,
+            namespace=SPOT_CHECK_SIGNATURE_NAMESPACE,
         )
-    batch_id = sampling_batch_id
-    if not batch_id:
-        raise AcceptanceError(
-            "spot-check-approval requires --batch-id: the decision is bound to the sampling "
-            "batch commitment that selected the approval"
-        )
-    batches, sampling_problems = read_sampling_events(workspace, descriptor)
-    if sampling_problems:
-        raise AcceptanceError(
-            "the sampling ledger is corrupt, so no spot-check can bind to a commitment:\n"
-            + "\n".join(f"  - {problem}" for problem in sampling_problems)
-        )
-    batch = batches.get(batch_id)
-    if batch is None:
-        raise AcceptanceError(f"no sampling batch {batch_id!r} exists in {SAMPLING_LEDGER_REL}")
-    if not batch["closed"]:
-        raise AcceptanceError(
-            f"sampling batch {batch_id!r} has not been closed; the secret reveal selects "
-            "candidates, and a spot-check cannot be recorded before closure"
-        )
-    if (batch["policy"]["sha256"], batch["policy"].get("event_sha256")) != (
-        policy.get("sha256"),
-        policy.get("event_sha256"),
-    ):
-        raise AcceptanceError(
-            f"sampling batch {batch_id!r} was opened under a different policy acceptance "
-            f"({batch['policy'].get('sha256')}, {batch['policy'].get('event_sha256')}) than the "
-            f"verification ({policy.get('sha256')}, {policy.get('event_sha256')})"
-        )
-    candidate = next(
-        (
-            item
-            for item in batch["candidates"]
-            if item["verification_id"] == verification_id
-            and item["verification_sha256"] == record.get("record_sha256")
-            and item["artifact_sha256"] == (record.get("artifact") or {}).get("sha256")
-            and item["artifact_path"] == (record.get("artifact") or {}).get("path")
-        ),
-        None,
-    )
-    if candidate is None:
-        raise AcceptanceError(
-            f"verification {verification_id} is not a candidate in sampling batch {batch_id!r}"
-        )
-    if candidate["verification_id"] not in batch["selected"]:
-        raise AcceptanceError(
-            f"verification {verification_id} was not selected by sampling batch {batch_id!r} "
-            "(HMAC-SHA256 above the signed rate); there is no sampled approval to confirm"
-        )
-    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
-    spot = build_spot_check_record(
-        verification_id=verification_id,
-        verification_sha256=record["record_sha256"],
-        artifact={
-            "path": (record.get("artifact") or {}).get("path"),
-            "sha256": (record.get("artifact") or {}).get("sha256"),
-        },
-        policy={
-            "path": policy.get("path"),
-            "sha256": policy.get("sha256"),
-            "event_sha256": policy.get("event_sha256"),
-            "policy_id": policy.get("policy_id"),
-            "version": policy.get("version"),
-        },
-        sampling={"batch_id": batch_id, "commitment": batch["commitment"]},
-        decision=decision,
-        reviewer=reviewer,
-        reviewed_at=stamp,
-        signer=signer_value,
-        allowed_signers=allowed_signers,
-    )
-    if print_payload:
+        spot["spot_check_hash"] = spot_check_hash(spot)
+        verify_spot_check_signature(spot, descriptor)
+        # A rejection is terminal for its exact binding: a later confirm is
+        # refused here, and the read path independently gives a reject priority.
+        existing, problems = read_spot_checks(workspace, descriptor)
+        if problems:
+            raise AcceptanceError(
+                "the acceptance spot-check ledger is corrupt, so a new spot-check decision cannot "
+                "be recorded against it; fix the ledger first:\n"
+                + "\n".join(f"  - {problem}" for problem in problems)
+            )
+        if decision == "confirm":
+            for row in existing:
+                if not row.get("_authority") or row.get("decision") != "reject":
+                    continue
+                if _spot_check_matches(row, _spot_check_identity_binding(spot)):
+                    raise AcceptanceError(
+                        f"verification record {verification_id} was rejected by a signed human spot "
+                        "check for this exact artifact/policy/batch; a rejection is terminal and a "
+                        "later confirm cannot override it -- obtain a fresh verification and sampling "
+                        "batch, or human adjudication"
+                    )
+        append_spot_check(workspace, spot)
         return spot
-    spot["signature"] = sign_policy_payload(
-        spot_check_signature_payload(spot),
-        signing_key=signing_key,
-        signature_path=signature_path,
-        namespace=SPOT_CHECK_SIGNATURE_NAMESPACE,
-    )
-    spot["spot_check_hash"] = spot_check_hash(spot)
-    verify_spot_check_signature(spot, descriptor)
-    # A rejection is terminal for its exact binding: a later confirm is
-    # refused here, and the read path independently gives a reject priority.
-    existing, problems = read_spot_checks(workspace, descriptor)
-    if problems:
-        raise AcceptanceError(
-            "the acceptance spot-check ledger is corrupt, so a new spot-check decision cannot "
-            "be recorded against it; fix the ledger first:\n"
-            + "\n".join(f"  - {problem}" for problem in problems)
-        )
-    if decision == "confirm":
-        for row in existing:
-            if not row.get("_authority") or row.get("decision") != "reject":
-                continue
-            if _spot_check_matches(row, _spot_check_identity_binding(spot)):
-                raise AcceptanceError(
-                    f"verification record {verification_id} was rejected by a signed human spot "
-                    "check for this exact artifact/policy/batch; a rejection is terminal and a "
-                    "later confirm cannot override it -- obtain a fresh verification and sampling "
-                    "batch, or human adjudication"
-                )
-    append_spot_check(workspace, spot)
-    return spot
 
 
 # ---------------------------------------------------------------------------
@@ -5168,6 +5213,7 @@ def sampling_decision_for(
     policy_path: str,
     policy_sha256: str,
     policy_event_sha256: str,
+    _loaded: tuple[dict[str, dict], list[str]] | None = None,
 ) -> tuple[str, dict | None]:
     """How the sampling batches treat one candidate.
 
@@ -5176,7 +5222,7 @@ def sampling_decision_for(
     authority exists before closure. More than one closed batch covering the
     same candidate is an abandoned retry and raises rather than picking one.
     """
-    batches, problems = read_sampling_events(workspace, descriptor)
+    batches, problems = _loaded if _loaded is not None else read_sampling_events(workspace, descriptor)
     if problems:
         raise AcceptanceError(
             "the sampling ledger is corrupt, so no sampling decision can be trusted:\n"
@@ -5295,52 +5341,61 @@ def open_sampling_batch(
         command="spot-check-batch --stage open",
     )
     secret, _secret_hex = _read_secret(_resolve_input(secret_path))
-    batches, problems = read_sampling_events(workspace, descriptor)
-    if problems:
-        raise AcceptanceError("; ".join(problems))
-    if batch_id in batches:
-        raise AcceptanceError(f"sampling batch {batch_id!r} already exists")
-    policy = load_policy(workspace, descriptor, policy_path=policy_path)
-    if policy.is_default or not policy.signed or policy.revoked:
-        raise AcceptanceError(
-            "a sampling batch needs a current signed acceptance policy; sign one first"
+    commitment = sha256_bytes(secret)
+    with _sampling_ledger_lock(workspace):
+        batches, problems = read_sampling_events(workspace, descriptor)
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        if batch_id in batches:
+            raise AcceptanceError(f"sampling batch {batch_id!r} already exists")
+        for existing_id, existing in batches.items():
+            if existing.get("commitment") == commitment:
+                raise AcceptanceError(
+                    f"sampling batch {batch_id!r} reuses the secret committed by existing "
+                    f"batch {existing_id!r}; a reused secret makes selection predictable, so "
+                    "every batch needs a fresh 256-bit secret"
+                )
+        policy = load_policy(workspace, descriptor, policy_path=policy_path)
+        if policy.is_default or not policy.signed or policy.revoked:
+            raise AcceptanceError(
+                "a sampling batch needs a current signed acceptance policy; sign one first"
+            )
+        if policy.spot_check_rate <= 0:
+            raise AcceptanceError(
+                "the signed policy declares spot_check_rate 0, so there is nothing to sample"
+            )
+        stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+            raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+        entry = _sampling_event(
+            workspace,
+            event="open",
+            batch_id=batch_id,
+            reviewer=reviewer,
+            reviewed_at=stamp,
+            signer=signer_value,
+            allowed_signers=allowed_signers,
+            sequence=1,
+            previous_event_sha256=None,
+            extra={
+                "policy_path": policy.rel_path,
+                "policy_sha256": policy.sha256,
+                "policy_event_sha256": policy.event_hash,
+                "rate": policy.spot_check_rate,
+                "commitment": commitment,
+                "candidates": None,
+                "secret": None,
+            },
         )
-    if policy.spot_check_rate <= 0:
-        raise AcceptanceError(
-            "the signed policy declares spot_check_rate 0, so there is nothing to sample"
+        entry["signature"] = sign_policy_payload(
+            sampling_event_signature_payload(entry),
+            signing_key=signing_key,
+            signature_path=signature_path,
+            namespace=SAMPLING_SIGNATURE_NAMESPACE,
         )
-    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
-        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
-    entry = _sampling_event(
-        workspace,
-        event="open",
-        batch_id=batch_id,
-        reviewer=reviewer,
-        reviewed_at=stamp,
-        signer=signer_value,
-        allowed_signers=allowed_signers,
-        sequence=1,
-        previous_event_sha256=None,
-        extra={
-            "policy_path": policy.rel_path,
-            "policy_sha256": policy.sha256,
-            "policy_event_sha256": policy.event_hash,
-            "rate": policy.spot_check_rate,
-            "commitment": sha256_bytes(secret),
-            "candidates": None,
-            "secret": None,
-        },
-    )
-    entry["signature"] = sign_policy_payload(
-        sampling_event_signature_payload(entry),
-        signing_key=signing_key,
-        signature_path=signature_path,
-        namespace=SAMPLING_SIGNATURE_NAMESPACE,
-    )
-    entry["sampling_hash"] = sampling_event_hash(entry)
-    verify_sampling_event(entry, descriptor)
-    _append_sampling_event(workspace, entry)
+        entry["sampling_hash"] = sampling_event_hash(entry)
+        verify_sampling_event(entry, descriptor)
+        _append_sampling_event(workspace, entry)
     return entry
 
 
@@ -5368,104 +5423,105 @@ def seal_sampling_batch(
         print_payload=False,
         command="spot-check-batch --stage seal",
     )
-    batches, problems = read_sampling_events(workspace, descriptor)
-    if problems:
-        raise AcceptanceError("; ".join(problems))
-    batch = batches.get(batch_id)
-    if batch is None:
-        raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
-    if len(batch["events"]) != 1:
-        raise AcceptanceError(f"sampling batch {batch_id!r} is already sealed or closed")
-    try:
-        document = json.loads(_resolve_input(candidates_path).read_text())
-    except (OSError, json.JSONDecodeError) as exc:
-        raise AcceptanceError(f"cannot read --candidates {candidates_path}: {exc}") from exc
-    ids = document.get("verification_ids") if isinstance(document, dict) else document
-    if not isinstance(ids, list) or not ids or any(not isinstance(item, str) for item in ids):
-        raise AcceptanceError(
-            "--candidates must be a non-empty JSON array of verification ids (or an object with "
-            "a verification_ids array)"
-        )
-    if len(set(ids)) != len(ids):
-        raise AcceptanceError("--candidates repeats a verification id")
-    records, record_problems = read_verification_records(workspace)
-    if record_problems:
-        raise AcceptanceError(
-            "the verification directory contains unusable records, so a candidate manifest "
-            "cannot be sealed:\n" + "\n".join(f"  - {problem}" for problem in record_problems)
-        )
-    by_id = {record.get("verification_id"): record for record in records}
-    candidates: list[dict] = []
-    slots: set[str] = set()
-    for verification_id in sorted(ids):
-        record = by_id.get(verification_id)
-        if record is None:
-            raise AcceptanceError(f"no verification record with id {verification_id!r} exists")
-        if record.get("result") != "pass":
+    with _sampling_ledger_lock(workspace):
+        batches, problems = read_sampling_events(workspace, descriptor)
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        batch = batches.get(batch_id)
+        if batch is None:
+            raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
+        if len(batch["events"]) != 1:
+            raise AcceptanceError(f"sampling batch {batch_id!r} is already sealed or closed")
+        try:
+            document = json.loads(_resolve_input(candidates_path).read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise AcceptanceError(f"cannot read --candidates {candidates_path}: {exc}") from exc
+        ids = document.get("verification_ids") if isinstance(document, dict) else document
+        if not isinstance(ids, list) or not ids or any(not isinstance(item, str) for item in ids):
             raise AcceptanceError(
-                f"verification {verification_id!r} is {record.get('result')!r}, not 'pass'"
+                "--candidates must be a non-empty JSON array of verification ids (or an object with "
+                "a verification_ids array)"
             )
-        recorded_policy = record.get("policy") or {}
-        if (
-            recorded_policy.get("sha256") != batch["policy"].get("sha256")
-            or recorded_policy.get("event_sha256") != batch["policy"].get("event_sha256")
-        ):
+        if len(set(ids)) != len(ids):
+            raise AcceptanceError("--candidates repeats a verification id")
+        records, record_problems = read_verification_records(workspace)
+        if record_problems:
             raise AcceptanceError(
-                f"verification {verification_id!r} was made under a different policy acceptance "
-                "than the sampling batch"
+                "the verification directory contains unusable records, so a candidate manifest "
+                "cannot be sealed:\n" + "\n".join(f"  - {problem}" for problem in record_problems)
             )
-        artifact = record.get("artifact") or {}
-        slot = artifact.get("path")
-        if not isinstance(slot, str) or not slot:
-            raise AcceptanceError(f"verification {verification_id!r} carries no artifact path")
-        if slot in slots:
-            raise AcceptanceError(
-                f"artifact slot {slot!r} appears twice in the candidate manifest; duplicate "
-                "slots are refused"
+        by_id = {record.get("verification_id"): record for record in records}
+        candidates: list[dict] = []
+        slots: set[str] = set()
+        for verification_id in sorted(ids):
+            record = by_id.get(verification_id)
+            if record is None:
+                raise AcceptanceError(f"no verification record with id {verification_id!r} exists")
+            if record.get("result") != "pass":
+                raise AcceptanceError(
+                    f"verification {verification_id!r} is {record.get('result')!r}, not 'pass'"
+                )
+            recorded_policy = record.get("policy") or {}
+            if (
+                recorded_policy.get("sha256") != batch["policy"].get("sha256")
+                or recorded_policy.get("event_sha256") != batch["policy"].get("event_sha256")
+            ):
+                raise AcceptanceError(
+                    f"verification {verification_id!r} was made under a different policy acceptance "
+                    "than the sampling batch"
+                )
+            artifact = record.get("artifact") or {}
+            slot = artifact.get("path")
+            if not isinstance(slot, str) or not slot:
+                raise AcceptanceError(f"verification {verification_id!r} carries no artifact path")
+            if slot in slots:
+                raise AcceptanceError(
+                    f"artifact slot {slot!r} appears twice in the candidate manifest; duplicate "
+                    "slots are refused"
+                )
+            slots.add(slot)
+            candidates.append(
+                {
+                    "verification_id": verification_id,
+                    "verification_sha256": record["record_sha256"],
+                    "artifact_path": slot,
+                    "artifact_sha256": artifact.get("sha256"),
+                    "slot": slot,
+                }
             )
-        slots.add(slot)
-        candidates.append(
-            {
-                "verification_id": verification_id,
-                "verification_sha256": record["record_sha256"],
-                "artifact_path": slot,
-                "artifact_sha256": artifact.get("sha256"),
-                "slot": slot,
-            }
+        stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+            raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+        opening = batch["events"][0]
+        entry = _sampling_event(
+            workspace,
+            event="seal",
+            batch_id=batch_id,
+            reviewer=reviewer,
+            reviewed_at=stamp,
+            signer=signer_value,
+            allowed_signers=allowed_signers,
+            sequence=2,
+            previous_event_sha256=opening["_event_hash"],
+            extra={
+                "policy_path": batch["policy"].get("path"),
+                "policy_sha256": batch["policy"].get("sha256"),
+                "policy_event_sha256": batch["policy"].get("event_sha256"),
+                "rate": batch["rate"],
+                "commitment": None,
+                "candidates": candidates,
+                "secret": None,
+            },
         )
-    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
-        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
-    opening = batch["events"][0]
-    entry = _sampling_event(
-        workspace,
-        event="seal",
-        batch_id=batch_id,
-        reviewer=reviewer,
-        reviewed_at=stamp,
-        signer=signer_value,
-        allowed_signers=allowed_signers,
-        sequence=2,
-        previous_event_sha256=opening["_event_hash"],
-        extra={
-            "policy_path": batch["policy"].get("path"),
-            "policy_sha256": batch["policy"].get("sha256"),
-            "policy_event_sha256": batch["policy"].get("event_sha256"),
-            "rate": batch["rate"],
-            "commitment": None,
-            "candidates": candidates,
-            "secret": None,
-        },
-    )
-    entry["signature"] = sign_policy_payload(
-        sampling_event_signature_payload(entry),
-        signing_key=signing_key,
-        signature_path=signature_path,
-        namespace=SAMPLING_SIGNATURE_NAMESPACE,
-    )
-    entry["sampling_hash"] = sampling_event_hash(entry)
-    verify_sampling_event(entry, descriptor)
-    _append_sampling_event(workspace, entry)
+        entry["signature"] = sign_policy_payload(
+            sampling_event_signature_payload(entry),
+            signing_key=signing_key,
+            signature_path=signature_path,
+            namespace=SAMPLING_SIGNATURE_NAMESPACE,
+        )
+        entry["sampling_hash"] = sampling_event_hash(entry)
+        verify_sampling_event(entry, descriptor)
+        _append_sampling_event(workspace, entry)
     return entry
 
 
@@ -5493,60 +5549,61 @@ def close_sampling_batch(
         print_payload=False,
         command="spot-check-batch --stage close",
     )
-    batches, problems = read_sampling_events(workspace, descriptor)
-    if problems:
-        raise AcceptanceError("; ".join(problems))
-    batch = batches.get(batch_id)
-    if batch is None:
-        raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
-    if len(batch["events"]) < 2:
-        raise AcceptanceError(f"sampling batch {batch_id!r} has no sealed manifest")
-    if batch["closed"]:
-        raise AcceptanceError(f"sampling batch {batch_id!r} is already closed")
-    secret, secret_hex = _read_secret(_resolve_input(secret_path))
-    if sha256_bytes(secret) != batch["commitment"]:
-        raise AcceptanceError(
-            f"the revealed secret does not reproduce the commitment published for batch "
-            f"{batch_id!r}; that is not the secret this batch committed to"
+    with _sampling_ledger_lock(workspace):
+        batches, problems = read_sampling_events(workspace, descriptor)
+        if problems:
+            raise AcceptanceError("; ".join(problems))
+        batch = batches.get(batch_id)
+        if batch is None:
+            raise AcceptanceError(f"no sampling batch {batch_id!r} exists")
+        if len(batch["events"]) < 2:
+            raise AcceptanceError(f"sampling batch {batch_id!r} has no sealed manifest")
+        if batch["closed"]:
+            raise AcceptanceError(f"sampling batch {batch_id!r} is already closed")
+        secret, secret_hex = _read_secret(_resolve_input(secret_path))
+        if sha256_bytes(secret) != batch["commitment"]:
+            raise AcceptanceError(
+                f"the revealed secret does not reproduce the commitment published for batch "
+                f"{batch_id!r}; that is not the secret this batch committed to"
+            )
+        stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
+            raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
+        sealed = batch["events"][1]
+        entry = _sampling_event(
+            workspace,
+            event="close",
+            batch_id=batch_id,
+            reviewer=reviewer,
+            reviewed_at=stamp,
+            signer=signer_value,
+            allowed_signers=allowed_signers,
+            sequence=3,
+            previous_event_sha256=sealed["_event_hash"],
+            extra={
+                "policy_path": batch["policy"].get("path"),
+                "policy_sha256": batch["policy"].get("sha256"),
+                "policy_event_sha256": batch["policy"].get("event_sha256"),
+                "rate": batch["rate"],
+                "commitment": None,
+                "candidates": None,
+                "secret": secret_hex,
+            },
         )
-    stamp = (reviewed_at or datetime.now(timezone.utc).date().isoformat()).strip()
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
-        raise AcceptanceError(f"--reviewed-at {stamp!r} must be a YYYY-MM-DD date")
-    sealed = batch["events"][1]
-    entry = _sampling_event(
-        workspace,
-        event="close",
-        batch_id=batch_id,
-        reviewer=reviewer,
-        reviewed_at=stamp,
-        signer=signer_value,
-        allowed_signers=allowed_signers,
-        sequence=3,
-        previous_event_sha256=sealed["_event_hash"],
-        extra={
-            "policy_path": batch["policy"].get("path"),
-            "policy_sha256": batch["policy"].get("sha256"),
-            "policy_event_sha256": batch["policy"].get("event_sha256"),
-            "rate": batch["rate"],
-            "commitment": None,
-            "candidates": None,
-            "secret": secret_hex,
-        },
-    )
-    entry["signature"] = sign_policy_payload(
-        sampling_event_signature_payload(entry),
-        signing_key=signing_key,
-        signature_path=signature_path,
-        namespace=SAMPLING_SIGNATURE_NAMESPACE,
-    )
-    entry["sampling_hash"] = sampling_event_hash(entry)
-    verify_sampling_event(entry, descriptor)
-    _append_sampling_event(workspace, entry)
-    selected = [
-        candidate
-        for candidate in batch["candidates"]
-        if sampling_candidate_selected(secret, candidate, batch["rate"])
-    ]
+        entry["signature"] = sign_policy_payload(
+            sampling_event_signature_payload(entry),
+            signing_key=signing_key,
+            signature_path=signature_path,
+            namespace=SAMPLING_SIGNATURE_NAMESPACE,
+        )
+        entry["sampling_hash"] = sampling_event_hash(entry)
+        verify_sampling_event(entry, descriptor)
+        _append_sampling_event(workspace, entry)
+        selected = [
+            candidate
+            for candidate in batch["candidates"]
+            if sampling_candidate_selected(secret, candidate, batch["rate"])
+        ]
     return entry, selected
 
 
@@ -5688,6 +5745,7 @@ def acceptance_audit(
                     policy_path=record_policy.get("path") or policy.get("path") or "",
                     policy_sha256=policy_sha,
                     policy_event_sha256=policy_event,
+                    _loaded=(sampling_batches, sampling_problems),
                 )
             except AcceptanceError as exc:
                 problems.append(str(exc))

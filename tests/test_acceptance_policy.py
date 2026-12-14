@@ -15,6 +15,7 @@ determinism.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -23,6 +24,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
@@ -230,7 +233,9 @@ class AcceptanceFixture(unittest.TestCase):
     def batch_secret(self, batch_id="batch-1"):
         path = self.workspace / f"{batch_id}.secret"
         if not path.exists():
-            path.write_text("ab" * 32 + "\n")
+            # A distinct secret per batch: reusing one commitment is refused
+            # (chainlink #298), so batch-2 needs its own fresh secret.
+            path.write_text(hashlib.sha256(batch_id.encode("utf-8")).hexdigest() + "\n")
         return path
 
     def open_batch(self, batch_id="batch-1", *, reviewer="alice"):
@@ -4462,3 +4467,432 @@ class Acceptance294StageManifestTest(AcceptanceFixture):
         report = json.loads(out)
         self.assertEqual(report["errors"][0]["code"], "manifest-invalid")
         self.assertIn("pinned", report["errors"][0]["message"])
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for signed policy tests")
+class Acceptance298HardeningTest(AcceptanceFixture):
+    """Chainlink #298: review hardening of #293/#294."""
+
+    MANIFEST_REL = "specs/stage-manifest.json"
+
+    def default_declaration(self, **overrides):
+        declaration = {
+            "artifact_kind": "boundary",
+            "permitted_paths": [BOUNDARY_REL],
+            "producer": {"identity": AUTHOR, "run_id": "run-author", "kind": "agent"},
+            "verifier": {"identity": VERIFIER, "run_id": "run-verifier", "kind": "agent"},
+            "approver": {"identity": VERIFIER, "run_id": "run-verifier", "kind": "agent"},
+            "required_checks": ["validate", "gate:g18"],
+            "predecessors": [],
+            "handoff_evidence": [],
+        }
+        declaration.update(overrides)
+        return declaration
+
+    def manifest_document(self, declarations=None, stage="stage-3"):
+        return {
+            "schema_version": "1.0",
+            "kind": "ligature.stage-manifest",
+            "stages": [
+                {
+                    "stage": stage,
+                    "artifacts": declarations
+                    if declarations is not None
+                    else [self.default_declaration()],
+                }
+            ],
+        }
+
+    def pin_manifest(self, document):
+        manifest_path = self.workspace / self.MANIFEST_REL
+        self.write_json(manifest_path, document)
+        policy_doc = json.loads((self.workspace / POLICY_REL).read_text())
+        policy_doc["stage_manifest"] = {
+            "path": self.MANIFEST_REL,
+            "sha256": acceptance_policy.sha256_file(manifest_path),
+        }
+        self.write_json(self.workspace / POLICY_REL, policy_doc)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def check_stage(self, stage="stage-3"):
+        return self.run_cli("check-stage", "--stage", stage, "--policy", POLICY_REL, "--json")
+
+    def descriptor(self):
+        return json.loads(self.descriptor_path.read_text())
+
+    def direct_open(self, descriptor, batch_id, secret_path):
+        return acceptance_policy.open_sampling_batch(
+            self.workspace,
+            descriptor,
+            batch_id=batch_id,
+            secret_path=secret_path,
+            reviewer="alice",
+            policy_path=self.workspace / POLICY_REL,
+            reviewed_at="2026-12-12",
+            signing_key=self.signing_key_path,
+            allowed_signers_path=self.allowed_signers_path,
+            signer="alice",
+        )
+
+    def direct_seal(self, descriptor, batch_id, candidates_path):
+        return acceptance_policy.seal_sampling_batch(
+            self.workspace,
+            descriptor,
+            batch_id=batch_id,
+            candidates_path=candidates_path,
+            reviewer="alice",
+            reviewed_at="2026-12-12",
+            signing_key=self.signing_key_path,
+            allowed_signers_path=self.allowed_signers_path,
+            signer="alice",
+        )
+
+    def direct_close(self, descriptor, batch_id, secret_path):
+        return acceptance_policy.close_sampling_batch(
+            self.workspace,
+            descriptor,
+            batch_id=batch_id,
+            secret_path=secret_path,
+            reviewer="alice",
+            reviewed_at="2026-12-12",
+            signing_key=self.signing_key_path,
+            allowed_signers_path=self.allowed_signers_path,
+            signer="alice",
+        )
+
+    def direct_spot(self, descriptor, verification, decision):
+        return acceptance_policy.record_spot_check(
+            self.workspace,
+            descriptor,
+            verification_id=verification["verification_id"],
+            decision=decision,
+            reviewer="alice",
+            reviewed_at="2026-12-12",
+            sampling_batch_id="batch-1",
+            signing_key=self.signing_key_path,
+            allowed_signers_path=self.allowed_signers_path,
+            signer="alice",
+        )
+
+    def signed_policy_with_rate(self, rate=1.0):
+        self.write_json(
+            self.workspace / POLICY_REL, _policy_document(spot_check_rate=rate)
+        )
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def test_open_sampling_batch_refuses_a_reused_secret_commitment(self):
+        self.signed_policy_with_rate()
+        self.assertEqual(self.verify()[0], 0)
+        secret = self.batch_secret("batch-1")
+        self.assertEqual(self.open_batch("batch-1")[0], 0)
+        self.assertEqual(self.seal_batch([json.loads(self.verification_files()[0].read_text())["verification_id"]], "batch-1")[0], 0)
+        self.assertEqual(self.close_batch("batch-1")[0], 0)
+        # A closed batch publishes the raw secret; reusing it for batch-2
+        # would make the next selection predictable.
+        code, _out, err = self.run_cli(
+            "spot-check-batch",
+            "--stage",
+            "open",
+            "--batch-id",
+            "batch-2",
+            "--secret-file",
+            str(secret),
+            "--reviewer",
+            "alice",
+            "--reviewed-at",
+            "2026-12-12",
+            "--signing-key",
+            str(self.signing_key_path),
+            "--allowed-signers",
+            str(self.allowed_signers_path),
+            "--signer",
+            "alice",
+        )
+        self.assertEqual(code, 2, err)
+        self.assertIn("reuses the secret", err)
+        self.assertIn("batch-1", err)
+
+    def test_concurrent_open_seal_close_keep_one_sampling_chain(self):
+        self.signed_policy_with_rate()
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        verification = json.loads(out)["records"][0]
+        descriptor = self.descriptor()
+        barrier = threading.Barrier(2)
+        outcomes = []
+
+        def run(worker, *args):
+            barrier.wait()
+            try:
+                worker(*args)
+                outcomes.append("ok")
+            except acceptance_policy.AcceptanceError as exc:
+                outcomes.append(str(exc))
+
+        s1 = self.workspace / "s1.secret"
+        s2 = self.workspace / "s2.secret"
+        s1.write_text("11" * 32 + "\n")
+        s2.write_text("22" * 32 + "\n")
+        threads = [
+            threading.Thread(target=run, args=(self.direct_open, descriptor, "batch-1", path))
+            for path in (s1, s2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(outcomes.count("ok"), 1, outcomes)
+        batches, problems = acceptance_policy.read_sampling_events(self.workspace, descriptor)
+        self.assertEqual(problems, [])
+        self.assertEqual(len(batches["batch-1"]["events"]), 1)
+
+        candidates = self.workspace / "candidates.json"
+        candidates.write_text(json.dumps([verification["verification_id"]]) + "\n")
+        outcomes.clear()
+        barrier = threading.Barrier(2)
+        threads = [
+            threading.Thread(target=run, args=(self.direct_seal, descriptor, "batch-1", candidates))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(outcomes.count("ok"), 1, outcomes)
+        batches, problems = acceptance_policy.read_sampling_events(self.workspace, descriptor)
+        self.assertEqual(problems, [])
+        self.assertEqual([e["sequence"] for e in batches["batch-1"]["events"]], [1, 2])
+
+        # Identify which secret won the open race from the published
+        # commitment.
+        used_secret = s1
+        opening = batches["batch-1"]["events"][0]
+        expected_commitment = opening["commitment"]
+        for candidate_path in (s1, s2):
+            if acceptance_policy.sha256_bytes(bytes.fromhex(candidate_path.read_text().strip())) == expected_commitment:
+                used_secret = candidate_path
+                break
+        outcomes.clear()
+        barrier = threading.Barrier(2)
+        threads = [
+            threading.Thread(target=run, args=(self.direct_close, descriptor, "batch-1", used_secret))
+            for _ in range(2)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(outcomes.count("ok"), 1, outcomes)
+        batches, problems = acceptance_policy.read_sampling_events(self.workspace, descriptor)
+        self.assertEqual(problems, [])
+        self.assertEqual(
+            [e["sequence"] for e in batches["batch-1"]["events"]], [1, 2, 3]
+        )
+
+    def test_record_spot_check_lock_prevents_confirm_past_a_pending_reject(self):
+        self.signed_policy_with_rate()
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        verification = json.loads(out)["records"][0]
+        self.run_batch([verification["verification_id"]])
+        descriptor = self.descriptor()
+        original_append = acceptance_policy.append_spot_check
+        started = threading.Event()
+        release = threading.Event()
+        appended_decisions = []
+
+        def slow_append(workspace, record):
+            appended_decisions.append(record["decision"])
+            started.set()
+            release.wait(timeout=10)
+            return original_append(workspace, record)
+
+        outcomes = {}
+
+        def worker(name, decision):
+            try:
+                self.direct_spot(descriptor, verification, decision)
+                outcomes[name] = "ok"
+            except Exception as exc:  # noqa: BLE001
+                outcomes[name] = str(exc)
+
+        with mock.patch.object(acceptance_policy, "append_spot_check", side_effect=slow_append):
+            reject_thread = threading.Thread(target=worker, args=("reject", "reject"))
+            reject_thread.start()
+            self.assertTrue(started.wait(timeout=5))
+            confirm_thread = threading.Thread(target=worker, args=("confirm", "confirm"))
+            confirm_thread.start()
+            time.sleep(0.25)
+            # Under the lock the confirm cannot even read the ledger until
+            # the reject append finishes, so it cannot reach append.
+            self.assertEqual(appended_decisions, ["reject"])
+            release.set()
+            reject_thread.join(timeout=20)
+            confirm_thread.join(timeout=20)
+        self.assertEqual(outcomes.get("reject"), "ok", outcomes)
+        self.assertIn("terminal", outcomes.get("confirm", ""))
+        self.assertEqual(appended_decisions, ["reject"])
+
+    def test_agent_approver_must_match_the_verifier(self):
+        descriptor = self.descriptor()
+        descriptor["write_set"]["authorized_verifiers"] = [VERIFIER, "verifier-02"]
+        mismatched = self.manifest_document(
+            [
+                self.default_declaration(
+                    approver={"identity": "verifier-02", "run_id": "run-verifier", "kind": "agent"}
+                )
+            ]
+        )
+        with self.assertRaisesRegex(
+            acceptance_policy.AcceptanceError, "agent approver identity"
+        ):
+            acceptance_policy.validate_stage_manifest(mismatched, descriptor)
+        different_run = self.manifest_document(
+            [
+                self.default_declaration(
+                    approver={"identity": VERIFIER, "run_id": "run-other", "kind": "agent"}
+                )
+            ]
+        )
+        with self.assertRaisesRegex(acceptance_policy.AcceptanceError, "run_id"):
+            acceptance_policy.validate_stage_manifest(different_run, descriptor)
+
+    def test_check_stage_replays_sampling_batch_and_confirm(self):
+        self.signed_policy_with_rate()
+        self.pin_manifest(self.manifest_document())
+        self.assertEqual(self.verify()[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "sampling-not-covered")
+        self.assertIn("spot-check-batch", item["next_action"]["command"])
+
+        verification_id = item["verification_id"]
+        self.assertEqual(self.open_batch()[0], 0)
+        # An opened batch has no sealed candidate manifest yet, so the
+        # candidate is still not covered; both states carry the batch remedy.
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "sampling-not-covered")
+        self.assertIn("spot-check-batch", item["next_action"]["command"])
+
+        self.assertEqual(self.seal_batch([verification_id])[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "sampling-pending")
+        self.assertEqual(self.close_batch()[0], 0)
+
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "spot-check-pending")
+        command = item["next_action"]["command"]
+        self.assertIn("spot-check-approval", command)
+        self.assertIn("--decision confirm", command)
+        self.assertIn(verification_id, command)
+
+        self.assertEqual(self.spot_check(verification_id, "confirm")[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "ready")
+        self.assertEqual(item["reasons"][0]["code"], "verification-passed")
+        approve_args = shlex.split(item["next_action"]["command"])
+        self.assertEqual(approve_args[approve_args.index("--approver") + 1], VERIFIER)
+        self.assertEqual(self.approve()[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(json.loads(out)["artifacts"][0]["status"], "complete")
+
+    def test_check_stage_reject_points_at_fresh_verification_not_confirm(self):
+        self.signed_policy_with_rate()
+        self.pin_manifest(self.manifest_document())
+        self.assertEqual(self.verify()[0], 0)
+        verification_id = json.loads(self.verification_files()[0].read_text())["verification_id"]
+        self.run_batch([verification_id])
+        self.assertEqual(self.spot_check(verification_id, "reject")[0], 0)
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 3, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "pending-human")
+        self.assertEqual(item["reasons"][0]["code"], "spot-check-rejected")
+        self.assertIn("verify-stage", item["next_action"]["command"])
+        self.assertNotIn("--decision confirm", item["next_action"]["command"])
+
+    def test_verify_stage_writes_record_when_manifest_check_is_missing(self):
+        declaration = self.default_declaration(
+            required_checks=["validate", "callsite-decisions"]
+        )
+        self.pin_manifest(self.manifest_document([declaration]))
+        code, out, err = self.verify()
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual(len(self.verification_files()), 1)
+        self.assertIn("does not satisfy the signed stage manifest", out + err)
+        self.assertIn("callsite-decisions", out + err)
+        record = json.loads(self.verification_files()[0].read_text())
+        self.assertEqual(record["result"], "pass")
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 1, out + err)
+        item = json.loads(out)["artifacts"][0]
+        self.assertEqual(item["status"], "blocked")
+        self.assertEqual(item["reasons"][0]["code"], "required-check-missing")
+
+    def test_passing_verification_ids_reads_each_ledger_once_per_call(self):
+        self.signed_policy_with_rate()
+        code, out, err = self.verify()
+        self.assertEqual(code, 0, out + err)
+        first = json.loads(self.verification_files()[0].read_text())
+        second = json.loads(json.dumps(first))
+        other_rel = "crates/scheduler/specs/extra-boundary.json"
+        other_draft = self.workspace / (other_rel + ".draft")
+        other_draft.write_text("{}\n")
+        second["artifact"]["path"] = other_rel
+        second["artifact"]["sha256"] = acceptance_policy.sha256_bytes(other_draft.read_bytes())
+        second["verifier"]["run_id"] = "run-verifier-2"
+        second["verification_id"] = acceptance_policy.verification_id_for(second)
+        second["record_sha256"] = acceptance_policy.verification_record_hash(second)
+        acceptance_policy.write_verification_record(self.workspace, second)
+        self.run_batch([first["verification_id"], second["verification_id"]])
+        self.assertEqual(self.spot_check(first["verification_id"], "confirm")[0], 0)
+        self.assertEqual(self.spot_check(second["verification_id"], "confirm")[0], 0)
+        descriptor = self.descriptor()
+        acceptance_policy.clear_policy_cache()
+        with mock.patch.object(
+            acceptance_policy,
+            "verify_sampling_event",
+            wraps=acceptance_policy.verify_sampling_event,
+        ) as sampling_verify, mock.patch.object(
+            acceptance_policy,
+            "verify_spot_check_signature",
+            wraps=acceptance_policy.verify_spot_check_signature,
+        ) as spot_verify:
+            backing = write_authorization.passing_verification_ids(
+                self.workspace, descriptor
+            )
+        self.assertIn(first["verification_id"], backing)
+        self.assertIn(second["verification_id"], backing)
+        self.assertEqual(sampling_verify.call_count, 3)
+        self.assertEqual(spot_verify.call_count, 2)
+
+    def test_check_stage_scan_skips_symlinks_and_vendored_target_trees(self):
+        self.pin_manifest(self.manifest_document())
+        boundary_dir = self.workspace / "crates/scheduler/specs/_boundaries"
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        os.symlink(draft, boundary_dir / "linked.json")
+        os.symlink(draft, self.workspace / "crates/scheduler/specs/linked.draft")
+        for tree in ("vendor", "vendored", "target"):
+            path = self.workspace / tree / "x.draft"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}\n")
+        code, out, err = self.check_stage()
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual([item["artifact"] for item in report["artifacts"]], [BOUNDARY_REL])
+

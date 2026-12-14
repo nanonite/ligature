@@ -162,9 +162,17 @@ exactly one sequence higher with a matching predecessor; a copied acceptance,
 a reordered pair, a skipped sequence or concurrent siblings is a **problem for
 the whole ledger**, and no agent authority is inferred from a damaged chain.
 This is what makes a copied old acceptance after a signed revocation inert:
-its sequence and predecessor no longer fit the chain. The stated limit is
-truncation or replacement with a valid historical prefix, which needs a
-separately protected latest-head checkpoint to detect.
+its sequence and predecessor no longer fit the chain. Tail truncation or
+replacement with a valid historical prefix is **explicitly out of scope** for
+this slice: there is no independently protected signed head pin, so a writer
+who can rewrite the ledger can shorten the chain to an older valid prefix and
+remove a trailing revocation. The compensating **OS-permission requirement**
+is that `ci/results/acceptance_policy.jsonl` (and its `.lock` sibling), the
+policy document and the descriptor are writable only by the human policy
+owner, never by an agent or verifier process; `ligature doctor acceptance
+--strict` reports a writable policy/descriptor/ledger so the operator can fix
+the deployment. A signed latest-head checkpoint remains future work, not a
+weakened promise of the per-path hash chain.
 
 Verification records, approval rows and grants bind to the **acceptance event
 hash** as well as the policy byte hash. Re-accepting identical policy bytes
@@ -512,8 +520,13 @@ The schema is closed: a manifest cannot invent an `authority` field.
   identity cannot be the producer or a human role. Producer, verifier and
   approver roles must remain distinct where separation is required, and the
   existing author/verifier identity, run-id and OS-uid separation rules still
-  apply at verification and approval. A record whose identity does not match
-  the declared role is a `role-impersonation` block.
+  apply at verification and approval. An **agent approver must be the same
+  identity (and run id, when declared) as the verifier**: the agent approval
+  acts on the verifier's verification record, so a manifest naming a different
+  agent identity/run as approver is refused when the manifest is validated
+  rather than leaving `check-stage` to advertise an approval `approve-stage`
+  would reject. A record whose identity does not match the declared role is a
+  `role-impersonation` block.
 * Predecessor hashes and hand-off evidence are replayed from disk; a missing
   predecessor, a predecessor still only staged as a draft, a stale pinned
   hash or changed hand-off evidence blocks the dependent artifact.
@@ -535,7 +548,10 @@ machine-readable `reasons` (`code` + `message`) and an optional `next_action`:
 * `ready`: a staged draft has no blocking prerequisite/evidence problem and
   the next agent step is `verify-stage` or `approve-stage`.
 * `pending-human`: policy or manifest says human-required, including an
-  undeclared artifact or the signed policy's reserved categories.
+  undeclared artifact or the signed policy's reserved categories, or a
+  sampled approval is still waiting on a commit-reveal batch (batch remedy)
+  or on a signed human spot-check confirm (confirm remedy). A rejected
+  spot-check is terminal and names a fresh verification instead.
 * `blocked`: a stale/unprovenanced verification record, a stale or missing
   predecessor/handoff hash, same-UID or legacy OS evidence, role impersonation
   or a failed required check. Reasons carry stable codes such as
@@ -837,10 +853,16 @@ reason the feature is safe to use:
 5. Sampling decisions are only authority when a closed, human-sealed batch
    selected the candidate; the secret is committed before the manifest is
    sealed and revealed only at closure, so an agent cannot grind its draft or
-   re-roll `--verifier-run` to avoid selection. The stated limit is that a
-   leaked secret, colluding operators or unlimited repeated submissions are
-   outside what a local commit-reveal can prove; a retry after selection is
-   refused, but a human can still authorize a new batch.
+   re-roll `--verifier-run` to avoid selection. Each batch must use a fresh
+   secret: opening a batch whose commitment matches any existing batch is
+   refused because a reused secret makes selection predictable. The stated
+   limit is that a leaked secret, colluding operators or unlimited repeated
+   submissions are outside what a local commit-reveal can prove; a retry after
+   selection is refused, but a human can still authorize a new batch.
+   Tail truncation of the hash-chained policy ledger is likewise out of scope
+   without an independently protected head pin; the OS-permission requirement
+   is that only the human policy owner can write the ledger, policy document
+   and descriptor (§3.1).
 
 A deliberate forgery of a verification or approval row remains a deliberate,
 logged act; the doctor makes the writable-ledger case visible, and OS

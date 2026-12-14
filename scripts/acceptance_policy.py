@@ -1537,6 +1537,28 @@ VERIFICATION_ID_SCHEME_FIELD = "verification_id_scheme"
 VERIFICATION_ID_SCHEME = "derived-v2"
 
 
+def verification_attestation_hash(record: dict) -> str:
+    """The deterministic evidence body, ignoring the read-compatibility tag.
+
+    Chainlink #289: a record written before #288 has no
+    `verification_id_scheme` marker, so its full `record_sha256` differs from
+    the same evidence re-run after #288 even though nothing was re-attested.
+    Comparing this hash treats the marker-less body as the same attestation,
+    so a re-run does not fork a uid-suffixed duplicate (and a later run does
+    not deadlock on the duplicate's stale-record refusal).
+    """
+    return sha256_text(
+        canonical_json(
+            _record_without(
+                record,
+                "record_sha256",
+                "logged_at",
+                VERIFICATION_ID_SCHEME_FIELD,
+            )
+        )
+    )
+
+
 def has_os_evidence(record: dict) -> bool:
     """Whether both sides of a verification record carry uid/username.
 
@@ -1791,6 +1813,39 @@ def verification_path(workspace: Path, record: dict, *, uid_suffix: bool = False
     return workspace / VERIFICATION_DIR_REL / f"{name}.json"
 
 
+def stored_verification_path(workspace: Path, record: dict) -> Path:
+    """The existing file that holds this exact record (id and self-hash).
+
+    Chainlink #289: #288 may have written the chosen record to a uid-suffixed
+    file after a same-id collision. Reconstructing the path from the id alone
+    cites the stale same-user file (and fails if it was removed), so the
+    approval row must name the file the reader actually selected. The self-hash
+    distinguishes records that share the derived id but carry different uid
+    evidence.
+    """
+    directory = workspace / VERIFICATION_DIR_REL
+    wanted_id = record.get("verification_id")
+    wanted_hash = record.get("record_sha256")
+    if not wanted_id or not wanted_hash:
+        raise AcceptanceError(
+            "a verification record without a verification_id and record_sha256 has no stored file"
+        )
+    for path in sorted(directory.glob("*.json")):
+        try:
+            candidate = read_verification_record(path)
+        except AcceptanceError:
+            continue
+        if (
+            candidate.get("verification_id") == wanted_id
+            and candidate.get("record_sha256") == wanted_hash
+        ):
+            return path
+    raise AcceptanceError(
+        f"verification record {wanted_id!r} ({wanted_hash}) is not stored under "
+        f"{VERIFICATION_DIR_REL}; the audit row may only cite the record file that was read"
+    )
+
+
 def write_verification_record(workspace: Path, record: dict) -> Path:
     validated, reason = validate_verification_record(record)
     if validated is None:
@@ -1813,7 +1868,7 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
                 f"verification record {path} already exists for {existing.get('verification_id')!r}, "
                 f"not {record.get('verification_id')!r}: refusing to overwrite an attested record"
             )
-        if verification_record_hash(existing) == verification_record_hash(record):
+        if verification_attestation_hash(existing) == verification_attestation_hash(record):
             return path
         # Chainlink #288: #287 removed uid/username from the id, so a verifier
         # re-running the same inputs as a different (separated) OS user has
@@ -1837,7 +1892,7 @@ def write_verification_record(workspace: Path, record: dict) -> Path:
                     f"verification record {alternative} exists but is unusable: {exc}; refusing "
                     "to overwrite an attested record"
                 ) from exc
-            if verification_record_hash(existing_alt) == verification_record_hash(record):
+            if verification_attestation_hash(existing_alt) == verification_attestation_hash(record):
                 return alternative
             raise AcceptanceError(
                 f"verification records {path} and {alternative} already exist with different "
@@ -1964,7 +2019,7 @@ def verify_artifact(
             os.close(fd)
     try:
         draft_data = json.loads(draft_bytes)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise AcceptanceError(f"staged draft {draft} cannot be read as JSON: {exc}") from exc
     verifier_os = current_os_identity()
     # Chainlink #284: a declared verifier-agent/supervisor identity cannot be

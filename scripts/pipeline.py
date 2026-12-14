@@ -396,6 +396,7 @@ import shlex
 import re
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -3463,7 +3464,7 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
         draft = draft_path_for(target)
         try:
             draft_data = json.loads(draft.read_text())
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             failures.append(f"{target}: cannot read staged draft {draft}: {exc}")
             continue
         try:
@@ -3726,7 +3727,13 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             draft_data = json.loads(draft.read_text())
             kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
             risk_tier = acceptance_policy.resolve_risk_tier(policy, target_rel, args.risk_tier)
-        except (PipelineError, OSError, json.JSONDecodeError, AcceptanceError) as exc:
+        except (
+            PipelineError,
+            OSError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            AcceptanceError,
+        ) as exc:
             failures += 1
             results.append({"artifact": str(target), "stage": args.stage, "status": "failed", "reason": str(exc)})
             continue
@@ -3784,12 +3791,24 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             # reports a same-user deployment, it does not fix it.
             pending += 1
             code = separation_error.code
+            reason = str(separation_error)
             if code == acceptance_policy.SEPARATION_WRONG_APPROVER:
                 command = (
                     f"ligature approve-stage {shlex.quote(args.stage)} "
                     f"--issue {args.issue} --artifact {shlex.quote(target_rel)} "
                     f"--approver {shlex.quote(args.approver)} "
-                    f"--approver-run {shlex.quote(args.approver_run)}"
+                    f"--approver-run {shlex.quote(args.approver_run)} "
+                    "--policy "
+                    + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
+                # Re-running this exact command as the current user refuses
+                # again. Say so up front: the human must become the verifier's
+                # OS user, which no flag can do from here.
+                reason = (
+                    "switch to the verification record's verifier OS user before running "
+                    f"this step: {separation_error}"
                 )
             else:
                 # legacy/same-user: re-verify as the intended verifier OS
@@ -3807,7 +3826,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                 stage=args.stage,
                 artifact_path=target_rel,
                 artifact_sha256=draft_sha,
-                reason=str(separation_error),
+                reason=reason,
                 command=command,
                 policy=policy,
             )
@@ -3817,7 +3836,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
                     "kind": kind,
                     "risk_tier": risk_tier,
                     "status": "pending-human",
-                    "reason": str(separation_error),
+                    "reason": reason,
                     "reason_code": code,
                     "pending_record": str(record_path),
                     "script": str(script_path),
@@ -3930,7 +3949,12 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             # Build and validate the audit row before promotion, so a row that
             # cannot be recorded cannot promote the artifact. It is appended
             # last, after the canonical write succeeds.
-            verification_file = acceptance_policy.verification_path(workspace, record)
+            # Chainlink #289: the chosen record may live in a uid-suffixed
+            # file (a same-id collision under #288), so cite the file the
+            # reader actually loaded, not a path rebuilt from the id.
+            verification_file = acceptance_policy.stored_verification_path(
+                workspace, record
+            )
             approval_row = acceptance_policy.build_approval_record(
                 stage=args.stage,
                 artifact_path=target_rel,
@@ -3963,6 +3987,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             AcceptanceError,
             OSError,
             json.JSONDecodeError,
+            UnicodeDecodeError,
         ) as exc:
             # Nothing was promoted: the grant was issued but the approval
             # refused. No supported way exists to remove an append-only line,
@@ -4082,6 +4107,7 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             AcceptanceError,
             OSError,
             json.JSONDecodeError,
+            UnicodeDecodeError,
         ) as exc:
             promotion_error: Exception | None = exc
         else:
@@ -4837,10 +4863,13 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     except PipelineError as exc:
         # Chainlink #288: doctor is the place that explains a broken trust
         # anchor. The descriptor schema rejects a malformed
-        # acceptance_allowed_signers_sha256 before we get here; still read
-        # the raw document so the report can name the malformed anchor
-        # instead of only echoing a schema error.
-        if "acceptance_allowed_signers_sha256" not in str(exc):
+        # acceptance_allowed_signers_sha256 before we get here. Chainlink #289:
+        # do not fall back to the raw document (which would hide every other
+        # descriptor error) and do not branch on the exception prose. Re-validate
+        # a copy with the anchor neutralised; only the anchor may be broken,
+        # and any other error is surfaced instead of masked.
+        anchor_field = acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        if anchor_field not in str(exc):
             print(f"error: {exc}", file=sys.stderr)
             return 2
         try:
@@ -4851,6 +4880,18 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         if not isinstance(raw, dict):
             print(f"error: {exc}", file=sys.stderr)
             return 2
+        neutral = json.loads(json.dumps(raw))
+        write_set = neutral.get("write_set")
+        if isinstance(write_set, dict):
+            write_set[anchor_field] = "sha256:" + "0" * 64
+        with tempfile.TemporaryDirectory() as raw_dir:
+            neutral_path = Path(raw_dir) / descriptor_path.name
+            neutral_path.write_text(json.dumps(neutral))
+            try:
+                load_project_descriptor(neutral_path, workspace)
+            except PipelineError as rest_error:
+                print(f"error: {rest_error}", file=sys.stderr)
+                return 2
         descriptor = raw
     policy_path = Path(args.policy) if args.policy else None
     if policy_path is not None and not policy_path.is_absolute():

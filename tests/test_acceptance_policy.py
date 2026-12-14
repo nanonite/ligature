@@ -2005,6 +2005,134 @@ class Acceptance288HardeningTest(AcceptanceFixture):
 
 
 @unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
+class Acceptance289HardeningTest(AcceptanceFixture):
+    """Chainlink #289: audit the chosen record file, treat marker-less evidence
+    as the same attestation, and keep the batch alive on a bad draft."""
+
+    def test_approval_row_cites_the_uid_suffixed_record_it_read(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1002,
+            verifier_username="verifier-other",
+        )
+        separated = self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1001,
+            verifier_username="verifier",
+        )
+        stale = acceptance_policy.verification_path(self.workspace, separated)
+        chosen = acceptance_policy.verification_path(
+            self.workspace, separated, uid_suffix=True
+        )
+        self.assertTrue(stale.exists())
+        self.assertTrue(chosen.exists())
+        self.assertNotEqual(stale, chosen)
+        # With both files present, the chosen one is the uid-suffixed record.
+        self.assertEqual(
+            acceptance_policy.stored_verification_path(self.workspace, separated),
+            chosen,
+        )
+        # The old code rebuilt the audit path from the id, so removing the
+        # stale same-user file made approve-stage fail to hash a missing file.
+        stale.unlink()
+
+        code, out, err = self.approve()
+        self.assertEqual(code, 0, out + err)
+        row = self.approval_rows()[0]
+        self.assertEqual(row["verification_record"]["id"], separated["verification_id"])
+        self.assertEqual(
+            row["verification_record"]["path"],
+            acceptance_policy.workspace_rel(chosen, self.workspace),
+        )
+        self.assertEqual(
+            row["verification_record"]["sha256"],
+            acceptance_policy.sha256_file(chosen),
+        )
+
+    def test_markerless_record_with_same_evidence_is_not_forked(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        record = self.synthetic_verification(
+            draft=draft, target_rel=BOUNDARY_REL
+        )
+        path = self.verification_files()[0]
+        # Rewrite the file as a pre-#288 record: same evidence, no scheme tag,
+        # and therefore a different full self-hash.
+        markerless = json.loads(json.dumps(record))
+        markerless.pop("verification_id_scheme", None)
+        markerless["record_sha256"] = acceptance_policy.verification_record_hash(
+            markerless
+        )
+        path.write_text(json.dumps(markerless, indent=2, sort_keys=True) + "\n")
+        self.assertEqual(len(self.verification_files()), 1)
+
+        written = acceptance_policy.write_verification_record(self.workspace, record)
+        self.assertEqual(written, path)
+        self.assertEqual(len(self.verification_files()), 1)
+        # A second re-run still resolves the original attestation instead of
+        # hitting the uid-suffixed duplicate's stale-record refusal.
+        self.assertEqual(
+            acceptance_policy.write_verification_record(self.workspace, record),
+            path,
+        )
+        self.assertEqual(len(self.verification_files()), 1)
+
+    def test_wrong_approver_step_names_os_user_and_pins_policy(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        self.synthetic_verification(
+            draft=draft,
+            target_rel=BOUNDARY_REL,
+            author_uid=1000,
+            author_username="author",
+            verifier_uid=1002,
+            verifier_username="verifier-other",
+        )
+        code, out, err = self.approve(risk_tier="medium")
+        self.assertEqual(code, 3, out + err)
+        result = json.loads(out)["results"][0]
+        self.assertEqual(result["reason_code"], "wrong-approver")
+        script = Path(result["script"]).read_text()
+        self.assertIn("--policy", script)
+        self.assertIn("--risk-tier", script)
+        self.assertIn("verifier OS user", script)
+        self.assertFalse((self.workspace / BOUNDARY_REL).exists())
+
+    def test_doctor_validates_the_rest_with_the_anchor_neutralised(self):
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["acceptance_allowed_signers_sha256"] = "not-a-hash"
+        descriptor["crates"] = "not-a-list"
+        self.write_json(self.descriptor_path, descriptor)
+
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 2, out + err)
+        self.assertEqual(out, "")
+        self.assertIn("error:", err)
+        self.assertIn("crates", err)
+
+    def test_invalid_utf8_draft_is_a_per_artifact_refusal(self):
+        self.assertEqual(self.sign()[0], 0)
+        draft = self.workspace / (BOUNDARY_REL + ".draft")
+        draft.write_bytes(b"\xff\xfe\xfd not utf-8")
+
+        code, out, err = self.verify()
+        self.assertEqual(code, 1, out + err)
+        payload = json.loads(out)
+        self.assertEqual(payload["records"], [])
+        self.assertEqual(len(payload["failures"]), 1)
+        self.assertIn("cannot read staged draft", payload["failures"][0])
+        self.assertEqual(self.verification_files(), [])
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy signing tests")
 class AcceptanceDoctorTest(AcceptanceFixture):
     """`ligature doctor acceptance` reports the OS-separation preconditions."""
 

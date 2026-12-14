@@ -303,6 +303,68 @@
             "string",
             "null"
           ]
+        },
+        "callsite_decisions": {
+          "type": "object",
+          "description": "Chainlink #296: the one Stage 8A decision batch this record authorizes. `decisions` is the resolved, canonically sorted (report_id, callsite_id, risk_tier, rationale) set and `reports` pins every affected C_static report's workspace-relative path and pre-write SHA-256. A verifier-agent `decide-callsites` recomputes both and refuses a record that lacks this manifest or no longer matches.",
+          "required": [
+            "version",
+            "decisions",
+            "reports"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "type": "integer",
+              "const": 1
+            },
+            "decisions": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": [
+                  "report_id",
+                  "callsite_id",
+                  "risk_tier",
+                  "rationale"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "report_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "callsite_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "risk_tier": {
+                    "type": "string",
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      "critical"
+                    ]
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "reports": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Workspace-relative C_static report path -> pre-write SHA-256.",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          }
         }
       }
     },

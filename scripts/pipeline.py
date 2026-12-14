@@ -488,6 +488,7 @@ from validate_callsites import callsite_report_dir_for as _callsite_report_dir_f
 from validate_callsites import load_reports as load_callsite_reports  # noqa: E402
 from validate_callsites import validate_workspace as validate_callsites_workspace  # noqa: E402
 from validate_callsites import count_discovered as _count_callsite_reports  # noqa: E402
+from validate_callsites import Finding as CallsiteFinding  # noqa: E402
 from validate_closure import closure_dir_for as _closure_dir_for  # noqa: E402
 from validate_closure import count_discovered as _count_closure_artifacts  # noqa: E402
 from validate_closure import load_validators as load_closure_validators  # noqa: E402
@@ -3500,6 +3501,141 @@ def _scoped_gate_runner(raw_runner, cache: dict, target_rel: str, known_targets:
     return run
 
 
+def _verify_callsite_decisions_batch(
+    args: argparse.Namespace,
+    workspace: Path,
+    descriptor: dict,
+    policy,
+    commit: str,
+    ligature_hash: str | None,
+) -> int:
+    """`verify-stage stage-8a --decisions <file>` (chainlink #296).
+
+    The proposed decisions file is the verified artifact: its resolved batch
+    and the pre-write hashes of every affected C_static report go into the
+    record's ``inputs.callsite_decisions`` manifest, so ``decide-callsites
+    --issuer-kind verifier-agent`` can require exactly this batch and consume
+    the record once. The optional ``--artifact`` is only an anchor (the
+    decisions file itself is used when omitted); it does not change what the
+    manifest authorizes.
+    """
+    if args.stage != callsite_decisions.CALLSITE_DECISION_STAGE:
+        raise PipelineError(
+            f"--decisions is only valid with stage {callsite_decisions.CALLSITE_DECISION_STAGE}; "
+            f"got {args.stage!r} (chainlink #296)"
+        )
+    if args.risk_tier is not None and args.risk_tier != callsite_decisions.VERIFIER_AGENT_MAX_TIER:
+        raise PipelineError(
+            "a call-site decision batch is low-tier only; "
+            f"--risk-tier {args.risk_tier!r} would widen the verifier lane (chainlink #296)"
+        )
+    raw_decisions = Path(args.decisions)
+    decisions_path = raw_decisions if raw_decisions.is_absolute() else workspace / raw_decisions
+    try:
+        decisions_path.resolve().relative_to(workspace.resolve())
+    except ValueError:
+        raise PipelineError(
+            f"decisions file {decisions_path} is outside the workspace {workspace} -- refusing"
+        )
+
+    try:
+        proposals = callsite_decisions.load_decisions_file(decisions_path)
+        current_reports = load_callsite_reports(workspace)
+        _resolved, batch = callsite_decisions.resolve_decision_batch(
+            workspace, current_reports, proposals
+        )
+    except CallsiteDecisionError as exc:
+        raise PipelineError(str(exc)) from exc
+
+    if args.artifact:
+        if len(args.artifact) != 1:
+            raise PipelineError(
+                "--decisions verifies one decision batch against one optional anchor artifact; "
+                f"got {len(args.artifact)} --artifact values"
+            )
+        raw_target = Path(args.artifact[0])
+        target = raw_target if raw_target.is_absolute() else workspace / raw_target
+        try:
+            anchor_data = json.loads(target.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PipelineError(
+                f"--artifact {target} is not a readable C_static report: {exc}"
+            ) from exc
+        if (
+            acceptance_policy.artifact_kind_for(target, anchor_data, workspace, descriptor)
+            != callsite_decisions.CALLSITE_POLICY_KIND
+        ):
+            raise PipelineError(
+                f"--artifact {target} is not a C_static report; a call-site decision batch can "
+                f"only anchor on {callsite_decisions.CALLSITE_POLICY_KIND!r} (chainlink #296)"
+            )
+    else:
+        target = decisions_path
+    try:
+        target.resolve().relative_to(workspace.resolve())
+    except ValueError:
+        raise PipelineError(f"target {target} is outside the workspace {workspace} -- refusing")
+
+    def validator(_target: Path, _data: object) -> list:
+        # The decisions file is the proposed artifact; re-read and resolve it
+        # here so a file that changed between the manifest and the checks is a
+        # failed check, not a silent pass.
+        try:
+            documents = callsite_decisions.load_decisions_file(decisions_path)
+            reports_now = load_callsite_reports(workspace)
+            callsite_decisions.resolve_decision_batch(workspace, reports_now, documents)
+            return []
+        except (CallsiteDecisionError, OSError) as exc:
+            return [CallsiteFinding("G-callsite", decisions_path, str(exc))]
+
+    record = acceptance_policy.verify_artifact(
+        workspace,
+        stage=args.stage,
+        target=target,
+        draft=target,
+        artifact_kind=callsite_decisions.CALLSITE_POLICY_KIND,
+        risk_tier=callsite_decisions.VERIFIER_AGENT_MAX_TIER,
+        validator=validator,
+        descriptor=descriptor,
+        descriptor_path=args.descriptor,
+        author_identity=args.author,
+        author_run_id=args.author_run,
+        author_model=args.author_model,
+        verifier_identity=args.verifier,
+        verifier_run_id=args.verifier_run,
+        verifier_model=args.verifier_model,
+        source_commit_value=commit,
+        ligature_version=adjudicator.PRODUCT_VERSION,
+        ligature_content_hash=ligature_hash,
+        policy=policy,
+        gates=(),
+        callsite_batch=batch,
+    )
+    path = acceptance_policy.write_verification_record(workspace, record)
+    summary = _acceptance_record_summary(record, path)
+    failures = (
+        []
+        if record["result"] == "pass"
+        else [f"{target}: verification result is {record['result']}"]
+    )
+    if args.json:
+        print(json.dumps(
+            {"stage": args.stage, "records": [summary], "failures": failures},
+            indent=2,
+            sort_keys=True,
+        ))
+    else:
+        print(
+            f"verified: {summary['artifact']} ({summary['kind']}, {summary['risk_tier']}) "
+            f"{summary['verification_id']} -> {summary['result']}"
+        )
+        for check in summary["checks"]:
+            print(f"  - {check['name']}: {check['status']}")
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+    return 0 if not failures else 1
+
+
 def cmd_verify_stage(args: argparse.Namespace) -> int:
     """`ligature verify-stage <stage> [--artifact PATH...]` (chainlink #283).
 
@@ -3526,6 +3662,16 @@ def cmd_verify_stage(args: argparse.Namespace) -> int:
         policy = _acceptance_policy_for(args, workspace, descriptor)
     except AcceptanceError as exc:
         raise PipelineError(str(exc)) from exc
+
+    if getattr(args, "decisions", None):
+        return _verify_callsite_decisions_batch(
+            args,
+            workspace,
+            descriptor,
+            policy,
+            acceptance_policy.source_commit(workspace, args.source_commit),
+            adjudicator.identity_hash(),
+        )
 
     targets = _acceptance_artifact_targets(args, workspace)
     raw_gate_runner = _acceptance_gate_runner(workspace, descriptor)
@@ -6234,6 +6380,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="target path to verify (repeatable); with none, every *.draft under --stage-dir is discovered",
     )
     verify_stage_p.add_argument("--stage-dir", default=None, help="directory to discover staged drafts under")
+    verify_stage_p.add_argument(
+        "--decisions", default=None,
+        help=(
+            "proposed Stage 8A decisions file to verify as one batch; valid only with stage-8a, "
+            "requires a signed policy that allows low-tier call-site decisions, and stores the "
+            "resolved batch manifest in the verification record (chainlink #296)"
+        ),
+    )
     verify_stage_p.add_argument(
         "--risk-tier", default=None, choices=list(acceptance_policy.RISK_TIERS),
         help=(

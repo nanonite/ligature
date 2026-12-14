@@ -3202,13 +3202,21 @@ class Acceptance292AutoMechanicalPassTest(AcceptanceFixture):
         self.write_json(self.workspace / POLICY_REL, document)
         code, out, err = self.sign()
         self.assertEqual(code, 0, out + err)
-        verification = self.synthetic_verification(
-            draft=self.workspace / (BOUNDARY_REL + ".draft"),
-            target_rel=BOUNDARY_REL,
-            kind="boundary",
-            risk_tier="low",
-        )
         report_path, decisions_path, callsite_id = self._callsite_report_and_decision()
+        code, out, err = self.run_cli(
+            "verify-stage", "stage-8a",
+            "--decisions", str(decisions_path),
+            "--artifact", str(report_path),
+            "--author", AUTHOR,
+            "--author-run", "run-author",
+            "--verifier", VERIFIER,
+            "--verifier-run", "run-verifier",
+            "--policy", POLICY_REL,
+            "--source-commit", "deadbeef",
+            "--json",
+        )
+        self.assertEqual(code, 0, out + err)
+        verification = json.loads(self.verification_files()[-1].read_text())
         before = report_path.read_text()
         base_args = [
             "decide-callsites",
@@ -3245,3 +3253,78 @@ class Acceptance292AutoMechanicalPassTest(AcceptanceFixture):
         self.assertEqual(entry["issuer_kind"], "verifier-agent")
         self.assertEqual(entry["verification_id"], verification["verification_id"])
         self.assertEqual(entry["policy_sha256"], verification["policy"]["sha256"])
+
+    def test_verify_stage_binds_a_call_site_batch_and_consumes_it_once(self):
+        """Chainlink #296: verify-stage records the exact batch; decide-callsites
+        accepts it once and refuses a replay."""
+        document = _policy_document(
+            rules=[
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ],
+            artifact_risk_tiers=[
+                {"path_glob": "ci/results/c_static/*.json", "risk_tier": "low"}
+            ],
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+        report_path, decisions_path, callsite_id = self._callsite_report_and_decision()
+
+        code, out, err = self.run_cli(
+            "verify-stage", "stage-8a",
+            "--decisions", str(decisions_path),
+            "--artifact", str(report_path),
+            "--author", AUTHOR,
+            "--author-run", "run-author",
+            "--verifier", VERIFIER,
+            "--verifier-run", "run-verifier",
+            "--policy", POLICY_REL,
+            "--source-commit", "deadbeef",
+            "--json",
+        )
+        self.assertEqual(code, 0, out + err)
+        record = json.loads(self.verification_files()[-1].read_text())
+        self.assertEqual(record["artifact"]["kind"], "callsite-risk-decision")
+        self.assertEqual(record["artifact"]["risk_tier"], "low")
+        self.assertEqual(record["stage"], "stage-8a")
+        manifest = record["inputs"]["callsite_decisions"]
+        self.assertEqual(manifest["version"], 1)
+        self.assertEqual(manifest["decisions"], [{
+            "report_id": "crates_scheduler",
+            "callsite_id": callsite_id,
+            "risk_tier": "low",
+            "rationale": "low-risk intra-concept helper",
+        }])
+        self.assertEqual(
+            manifest["reports"],
+            {
+                "ci/results/c_static/crates_scheduler.json": acceptance_policy.sha256_file(
+                    report_path
+                )
+            },
+        )
+
+        args = [
+            "decide-callsites",
+            "--decisions", str(decisions_path),
+            "--reviewer", VERIFIER,
+            "--issuer-kind", "verifier-agent",
+            "--verification-id", record["verification_id"],
+            "--policy", POLICY_REL,
+            "--decided-at", "2026-12-12",
+        ]
+        code, out, err = self.run_cli(*args)
+        self.assertEqual(code, 0, out + err)
+        ledger = (
+            self.workspace / "ci" / "results" / "callsite_decisions.jsonl"
+        ).read_text().splitlines()
+        self.assertEqual(len([line for line in ledger if line.strip()]), 1)
+
+        # The same verification record cannot authorize a second batch.
+        code, out, err = self.run_cli(*args)
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("already been consumed", err)

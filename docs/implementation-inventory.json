@@ -302,7 +302,7 @@
     {
       "name": "decide-callsites",
       "func": "cmd_decide_callsites",
-      "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry."
+      "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry. Chainlink #296: verifier-agent decisions require a stage-8a callsite-risk-decision verification carrying the batch manifest; a changed rationale/target/report or a replayed verification_id is refused."
     },
     {
       "name": "reduce-scope",
@@ -725,7 +725,7 @@
       "path": "scripts/callsite_decisions.py",
       "role": "shared-loader",
       "disposition": "runtime-required",
-      "summary": "chainlink #211: validates bulk Stage 8A call-site risk decisions against a currently valid C_static report, writes human tiers with rationale/reviewer/date, and appends a hash-bound entry to ci/results/callsite_decisions.jsonl. Also owns decision_gaps(), the G1b provenance check that rejects a hand-set human tier with no matching decision."
+      "summary": "chainlink #211: validates bulk Stage 8A call-site risk decisions against a currently valid C_static report, writes human tiers with rationale/reviewer/date, and appends a hash-bound entry to ci/results/callsite_decisions.jsonl. Also owns decision_gaps(), the G1b provenance check that rejects a hand-set human tier with no matching decision. Chainlink #296: binds a verifier-agent verification to one exact decision batch (inputs.callsite_decisions: resolved tuples plus pre-write C_static report hashes), consumes it once through that ledger, fails closed on ledger corruption, and serializes replay checking, report revalidation, writes and the ledger append under one workspace lock."
     },
     {
       "path": "scripts/validate_callsites.py",

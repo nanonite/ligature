@@ -2587,12 +2587,20 @@ def verify_artifact(
     gates: Sequence[str] = (),
     gate_runner: Callable[[str], GateResult] | None = None,
     report_paths: Sequence[Path] = (),
+    callsite_batch: dict | None = None,
 ) -> dict:
     """Run the implemented acceptance checks and return the record.
 
     The author/verifier split is enforced here, before any check runs: a
     record naming the same identity or run id as the author is refused, so
     an authoring agent has no path to a passing verification of its own work.
+
+    Chainlink #296: when ``callsite_batch`` is given the artifact is a
+    proposed Stage 8A decision batch, not a stage draft. The ordinary
+    stage-artifact checks (write-set/protected-root/canonical-body/gates) do
+    not apply; the record carries the batch manifest under
+    ``inputs.callsite_decisions`` and a signed-policy gate, and the
+    author/verifier split checks above still run.
     """
     if not author_identity or not author_run_id:
         raise AcceptanceError("--author and --author-run are required: a verification needs the author identity/run it is checking")
@@ -2671,6 +2679,111 @@ def verify_artifact(
         raise AcceptanceError(f"staged draft {draft} must contain a JSON object")
     target_rel = _rel(target, workspace)
     draft_rel = _rel(draft, workspace)
+
+    if callsite_batch is not None:
+        # Chainlink #296: the proposed decisions file is the thing being
+        # verified. Its batch manifest is already the resolved, sorted
+        # decision set plus the pre-write C_static report hashes; validate the
+        # batch and the signed policy lane here so a passing record can only
+        # mean "this exact batch, under this policy".
+        import callsite_decisions
+
+        if stage != callsite_decisions.CALLSITE_DECISION_STAGE:
+            raise AcceptanceError(
+                f"a call-site decision batch must be verified at stage "
+                f"{callsite_decisions.CALLSITE_DECISION_STAGE!r}, not {stage!r}"
+            )
+        if risk_tier != callsite_decisions.VERIFIER_AGENT_MAX_TIER:
+            raise AcceptanceError(
+                "a call-site decision batch is low-tier only; "
+                f"risk tier {risk_tier!r} would widen the verifier lane"
+            )
+
+        checks: list[dict] = []
+        validation_inputs = {"artifact": sha256_bytes(draft_bytes)}
+        try:
+            findings = validator(target, draft_data)
+            errors = _error_findings(findings)
+            checks.append(
+                {
+                    "name": "callsite-decisions",
+                    "status": "fail" if errors else "pass",
+                    "detail": None if not errors else _portable("\n".join(_finding_lines(errors)), workspace),
+                    "inputs": validation_inputs,
+                }
+            )
+        except Exception as exc:  # noqa: BLE001 -- a validator refusal is a failed check, not a crash
+            checks.append(
+                {
+                    "name": "callsite-decisions",
+                    "status": "fail",
+                    "detail": _portable(f"decision batch refused: {exc}", workspace),
+                    "inputs": validation_inputs,
+                }
+            )
+
+        lane_authority = AUTHORITY_HUMAN
+        if policy is not None and policy.signed and not policy.revoked:
+            lane_authority = policy_decision(
+                policy,
+                callsite_decisions.CALLSITE_POLICY_KIND,
+                callsite_decisions.VERIFIER_AGENT_MAX_TIER,
+                lane=Lane.CALLSITE_DECISION,
+            )
+        lane_ok = lane_authority == AUTHORITY_VERIFIER
+        checks.append(
+            {
+                "name": "callsite-policy",
+                "status": "pass" if lane_ok else "fail",
+                "detail": (
+                    f"{callsite_decisions.CALLSITE_POLICY_KIND!r} at "
+                    f"{callsite_decisions.VERIFIER_AGENT_MAX_TIER!r} is {lane_authority}"
+                    + (" under the signed policy" if lane_ok else "; a verifier-agent needs a "
+                       "current signed policy rule that allows this call-site decision")
+                ),
+                "inputs": {"policy_sha256": policy.sha256} if policy is not None and policy.sha256 else {},
+            }
+        )
+
+        canonical_hash: str | None = None
+        if target.exists():
+            try:
+                canonical_hash = sha256_bytes(target.read_bytes())
+            except OSError:
+                canonical_hash = None
+        inputs = {
+            "artifact_sha256": sha256_bytes(draft_bytes),
+            "source_commit": source_commit_value,
+            "reports": dict(callsite_batch.get("reports") or {}),
+            "gate_reports": {},
+            "ligature_content_hash": ligature_content_hash,
+            callsite_decisions.CALLSITE_BATCH_MANIFEST_FIELD: callsite_batch,
+        }
+        return build_verification_record(
+            stage=stage,
+            artifact_rel=target_rel,
+            artifact_sha256=inputs["artifact_sha256"],
+            artifact_kind=callsite_decisions.CALLSITE_POLICY_KIND,
+            risk_tier=callsite_decisions.VERIFIER_AGENT_MAX_TIER,
+            body_sha256=_body_sha256(draft_data),
+            canonical_sha256=canonical_hash,
+            author_identity=author_identity,
+            author_run_id=author_run_id,
+            author_model=author_model,
+            author_uid=author_os["uid"],
+            author_username=author_os["username"],
+            verifier_identity=verifier_identity,
+            verifier_run_id=verifier_run_id,
+            verifier_model=verifier_model,
+            verifier_uid=verifier_os["uid"],
+            verifier_username=verifier_os["username"],
+            source_commit_value=source_commit_value,
+            ligature_version=ligature_version,
+            ligature_content_hash=ligature_content_hash,
+            checks=checks,
+            inputs=inputs,
+            policy=policy,
+        )
 
     # The target path is what the validator and the reviewer see. A draft has
     # no review block yet; approve() injects one. Use a deterministic

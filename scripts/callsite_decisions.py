@@ -41,6 +41,8 @@ record id and policy hash; medium/high/critical decisions stay human-required.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -69,9 +71,18 @@ VERIFIER_AGENT_MAX_TIER = "low"
 #: The accepted-policy artifact kind a call-site decision is governed by.
 CALLSITE_POLICY_KIND = "callsite-risk-decision"
 
+#: Chainlink #296: a call-site verifier-agent verification is bound to exactly
+#: one proposed decision batch. The batch manifest lives under
+#: ``record.inputs.callsite_decisions`` and is covered by the record id/hash.
+CALLSITE_BATCH_MANIFEST_FIELD = "callsite_decisions"
+CALLSITE_BATCH_MANIFEST_VERSION = 1
+CALLSITE_DECISION_STAGE = "stage-8a"
+
 _DECISION_FIELDS = frozenset({"callsite_id", "risk_tier", "tier", "rationale", "report_id"})
 _DOCUMENT_FIELDS = frozenset({"schema_version", "decisions"})
 _LEDGER_DECISION_FIELDS = frozenset({"report_id", "callsite_id", "risk_tier", "rationale"})
+_MANIFEST_FIELDS = frozenset({"version", "decisions", "reports"})
+_SHA256_PREFIX = "sha256:"
 
 
 class CallsiteDecisionError(Exception):
@@ -249,6 +260,220 @@ def decisions_hash(
     return "sha256:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _sha256_bytes(data: bytes) -> str:
+    return _SHA256_PREFIX + hashlib.sha256(data).hexdigest()
+
+
+def _valid_sha256(value: object) -> bool:
+    if not isinstance(value, str) or not value.startswith(_SHA256_PREFIX):
+        return False
+    digest = value[len(_SHA256_PREFIX):]
+    return len(digest) == 64 and all(character in "0123456789abcdef" for character in digest)
+
+
+def workspace_relative(path: Path, workspace_root: Path) -> str:
+    """One canonical workspace-relative spelling for a report path.
+
+    The manifest must not embed an absolute checkout root (the record is
+    replayable in a clean archive), and a report outside the workspace has no
+    legitimate place in it.
+    """
+    try:
+        return path.resolve().relative_to(workspace_root.resolve()).as_posix()
+    except ValueError:
+        raise CallsiteDecisionError(
+            f"C_static report {path} is outside the workspace {workspace_root}; a decision "
+            "batch cannot bind a report it does not own"
+        )
+
+
+def _manifest_decisions(resolved: list[tuple[Path, dict, dict, dict]]) -> list[dict]:
+    return _ordered_decisions([
+        {
+            "report_id": report["report_id"],
+            "callsite_id": record["callsite_id"],
+            "risk_tier": decision["risk_tier"],
+            "rationale": decision["rationale"],
+        }
+        for _path, report, record, decision in resolved
+    ])
+
+
+def batch_manifest(
+    workspace_root: Path,
+    resolved: list[tuple[Path, dict, dict, dict]],
+) -> dict:
+    """The exact decision batch a verification record authorizes (chainlink #296).
+
+    Versioned so a future record shape can be refused rather than guessed at.
+    ``decisions`` is the resolved, canonically sorted ``(report_id,
+    callsite_id, risk_tier, rationale)`` set; ``reports`` pins every affected
+    C_static report's workspace-relative path and pre-write SHA-256. Both are
+    part of the verification record's deterministic body, so substituting a
+    rationale, adding/removing a target or changing a report's bytes makes the
+    record inapplicable.
+    """
+    reports: dict[str, str] = {}
+    for path, _report, _record, _decision in resolved:
+        relative = workspace_relative(path, workspace_root)
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise CallsiteDecisionError(
+                f"cannot read C_static report {path} for the decision batch manifest: {e}"
+            )
+        reports[relative] = _sha256_bytes(data)
+    return {
+        "version": CALLSITE_BATCH_MANIFEST_VERSION,
+        "decisions": _manifest_decisions(resolved),
+        "reports": dict(sorted(reports.items())),
+    }
+
+
+def manifest_problem(manifest: object) -> str | None:
+    """Why *manifest* is not a usable version-1 decision batch, or None.
+
+    A record that predates #296 (or one hand-built to avoid the binding) has
+    no manifest and is refused rather than treated as authorizing anything.
+    """
+    if not isinstance(manifest, dict):
+        return "the verification record carries no call-site decision batch manifest"
+    if set(manifest) != _MANIFEST_FIELDS:
+        return (
+            f"the call-site decision batch manifest fields are {sorted(manifest)!r}, expected "
+            f"{sorted(_MANIFEST_FIELDS)!r}"
+        )
+    if manifest.get("version") != CALLSITE_BATCH_MANIFEST_VERSION:
+        return (
+            f"the call-site decision batch manifest version {manifest.get('version')!r} is not "
+            f"{CALLSITE_BATCH_MANIFEST_VERSION!r}"
+        )
+    decisions = manifest.get("decisions")
+    if not isinstance(decisions, list) or not decisions:
+        return "the call-site decision batch manifest carries no decisions"
+    for index, decision in enumerate(decisions):
+        if not isinstance(decision, dict) or set(decision) != _LEDGER_DECISION_FIELDS:
+            return f"call-site decision batch manifest decisions[{index}] is malformed"
+        if not all(
+            isinstance(decision.get(field), str) and decision.get(field).strip()
+            for field in _LEDGER_DECISION_FIELDS
+        ):
+            return f"call-site decision batch manifest decisions[{index}] has an empty field"
+        if decision.get("risk_tier") not in DECISION_TIERS:
+            return (
+                f"call-site decision batch manifest decisions[{index}] tier "
+                f"{decision.get('risk_tier')!r} is not a decision tier"
+            )
+    reports = manifest.get("reports")
+    if not isinstance(reports, dict) or not reports:
+        return "the call-site decision batch manifest carries no C_static report bindings"
+    for relative, digest in reports.items():
+        if not isinstance(relative, str) or not relative.strip() or Path(relative).is_absolute():
+            return (
+                f"call-site decision batch manifest report path {relative!r} is not "
+                "workspace-relative"
+            )
+        parts = Path(relative).parts
+        if any(part in ("..", "") for part in parts):
+            return (
+                f"call-site decision batch manifest report path {relative!r} escapes the "
+                "workspace"
+            )
+        if not _valid_sha256(digest):
+            return (
+                f"call-site decision batch manifest report {relative!r} has an invalid "
+                f"SHA-256 {digest!r}"
+            )
+    return None
+
+
+def _normalized_manifest(manifest: dict) -> dict:
+    return {
+        "version": manifest["version"],
+        "decisions": sorted(
+            manifest["decisions"],
+            key=lambda item: (item["report_id"], item["callsite_id"]),
+        ),
+        "reports": dict(sorted(manifest["reports"].items())),
+    }
+
+
+def manifest_mismatch(expected: dict, recorded: dict) -> str | None:
+    """The one line naming why *recorded* does not authorize *expected*.
+
+    Compares the whole binding, not just one field: a changed rationale, an
+    added or removed target, a different report path and changed report bytes
+    all refuse, rather than applying the part that happens to still match.
+    """
+    expected = _normalized_manifest(expected)
+    recorded = _normalized_manifest(recorded)
+    if recorded["version"] != expected["version"]:
+        return (
+            f"the verification record's decision batch version {recorded['version']!r} is not "
+            f"{expected['version']!r}"
+        )
+    if recorded["decisions"] != expected["decisions"]:
+        recorded_keys = {
+            (item["report_id"], item["callsite_id"]): item for item in recorded["decisions"]
+        }
+        expected_keys = {
+            (item["report_id"], item["callsite_id"]): item for item in expected["decisions"]
+        }
+        added = sorted(set(recorded_keys) - set(expected_keys))
+        removed = sorted(set(expected_keys) - set(recorded_keys))
+        changed = sorted(
+            key
+            for key in set(recorded_keys) & set(expected_keys)
+            if recorded_keys[key] != expected_keys[key]
+        )
+        details: list[str] = []
+        if added:
+            details.append(f"verification batch adds {added!r}")
+        if removed:
+            details.append(f"verification batch omits {removed!r}")
+        if changed:
+            details.append(f"decision changed for {changed!r}")
+        return (
+            "the verification record does not authorize this decision batch: "
+            + "; ".join(details or ["the resolved decision set differs"])
+        )
+    if recorded["reports"] != expected["reports"]:
+        added = sorted(set(recorded["reports"]) - set(expected["reports"]))
+        removed = sorted(set(expected["reports"]) - set(recorded["reports"]))
+        changed = sorted(
+            relative
+            for relative in set(recorded["reports"]) & set(expected["reports"])
+            if recorded["reports"][relative] != expected["reports"][relative]
+        )
+        details = []
+        if added:
+            details.append(f"verification batch pins extra report(s) {added!r}")
+        if removed:
+            details.append(f"verification batch omits report(s) {removed!r}")
+        if changed:
+            details.append(f"C_static report bytes changed for {changed!r}")
+        return (
+            "the verification record's C_static report binding does not match the current "
+            "reports: " + "; ".join(details or ["the report set differs"])
+        )
+    return None
+
+
+def resolve_decision_batch(
+    workspace_root: Path,
+    reports: list[tuple[Path, dict]],
+    decisions: list[dict],
+) -> tuple[list[tuple[Path, dict, dict, dict]], dict]:
+    """Resolve decisions against reports and return them with their manifest.
+
+    Public so ``verify-stage`` builds the manifest the writer will recompute;
+    both sides call this one function, so the record and the consumption check
+    cannot drift apart.
+    """
+    resolved = _resolve_targets(decisions, reports)
+    return resolved, batch_manifest(workspace_root, resolved)
+
+
 def _report_index(reports: list[tuple[Path, dict]]) -> tuple[dict, dict]:
     by_identity: dict[tuple[str, str], tuple[Path, dict, dict]] = {}
     by_callsite: dict[str, list[tuple[str, Path, dict, dict]]] = {}
@@ -366,14 +591,16 @@ def _validate_verifier_lane(
     reviewer: str,
     verification_record: dict | None,
     policy,
-) -> tuple[str, str]:
-    """Validate the chainlink #292 low-tier call-site verifier lane.
+) -> tuple[str, str, dict]:
+    """Validate the chainlink #292/#296 low-tier call-site verifier lane.
 
-    Returns the ``(verification_id, policy_sha256)`` the decision must carry.
-    Refuses anything that would widen it: a non-low decision, a policy that
-    does not allow low-tier call-site decisions, a missing/non-passing
-    record, a different policy, a record that is not itself a low-tier
-    verification, or an author/verifier split that is not separated.
+    Returns the ``(verification_id, policy_sha256, batch_manifest)`` the
+    decision must carry. Refuses anything that would widen it: a non-low
+    decision, a policy that does not allow low-tier call-site decisions, a
+    missing/non-passing record, a different policy, a record that is not
+    itself a stage-8a low-tier ``callsite-risk-decision`` verification, a
+    record with no #296 batch manifest, or an author/verifier split that is
+    not separated.
     """
     # Lazy import keeps this module usable by callers that do not load the
     # whole acceptance-policy engine (and avoids a module-level cycle through
@@ -416,17 +643,40 @@ def _validate_verifier_lane(
             f"verification record {verification_record.get('verification_id')!r} is {result!r}, "
             "not 'pass'; it cannot authorize a call-site decision"
         )
+    if verification_record.get("stage") != CALLSITE_DECISION_STAGE:
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} is stage "
+            f"{verification_record.get('stage')!r}, not {CALLSITE_DECISION_STAGE!r}; a "
+            "call-site verifier decision must come from `verify-stage "
+            f"{CALLSITE_DECISION_STAGE} --decisions <file>`"
+        )
     artifact = verification_record.get("artifact") or {}
     if not isinstance(artifact, dict) or not artifact.get("path"):
         raise CallsiteDecisionError(
             f"verification record {verification_record.get('verification_id')!r} carries no "
             "artifact binding; it cannot authorize a call-site decision"
         )
+    if artifact.get("kind") != CALLSITE_POLICY_KIND:
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} is for artifact "
+            f"kind {artifact.get('kind')!r}, not {CALLSITE_POLICY_KIND!r}; an unrelated "
+            "verification cannot authorize a call-site decision (chainlink #296)"
+        )
     if artifact.get("risk_tier") != VERIFIER_AGENT_MAX_TIER:
         raise CallsiteDecisionError(
             f"verification record {verification_record.get('verification_id')!r} is for "
             f"{artifact.get('risk_tier')!r} risk, not a low-tier artifact; a low-tier call-site "
             "decision needs a low-tier verification"
+        )
+    inputs = verification_record.get("inputs")
+    manifest = (
+        inputs.get(CALLSITE_BATCH_MANIFEST_FIELD) if isinstance(inputs, dict) else None
+    )
+    problem = manifest_problem(manifest)
+    if problem is not None:
+        raise CallsiteDecisionError(
+            f"verification record {verification_record.get('verification_id')!r} does not bind a "
+            f"call-site decision batch: {problem} (chainlink #296)"
         )
     recorded_policy = verification_record.get("policy") or {}
     if policy.sha256 is None or recorded_policy.get("sha256") != policy.sha256:
@@ -457,7 +707,63 @@ def _validate_verifier_lane(
         raise CallsiteDecisionError(
             f"the verification record does not prove OS separation: {separation_error}"
         )
-    return verification_record["verification_id"], policy.sha256
+    return verification_record["verification_id"], policy.sha256, manifest
+
+
+@contextlib.contextmanager
+def _decision_lock(workspace_root: Path, log_path: Path | None = None):
+    """Exclusive lock across the whole consume-a-batch critical section.
+
+    The replay check, the fresh report revalidation, the writes and the
+    ledger append must not interleave with another writer, or two callers can
+    both read "not consumed yet" and append two entries for one verification
+    record (chainlink #296).
+    """
+    log_path = log_path or decision_log_path(workspace_root)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = log_path.with_name(log_path.name + ".lock")
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _revalidated_reports(
+    workspace_root: Path, manifest: dict
+) -> list[tuple[Path, dict]]:
+    """Read the reports the manifest pinned, refusing any byte change.
+
+    Called under the decision lock, immediately before mutation. The manifest
+    hash is the pre-write state the verifier saw; a report that changed after
+    verification (or a path that now points somewhere else) is stale and the
+    batch is refused.
+    """
+    reports: list[tuple[Path, dict]] = []
+    for relative, expected in sorted(manifest["reports"].items()):
+        path = workspace_root / relative
+        try:
+            data = path.read_bytes()
+        except OSError as e:
+            raise CallsiteDecisionError(
+                f"C_static report {relative} pinned by the verification record cannot be read: {e}"
+            )
+        actual = _sha256_bytes(data)
+        if actual != expected:
+            raise CallsiteDecisionError(
+                f"C_static report {relative} changed after verification (pinned {expected}, "
+                f"now {actual}); re-run verify-stage over the current report before deciding"
+            )
+        try:
+            report = json.loads(data)
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise CallsiteDecisionError(
+                f"C_static report {relative} pinned by the verification record is no longer valid "
+                f"JSON: {e}"
+            )
+        reports.append((path, report))
+    return reports
 
 
 def apply_decisions(
@@ -500,8 +806,9 @@ def apply_decisions(
 
     verification_id: str | None = None
     policy_sha256: str | None = None
+    batch: dict | None = None
     if issuer_kind == ISSUER_KIND_VERIFIER_AGENT:
-        verification_id, policy_sha256 = _validate_verifier_lane(
+        verification_id, policy_sha256, batch = _validate_verifier_lane(
             decisions, reviewer, verification_record, policy
         )
     elif verification_record is not None or policy is not None:
@@ -510,30 +817,64 @@ def apply_decisions(
             "a human call-site decision does not claim an agent verification"
         )
 
-    resolved = _resolve_targets(decisions, reports)
+    # Resolve the targets and build the manifest the verification record must
+    # exactly authorize. This runs before mutation; for the agent lane the
+    # recorded manifest is compared here, and again from freshly read reports
+    # under the lock before anything is written (chainlink #296).
+    if batch is not None:
+        # An early read-only consumption check gives a replay the honest
+        # "already consumed" refusal even when the first write also changed the
+        # reports the record pins. The authoritative check is repeated under
+        # the lock below, so a race cannot slip through.
+        existing_entries, problems = _read_entries(log_path)
+        if problems:
+            raise CallsiteDecisionError(
+                "the call-site decision ledger is corrupt, so a verification record's "
+                "consumption cannot be proven; fix the ledger before deciding:\n"
+                + "\n".join(f"  - {problem}" for problem in problems)
+            )
+        if any(
+            existing.get("verification_id") == verification_id
+            for existing in existing_entries
+        ):
+            raise CallsiteDecisionError(
+                f"verification record {verification_id!r} has already been consumed by a "
+                "recorded call-site decision; one verification authorizes exactly one "
+                "decision batch (chainlink #296)"
+            )
 
-    affected: dict[Path, dict] = {}
-    originals: dict[Path, str] = {}
-    for path, report, record, decision in resolved:
-        if path not in affected:
-            affected[path] = report
-            try:
-                originals[path] = path.read_text()
-            except OSError as e:
-                raise CallsiteDecisionError(
-                    f"C_static report {path} cannot be read before writing: {e}"
-                )
-        record["risk_tier"] = decision["risk_tier"]
-        record["risk_tier_source"] = "human"
-        review = {
-            "reviewer": reviewer,
-            "reviewed_at": decided_at,
-            "rationale": decision["rationale"],
-        }
-        if verification_id is not None:
-            review["verification_id"] = verification_id
-            review["policy_sha256"] = policy_sha256
-        record["risk_review"] = review
+    resolved, expected_batch = resolve_decision_batch(workspace_root, reports, decisions)
+    if batch is not None:
+        mismatch = manifest_mismatch(expected_batch, batch)
+        if mismatch is not None:
+            raise CallsiteDecisionError(f"{mismatch} (chainlink #296)")
+
+    def _stage_decisions(
+        current: list[tuple[Path, dict, dict, dict]],
+    ) -> tuple[dict[Path, dict], dict[Path, str]]:
+        affected_reports: dict[Path, dict] = {}
+        original_texts: dict[Path, str] = {}
+        for path, report, record, decision in current:
+            if path not in affected_reports:
+                affected_reports[path] = report
+                try:
+                    original_texts[path] = path.read_text()
+                except OSError as e:
+                    raise CallsiteDecisionError(
+                        f"C_static report {path} cannot be read before writing: {e}"
+                    )
+            record["risk_tier"] = decision["risk_tier"]
+            record["risk_tier_source"] = "human"
+            review = {
+                "reviewer": reviewer,
+                "reviewed_at": decided_at,
+                "rationale": decision["rationale"],
+            }
+            if verification_id is not None:
+                review["verification_id"] = verification_id
+                review["policy_sha256"] = policy_sha256
+            record["risk_review"] = review
+        return affected_reports, original_texts
 
     entry = _ledger_entry(
         reviewer,
@@ -544,33 +885,64 @@ def apply_decisions(
         policy_sha256=policy_sha256,
     )
 
-    log_existed = log_path.exists()
-    original_size = log_path.stat().st_size if log_existed else 0
-    written: list[Path] = []
-    try:
-        for path, report in sorted(affected.items(), key=lambda item: str(item[0])):
-            write_atomically(path, json.dumps(report, indent=2) + "\n")
-            written.append(path)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        with log_path.open("a") as stream:
-            stream.write(json.dumps(entry) + "\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-    except BaseException:
-        for path in written:
+    # The whole consume-a-batch critical section is one workspace lock: the
+    # replay check, the fresh report revalidation, the writes and the ledger
+    # append. Two callers with the same verification record therefore cannot
+    # both observe "unconsumed" and double-consume it (chainlink #296).
+    with _decision_lock(workspace_root, log_path):
+        if batch is not None:
+            entries, problems = _read_entries(log_path)
+            if problems:
+                raise CallsiteDecisionError(
+                    "the call-site decision ledger is corrupt, so a verification record's "
+                    "consumption cannot be proven; fix the ledger before deciding:\n"
+                    + "\n".join(f"  - {problem}" for problem in problems)
+                )
+            if any(
+                existing.get("verification_id") == verification_id for existing in entries
+            ):
+                raise CallsiteDecisionError(
+                    f"verification record {verification_id!r} has already been consumed by a "
+                    "recorded call-site decision; one verification authorizes exactly one "
+                    "decision batch (chainlink #296)"
+                )
+            fresh_reports = _revalidated_reports(workspace_root, batch)
+            fresh_resolved, fresh_batch = resolve_decision_batch(
+                workspace_root, fresh_reports, decisions
+            )
+            mismatch = manifest_mismatch(fresh_batch, batch)
+            if mismatch is not None:
+                raise CallsiteDecisionError(f"{mismatch} (chainlink #296)")
+            resolved = fresh_resolved
+
+        affected, originals = _stage_decisions(resolved)
+        log_existed = log_path.exists()
+        original_size = log_path.stat().st_size if log_existed else 0
+        written: list[Path] = []
+        try:
+            for path, report in sorted(affected.items(), key=lambda item: str(item[0])):
+                write_atomically(path, json.dumps(report, indent=2) + "\n")
+                written.append(path)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a") as stream:
+                stream.write(json.dumps(entry) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            for path in written:
+                try:
+                    write_atomically(path, originals[path])
+                except OSError:
+                    pass
             try:
-                write_atomically(path, originals[path])
+                if log_existed:
+                    with log_path.open("r+") as stream:
+                        stream.truncate(original_size)
+                else:
+                    log_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            if log_existed:
-                with log_path.open("r+") as stream:
-                    stream.truncate(original_size)
-            else:
-                log_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+            raise
     return entry, len(affected)
 
 

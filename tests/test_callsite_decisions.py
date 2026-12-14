@@ -13,24 +13,27 @@ import json
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
-import pipeline  # noqa: E402
 import acceptance_policy  # noqa: E402
+import callsite_decisions  # noqa: E402
+import pipeline  # noqa: E402
 from callsite_decisions import (  # noqa: E402
-    CallsiteDecisionError,
     DECISION_LOG_RELATIVE,
+    CallsiteDecisionError,
     apply_decisions,
     decision_log_path,
     decisions_hash,
     load_decisions_file,
     parse_decisions,
+    resolve_decision_batch,
 )
 from extract_c_static import extract_crate  # noqa: E402
 from validate_callsites import (  # noqa: E402
@@ -215,10 +218,12 @@ class DecisionWorkspaceTest(unittest.TestCase):
         verifier_uid=1001,
         author_uid=1000,
         policy_sha=None,
+        stage="stage-8a",
     ):
         return {
             "kind": "ligature.verification-record",
             "verification_id": "VR-" + "a" * 16,
+            "stage": stage,
             "result": "pass",
             "artifact": {
                 "path": "ci/results/c_static/crates_scheduler.json",
@@ -238,19 +243,32 @@ class DecisionWorkspaceTest(unittest.TestCase):
                 "uid": verifier_uid,
                 "username": "verifier",
             },
+            "inputs": {},
             "policy": {
                 "path": policy.rel_path,
                 "sha256": policy_sha or policy.sha256,
             },
         }
 
-    def apply_as_verifier(self, policy, record, *, tier="low", reviewer="verifier-01"):
+    def attach_batch(self, record) -> None:
+        reports = load_reports(self.workspace, require_decision_provenance=False)
+        _resolved, batch = resolve_decision_batch(
+            self.workspace, reports, load_decisions_file(self.decisions_path)
+        )
+        record.setdefault("inputs", {})["callsite_decisions"] = batch
+
+    def apply_as_verifier(
+        self, policy, record, *, tier="low", reviewer="verifier-01", manifest=True,
+        rationale="low-risk helper",
+    ):
         self.write_decisions(
             *[
-                {"callsite_id": callsite_id, "tier": tier, "rationale": "low-risk helper"}
+                {"callsite_id": callsite_id, "tier": tier, "rationale": rationale}
                 for callsite_id in self.unresolved_ids()
             ]
         )
+        if manifest:
+            self.attach_batch(record)
         with mock.patch.object(
             acceptance_policy,
             "current_os_identity",
@@ -352,6 +370,175 @@ class DecisionWorkspaceTest(unittest.TestCase):
         record["result"] = "fail"
         with self.assertRaisesRegex(CallsiteDecisionError, "not 'pass'"):
             self.apply_as_verifier(policy, record)
+
+    # -- chainlink #296: one verification authorizes one exact batch ---------
+    def test_a_wrong_artifact_kind_cannot_authorize_a_callsite_batch(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy, kind="concept")
+        with self.assertRaisesRegex(CallsiteDecisionError, "not 'callsite-risk-decision'"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_wrong_stage_cannot_authorize_a_callsite_batch(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy, stage="stage-3")
+        with self.assertRaisesRegex(CallsiteDecisionError, "stage-8a"):
+            self.apply_as_verifier(policy, record)
+
+    def test_a_record_without_a_batch_manifest_is_refused(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        with self.assertRaisesRegex(CallsiteDecisionError, "does not bind a call-site decision batch"):
+            self.apply_as_verifier(policy, record, manifest=False)
+
+    def test_a_changed_rationale_is_not_authorized(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        record["inputs"]["callsite_decisions"]["decisions"][0]["rationale"] = "something else"
+        before = self.report_path.read_text()
+        with self.assertRaisesRegex(CallsiteDecisionError, "does not authorize this decision batch"):
+            self.apply_as_verifier(policy, record, manifest=False)
+        self.assertEqual(self.report_path.read_text(), before)
+
+    def test_an_added_target_is_not_authorized(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        record["inputs"]["callsite_decisions"]["decisions"].append({
+            "report_id": "crates_scheduler",
+            "callsite_id": "CS-EXTRA-999",
+            "risk_tier": "low",
+            "rationale": "not in the batch the verifier saw",
+        })
+        with self.assertRaisesRegex(CallsiteDecisionError, "adds"):
+            self.apply_as_verifier(policy, record, manifest=False)
+
+    def test_a_removed_target_is_not_authorized(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        record["inputs"]["callsite_decisions"]["decisions"].pop()
+        with self.assertRaisesRegex(CallsiteDecisionError, "omits"):
+            self.apply_as_verifier(policy, record, manifest=False)
+
+    def test_changed_report_bytes_are_not_authorized(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        report = json.loads(self.report_path.read_text())
+        # A semantic no-op rewrite still changes the bytes the verifier pinned.
+        self.report_path.write_text(json.dumps(report, indent=4) + "\n")
+        with self.assertRaisesRegex(CallsiteDecisionError, "report bytes changed|binding does not match"):
+            self.apply_as_verifier(policy, record, manifest=False, rationale="reviewed as low")
+
+    def test_a_changed_report_path_is_not_authorized(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        reports = record["inputs"]["callsite_decisions"]["reports"]
+        digest = next(iter(reports.values()))
+        reports["ci/results/c_static/somewhere_else.json"] = digest
+        with self.assertRaisesRegex(CallsiteDecisionError, "report binding does not match|pins extra"):
+            self.apply_as_verifier(policy, record, manifest=False, rationale="reviewed as low")
+
+    def test_a_corrupt_ledger_fails_closed(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        decision_log_path(self.workspace).parent.mkdir(parents=True, exist_ok=True)
+        decision_log_path(self.workspace).write_text("{not json}\n")
+        with self.assertRaisesRegex(CallsiteDecisionError, "ledger is corrupt"):
+            self.apply_as_verifier(policy, record, manifest=False, rationale="reviewed as low")
+
+    def test_a_consumed_verification_cannot_be_replayed(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.apply_as_verifier(policy, record)
+        with self.assertRaisesRegex(CallsiteDecisionError, "already been consumed"):
+            self.apply_as_verifier(policy, record)
+
+    def test_concurrent_consumption_records_only_one_decision(self):
+        policy = self.verifier_policy()
+        record = self.verification_record(policy)
+        self.write_decisions(*[
+            {"callsite_id": callsite_id, "tier": "low", "rationale": "reviewed as low"}
+            for callsite_id in self.unresolved_ids()
+        ])
+        self.attach_batch(record)
+        real_lock = callsite_decisions._decision_lock
+        barrier = threading.Barrier(2)
+
+        @contextmanager
+        def gated_lock(workspace_root, log_path=None):
+            # Both threads resolve and compare the batch before either enters
+            # the critical section, so the second must observe the first's
+            # ledger append.
+            barrier.wait(timeout=10)
+            with real_lock(workspace_root, log_path):
+                yield
+
+        outcomes: list[str] = []
+
+        def worker():
+            try:
+                with mock.patch.object(
+                    acceptance_policy,
+                    "current_os_identity",
+                    return_value={"uid": 1001, "username": "verifier"},
+                ):
+                    apply_decisions(
+                        workspace_root=self.workspace,
+                        reports=load_reports(
+                            self.workspace, require_decision_provenance=False
+                        ),
+                        decisions=load_decisions_file(self.decisions_path),
+                        reviewer="verifier-01",
+                        issuer_kind="verifier-agent",
+                        decided_at="2026-11-18",
+                        verification_record=record,
+                        policy=policy,
+                    )
+                outcomes.append("recorded")
+            except CallsiteDecisionError as exc:
+                outcomes.append(str(exc))
+
+        with mock.patch.object(callsite_decisions, "_decision_lock", gated_lock):
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=20)
+
+        self.assertEqual(sorted(outcomes).count("recorded"), 1, outcomes)
+        self.assertTrue(
+            any("already been consumed" in outcome for outcome in outcomes), outcomes
+        )
+        ledger = decision_log_path(self.workspace).read_text().splitlines()
+        self.assertEqual(len([line for line in ledger if line.strip()]), 1)
 
     def test_a_report_that_loses_the_verifier_evidence_is_a_gap(self):
         policy = self.verifier_policy()

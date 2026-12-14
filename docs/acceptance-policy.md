@@ -428,7 +428,7 @@ the same path -- still authorizes nothing (chainlink #286). For an
 "every implemented check passed" rule, so a grant backed by a `not-applicable`
 gate is inert (chainlink #292).
 
-### Low-tier call-site decisions under policy (chainlink #292, #295)
+### Low-tier call-site decisions under policy (chainlink #292, #295, #296)
 
 `decide-callsites --issuer-kind verifier-agent --verification-id VR-…
 --policy PATH` records **low-tier** call-site decisions only. It requires a
@@ -437,11 +437,33 @@ passing, OS-separated verification record for a low-tier artifact under that
 same policy; `--reviewer` must be the record's verifier. The rule is consumed
 in the `CALLSITE_DECISION` policy lane, so a stage-artifact rule cannot
 authorize this lane and this rule cannot approve a draft or issue a write
-grant (the `ARTIFACT_APPROVAL` lane sees `human-required`). The report's
-`risk_review` and the `ci/results/callsite_decisions.jsonl` entry carry the
-verification record id and policy hash, both bound by the entry's hash. A
-batch containing any `medium`, `high` or `critical` decision is refused for
-the agent lane, as is a report that later loses the evidence (G1b
+grant (the `ARTIFACT_APPROVAL` lane sees `human-required`).
+
+Chainlink #296 makes the record specific to one decision batch. The record
+must come from `ligature verify-stage stage-8a --decisions <file>
+[--artifact <c_static-report>]` and carry
+`artifact.kind == "callsite-risk-decision"`, `artifact.risk_tier == "low"`,
+`stage == "stage-8a"` and `inputs.callsite_decisions`, a versioned manifest of
+the resolved, canonically sorted `(report_id, callsite_id, risk_tier,
+rationale)` set plus every affected C_static report's workspace-relative path
+and pre-write SHA-256. `decide-callsites` recomputes that manifest after
+resolving the decisions, and again from freshly read reports under the
+workspace lock immediately before mutation. A record for an unrelated
+artifact, a legacy record with no manifest, a changed rationale, an
+added/removed target, changed report bytes or a changed report path is
+refused. Each verification record authorizes exactly one batch: a
+`verification_id` already present in `ci/results/callsite_decisions.jsonl` is
+a replay, and a corrupt ledger fails closed. The replay check, report
+revalidation, report writes and ledger append are serialized under one lock,
+so two concurrent callers cannot both consume the same record. The manifest
+proves that the recorded decision set and report state are exactly what the
+verifier attested; it does not make a separated verifier's substantive
+classification correct, which remains a review-quality question.
+
+The report's `risk_review` and the `ci/results/callsite_decisions.jsonl` entry
+carry the verification record id and policy hash, both bound by the entry's
+hash. A batch containing any `medium`, `high` or `critical` decision is
+refused for the agent lane, as is a report that later loses the evidence (G1b
 `decision_gaps`). When the signed `spot_check_rate` samples the verification,
 the decision is not written until `spot-check-approval` records a human
 `confirm`, exactly like a sampled `approve-stage` approval. The default
@@ -587,6 +609,17 @@ Implemented now:
     never auto. Cross-lane requests return `human-required`; an omitted or
     unknown lane raises. The signed policy schema and signature format are
     unchanged.
+14. #296 batch binding and one-shot consumption:
+    `verify-stage stage-8a --decisions <file>` records the resolved batch and
+    each affected C_static report's pre-write SHA-256 in
+    `inputs.callsite_decisions`; `decide-callsites --issuer-kind
+    verifier-agent` requires that exact manifest (wrong kind, missing
+    manifest, changed rationale/target/report bytes or path all refuse) and
+    rejects a `verification_id` already present in
+    `ci/results/callsite_decisions.jsonl`. The replay check, report
+    revalidation, writes and ledger append run under one workspace lock, so
+    concurrent callers consume the record exactly once; a corrupt ledger
+    fails closed.
 
 Deferred, explicitly (not silently weakened):
 

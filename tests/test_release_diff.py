@@ -96,6 +96,7 @@ class ReleaseDiffTest(unittest.TestCase):
         responses: dict[str, dict],
         *,
         supports_no_revalidate: bool = True,
+        supports_migrate_upgrade: bool = True,
     ) -> Path:
         release = self.root / name
         (release / "responses").mkdir(parents=True, exist_ok=True)
@@ -109,6 +110,8 @@ class ReleaseDiffTest(unittest.TestCase):
         launcher.chmod(0o755)
         if not supports_no_revalidate:
             (release / "no-no-revalidate").write_text("", encoding="utf-8")
+        if not supports_migrate_upgrade:
+            (release / "no-migrate-upgrade").write_text("", encoding="utf-8")
         for project, payload in responses.items():
             (release / "responses" / f"{project}.json").write_text(
                 json.dumps(payload), encoding="utf-8"
@@ -538,6 +541,196 @@ class ReleaseDiffTest(unittest.TestCase):
                 "dedup_key": "g14:alpha::cluster:c-static",
             },
         )
+
+
+    def _installed_pilot(self):
+        pilot = self.make_repo(
+            self.root / "installed-pilot",
+            {
+                "project-descriptor.json": json.dumps({"schema_version": "1.0"}),
+                "ci/manifest/installation.json": json.dumps({"mode": "port"}) + "\n",
+            },
+        )
+        commit = subprocess.check_output(
+            ["git", "-C", str(pilot), "rev-parse", "HEAD"], text=True
+        ).strip()
+        return pilot, commit
+
+    def test_initialized_export_reinstall_opt_out_skips_auto_repin(self):
+        payload = document(0, findings=[finding("info")])
+        init_ok = document(0)
+        baseline = self.make_release(
+            "v1.5.2", {"alpha": payload, "clean": init_ok}
+        )
+        candidate = self.make_release(
+            "v1.6.0", {"alpha": payload, "clean": init_ok}
+        )
+        pilot, commit = self._installed_pilot()
+        for opt_out in (None, {"mode": "none"}):
+            with self.subTest(reinstall=opt_out):
+                self.argv_log.unlink(missing_ok=True)
+                corpus = self.root / "corpus-opt-out.json"
+                corpus.write_text(
+                    json.dumps(
+                        [
+                            {
+                                "name": "alpha",
+                                "root": str(pilot),
+                                "commit": commit,
+                                "reinstall": opt_out,
+                            }
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                code, report, _ = self.run_gate(
+                    baseline,
+                    candidate,
+                    corpus,
+                    environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
+                )
+                self.assertEqual(code, 0, report)
+                upgrades = [
+                    record
+                    for record in self.logged_args()
+                    if "migrate" in record["args"]
+                ]
+                self.assertEqual(upgrades, [])
+
+    def test_auto_repin_requires_bundle_to_advertise_migrate_upgrade(self):
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release(
+            "v1.5.2", {"alpha": payload}, supports_migrate_upgrade=False
+        )
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        pilot, commit = self._installed_pilot()
+        corpus = self.root / "corpus-installed.json"
+        corpus.write_text(
+            json.dumps(
+                [{"name": "alpha", "root": str(pilot), "commit": commit}]
+            ),
+            encoding="utf-8",
+        )
+        code, report, _ = self.run_gate(
+            baseline,
+            candidate,
+            corpus,
+            environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
+        )
+        self.assertEqual(code, 0, report)
+        upgrades = [
+            record for record in self.logged_args() if "migrate" in record["args"]
+        ]
+        self.assertEqual(len(upgrades), 1, upgrades)
+        self.assertEqual(upgrades[0]["release"], "v1.6.0")
+
+    def test_corpus_archive_is_written_when_regeneration_blocks(self):
+        import release_diff_corpus as corpus
+
+        golden = self.root / "golden-blocked"
+        shutil.copytree(FIXTURE_ROOT / "repo_corpus", golden)
+        changed = golden / "cases" / "clean" / "crates" / "alpha-core" / "src" / "lib.rs"
+        changed.write_text(changed.read_text(encoding="utf-8") + "// drift\n", encoding="utf-8")
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "blocked-archive"
+        code = corpus.run_gate(
+            baseline=Path(baseline),
+            candidate=Path(candidate),
+            golden_root=golden,
+            allowlist=None,
+            out=None,
+            archive=archive,
+            timeout=10,
+            quiet=True,
+        )
+        self.assertEqual(code, 1)
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report.get("problems") or report.get("blocked_reason"))
+        hashes = json.loads((archive / "bundle-hashes.json").read_text(encoding="utf-8"))
+        self.assertIn("baseline", hashes)
+        self.assertIn("corpus", hashes)
+
+    def test_corpus_archive_is_written_when_release_diff_cannot_run(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release(
+            "v1.5.2", {"clean": payload}, supports_no_revalidate=False
+        )
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "early-archive"
+        out = io.StringIO()
+        with redirect_stderr(out):
+            code = corpus.run_gate(
+                baseline=Path(baseline),
+                candidate=Path(candidate),
+                golden_root=FIXTURE_ROOT / "repo_corpus",
+                allowlist=None,
+                out=None,
+                archive=archive,
+                timeout=10,
+                quiet=True,
+            )
+        self.assertEqual(code, 2)
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report.get("problems") or report.get("blocked_reason"))
+        self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_gate_prints_blocked_line_when_report_fails_without_problems(self):
+        import release_diff_corpus as corpus
+
+        expected = json.loads(
+            (FIXTURE_ROOT / "repo_corpus" / "expected.json").read_text(encoding="utf-8")
+        )["cases"]
+        responses = {}
+        for name, record in expected.items():
+            base = record["baseline"]
+            responses[name] = {
+                "result": {
+                    "exit_code": base["reported_exit_code"],
+                    "conditions": base["conditions"],
+                },
+                "findings": base["findings"],
+            }
+        baseline = self.make_release("v1.5.2", responses)
+        candidate = self.make_release("v1.6.0", responses)
+        allowlist = self.root / "stale-allowlist.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "entries": [
+                        {
+                            "id": "stale-entry",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.run_gate(
+                baseline=Path(baseline),
+                candidate=Path(candidate),
+                golden_root=FIXTURE_ROOT / "repo_corpus",
+                allowlist=allowlist,
+                out=None,
+                archive=None,
+                timeout=10,
+                quiet=False,
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("blocked:", err.getvalue())
 
 
 class CheckNoRevalidateFlagTest(unittest.TestCase):

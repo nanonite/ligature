@@ -52,7 +52,9 @@ Each case runs through `scripts/release_diff.py` with revalidation off
 export: a corpus entry with `{"reinstall": {"mode": "port", "name": "alpha"}}`
 runs that bundle's `init --mode port --name alpha`, while an export that
 already carries `ci/manifest/installation.json` is re-pinned with that
-bundle's `migrate --upgrade`. This is the chosen fix for the #301 finding
+bundle's `migrate --upgrade` when the bundle advertises the command. A corpus
+entry can opt out of automatic re-pinning with `"reinstall": null` or
+`{"reinstall": {"mode": "none"}}`. This is the chosen fix for the #301 finding
 that a workspace installed by one release diffed as unmapped
 `gate_integrity_failed` / `exit-code 1<->5` / `high gate-integrity:@adjudicator`
 differences under the other release. Reinstall is deterministic, so the
@@ -60,7 +62,9 @@ corpus needs no standing allowlist entry for that expected difference.
 
 The gate writes `release-diff.json` plus `bundle-hashes.json` (both bundles'
 artifact SHA-256 and attested `content_hash`, and the corpus/allowlist hashes)
-into the `--archive` directory. **Publication is blocked** on any of:
+into the `--archive` directory, including a minimal blocked report and the
+bundle hashes when regeneration or bundle input fails before a full report is
+produced. **Publication is blocked** on any of:
 
 * an execution error (a project could not be exported, installed, or checked),
 * an unmapped difference, or

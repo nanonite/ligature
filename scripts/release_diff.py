@@ -51,9 +51,11 @@ without reinstalling reports ``gate_integrity_failed`` in both directions. A
 ``<bundle> --workspace <export> init --mode port --name alpha``; an
 ``{"upgrade": true}`` entry runs ``migrate --upgrade``. An export that already
 contains ``ci/manifest/installation.json`` is re-pinned automatically with
-``migrate --upgrade`` by the running bundle unless ``reinstall`` says
-otherwise, so the comparison measures policy rather than which bundle
-installed the workspace.
+``migrate --upgrade`` by the running bundle when that bundle advertises the
+command, unless ``reinstall`` says otherwise. An explicit ``"reinstall": null``
+or ``{"mode": "none"}`` opts out of the automatic re-pin for that export, so
+the comparison measures policy rather than which bundle installed the
+workspace while still allowing a corpus entry to test an untouched install.
 
 Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``)::
 
@@ -126,6 +128,7 @@ class CorpusEntry:
     root: Path | None = None
     root_env: str | None = None
     reinstall: ReinstallStep | None = None
+    reinstall_opt_out: bool = False
 
     def resolved_root(self, corpus_dir: Path, environ: Mapping[str, str]) -> Path:
         if self.root_env:
@@ -186,36 +189,51 @@ def _load_json(path: Path) -> object:
         raise ReleaseDiffError(f"{path} is not valid JSON: {exc}") from exc
 
 
-def _parse_reinstall(project: str, raw: object) -> ReinstallStep | None:
+def _parse_reinstall(
+    project: str, raw: object, *, present: bool
+) -> tuple[ReinstallStep | None, bool]:
+    """Parse one corpus entry's ``reinstall`` value.
+
+    Returns ``(step, opt_out)``. A missing key leaves automatic re-pinning
+    enabled; an explicit JSON ``null`` or ``{"mode": "none"}`` opts out.
+    """
+    if not present:
+        return None, False
     if raw is None:
-        return None
+        return None, True
     if not isinstance(raw, dict):
-        raise ReleaseDiffError(f"project {project!r}: 'reinstall' must be an object")
+        raise ReleaseDiffError(f"project {project!r}: 'reinstall' must be an object or null")
     allowed = {"mode", "name", "upgrade"}
     unexpected = set(raw) - allowed
     if unexpected:
         raise ReleaseDiffError(
             f"project {project!r}: 'reinstall' has unknown field(s): {sorted(unexpected)}"
         )
+    if raw.get("mode") == "none":
+        if set(raw) != {"mode"}:
+            raise ReleaseDiffError(
+                f"project {project!r}: 'reinstall' mode 'none' takes no other fields"
+            )
+        return None, True
     if raw.get("upgrade") is True:
         if "mode" in raw or "name" in raw:
             raise ReleaseDiffError(
                 f"project {project!r}: 'reinstall' must name either an init mode/name or upgrade, not both"
             )
-        return ReinstallStep(upgrade=True)
+        return ReinstallStep(upgrade=True), False
     if "upgrade" in raw and raw.get("upgrade") is not False:
         raise ReleaseDiffError(f"project {project!r}: 'reinstall.upgrade' must be true or false")
     mode = raw.get("mode")
     name = raw.get("name")
     if not isinstance(mode, str) or mode not in ("greenfield", "port"):
         raise ReleaseDiffError(
-            f"project {project!r}: 'reinstall.mode' must be 'greenfield' or 'port'"
+            f"project {project!r}: 'reinstall.mode' must be 'greenfield', 'port' or 'none'"
         )
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
         raise ReleaseDiffError(
             f"project {project!r}: 'reinstall.name' must match ^[a-z][a-z0-9-]*$"
         )
-    return ReinstallStep(mode=mode, name=name)
+    return ReinstallStep(mode=mode, name=name), False
 
 
 def load_corpus(path: Path) -> list[CorpusEntry]:
@@ -260,7 +278,9 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
             raise ReleaseDiffError(
                 f"project {name!r}: 'descriptor' must be a workspace-relative path inside the export"
             )
-        reinstall = _parse_reinstall(name, raw.get("reinstall"))
+        reinstall, reinstall_opt_out = _parse_reinstall(
+            name, raw.get("reinstall"), present="reinstall" in raw
+        )
         entries.append(
             CorpusEntry(
                 name=name,
@@ -269,6 +289,7 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
                 root=Path(root) if root is not None else None,
                 root_env=root_env,
                 reinstall=reinstall,
+                reinstall_opt_out=reinstall_opt_out,
             )
         )
     return entries
@@ -436,6 +457,22 @@ def _supports_no_revalidate(bundle: Bundle, cwd: Path, timeout: float) -> bool:
         return False
     output = (completed.stdout or "") + (completed.stderr or "")
     return completed.returncode == 0 and NO_REVALIDATE_FLAG in output
+
+
+def _supports_migrate_upgrade(bundle: Bundle, cwd: Path, timeout: float) -> bool:
+    try:
+        completed = subprocess.run(
+            bundle.command() + ["migrate", "--help"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    output = (completed.stdout or "") + (completed.stderr or "")
+    return completed.returncode == 0 and "--upgrade" in output
 
 
 def _run_json(
@@ -683,6 +720,7 @@ def build_report(
         temporary_path = Path(temporary)
         baseline_support = _supports_no_revalidate(baseline, temporary_path, timeout)
         candidate_support = _supports_no_revalidate(candidate, temporary_path, timeout)
+        migrate_upgrade_support: dict[str, bool] = {}
         if not revalidate and not (baseline_support and candidate_support):
             # One side would revalidate (rerun Kani/Verus) while the other
             # does not, so the diff would measure verifier availability, not
@@ -726,11 +764,23 @@ def build_report(
                 try:
                     export_pilot(entry, root, export_dir)
                     step = entry.reinstall
-                    if step is None and (export_dir / "ci" / "manifest" / "installation.json").is_file():
+                    if (
+                        step is None
+                        and not entry.reinstall_opt_out
+                        and (export_dir / "ci" / "manifest" / "installation.json").is_file()
+                    ):
                         # An already-initialized export pins the release that
                         # installed it; re-pin it with the running bundle so
-                        # gate_integrity measures the bundle under test.
-                        step = ReinstallStep(upgrade=True)
+                        # gate_integrity measures the bundle under test, but
+                        # only when the bundle advertises `migrate --upgrade`.
+                        # A corpus entry can opt out explicitly with
+                        # `"reinstall": null` or `{"mode": "none"}`.
+                        if label not in migrate_upgrade_support:
+                            migrate_upgrade_support[label] = _supports_migrate_upgrade(
+                                bundle, temporary_path, timeout
+                            )
+                        if migrate_upgrade_support[label]:
+                            step = ReinstallStep(upgrade=True)
                     if step is not None:
                         try:
                             _run_reinstall(

@@ -446,6 +446,7 @@ REG_VERIFIER_HUMAN = "registered-agent-verifier-is-human-reviewer"
 REG_VERIFIER_UNDECLARED = "registered-agent-verifier-undeclared"
 REG_LEDGER_PROBLEM = "registered-agent-registration-ledger-problem"
 REG_INVALID_TIMESTAMP = "registered-agent-invalid-registration-timestamp"
+REG_RECORD_MALFORMED = "registered-agent-record-malformed"
 
 
 class SeparationFailure(str):
@@ -456,9 +457,10 @@ class SeparationFailure(str):
     while `_find_verification()`/`approve-stage` can branch on `.code`.
     """
 
-    def __new__(cls, code: str, message: str):
+    def __new__(cls, code: str, message: str, *, actor: str | None = None):
         failure = super().__new__(cls, message)
         failure.code = code
+        failure.actor = actor
         return failure
 
 
@@ -714,6 +716,13 @@ def register_agent(
     validated, reason = validate_agent_registration(record)
     if validated is None:  # pragma: no cover -- built above
         raise AcceptanceError(f"refusing to write an invalid agent registration: {reason}")
+    human_reviewers = _workspace_human_reviewer_identities(workspace)
+    if record["identity"] in human_reviewers:
+        raise AcceptanceError(
+            f"register-agent refuses identity {record['identity']!r} for role {record['role']}: "
+            "it is the human reviewer and cannot register as an agent; use a separate agent "
+            "identity or keep this step in the human lane"
+        )
     path = agent_registration_ledger_path(workspace)
     with _jsonl_ledger_lock(path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -787,6 +796,30 @@ def _human_reviewer_identities(policy: Policy | None, descriptor: dict | None) -
     return identities
 
 
+def _workspace_human_reviewer_identities(workspace: Path) -> set[str]:
+    """Human reviewer identities known in *workspace*, best effort.
+
+    Used by `register_agent` to refuse an identity that verify-time would
+    reject as the human reviewer. Missing or unusable descriptor/policy files
+    simply contribute no identity here; verify-time still fails closed.
+    """
+    descriptor: dict | None = None
+    try:
+        loaded = json.loads((workspace / "project-descriptor.json").read_text())
+        if isinstance(loaded, dict):
+            descriptor = loaded
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        descriptor = None
+    policy: Policy | None = None
+    policy_path = workspace / DEFAULT_POLICY_REL
+    if descriptor is not None and policy_path.is_file():
+        try:
+            policy = load_policy(workspace, descriptor, policy_path=policy_path)
+        except (AcceptanceError, OSError):
+            policy = None
+    return _human_reviewer_identities(policy, descriptor)
+
+
 def _registration_remedy(role: str, identity: str, run_id: str) -> str:
     return (
         f"ligature register-agent --role {role} --identity "
@@ -811,7 +844,8 @@ def _registration_actor_error(
             code,
             f"{code}: identity {identity!r} is the human reviewer and cannot register or act "
             f"as the agent {label}; use a separate agent identity declared with "
-            "`ligature register-agent` and keep the review step human-only",
+            "`ligature register-agent` or keep the step in the human lane",
+            actor=role,
         )
     if role == "verifier" and identity not in write_authorization.verifier_agents(descriptor):
         code = REG_VERIFIER_UNDECLARED
@@ -819,7 +853,8 @@ def _registration_actor_error(
             code,
             f"{code}: verifier identity {identity!r} is not declared in "
             "write_set.authorized_verifiers; add it to the descriptor before registering or "
-            "verifying",
+            "verifying, or keep the step in the human lane",
+            actor=role,
         )
     roles_for_identity = {row.get("role") for row in registrations if row.get("identity") == identity}
     if len(roles_for_identity) > 1:
@@ -829,8 +864,9 @@ def _registration_actor_error(
             code,
             f"{code}: identity {identity!r} is registered under more than one role "
             f"({', '.join(sorted(str(r) for r in roles_for_identity if r))}); one identity "
-            "cannot be both author and verifier. Use a distinct identity and register it with "
-            f"`{remedy}`",
+            "cannot be both author and verifier. Use a distinct identity, register it with "
+            f"`{remedy}`, and re-run `ligature verify-stage`",
+            actor=role,
         )
     matching = [
         row
@@ -846,14 +882,18 @@ def _registration_actor_error(
             return SeparationFailure(
                 code,
                 f"{code}: identity {identity!r} run {run_id!r} is registered as {found}, not "
-                f"{role}; register the required role before acting with `{remedy}`",
+                f"{role}; register the required role with `{remedy}` and re-run "
+                "`ligature verify-stage`",
+                actor=role,
             )
         code = REG_AUTHOR_UNREGISTERED if role == "author" else REG_VERIFIER_UNREGISTERED
         remedy = _registration_remedy(role, identity, run_id)
         return SeparationFailure(
             code,
             f"{code}: identity {identity!r} run {run_id!r} has no {role} registration; an agent "
-            f"must declare its role with `{remedy}` before making ligature-related changes",
+            f"must declare its role with `{remedy}` before making ligature-related changes, then "
+            "re-run `ligature verify-stage`",
+            actor=role,
         )
     timestamps: list[datetime] = []
     for row in correct:
@@ -863,7 +903,9 @@ def _registration_actor_error(
                 REG_INVALID_TIMESTAMP,
                 f"{REG_INVALID_TIMESTAMP}: {role} registration {row.get('registration_id')!r} "
                 f"for identity {identity!r} run {run_id!r} has an unreadable registered_at "
-                f"{row.get('registered_at')!r}; re-register with `{_registration_remedy(role, identity, run_id)}`",
+                f"{row.get('registered_at')!r}; re-register with "
+                f"`{_registration_remedy(role, identity, run_id)}` and re-run `ligature verify-stage`",
+                actor=role,
             )
         timestamps.append(stamp)
     if not any(stamp < cutoff for stamp in timestamps):
@@ -875,6 +917,7 @@ def _registration_actor_error(
             f"was logged at {latest.isoformat()}, not before the verification record "
             f"({cutoff.isoformat()}); register with `{remedy}` before the verification runs and "
             "re-run `ligature verify-stage`",
+            actor=role,
         )
     return None
 
@@ -913,10 +956,10 @@ def registered_agent_separation_error(
     verifier_run = verifier.get("run_id")
     if not all(isinstance(value, str) and value for value in (author_identity, verifier_identity, author_run, verifier_run)):
         return SeparationFailure(
-            REG_AUTHOR_UNREGISTERED,
-            "registered-agent separation needs non-empty author and verifier identity and "
-            "run_id values on the verification record; register both actors with "
-            "`ligature register-agent --role author|verifier --identity <id> --run <run>`",
+            REG_RECORD_MALFORMED,
+            f"{REG_RECORD_MALFORMED}: the verification record is missing a non-empty string "
+            "author/verifier identity or run_id; re-run `ligature verify-stage` with both "
+            "identities and run ids to write a complete record",
         )
     if author_identity == verifier_identity:
         code = REG_IDENTITIES_EQUAL
@@ -6703,7 +6746,10 @@ def acceptance_doctor(
                 }
             )
             continue
-        if same_os_user(author, verifier):
+        if (
+            separation_mode != SEPARATION_REGISTERED_AGENT
+            and same_os_user(author, verifier)
+        ):
             same_user_runs.append(
                 {
                     "verification_id": record.get("verification_id"),
@@ -6752,7 +6798,7 @@ def acceptance_doctor(
                 "message": problem,
             }
         )
-    if separation_mode == SEPARATION_REGISTERED_AGENT:
+    if separation_mode == SEPARATION_REGISTERED_AGENT and not registration_problems:
         for record in records:
             failure = registered_agent_separation_error(
                 record.get("author") or {},
@@ -6918,6 +6964,7 @@ def acceptance_doctor(
             "problems": list(registration_problems),
             "unregistered": unregistered_records,
             "role_mismatched": role_mismatched_records,
+            "record_failures": registration_record_failures,
             "without_activity": without_activity,
         },
         "signers_anchor": {

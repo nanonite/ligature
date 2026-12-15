@@ -4046,6 +4046,130 @@ def _revoke_failed_approval_grant(workspace: Path, grant, reason: str) -> str | 
     return None
 
 
+def _verify_stage_command(
+    *,
+    stage: str,
+    target_rel: str,
+    approver: str,
+    approver_run: str,
+    policy_rel: str,
+    risk_tier: str | None = None,
+    author_placeholder: str = "<author-id>",
+    author_run_placeholder: str = "<author-run>",
+) -> str:
+    command = (
+        f"ligature verify-stage {shlex.quote(stage)} "
+        f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(approver)} "
+        f"--verifier-run {shlex.quote(approver_run)} "
+        f"--author {shlex.quote(author_placeholder)} "
+        f"--author-run {shlex.quote(author_run_placeholder)} "
+        "--policy " + shlex.quote(policy_rel)
+    )
+    if risk_tier:
+        command += " --risk-tier " + shlex.quote(risk_tier)
+    return command
+
+
+def _registered_agent_pending_remedy(
+    separation_error: acceptance_policy.SeparationFailure,
+    *,
+    stage: str,
+    target_rel: str,
+    approver: str,
+    approver_run: str,
+    policy_rel: str,
+    risk_tier: str | None = None,
+) -> tuple[str, str]:
+    """The (reason, command) a pending step names for one registered-agent code.
+
+    Each code gets its actual remedy instead of a generic register-agent or
+    verify-stage command. Branch on the structured code/actor only, never on
+    the prose.
+    """
+    code = separation_error.code
+    actor = getattr(separation_error, "actor", None)
+    if actor not in ("author", "verifier"):
+        actor = "author" if "author" in code else "verifier"
+    verify_command = _verify_stage_command(
+        stage=stage,
+        target_rel=target_rel,
+        approver=approver,
+        approver_run=approver_run,
+        policy_rel=policy_rel,
+        risk_tier=risk_tier,
+    )
+    register_command = (
+        f"ligature register-agent --role {actor} --identity <{actor}-id> "
+        f"--run <{actor}-run>"
+    )
+    human_command = (
+        f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+    )
+    reason = str(separation_error)
+    if code in (
+        acceptance_policy.REG_AUTHOR_UNREGISTERED,
+        acceptance_policy.REG_VERIFIER_UNREGISTERED,
+        acceptance_policy.REG_AUTHOR_ROLE_MISMATCH,
+        acceptance_policy.REG_VERIFIER_ROLE_MISMATCH,
+        acceptance_policy.REG_AFTER_RECORD,
+        acceptance_policy.REG_INVALID_TIMESTAMP,
+    ):
+        command = f"{register_command} && {verify_command}"
+    elif code in (
+        acceptance_policy.REG_IDENTITY_CONFLICT,
+        acceptance_policy.REG_IDENTITIES_EQUAL,
+        acceptance_policy.REG_RUNS_EQUAL,
+    ):
+        if code == acceptance_policy.REG_RUNS_EQUAL:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_run_placeholder="<distinct-author-run>",
+            )
+        elif code == acceptance_policy.REG_IDENTITIES_EQUAL:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_placeholder="<distinct-author-id>",
+            )
+        else:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_placeholder="<distinct-author-id>",
+                author_run_placeholder="<distinct-author-run>",
+            )
+        command = distinct_verify
+    elif code in (
+        acceptance_policy.REG_AUTHOR_HUMAN,
+        acceptance_policy.REG_VERIFIER_HUMAN,
+        acceptance_policy.REG_VERIFIER_UNDECLARED,
+    ):
+        command = human_command
+        if "human lane" not in reason:
+            reason += "; edit the descriptor/policy to declare a distinct verifier or use the human lane"
+    elif code in (
+        acceptance_policy.REG_RECORD_MALFORMED,
+        acceptance_policy.REG_LEDGER_PROBLEM,
+    ):
+        command = verify_command
+    else:
+        command = verify_command
+    return reason, command
+
+
 def cmd_approve_stage(args: argparse.Namespace) -> int:
     """`ligature approve-stage <stage> --issue N ...` (chainlink #283).
 
@@ -4236,31 +4360,15 @@ def cmd_approve_stage(args: argparse.Namespace) -> int:
             code = separation_error.code
             reason = str(separation_error)
             if code.startswith("registered-agent-"):
-                role = "author" if "author" in code else "verifier"
-                if code in (
-                    acceptance_policy.REG_AUTHOR_UNREGISTERED,
-                    acceptance_policy.REG_AUTHOR_ROLE_MISMATCH,
-                    acceptance_policy.REG_VERIFIER_UNREGISTERED,
-                    acceptance_policy.REG_VERIFIER_ROLE_MISMATCH,
-                    acceptance_policy.REG_IDENTITY_CONFLICT,
-                    acceptance_policy.REG_IDENTITIES_EQUAL,
-                    acceptance_policy.REG_RUNS_EQUAL,
-                ):
-                    command = (
-                        f"ligature register-agent --role {role} --identity <{role}-id> "
-                        f"--run <{role}-run>"
-                    )
-                else:
-                    command = (
-                        f"ligature verify-stage {shlex.quote(args.stage)} "
-                        f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
-                        f"--verifier-run {shlex.quote(args.approver_run)} "
-                        "--author <author-id> --author-run <author-run> "
-                        "--policy "
-                        + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
-                    )
-                    if args.risk_tier:
-                        command += " --risk-tier " + shlex.quote(args.risk_tier)
+                reason, command = _registered_agent_pending_remedy(
+                    separation_error,
+                    stage=args.stage,
+                    target_rel=target_rel,
+                    approver=args.approver,
+                    approver_run=args.approver_run,
+                    policy_rel=policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL,
+                    risk_tier=args.risk_tier,
+                )
             elif code == acceptance_policy.SEPARATION_WRONG_APPROVER:
                 command = (
                     f"ligature approve-stage {shlex.quote(args.stage)} "
@@ -6952,6 +7060,10 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
     for row in registrations.get("role_mismatched") or []:
         print(
             f"    - role-mismatched: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("record_failures") or []:
+        print(
+            f"    - record failure: {row['verification_id']} ({row['artifact']}, {row['code']})"
         )
     for row in registrations.get("without_activity") or []:
         print(

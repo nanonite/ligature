@@ -20,7 +20,8 @@ Publication is blocked (exit 1) on any execution error, unmapped difference,
 unused allowlist entry, registration/regeneration mismatch, or baseline
 observation mismatch.  ``--archive DIR`` writes the report JSON and
 ``bundle-hashes.json`` (both bundles' artifact SHA-256 and attested content
-hash plus the corpus/allowlist hashes) for release records.
+hash plus the corpus/allowlist hashes) for release records, including a
+minimal blocked report plus the hashes on early gate/input failure paths.
 
 Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error.
 """
@@ -104,6 +105,13 @@ def _sha256_bytes(data: bytes) -> str:
 
 def _sha256_file(path: Path) -> str:
     return _sha256_bytes(path.read_bytes())
+
+
+def _maybe_sha256_file(path: Path) -> str | None:
+    try:
+        return _sha256_file(path)
+    except OSError:
+        return None
 
 
 def _load_json(path: Path) -> object:
@@ -427,8 +435,8 @@ def _bundle_hashes(
         "baseline": dict(report.get("baseline") or {}),
         "candidate": dict(report.get("candidate") or {}),
         "corpus": {
-            "manifest_sha256": _sha256_file(golden_root / "manifest.json"),
-            "expected_sha256": _sha256_file(expected_path),
+            "manifest_sha256": _maybe_sha256_file(golden_root / "manifest.json"),
+            "expected_sha256": _maybe_sha256_file(expected_path),
             "cases": [
                 {
                     "name": item.case.name,
@@ -439,8 +447,8 @@ def _bundle_hashes(
             ],
         },
         "allowlist": (
-            {"path": str(allowlist.resolve()), "sha256": _sha256_file(allowlist)}
-            if allowlist is not None and allowlist.is_file()
+            {"path": str(allowlist.resolve()), "sha256": _maybe_sha256_file(allowlist)}
+            if allowlist is not None
             else None
         ),
     }
@@ -488,6 +496,74 @@ def regenerate(
     return path, document
 
 
+def _bundle_report_record(path: Path) -> dict:
+    try:
+        bundle = release_diff.bundle_from_path(path)
+    except Exception:
+        return {
+            "bundle": str(path),
+            "version": None,
+            "sha256": None,
+            "content_hash": None,
+            "no_revalidate_supported": False,
+        }
+    return {
+        "bundle": str(bundle.path),
+        "version": bundle.version,
+        "sha256": bundle.sha256,
+        "content_hash": bundle.content_hash,
+        "no_revalidate_supported": False,
+    }
+
+
+def _write_archive_files(archive: Path, report_text: str, hashes: Mapping) -> None:
+    archive.mkdir(parents=True, exist_ok=True)
+    (archive / "release-diff.json").write_text(report_text, encoding="utf-8")
+    (archive / "bundle-hashes.json").write_text(
+        json.dumps(hashes, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _write_blocked_archive(
+    *,
+    archive: Path | None,
+    baseline: Path,
+    candidate: Path,
+    golden_root: Path,
+    expected_path: Path,
+    allowlist: Path | None,
+    materialized: Sequence[MaterializedCase],
+    reason: str,
+) -> None:
+    if archive is None:
+        return
+    report = {
+        "schema_version": SCHEMA_VERSION,
+        "ok": False,
+        "blocked": True,
+        "blocked_reason": reason,
+        "problems": [reason],
+        "baseline": _bundle_report_record(baseline),
+        "candidate": _bundle_report_record(candidate),
+        "revalidation": False,
+        "projects": [],
+        "unused_allowlist_entries": [],
+        "summary": {
+            "projects": len(materialized),
+            "unchanged": 0,
+            "mapped": 0,
+            "unmapped": 0,
+            "errors": 0,
+            "differences": 0,
+            "unmapped_differences": 0,
+            "unused_allowlist_entries": 0,
+        },
+    }
+    hashes = _bundle_hashes(golden_root, expected_path, allowlist, materialized, report)
+    _write_archive_files(archive, _report_json(report), hashes)
+
+
 def run_gate(
     *,
     baseline: Path,
@@ -499,58 +575,97 @@ def run_gate(
     timeout: float,
     quiet: bool,
 ) -> int:
-    expected_path, expected = load_expected(golden_root)
-    metadata, cases = load_manifest(golden_root)
-    with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-") as temporary:
-        temporary_path = Path(temporary)
-        materialized = [
-            materialize_case(case, temporary_path / "repos" / case.name, metadata) for case in cases
-        ]
-        try:
-            verify_regeneration(materialized, expected)
-        except GateBlocked as exc:
-            sys.stderr.write(f"error: {exc}\n")
-            return 1
-        corpus_path = temporary_path / "corpus.json"
-        _write_corpus(corpus_path, materialized)
-        report_path = temporary_path / "report.json"
-        code = _run_release_diff(
+    expected_path = golden_root / "expected.json"
+    materialized: list[MaterializedCase] = []
+    try:
+        expected_path, expected = load_expected(golden_root)
+        metadata, cases = load_manifest(golden_root)
+        with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-") as temporary:
+            temporary_path = Path(temporary)
+            materialized = [
+                materialize_case(case, temporary_path / "repos" / case.name, metadata)
+                for case in cases
+            ]
+            try:
+                verify_regeneration(materialized, expected)
+            except GateBlocked as exc:
+                reason = str(exc)
+                sys.stderr.write(f"error: {reason}\n")
+                _write_blocked_archive(
+                    archive=archive,
+                    baseline=baseline,
+                    candidate=candidate,
+                    golden_root=golden_root,
+                    expected_path=expected_path,
+                    allowlist=allowlist,
+                    materialized=materialized,
+                    reason=reason,
+                )
+                return 1
+            corpus_path = temporary_path / "corpus.json"
+            _write_corpus(corpus_path, materialized)
+            report_path = temporary_path / "report.json"
+            code = _run_release_diff(
+                baseline=baseline,
+                candidate=candidate,
+                corpus=corpus_path,
+                allowlist=allowlist,
+                report_path=report_path,
+                timeout=timeout,
+            )
+            if code == 2 or not report_path.is_file():
+                reason = f"release_diff could not produce a report (exit code {code})"
+                _write_blocked_archive(
+                    archive=archive,
+                    baseline=baseline,
+                    candidate=candidate,
+                    golden_root=golden_root,
+                    expected_path=expected_path,
+                    allowlist=allowlist,
+                    materialized=materialized,
+                    reason=reason,
+                )
+                return 2
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            problems = verify_baseline_observations(materialized, expected, report)
+            report_ok = (
+                code == 0
+                and report.get("ok") is True
+                and not report.get("unused_allowlist_entries")
+                and not (report.get("summary") or {}).get("unmapped")
+                and not (report.get("summary") or {}).get("errors")
+            )
+            if not report_ok and not problems:
+                # release_diff already printed its summary to stderr; report
+                # one explicit blocking line here so the gate is self-contained
+                # when the report is not ok but no observation drift was found.
+                problems = [
+                    "release_diff reported a blocking result "
+                    f"(exit code {code}, ok={report.get('ok')!r})"
+                ]
+            _print_summary(report, problems, quiet)
+            report_text = _report_json(report)
+            if out is not None:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(report_text, encoding="utf-8")
+            if archive is not None:
+                hashes = _bundle_hashes(
+                    golden_root, expected_path, allowlist, materialized, report
+                )
+                _write_archive_files(archive, report_text, hashes)
+            return 0 if report_ok and not problems else 1
+    except CorpusError as exc:
+        _write_blocked_archive(
+            archive=archive,
             baseline=baseline,
             candidate=candidate,
-            corpus=corpus_path,
+            golden_root=golden_root,
+            expected_path=expected_path,
             allowlist=allowlist,
-            report_path=report_path,
-            timeout=timeout,
+            materialized=materialized,
+            reason=str(exc),
         )
-        if code == 2 or not report_path.is_file():
-            return 2
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        problems = verify_baseline_observations(materialized, expected, report)
-        report_ok = (
-            code == 0
-            and report.get("ok") is True
-            and not report.get("unused_allowlist_entries")
-            and not (report.get("summary") or {}).get("unmapped")
-            and not (report.get("summary") or {}).get("errors")
-        )
-        if not report_ok and not problems and not quiet:
-            # release_diff already printed its summary to stderr; report the
-            # blocking summary here too so the corpus gate is self-contained.
-            pass
-        _print_summary(report, problems, quiet)
-        report_text = _report_json(report)
-        if out is not None:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(report_text, encoding="utf-8")
-        if archive is not None:
-            archive.mkdir(parents=True, exist_ok=True)
-            (archive / "release-diff.json").write_text(report_text, encoding="utf-8")
-            hashes = _bundle_hashes(golden_root, expected_path, allowlist, materialized, report)
-            (archive / "bundle-hashes.json").write_text(
-                json.dumps(hashes, indent=2, sort_keys=True) + "\n",
-                encoding="utf-8",
-            )
-        return 0 if report_ok and not problems else 1
+        raise
 
 
 def build_parser() -> argparse.ArgumentParser:

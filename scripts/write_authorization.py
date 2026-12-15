@@ -1041,6 +1041,7 @@ def passing_verification_ids(
         mechanical_pass_problem,
         os_separation_error,
         policy_decision,
+        read_agent_registrations,
         registered_agent_separation_error,
         read_sampling_events,
         read_spot_checks,
@@ -1073,6 +1074,12 @@ def passing_verification_ids(
     # every record in the directory.
     sampling_ledger: tuple[dict, list[str]] | None = None
     spot_check_ledger: tuple[list[dict], list[str]] | None = None
+    # Chainlink #308: the agent registration ledger is read once per reader
+    # call, not once per verification record. A corrupt ledger yields the
+    # ledger problem for every record so none is treated as separated.
+    agent_registrations: list[dict] | None = None
+    agent_registration_problems: list[str] | None = None
+    registration_ledger_read = False
     mapping = VerificationBackings()
     for record in records:
         if record.get("result") != "pass":
@@ -1128,13 +1135,19 @@ def passing_verification_ids(
         if not isinstance(policy_event, str) or policy_event != current_policy.event_hash:
             continue
         if getattr(current_policy, "separation", "os-user") == "registered-agent":
+            if not registration_ledger_read:
+                agent_registrations, agent_registration_problems = read_agent_registrations(
+                    workspace_root
+                )
+                registration_ledger_read = True
             separation_error = registered_agent_separation_error(
                 author,
                 verifier,
                 policy=current_policy,
                 descriptor=descriptor,
                 record_logged_at=record.get("logged_at"),
-                workspace=workspace_root,
+                registrations=agent_registrations,
+                registration_problems=agent_registration_problems,
             )
         else:
             separation_error = os_separation_error(author, verifier, verifier)
@@ -1382,6 +1395,7 @@ def authorize_write(
             os_separation_error,
             policy_decision,
             registered_agent_separation_error,
+            read_agent_registrations,
             read_verification_records,
             sampling_decision_for,
             spot_check_decision_for,
@@ -1475,13 +1489,21 @@ def authorize_write(
                 "event, so re-run verify-stage under the current acceptance"
             )
         if getattr(current_policy, "separation", "os-user") == "registered-agent":
+            registrations, registration_problems = read_agent_registrations(workspace_root)
+            if registration_problems:
+                raise WriteAuthorizationError(
+                    "the agent registration ledger has unusable rows, so registered-agent "
+                    "separation cannot be proven; fix the ledger before granting a write: "
+                    + "; ".join(registration_problems)
+                )
             separation_error = registered_agent_separation_error(
                 validated.get("author") or {},
                 validated.get("verifier") or {},
                 policy=current_policy,
                 descriptor=descriptor,
                 record_logged_at=validated.get("logged_at"),
-                workspace=workspace_root,
+                registrations=registrations,
+                registration_problems=[],
             )
         else:
             # Chainlink #287: #285 enforced the OS split only in approve-stage.

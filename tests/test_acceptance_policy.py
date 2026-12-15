@@ -5196,3 +5196,296 @@ class Acceptance306RegisteredAgentTest(AcceptanceFixture):
                 for f in report["findings"]
             )
         )
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required to sign a policy")
+class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
+    """Chainlink #308: review nits from #306 (registered-agent mode)."""
+
+    def write_registered_policy(
+        self,
+        *,
+        tier="low",
+        authority="verifier-agent-allowed",
+        spot_check_rate=0.1,
+        separation="registered-agent",
+        extra_rules=None,
+    ):
+        rules = [
+            {
+                "artifact_kind": "boundary",
+                "risk_tier": tier,
+                "authority": authority,
+            }
+        ]
+        if extra_rules:
+            rules.extend(extra_rules)
+        document = _policy_document(
+            rules=rules,
+            artifact_risk_tiers=[
+                {
+                    "path_glob": "crates/*/specs/_boundaries/*.json",
+                    "risk_tier": tier,
+                }
+            ],
+            spot_check_rate=spot_check_rate,
+            separation=separation,
+        )
+        self.write_json(self.workspace / POLICY_REL, document)
+        code, out, err = self.sign()
+        self.assertEqual(code, 0, out + err)
+
+    def register_both(self):
+        self.assertEqual(self.register("author", AUTHOR, "run-author", model="author-model")[0], 0)
+        self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
+
+    def test_doctor_skips_same_user_verification_finding_in_registered_agent_mode(self):
+        self.write_registered_policy()
+        self.register_both()
+        with (
+            mock.patch.object(
+                acceptance_policy, "file_owner_identity", return_value=dict(AUTHOR_OS)
+            ),
+            mock.patch.object(
+                acceptance_policy, "current_os_identity", return_value=dict(AUTHOR_OS)
+            ),
+        ):
+            code, out, err = self.verify()
+            self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        self.assertEqual(report["separation_mode"], "registered-agent")
+        self.assertEqual(report["verification"]["same_user"], [])
+        codes = [finding["code"] for finding in report["findings"]]
+        self.assertNotIn("same-user-verification", codes)
+
+    def test_register_agent_refuses_descriptor_and_signed_policy_human_reviewers(self):
+        self.write_registered_policy()
+        # Fixture descriptor names "pilot"; the signed policy names "alice".
+        for identity in ("pilot", "alice"):
+            code, out, err = self.register("verifier", identity, "run-verifier")
+            self.assertEqual(code, 2, out + err)
+            self.assertIn("human reviewer", err)
+        ledger = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        self.assertFalse(ledger.exists() and ledger.read_text().strip())
+
+    def test_malformed_record_identity_or_run_has_its_own_code_and_reverify_remedy(self):
+        self.write_registered_policy()
+        descriptor = json.loads(self.descriptor_path.read_text())
+        policy = acceptance_policy.load_policy(
+            self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+        )
+        good_verifier = {"identity": VERIFIER, "run_id": "run-verifier"}
+        cases = [
+            ({}, good_verifier),
+            ({"identity": "", "run_id": "run-author"}, good_verifier),
+            ({"identity": AUTHOR, "run_id": 7}, good_verifier),
+            ({"identity": AUTHOR, "run_id": "run-author"}, {"identity": VERIFIER}),
+        ]
+        for author, verifier in cases:
+            failure = acceptance_policy.registered_agent_separation_error(
+                author,
+                verifier,
+                policy=policy,
+                descriptor=descriptor,
+                registrations=[],
+                registration_problems=[],
+                record_logged_at="2026-12-12T00:00:00+00:00",
+            )
+            self.assertIsNotNone(failure)
+            self.assertEqual(failure.code, acceptance_policy.REG_RECORD_MALFORMED)
+            self.assertIn("verify-stage", str(failure))
+            self.assertNotIn("register-agent", str(failure))
+
+    def test_pending_remedies_match_each_registered_agent_code(self):
+        base = dict(
+            stage="stage-3",
+            target_rel=BOUNDARY_REL,
+            approver=VERIFIER,
+            approver_run="run-verifier",
+            policy_rel=POLICY_REL,
+            risk_tier=None,
+        )
+
+        def remedy(code, actor="author"):
+            failure = acceptance_policy.SeparationFailure(
+                code, f"{code}: failed", actor=actor
+            )
+            return pipeline._registered_agent_pending_remedy(failure, **base)
+
+        for code in (
+            acceptance_policy.REG_IDENTITY_CONFLICT,
+            acceptance_policy.REG_IDENTITIES_EQUAL,
+            acceptance_policy.REG_RUNS_EQUAL,
+        ):
+            _reason, command = remedy(code)
+            self.assertIn("verify-stage", command)
+            self.assertNotIn("register-agent", command)
+
+        reason, command = remedy(acceptance_policy.REG_AFTER_RECORD, "verifier")
+        self.assertIn("register-agent", command)
+        self.assertIn("--role verifier", command)
+        self.assertIn("verify-stage", command)
+        self.assertLess(command.index("register-agent"), command.index("verify-stage"))
+        self.assertIn("after-record", reason)
+
+        for code in (
+            acceptance_policy.REG_AUTHOR_HUMAN,
+            acceptance_policy.REG_VERIFIER_HUMAN,
+            acceptance_policy.REG_VERIFIER_UNDECLARED,
+        ):
+            reason, command = remedy(code, "verifier")
+            self.assertIn("ligature approve", command)
+            self.assertIn("--reviewer", command)
+            self.assertNotIn("register-agent", command)
+
+        _reason, malformed_command = remedy(acceptance_policy.REG_RECORD_MALFORMED)
+        self.assertIn("verify-stage", malformed_command)
+        self.assertNotIn("register-agent", malformed_command)
+
+    def test_passing_verification_ids_reads_registration_ledger_once(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        record = json.loads(self.verification_files()[0].read_text())
+        descriptor = json.loads(self.descriptor_path.read_text())
+        copies = []
+        for index in range(3):
+            copy = dict(record)
+            copy["verification_id"] = f"VR-copy-{index}"
+            copies.append(copy)
+        calls = 0
+        original = acceptance_policy.read_agent_registrations
+
+        def counting(workspace):
+            nonlocal calls
+            calls += 1
+            return original(workspace)
+
+        with (
+            mock.patch.object(
+                acceptance_policy, "read_verification_records", return_value=(copies, [])
+            ),
+            mock.patch.object(
+                acceptance_policy, "read_agent_registrations", side_effect=counting
+            ),
+        ):
+            write_authorization.passing_verification_ids(self.workspace, descriptor)
+        self.assertEqual(calls, 1)
+
+    def test_corrupt_registration_ledger_is_surfaced_as_a_ledger_error(self):
+        import callsite_decisions
+
+        self.write_registered_policy(
+            extra_rules=[
+                {
+                    "artifact_kind": "callsite-risk-decision",
+                    "risk_tier": "low",
+                    "authority": "verifier-agent-allowed",
+                }
+            ]
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        policy = acceptance_policy.load_policy(
+            self.workspace, descriptor, policy_path=self.workspace / POLICY_REL
+        )
+        ledger = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        ledger.write_text("this is not an agent registration\n")
+        manifest = {
+            "version": 1,
+            "decisions": [
+                {
+                    "report_id": "crates_scheduler",
+                    "callsite_id": "c1",
+                    "risk_tier": "low",
+                    "rationale": "low-risk intra-concept helper",
+                }
+            ],
+            "reports": {
+                "ci/results/c_static/crates_scheduler.json": "sha256:" + "a" * 64
+            },
+        }
+        record = {
+            "verification_id": "VR-callsite",
+            "result": "pass",
+            "stage": "stage-8a",
+            "artifact": {
+                "path": "ci/results/c_static/crates_scheduler.json",
+                "kind": "callsite-risk-decision",
+                "risk_tier": "low",
+            },
+            "inputs": {"callsite_decisions": manifest},
+            "policy": {"sha256": policy.sha256},
+            "verifier": {"identity": VERIFIER, "run_id": "run-verifier"},
+            "author": {"identity": AUTHOR, "run_id": "run-author"},
+            "logged_at": "2026-12-12T00:00:00+00:00",
+        }
+        with self.assertRaises(callsite_decisions.CallsiteDecisionError) as raised:
+            callsite_decisions._validate_verifier_lane(
+                [{"risk_tier": "low"}],
+                VERIFIER,
+                record,
+                policy,
+                workspace_root=self.workspace,
+                descriptor=descriptor,
+            )
+        message = str(raised.exception)
+        self.assertIn("registration ledger", message)
+        self.assertNotIn("does not prove registered-agent separation", message)
+
+        # authorize_write reports the same ledger error, not a separation refusal.
+        ledger.unlink()
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        stored = json.loads(self.verification_files()[0].read_text())
+        ledger.write_text("this is not an agent registration\n")
+        with self.assertRaises(write_authorization.WriteAuthorizationError) as raised:
+            write_authorization.authorize_write(
+                self.workspace,
+                issue=283,
+                path=BOUNDARY_REL,
+                op=write_authorization.OP_WRITE,
+                issuer=VERIFIER,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                one_shot=True,
+                note=f"acceptance verification={stored['verification_id']}",
+                descriptor=descriptor,
+                verification_record=stored,
+            )
+        self.assertIn("registration ledger", str(raised.exception))
+        self.assertNotIn("cannot authorize a grant", str(raised.exception))
+
+    def test_one_corrupt_registration_line_is_reported_once_and_skips_per_record_checks(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        record_path = self.verification_files()[0]
+        shutil.copyfile(record_path, record_path.with_name("duplicate-record.json"))
+        ledger = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        with ledger.open("a") as stream:
+            stream.write("not json\n")
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        codes = [finding["code"] for finding in report["findings"]]
+        self.assertEqual(codes.count("unusable-agent-registration"), 1)
+        self.assertEqual(codes.count(acceptance_policy.REG_LEDGER_PROBLEM), 0)
+        self.assertIn("record_failures", report["registrations"])
+
+    def test_doctor_emits_record_failures_for_non_role_registration_errors(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.assertEqual(self.verify()[0], 0)
+        time.sleep(0.02)
+        ledger = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        ledger.unlink()
+        self.register_both()
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
+        failures = report["registrations"].get("record_failures") or []
+        self.assertTrue(
+            any(item["code"] == acceptance_policy.REG_AFTER_RECORD for item in failures)
+        )

@@ -30,6 +30,10 @@ def main() -> int:
         flag = "" if (here / "no-no-revalidate").exists() else "  --no-revalidate\n"
         sys.stdout.write("usage: ligature check [--json]\n" + flag)
         return 0
+    if "migrate" in args and "--help" in args:
+        flag = "" if (here / "no-migrate-upgrade").exists() else "  --upgrade\n"
+        sys.stdout.write("usage: ligature migrate [--json]\n" + flag)
+        return 0
     project = os.environ.get("LIGATURE_RELEASE_DIFF_PROJECT")
     if not project and "--workspace" in args:
         index = args.index("--workspace")

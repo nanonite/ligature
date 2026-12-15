@@ -470,9 +470,18 @@ Under `registered-agent`:
 * Every approval row records the author and verifier registration ids;
   `acceptance-audit` lists those ids with each approval.
 * `ligature doctor acceptance` reports `separation-mode: registered-agent`
-  (or `os-user`), unregistered or role-mismatched verification records,
-  registrations without matching verification activity, and the signing-key
-  exposure (`SSH_AUTH_SOCK` visibility).
+  (or `os-user`), unregistered or role-mismatched verification records, other
+  per-record registration failures (`record_failures`), registrations without
+  matching verification activity, and the signing-key exposure
+  (`SSH_AUTH_SOCK` visibility). In registered-agent mode a same-OS-user
+  record is expected, so it is not reported as `same-user-verification`; a
+  corrupt registration ledger is reported once and per-record separation
+  checks are skipped until it is fixed. `register-agent` refuses the
+  signed-policy/descriptor human reviewer identity up front. A record with a
+  missing/non-string identity or run id is refused as
+  `registered-agent-record-malformed` (re-verify), and pending approve-stage
+  remedies name the code's real action (distinct identity/run re-verify,
+  register then verify, or descriptor edit/human lane).
 
 **Honest limit.** Registered-agent separation is **self-declared and not
 tamper-resistant**: an agent running in the same account can forge a

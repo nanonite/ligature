@@ -757,13 +757,23 @@ def _validate_verifier_lane(
                     f"the project descriptor is unreadable, so registered-agent separation "
                     f"cannot be validated: {exc}"
                 ) from exc
+        registrations, registration_problems = acceptance_policy.read_agent_registrations(
+            workspace_root
+        )
+        if registration_problems:
+            raise CallsiteDecisionError(
+                "the agent registration ledger has unusable rows, so registered-agent "
+                "separation cannot be proven; fix the ledger before deciding: "
+                + "; ".join(registration_problems)
+            )
         separation_error = acceptance_policy.registered_agent_separation_error(
             author,
             verifier,
             policy=policy,
             descriptor=descriptor,
             record_logged_at=verification_record.get("logged_at"),
-            workspace=workspace_root,
+            registrations=registrations,
+            registration_problems=[],
         )
         if separation_error is not None:
             raise CallsiteDecisionError(

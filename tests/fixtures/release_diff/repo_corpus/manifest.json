@@ -1,0 +1,45 @@
+{
+  "schema_version": "1.0",
+  "description": "Deterministic repo-hosted release-diff corpus (chainlink #302). Golden project inputs are materialized into frozen temporary git repos; expected.json pins input hashes, git commits and baseline observations.",
+  "git": {
+    "branch": "main",
+    "author_name": "Ligature Release Corpus",
+    "author_email": "release-corpus@example.invalid",
+    "committer_name": "Ligature Release Corpus",
+    "committer_email": "release-corpus@example.invalid",
+    "commit_date": "2000-01-01T00:00:00+0000",
+    "commit_message": "release-diff corpus snapshot"
+  },
+  "cases": [
+    {
+      "name": "clean",
+      "mode": "port",
+      "project": "alpha",
+      "descriptor": "project-descriptor.json"
+    },
+    {
+      "name": "blocking-protected-write",
+      "mode": "port",
+      "project": "alpha",
+      "descriptor": "project-descriptor.json"
+    },
+    {
+      "name": "warning",
+      "mode": "port",
+      "project": "alpha",
+      "descriptor": "project-descriptor.json"
+    },
+    {
+      "name": "invalid-descriptor",
+      "mode": "port",
+      "project": "alpha",
+      "descriptor": "project-descriptor.json"
+    },
+    {
+      "name": "stale-evidence",
+      "mode": "port",
+      "project": "alpha",
+      "descriptor": "project-descriptor.json"
+    }
+  ]
+}

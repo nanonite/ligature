@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Deterministic repo-hosted release-diff corpus and release gate (chainlink #302).
+
+The golden inputs live under ``tests/fixtures/release_diff/repo_corpus/`` and
+are materialized into fresh temporary Git repositories with frozen author /
+committer identities, timestamps, branch, message and relative paths, so the
+same inputs produce the same commit hash everywhere.  Each case is then run
+through ``scripts/release_diff.py`` with the previous and candidate bundles,
+revalidation off, and an explicit per-binary reinstall step: the bundle under
+test installs its own fresh export before ``check --json`` runs.  That keeps
+``ci/manifest/installation.json``'s adjudicator pin from being reported as a
+behavior difference between the two releases.
+
+The committed ``expected.json`` pins each case's input tree hash, file hashes,
+Git commit and the baseline bundle's observable ``check --json`` fingerprint.
+Regeneration must reproduce all of them exactly; changing a fixture is a
+reviewed act (``--update-expected`` rewrites ``expected.json`` for review).
+
+Publication is blocked (exit 1) on any execution error, unmapped difference,
+unused allowlist entry, registration/regeneration mismatch, or baseline
+observation mismatch.  ``--archive DIR`` writes the report JSON and
+``bundle-hashes.json`` (both bundles' artifact SHA-256 and attested content
+hash plus the corpus/allowlist hashes) for release records.
+
+Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
+import release_diff
+
+DEFAULT_GOLDEN_ROOT = ROOT / "tests" / "fixtures" / "release_diff" / "repo_corpus"
+DEFAULT_ALLOWLIST = ROOT / "release-diff-allowlist.json"
+SCHEMA_VERSION = "1.0"
+CASE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+PROJECT_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
+
+
+class CorpusError(Exception):
+    """A fixture/manifest/usage error (exit 2)."""
+
+
+class GateBlocked(Exception):
+    """A release-gate failure that must block publication (exit 1)."""
+
+
+@dataclass(frozen=True)
+class GitMetadata:
+    branch: str
+    author_name: str
+    author_email: str
+    committer_name: str
+    committer_email: str
+    commit_date: str
+    commit_message: str
+
+    def as_expected(self) -> dict:
+        return {
+            "branch": self.branch,
+            "author_name": self.author_name,
+            "author_email": self.author_email,
+            "committer_name": self.committer_name,
+            "committer_email": self.committer_email,
+            "commit_date": self.commit_date,
+            "commit_message": self.commit_message,
+        }
+
+
+@dataclass(frozen=True)
+class GoldenCase:
+    name: str
+    mode: str
+    project: str
+    descriptor: str
+    inputs: Path
+
+
+@dataclass(frozen=True)
+class MaterializedCase:
+    case: GoldenCase
+    path: Path
+    git_commit: str
+    inputs_sha256: str
+    files: dict[str, str]
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    return _sha256_bytes(path.read_bytes())
+
+
+def _load_json(path: Path) -> object:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise CorpusError(f"cannot read {path}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise CorpusError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def load_manifest(golden_root: Path) -> tuple[GitMetadata, list[GoldenCase]]:
+    document = _load_json(golden_root / "manifest.json")
+    if not isinstance(document, dict) or document.get("schema_version") != SCHEMA_VERSION:
+        raise CorpusError(f"{golden_root / 'manifest.json'}: expected schema_version {SCHEMA_VERSION!r}")
+    git_raw = document.get("git")
+    if not isinstance(git_raw, dict):
+        raise CorpusError("manifest.json: 'git' must be an object with the frozen metadata")
+    git_fields = (
+        "branch",
+        "author_name",
+        "author_email",
+        "committer_name",
+        "committer_email",
+        "commit_date",
+        "commit_message",
+    )
+    for field in git_fields:
+        if not isinstance(git_raw.get(field), str) or not git_raw[field]:
+            raise CorpusError(f"manifest.json: git.{field} must be a non-empty string")
+    git = GitMetadata(**{field: git_raw[field] for field in git_fields})
+    cases_raw = document.get("cases")
+    if not isinstance(cases_raw, list) or not cases_raw:
+        raise CorpusError("manifest.json: 'cases' must be a non-empty list")
+    cases: list[GoldenCase] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(cases_raw):
+        if not isinstance(raw, dict):
+            raise CorpusError(f"manifest.json: case #{index} is not an object")
+        name = raw.get("name")
+        if not isinstance(name, str) or not CASE_NAME_RE.fullmatch(name) or name in seen:
+            raise CorpusError(f"manifest.json: case #{index} has invalid/duplicate name {name!r}")
+        seen.add(name)
+        mode = raw.get("mode")
+        if mode not in ("greenfield", "port"):
+            raise CorpusError(f"manifest.json: case {name!r} mode must be 'greenfield' or 'port'")
+        project = raw.get("project")
+        if not isinstance(project, str) or not PROJECT_NAME_RE.fullmatch(project):
+            raise CorpusError(f"manifest.json: case {name!r} has invalid project name {project!r}")
+        descriptor = raw.get("descriptor", "project-descriptor.json")
+        if (
+            not isinstance(descriptor, str)
+            or not descriptor
+            or Path(descriptor).is_absolute()
+            or ".." in Path(descriptor).parts
+        ):
+            raise CorpusError(f"manifest.json: case {name!r} descriptor must be workspace-relative")
+        inputs = golden_root / "cases" / name
+        if not inputs.is_dir():
+            raise CorpusError(f"manifest.json: case {name!r} input directory is missing: {inputs}")
+        cases.append(GoldenCase(name=name, mode=mode, project=project, descriptor=descriptor, inputs=inputs))
+    return git, cases
+
+
+def case_files(case: GoldenCase) -> dict[str, bytes]:
+    files: dict[str, bytes] = {}
+    for path in sorted(case.inputs.rglob("*")):
+        if path.is_symlink():
+            raise CorpusError(f"golden case {case.name!r}: symlinks are not allowed: {path}")
+        if path.is_dir():
+            continue
+        if not path.is_file():
+            raise CorpusError(f"golden case {case.name!r}: unsupported input entry: {path}")
+        rel = path.relative_to(case.inputs).as_posix()
+        files[rel] = path.read_bytes()
+    if not files:
+        raise CorpusError(f"golden case {case.name!r} has no input files")
+    return files
+
+
+def input_tree_digest(files: Mapping[str, bytes]) -> str:
+    digest = hashlib.sha256()
+    for rel in sorted(files):
+        content = files[rel]
+        digest.update(b"file\0")
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(str(len(content)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(hashlib.sha256(content).digest())
+    return "sha256:" + digest.hexdigest()
+
+
+def _git_env(metadata: GitMetadata) -> dict[str, str]:
+    # A deliberately minimal environment: the invoking user's git config
+    # (identity, signing, autocrlf, hooks, LFS filters) cannot change the
+    # pinned tree or commit.
+    return {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": tempfile.gettempdir(),
+        "LC_ALL": "C",
+        "LANG": "C",
+        "TZ": "UTC",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_AUTHOR_NAME": metadata.author_name,
+        "GIT_AUTHOR_EMAIL": metadata.author_email,
+        "GIT_COMMITTER_NAME": metadata.committer_name,
+        "GIT_COMMITTER_EMAIL": metadata.committer_email,
+        "GIT_AUTHOR_DATE": metadata.commit_date,
+        "GIT_COMMITTER_DATE": metadata.commit_date,
+    }
+
+
+def _git(directory: Path, args: Sequence[str], env: Mapping[str, str]) -> subprocess.CompletedProcess:
+    completed = subprocess.run(
+        ["git", "-C", str(directory), *args],
+        capture_output=True,
+        text=True,
+        env=dict(env),
+        check=False,
+    )
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "").strip()
+        raise CorpusError(f"git {' '.join(args)} failed in {directory}: {detail}")
+    return completed
+
+
+def materialize_case(case: GoldenCase, destination: Path, metadata: GitMetadata) -> MaterializedCase:
+    files = case_files(case)
+    destination.mkdir(parents=True, exist_ok=True)
+    for rel in sorted(files):
+        target = destination / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(files[rel])
+        target.chmod(0o644)
+    env = _git_env(metadata)
+    _git(destination, ["init", "--template=", "-q", "-b", metadata.branch], env)
+    _git(destination, ["add", "--all", "--force"], env)
+    _git(
+        destination,
+        [
+            "-c", f"user.name={metadata.author_name}",
+            "-c", f"user.email={metadata.author_email}",
+            "-c", "commit.gpgsign=false",
+            "-c", "core.autocrlf=false",
+            "commit",
+            "--no-gpg-sign",
+            "-q",
+            "-m",
+            metadata.commit_message,
+        ],
+        env,
+    )
+    commit = _git(destination, ["rev-parse", "HEAD"], env).stdout.strip()
+    return MaterializedCase(
+        case=case,
+        path=destination,
+        git_commit=commit,
+        inputs_sha256=input_tree_digest(files),
+        files={rel: _sha256_bytes(files[rel]) for rel in sorted(files)},
+    )
+
+
+def materialize_all(
+    golden_root: Path, destination_root: Path
+) -> tuple[GitMetadata, list[MaterializedCase]]:
+    metadata, cases = load_manifest(golden_root)
+    materialized = [
+        materialize_case(case, destination_root / case.name, metadata) for case in cases
+    ]
+    return metadata, materialized
+
+
+def expected_document(materialized: Sequence[MaterializedCase], report: Mapping) -> dict:
+    observations = {
+        project["name"]: project.get("baseline")
+        for project in report.get("projects", [])
+        if isinstance(project, dict) and isinstance(project.get("name"), str)
+    }
+    cases: dict[str, dict] = {}
+    for item in materialized:
+        name = item.case.name
+        if observations.get(name) is None:
+            raise GateBlocked(
+                f"baseline observation missing for case {name!r}; the bundle failed before check --json"
+            )
+        cases[name] = {
+            "inputs_sha256": item.inputs_sha256,
+            "git_commit": item.git_commit,
+            "files": dict(item.files),
+            "baseline": observations[name],
+        }
+    return {"schema_version": SCHEMA_VERSION, "cases": cases}
+
+
+def load_expected(golden_root: Path) -> tuple[Path, dict]:
+    path = golden_root / "expected.json"
+    document = _load_json(path)
+    if not isinstance(document, dict) or document.get("schema_version") != SCHEMA_VERSION:
+        raise CorpusError(f"{path}: expected schema_version {SCHEMA_VERSION!r}")
+    cases = document.get("cases")
+    if not isinstance(cases, dict):
+        raise CorpusError(f"{path}: 'cases' must be an object")
+    return path, document
+
+
+def verify_regeneration(materialized: Sequence[MaterializedCase], expected: Mapping) -> None:
+    expected_cases = expected.get("cases")
+    if not isinstance(expected_cases, Mapping):
+        raise CorpusError("expected.json: 'cases' must be an object")
+    problems: list[str] = []
+    materialized_names = {item.case.name for item in materialized}
+    for extra in sorted(set(expected_cases) - materialized_names):
+        problems.append(f"expected case {extra!r} has no golden input directory")
+    for item in materialized:
+        name = item.case.name
+        record = expected_cases.get(name)
+        if not isinstance(record, Mapping):
+            problems.append(f"{name}: missing from expected.json")
+            continue
+        if record.get("inputs_sha256") != item.inputs_sha256:
+            problems.append(
+                f"{name}: input tree hash drift (pinned {record.get('inputs_sha256')}, "
+                f"regenerated {item.inputs_sha256})"
+            )
+        if record.get("files") != item.files:
+            problems.append(f"{name}: input file hashes differ from expected.json")
+        if record.get("git_commit") != item.git_commit:
+            problems.append(
+                f"{name}: git commit drift (pinned {record.get('git_commit')}, "
+                f"regenerated {item.git_commit})"
+            )
+    if problems:
+        raise GateBlocked(
+            "golden corpus regeneration does not equal the committed expectation; review the "
+            "fixture change and regenerate deliberately with --update-expected:\n  - "
+            + "\n  - ".join(problems)
+        )
+
+
+def verify_baseline_observations(
+    materialized: Sequence[MaterializedCase], expected: Mapping, report: Mapping
+) -> list[str]:
+    expected_cases = expected.get("cases") or {}
+    projects = {
+        project.get("name"): project
+        for project in report.get("projects", [])
+        if isinstance(project, dict)
+    }
+    problems: list[str] = []
+    for item in materialized:
+        name = item.case.name
+        project = projects.get(name)
+        if not isinstance(project, Mapping):
+            problems.append(f"{name}: project missing from release-diff report")
+            continue
+        if project.get("status") == "error":
+            problems.append(f"{name}: execution error: {project.get('error')}")
+            continue
+        expected_record = expected_cases.get(name) if isinstance(expected_cases, Mapping) else None
+        pinned = expected_record.get("baseline") if isinstance(expected_record, Mapping) else None
+        if project.get("baseline") != pinned:
+            problems.append(
+                f"{name}: baseline check --json observation differs from expected.json "
+                f"(pinned {json.dumps(pinned, sort_keys=True)}, "
+                f"observed {json.dumps(project.get('baseline'), sort_keys=True)})"
+            )
+    return problems
+
+
+def _write_corpus(path: Path, materialized: Sequence[MaterializedCase]) -> None:
+    projects = [
+        {
+            "name": item.case.name,
+            "root": str(item.path.resolve()),
+            "commit": item.git_commit,
+            "descriptor": item.case.descriptor,
+            "reinstall": {"mode": item.case.mode, "name": item.case.project},
+        }
+        for item in materialized
+    ]
+    path.write_text(
+        json.dumps({"schema_version": SCHEMA_VERSION, "projects": projects}, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _run_release_diff(
+    *,
+    baseline: Path,
+    candidate: Path,
+    corpus: Path,
+    allowlist: Path | None,
+    report_path: Path,
+    timeout: float,
+) -> int:
+    argv = [
+        "--baseline", str(baseline),
+        "--candidate", str(candidate),
+        "--corpus", str(corpus),
+        "--out", str(report_path),
+        "--timeout", str(timeout),
+        "--quiet",
+    ]
+    if allowlist is not None:
+        argv.extend(["--allowlist", str(allowlist)])
+    return release_diff.main(argv)
+
+
+def _bundle_hashes(
+    golden_root: Path,
+    expected_path: Path,
+    allowlist: Path | None,
+    materialized: Sequence[MaterializedCase],
+    report: Mapping,
+) -> dict:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "baseline": dict(report.get("baseline") or {}),
+        "candidate": dict(report.get("candidate") or {}),
+        "corpus": {
+            "manifest_sha256": _sha256_file(golden_root / "manifest.json"),
+            "expected_sha256": _sha256_file(expected_path),
+            "cases": [
+                {
+                    "name": item.case.name,
+                    "inputs_sha256": item.inputs_sha256,
+                    "git_commit": item.git_commit,
+                }
+                for item in materialized
+            ],
+        },
+        "allowlist": (
+            {"path": str(allowlist.resolve()), "sha256": _sha256_file(allowlist)}
+            if allowlist is not None and allowlist.is_file()
+            else None
+        ),
+    }
+
+
+def _report_json(report: Mapping) -> str:
+    return json.dumps(report, sort_keys=True, indent=2) + "\n"
+
+
+def _print_summary(report: Mapping, problems: Sequence[str], quiet: bool) -> None:
+    if quiet:
+        return
+    sys.stderr.write(release_diff._summary_text(report))
+    for problem in problems:
+        sys.stderr.write(f"  blocked: {problem}\n")
+
+
+def regenerate(
+    *,
+    golden_root: Path,
+    baseline: Path,
+    candidate: Path,
+    timeout: float,
+) -> tuple[Path, dict]:
+    with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-regen-") as temporary:
+        temporary_path = Path(temporary)
+        _metadata, materialized = materialize_all(golden_root, temporary_path / "repos")
+        corpus_path = temporary_path / "corpus.json"
+        _write_corpus(corpus_path, materialized)
+        report_path = temporary_path / "report.json"
+        code = _run_release_diff(
+            baseline=baseline,
+            candidate=candidate,
+            corpus=corpus_path,
+            allowlist=None,
+            report_path=report_path,
+            timeout=timeout,
+        )
+        if code == 2 or not report_path.is_file():
+            raise CorpusError("release_diff refused to run while regenerating expected observations")
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        document = expected_document(materialized, report)
+    path = golden_root / "expected.json"
+    path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path, document
+
+
+def run_gate(
+    *,
+    baseline: Path,
+    candidate: Path,
+    golden_root: Path,
+    allowlist: Path | None,
+    out: Path | None,
+    archive: Path | None,
+    timeout: float,
+    quiet: bool,
+) -> int:
+    expected_path, expected = load_expected(golden_root)
+    metadata, cases = load_manifest(golden_root)
+    with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-") as temporary:
+        temporary_path = Path(temporary)
+        materialized = [
+            materialize_case(case, temporary_path / "repos" / case.name, metadata) for case in cases
+        ]
+        try:
+            verify_regeneration(materialized, expected)
+        except GateBlocked as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
+        corpus_path = temporary_path / "corpus.json"
+        _write_corpus(corpus_path, materialized)
+        report_path = temporary_path / "report.json"
+        code = _run_release_diff(
+            baseline=baseline,
+            candidate=candidate,
+            corpus=corpus_path,
+            allowlist=allowlist,
+            report_path=report_path,
+            timeout=timeout,
+        )
+        if code == 2 or not report_path.is_file():
+            return 2
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        problems = verify_baseline_observations(materialized, expected, report)
+        report_ok = (
+            code == 0
+            and report.get("ok") is True
+            and not report.get("unused_allowlist_entries")
+            and not (report.get("summary") or {}).get("unmapped")
+            and not (report.get("summary") or {}).get("errors")
+        )
+        if not report_ok and not problems and not quiet:
+            # release_diff already printed its summary to stderr; report the
+            # blocking summary here too so the corpus gate is self-contained.
+            pass
+        _print_summary(report, problems, quiet)
+        report_text = _report_json(report)
+        if out is not None:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(report_text, encoding="utf-8")
+        if archive is not None:
+            archive.mkdir(parents=True, exist_ok=True)
+            (archive / "release-diff.json").write_text(report_text, encoding="utf-8")
+            hashes = _bundle_hashes(golden_root, expected_path, allowlist, materialized, report)
+            (archive / "bundle-hashes.json").write_text(
+                json.dumps(hashes, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        return 0 if report_ok and not problems else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Run the deterministic repo-hosted release-diff corpus through scripts/release_diff.py "
+            "(chainlink #302). Blocks publication on execution errors, unmapped differences, unused "
+            "allowlist entries, or golden-corpus/observation drift."
+        )
+    )
+    parser.add_argument("--baseline", required=True, type=Path, help="previous release ligature.pyz")
+    parser.add_argument("--candidate", type=Path, default=None, help="candidate release ligature.pyz")
+    parser.add_argument(
+        "--golden-root",
+        type=Path,
+        default=DEFAULT_GOLDEN_ROOT,
+        help=f"committed golden corpus root (default: {DEFAULT_GOLDEN_ROOT})",
+    )
+    parser.add_argument(
+        "--allowlist",
+        type=Path,
+        default=DEFAULT_ALLOWLIST,
+        help="allowlist JSON mapping reviewed differences to changelog entries/decision records",
+    )
+    parser.add_argument("--out", type=Path, default=None, help="write the JSON report to this path")
+    parser.add_argument(
+        "--archive",
+        type=Path,
+        default=None,
+        help="archive the report (release-diff.json) and bundle-hashes.json in this directory",
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=1800.0, metavar="SECONDS",
+        help="per command timeout (default: 1800)",
+    )
+    parser.add_argument("--quiet", action="store_true", help="suppress the summary on stderr")
+    parser.add_argument(
+        "--update-expected",
+        action="store_true",
+        help="regenerate expected.json from the current golden inputs and baseline bundle (review the diff)",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    candidate = args.candidate
+    if args.update_expected:
+        if candidate is None:
+            candidate = args.baseline
+        try:
+            path, _document = regenerate(
+                golden_root=args.golden_root.resolve(),
+                baseline=args.baseline.resolve(),
+                candidate=candidate.resolve(),
+                timeout=args.timeout,
+            )
+        except CorpusError as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 2
+        except GateBlocked as exc:
+            sys.stderr.write(f"error: {exc}\n")
+            return 1
+        if not args.quiet:
+            sys.stderr.write(f"wrote {path}\n")
+        return 0
+    if candidate is None:
+        sys.stderr.write("error: --candidate is required unless --update-expected is used\n")
+        return 2
+    try:
+        return run_gate(
+            baseline=args.baseline.resolve(),
+            candidate=candidate.resolve(),
+            golden_root=args.golden_root.resolve(),
+            allowlist=args.allowlist.resolve() if args.allowlist is not None else None,
+            out=args.out.resolve() if args.out is not None else None,
+            archive=args.archive.resolve() if args.archive is not None else None,
+            timeout=args.timeout,
+            quiet=args.quiet,
+        )
+    except CorpusError as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

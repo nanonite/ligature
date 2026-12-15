@@ -1,14 +1,15 @@
-# Release process and cross-release behavior gate — v1.0 (chainlink #227)
+# Release process and cross-release behavior gate — v1.1 (chainlink #227/#302)
 
 This is the release-prep checklist for Ligature itself. It extends
 [`docs/packaging.md`](packaging.md) §5 (building a release) with the checks a
 release must pass before it is published, and it makes the breaking-change
 policy for `check` behavior explicit.
 
-The gate is release-prep tooling, not a default-CI lane: it runs real released
-binaries over real pilot trees. The cheap, hermetic part of the same contract
-is pinned by `tests/test_release_diff.py`, which uses synthetic git repositories
-and fake binaries that print canned `check --json` documents.
+The release-blocking gate is hermetic and repo-hosted: committed golden
+project inputs are materialized into deterministic temporary Git repositories
+and run through the previous and candidate bundles with revalidation off.
+External pilots remain supplemental coverage, not a prerequisite for running
+the gate. The cheap mechanics are also pinned by `tests/test_release_diff.py`.
 
 ## 1. Build the candidate bundle
 
@@ -23,12 +24,59 @@ refusing, so the release manager must read it.
 
 ## 2. Run the cross-release behavior diff
 
-Compare the previous released bundle with the candidate over the pinned pilot
-corpus:
+### Repo-hosted deterministic corpus (release-blocking)
+
+```sh
+python3 scripts/release_diff_corpus.py \
+  --baseline releases/v1.7.0/ligature.pyz \
+  --candidate dist/ligature.pyz \
+  --allowlist release-diff-allowlist.json \
+  --archive build/release-archive
+```
+
+The golden inputs live under
+`tests/fixtures/release_diff/repo_corpus/cases/`:
+`clean`, `blocking-protected-write`, `warning`, `invalid-descriptor` and
+`stale-evidence`. `manifest.json` records the frozen Git metadata (branch,
+author/committer names and emails, commit timestamp, message) and
+`expected.json` pins each case's input tree hash, per-file hashes, Git commit
+and expected baseline `check --json` observation (exit code, conditions and
+finding fingerprints). The script materializes the inputs into fresh
+temporary repositories without using ambient Git identity, hooks, filters or
+paths; regeneration must reproduce every pinned value exactly. A deliberate
+fixture update is regenerated and reviewed with
+`scripts/release_diff_corpus.py --baseline <bundle> --update-expected`.
+
+Each case runs through `scripts/release_diff.py` with revalidation off
+(`check --no-revalidate`), and each bundle first installs its own fresh
+export: a corpus entry with `{"reinstall": {"mode": "port", "name": "alpha"}}`
+runs that bundle's `init --mode port --name alpha`, while an export that
+already carries `ci/manifest/installation.json` is re-pinned with that
+bundle's `migrate --upgrade`. This is the chosen fix for the #301 finding
+that a workspace installed by one release diffed as unmapped
+`gate_integrity_failed` / `exit-code 1<->5` / `high gate-integrity:@adjudicator`
+differences under the other release. Reinstall is deterministic, so the
+corpus needs no standing allowlist entry for that expected difference.
+
+The gate writes `release-diff.json` plus `bundle-hashes.json` (both bundles'
+artifact SHA-256 and attested `content_hash`, and the corpus/allowlist hashes)
+into the `--archive` directory. **Publication is blocked** on any of:
+
+* an execution error (a project could not be exported, installed, or checked),
+* an unmapped difference, or
+* an unused allowlist entry,
+
+and likewise on a golden-corpus regeneration or baseline-observation mismatch.
+Exit codes: `0` pass; `1` gate blocked; `2` usage, fixture, corpus or bundle
+input error.
+
+### Supplemental external pilots
+
+Compare additional real pilot repositories with the same gate:
 
 ```sh
 python3 scripts/release_diff.py \
-  --baseline releases/v1.6.5/ligature.pyz \
+  --baseline releases/v1.7.0/ligature.pyz \
   --candidate dist/ligature.pyz \
   --corpus /path/outside/the/repo/release-corpus.json \
   --allowlist release-diff-allowlist.json \
@@ -39,8 +87,8 @@ Exit codes:
 
 | code | meaning |
 |---|---|
-| 0 | every project's behavior is unchanged, or every difference is allowlisted |
-| 1 | an unmapped difference, or a pilot could not be exported/run |
+| 0 | every project's behavior is unchanged, or every difference is allowlisted, with no unused allowlist entries |
+| 1 | an unmapped difference, an execution/reinstall error, or an unused allowlist entry |
 | 2 | usage, corpus, allowlist, or input-bundle error |
 
 The report is machine-readable JSON. Per project it records the process exit
@@ -48,7 +96,9 @@ code, `result.conditions`, and every finding keyed by
 `(severity, gate_id, subject, dedup_key)`. Differences are classified as
 `exit-code`, `condition-added`, `condition-removed`, `severity-change`
 (with `direction: escalation` or `de-escalation`), `finding-added`,
-`finding-removed`, or `run-error`.
+`finding-removed`, or `run-error`. The report also records each bundle's
+file `sha256`, `version`, attested `content_hash` and
+`no_revalidate_supported` flag.
 
 ### Corpus
 
@@ -66,7 +116,8 @@ record per pinned pilot:
   {
     "name": "tinyxml2-creusot-kani",
     "root": "../pilots/tinyxml2-creusot-kani",
-    "commit": "c5a378d"
+    "commit": "c5a378d",
+    "reinstall": {"mode": "port", "name": "tinyxml2"}
   }
 ]
 ```
@@ -82,7 +133,10 @@ real release corpus must pin a commit hash, never a moving ref.
 Each pilot is exported with `git archive <commit>` into a fresh temporary
 directory per binary. The gate never writes to the pilot working tree, and the
 baseline and candidate runs never share an export, so revalidation writes
-cannot leak between them.
+cannot leak between them. With the per-binary reinstall step, an input made by
+`init --mode port` is initialized by the same bundle that checks it rather
+than inheriting `ci/manifest/installation.json`'s pin from whichever release
+built the committed workspace.
 
 ### Revalidation
 
@@ -96,7 +150,8 @@ compare against older releases.
 ### Allowlist
 
 Every difference must map to a changelog entry or a decision record. An
-unmapped difference blocks the release. The repository-level allowlist is
+unmapped difference blocks the release, and so does an unused entry. The
+repository-level allowlist is
 [`release-diff-allowlist.json`](../release-diff-allowlist.json); its shape is:
 
 ```json
@@ -122,8 +177,8 @@ unmapped difference blocks the release. The repository-level allowlist is
 
 Every entry must name at least a `changelog` or a `decision_record`. Fields
 that are present constrain the match; absent fields are wildcards. An entry
-that matches nothing is reported under `unused_allowlist_entries` so stale
-allowances are visible; it does not fail the gate by itself.
+that matches nothing is reported under `unused_allowlist_entries` and exits 1
+(blocking publication), so stale allowances cannot linger unnoticed.
 
 ## 3. Breaking-change policy
 
@@ -164,14 +219,19 @@ The decision record for this policy is
 
 - [ ] Candidate built from a clean tree; `PROVENANCE.json` commit and
       `source_dirty` recorded.
-- [ ] Corpus contains every pinned pilot (`name`, `root`/`root_env`, `commit`,
-      `descriptor`), with at least one fixture per release for the hermetic
-      test path.
-- [ ] `python3 scripts/release_diff.py ...` exits 0, or every nonzero
-      difference is allowlisted and reviewed.
+- [ ] Repo-hosted golden corpus gate
+      (`scripts/release_diff_corpus.py --archive <dir>`) exits 0: no
+      execution errors, no unmapped differences and no unused allowlist
+      entries; regeneration reproduces the pinned input hashes/commits and
+      baseline observations.
+- [ ] `release-diff.json` and `bundle-hashes.json` are archived with the
+      release record (bundle SHA-256 plus attested content hash).
+- [ ] External pilots, when run as supplemental coverage, also exit 0 or
+      every difference is allowlisted and reviewed; no stale allowlist entry
+      remains.
 - [ ] Every exit-code change and severity escalation has a
       `### Changed (behavior)` entry with migration guidance and a linked
       decision record.
 - [ ] Allowlist entries cite the release's changelog entry (and a decision
-      record when breaking); there are no unexplained stale entries.
+      record when breaking); there are no unused entries.
 - [ ] `python3 -m pytest -q` passes.

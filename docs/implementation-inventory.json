@@ -1012,13 +1012,19 @@
       "path": "scripts/release_diff.py",
       "role": "helper",
       "disposition": "excluded",
-      "summary": "chainlink #227: release-prep cross-release behavior gate. Exports pinned pilot commits with git archive, runs check --json with two released bundles, and fails on any exit-code/condition/severity/finding difference not mapped by the allowlist to a changelog entry or decision record. Never bundled."
+      "summary": "chainlink #227/#302: release-prep cross-release behavior gate. Exports pinned pilot commits with git archive, optionally reinstalls each bundle into its own fresh export (init or migrate --upgrade), runs check --json with two released bundles, records bundle hashes, and fails on any exit-code/condition/severity/finding difference not mapped by the allowlist, any run error, or any unused allowlist entry. Never bundled."
     },
     {
       "path": "scripts/acceptance_policy.py",
       "role": "helper",
       "disposition": "runtime-required",
       "summary": "chainlink #283/#287: human-signed acceptance policy, verifier-agent identity, deterministic verification records, pending-human escalation, and the per-approval audit row. Anchors the signer list in the descriptor, enforces OS separation in approve/authorize-write/grant reads, skips legacy records as needing re-verify, and caches verified policies per process. Implements the slices docs/acceptance-policy.md names as implemented; refuses rather than silently downgrades the deferred ones."
+    },
+    {
+      "path": "scripts/release_diff_corpus.py",
+      "role": "helper",
+      "disposition": "excluded",
+      "summary": "chainlink #302: deterministic repo-hosted release-diff corpus and release gate. Materializes golden inputs into frozen temporary Git repos, verifies pinned input/commit/baseline observations, runs previous/candidate bundles through scripts/release_diff.py with per-binary reinstall and revalidation off, blocks on errors/unmapped/unused allowlist entries, and archives report plus bundle hashes. Never bundled."
     }
   ],
   "schemas": [
@@ -1829,7 +1835,7 @@
     {
       "path": "tests/fixtures/release_diff",
       "disposition": "test-only",
-      "note": "chainlink #227 cross-release gate fixtures: two fake release binaries (v1.5.2 and v1.6.0), canned check --json responses, a synthetic alpha pilot, a corpus example using root_env only, and an allowlist example. No real pilot path is committed."
+      "note": "chainlink #227/#302 cross-release gate fixtures: fake release binaries, canned check --json responses, synthetic alpha pilot, corpus/allowlist examples, and the deterministic repo-hosted golden corpus (manifest, five case input trees, pinned expected baseline observations/hashes). No real pilot path is committed."
     },
     {
       "path": "tests/fixtures/free_function_operations",
@@ -1918,13 +1924,13 @@
   "counts": {
     "by_disposition": {
       "runtime-required": 136,
-      "excluded": 2,
+      "excluded": 3,
       "documentation": 18,
       "installed-template": 4,
       "test-only": 99,
       "vendored-runtime": 1
     },
-    "total_entries": 260,
+    "total_entries": 261,
     "test_count": 82,
     "registered_cli_command_count": 69
   },

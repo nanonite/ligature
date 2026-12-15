@@ -30,7 +30,11 @@ Corpus shape (a bare list, or ``{"schema_version": "1.0", "projects": [...]}``):
        "descriptor": "project-descriptor.json"},
       {"name": "tinyxml2-creusot-kani",
        "root": "../pilots/tinyxml2-creusot-kani",
-       "commit": "c5a378d"}
+       "commit": "c5a378d"},
+      {"name": "alpha",
+       "root": "alpha",
+       "commit": "HEAD",
+       "reinstall": {"mode": "port", "name": "alpha"}}
     ]
 
 ``root`` may be absolute, relative to the corpus file, or contain ``$VAR`` /
@@ -38,6 +42,18 @@ Corpus shape (a bare list, or ``{"schema_version": "1.0", "projects": [...]}``):
 checked first. A corpus file is release input, not a source-checkout file: the
 checked-in example under ``tests/fixtures/release_diff/`` uses environment
 variables only.
+
+``reinstall`` (optional) runs the bundle's own install step in that bundle's
+fresh export *before* ``check``. Because ``ci/manifest/installation.json`` pins
+the installing release, comparing an installed workspace across two releases
+without reinstalling reports ``gate_integrity_failed`` in both directions. A
+``{"mode": "port", "name": "alpha"}`` entry runs
+``<bundle> --workspace <export> init --mode port --name alpha``; an
+``{"upgrade": true}`` entry runs ``migrate --upgrade``. An export that already
+contains ``ci/manifest/installation.json`` is re-pinned automatically with
+``migrate --upgrade`` by the running bundle unless ``reinstall`` says
+otherwise, so the comparison measures policy rather than which bundle
+installed the workspace.
 
 Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``)::
 
@@ -58,12 +74,14 @@ Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``
 Every entry must name at least a ``changelog`` or a ``decision_record``.
 Fields that are present constrain the match; absent fields are wildcards.
 
-Exit codes: 0 no unmapped difference; 1 an unmapped difference or a pilot-run
-failure; 2 usage, corpus, allowlist, or input-bundle error.
+Exit codes: 0 no unmapped difference and no unused allowlist entry; 1 an
+unmapped difference, a pilot-run/reinstall failure, or an unused allowlist
+entry; 2 usage, corpus, allowlist, or input-bundle error.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -87,12 +105,27 @@ class ReleaseDiffError(Exception):
 
 
 @dataclass(frozen=True)
+class ReinstallStep:
+    mode: str | None = None
+    name: str | None = None
+    upgrade: bool = False
+
+    def argv(self, workspace: Path) -> list[str]:
+        base = ["--workspace", str(workspace)]
+        if self.upgrade:
+            return base + ["migrate", "--upgrade"]
+        assert self.mode is not None and self.name is not None
+        return base + ["init", "--mode", self.mode, "--name", self.name]
+
+
+@dataclass(frozen=True)
 class CorpusEntry:
     name: str
     commit: str
     descriptor: str
     root: Path | None = None
     root_env: str | None = None
+    reinstall: ReinstallStep | None = None
 
     def resolved_root(self, corpus_dir: Path, environ: Mapping[str, str]) -> Path:
         if self.root_env:
@@ -117,6 +150,8 @@ class CorpusEntry:
 class Bundle:
     path: Path
     version: str | None
+    sha256: str = ""
+    content_hash: str | None = None
 
     def command(self) -> list[str]:
         """How to execute this bundle.
@@ -149,6 +184,38 @@ def _load_json(path: Path) -> object:
         raise ReleaseDiffError(f"cannot read {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
         raise ReleaseDiffError(f"{path} is not valid JSON: {exc}") from exc
+
+
+def _parse_reinstall(project: str, raw: object) -> ReinstallStep | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ReleaseDiffError(f"project {project!r}: 'reinstall' must be an object")
+    allowed = {"mode", "name", "upgrade"}
+    unexpected = set(raw) - allowed
+    if unexpected:
+        raise ReleaseDiffError(
+            f"project {project!r}: 'reinstall' has unknown field(s): {sorted(unexpected)}"
+        )
+    if raw.get("upgrade") is True:
+        if "mode" in raw or "name" in raw:
+            raise ReleaseDiffError(
+                f"project {project!r}: 'reinstall' must name either an init mode/name or upgrade, not both"
+            )
+        return ReinstallStep(upgrade=True)
+    if "upgrade" in raw and raw.get("upgrade") is not False:
+        raise ReleaseDiffError(f"project {project!r}: 'reinstall.upgrade' must be true or false")
+    mode = raw.get("mode")
+    name = raw.get("name")
+    if not isinstance(mode, str) or mode not in ("greenfield", "port"):
+        raise ReleaseDiffError(
+            f"project {project!r}: 'reinstall.mode' must be 'greenfield' or 'port'"
+        )
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]*", name):
+        raise ReleaseDiffError(
+            f"project {project!r}: 'reinstall.name' must match ^[a-z][a-z0-9-]*$"
+        )
+    return ReinstallStep(mode=mode, name=name)
 
 
 def load_corpus(path: Path) -> list[CorpusEntry]:
@@ -193,6 +260,7 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
             raise ReleaseDiffError(
                 f"project {name!r}: 'descriptor' must be a workspace-relative path inside the export"
             )
+        reinstall = _parse_reinstall(name, raw.get("reinstall"))
         entries.append(
             CorpusEntry(
                 name=name,
@@ -200,6 +268,7 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
                 descriptor=descriptor,
                 root=Path(root) if root is not None else None,
                 root_env=root_env,
+                reinstall=reinstall,
             )
         )
     return entries
@@ -239,6 +308,7 @@ def bundle_from_path(path: Path) -> Bundle:
     if not path.is_file():
         raise ReleaseDiffError(f"release bundle not found: {path}")
     version = None
+    content_hash = None
     provenance = path.parent / "PROVENANCE.json"
     if provenance.is_file():
         try:
@@ -248,9 +318,21 @@ def bundle_from_path(path: Path) -> Bundle:
         value = document.get("product_version") if isinstance(document, dict) else None
         if isinstance(value, str):
             version = value
+        recorded = document.get("content_hash") if isinstance(document, dict) else None
+        if isinstance(recorded, str):
+            content_hash = recorded
     if version is None:
         version = path.parent.name.removeprefix("v") or None
-    return Bundle(path=path.resolve(), version=version)
+    try:
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError as exc:
+        raise ReleaseDiffError(f"cannot read release bundle {path}: {exc}") from exc
+    return Bundle(
+        path=path.resolve(),
+        version=version,
+        sha256=f"sha256:{digest}",
+        content_hash=content_hash,
+    )
 
 
 def _safe_extract(archive: bytes, destination: Path) -> None:
@@ -301,6 +383,43 @@ def export_pilot(entry: CorpusEntry, root: Path, destination: Path) -> None:
         )
     destination.mkdir(parents=True, exist_ok=True)
     _safe_extract(completed.stdout, destination)
+
+
+def _run_reinstall(
+    bundle: Bundle,
+    workspace: Path,
+    step: ReinstallStep,
+    *,
+    project: str,
+    label: str,
+    timeout: float,
+) -> None:
+    """Run one bundle's own install/re-pin step in its fresh export.
+
+    This is what keeps ``ci/manifest/installation.json``'s adjudicator pin from
+    being reported as a behavior difference between two releases. Each bundle
+    installs into its own export; the workspace under check was produced by
+    the same bundle that runs the check.
+    """
+    argv = bundle.command() + step.argv(workspace)
+    try:
+        completed = subprocess.run(
+            argv,
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ReleaseDiffError(
+            f"project {project!r}: {label} reinstall failed: {exc}"
+        ) from exc
+    if completed.returncode != 0:
+        detail = ((completed.stdout or "") + (completed.stderr or "")).strip()
+        raise ReleaseDiffError(
+            f"project {project!r}: {label} reinstall exited {completed.returncode}: {detail[:500]}"
+        )
 
 
 def _supports_no_revalidate(bundle: Bundle, cwd: Path, timeout: float) -> bool:
@@ -606,6 +725,32 @@ def build_report(
                 export_dir = temporary_path / entry.name / label
                 try:
                     export_pilot(entry, root, export_dir)
+                    step = entry.reinstall
+                    if step is None and (export_dir / "ci" / "manifest" / "installation.json").is_file():
+                        # An already-initialized export pins the release that
+                        # installed it; re-pin it with the running bundle so
+                        # gate_integrity measures the bundle under test.
+                        step = ReinstallStep(upgrade=True)
+                    if step is not None:
+                        try:
+                            _run_reinstall(
+                                bundle,
+                                export_dir,
+                                step,
+                                project=entry.name,
+                                label=label,
+                                timeout=timeout,
+                            )
+                        except (ReleaseDiffError, subprocess.TimeoutExpired, OSError) as exc:
+                            message = str(exc) if str(exc) else exc.__class__.__name__
+                            errors.append(
+                                {
+                                    "kind": "run-error",
+                                    "stage": f"{label}-reinstall",
+                                    "message": message,
+                                }
+                            )
+                            continue
                     runs[label] = _run_json(
                         bundle,
                         export_dir,
@@ -665,18 +810,23 @@ def build_report(
             int(project.get("unmapped_differences", len(project["differences"])))
             for project in projects
         ),
+        "unused_allowlist_entries": len(unused),
     }
-    ok = counts["unmapped"] == 0 and counts["errors"] == 0
+    ok = counts["unmapped"] == 0 and counts["errors"] == 0 and not unused
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": {
             "bundle": str(baseline.path),
             "version": _version(baseline),
+            "sha256": baseline.sha256,
+            "content_hash": baseline.content_hash,
             "no_revalidate_supported": baseline_support,
         },
         "candidate": {
             "bundle": str(candidate.path),
             "version": _version(candidate),
+            "sha256": candidate.sha256,
+            "content_hash": candidate.content_hash,
             "no_revalidate_supported": candidate_support,
         },
         "revalidation": revalidate,
@@ -721,7 +871,8 @@ def _summary_text(report: dict) -> str:
             lines.append(f"    - {detail} ({mapping})")
     if report["unused_allowlist_entries"]:
         lines.append(
-            "  unused allowlist entries: " + ", ".join(report["unused_allowlist_entries"])
+            "  unused allowlist entries (block release): "
+            + ", ".join(report["unused_allowlist_entries"])
         )
     return "\n".join(lines) + "\n"
 

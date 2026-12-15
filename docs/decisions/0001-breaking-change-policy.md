@@ -34,10 +34,13 @@ the 1.6.0 changelog. A reviewer reading only `check` text could not see the
    - migration guidance naming the command or edit that repairs a workspace,
    - a decision record under `docs/decisions/`, and
    - a cross-release diff showing exactly which pilots change.
-3. Release prep runs `scripts/release_diff.py` over a pinned pilot corpus.
-   Every difference in exit code, `result.conditions`, or finding
+3. Release prep runs the deterministic repo-hosted corpus gate
+   (`scripts/release_diff_corpus.py`) and may supplement it with
+   `scripts/release_diff.py` over pinned external pilot repositories. Every
+   difference in exit code, `result.conditions`, or finding
    `(severity, gate_id, subject, dedup_key)` must map to a changelog entry or
-   decision record. An unmapped difference blocks the release.
+   decision record. An unmapped difference, an execution error or an unused
+   allowlist entry blocks the release.
 4. The expensive Kani/Verus revalidation stays out of the default lane and is
    opt-in (`--revalidate`), so a policy diff is not confused with verifier
    availability.
@@ -60,7 +63,8 @@ the 1.6.0 changelog. A reviewer reading only `check` text could not see the
 - The gate needs a corpus file whose roots come from the corpus or environment,
   never a local path committed to the repository.
 - Release managers must keep the allowlist current; unused entries are
-  reported so stale allowances do not become permanent.
+  reported and block publication (chainlink #302) so stale allowances do not
+  become permanent.
 - De-escalations are not breaking but are still differences that must be
   mapped, because an unexplained de-escalation can hide a weakened gate.
 - `check` gained an explicit `--no-revalidate` opt-out so the gate can hold

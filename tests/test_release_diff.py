@@ -11,10 +11,12 @@ exercised without the live pilots.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -262,6 +264,152 @@ class ReleaseDiffTest(unittest.TestCase):
         self.assertEqual(project["differences"][0]["mapped_by"], ["226-g1b-escalation"])
         self.assertEqual(report["unused_allowlist_entries"], [])
 
+    def test_unused_allowlist_entry_blocks_the_release(self) -> None:
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        allowlist = self.root / "allowlist.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "entries": [
+                        {
+                            "id": "stale-entry",
+                            "project": "alpha",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, report, _ = self.run_gate(
+            baseline, candidate, self.write_corpus(), allowlist=allowlist
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unused_allowlist_entries"], ["stale-entry"])
+        self.assertEqual(report["summary"]["unused_allowlist_entries"], 1)
+        self.assertEqual(report["projects"][0]["status"], "unchanged")
+
+    def test_reinstall_runs_init_per_bundle_into_its_own_fresh_export(self) -> None:
+        payload = document(0, findings=[finding("info")])
+        init_ok = document(0)
+        baseline = self.make_release(
+            "v1.5.2", {"alpha": payload, "baseline": init_ok, "candidate": init_ok}
+        )
+        candidate = self.make_release(
+            "v1.6.0", {"alpha": payload, "baseline": init_ok, "candidate": init_ok}
+        )
+        corpus = self.root / "corpus-reinstall.json"
+        corpus.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "alpha",
+                        "root": str(self.pilot),
+                        "commit": self.commit,
+                        "descriptor": "project-descriptor.json",
+                        "reinstall": {"mode": "port", "name": "alpha"},
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        code, report, _ = self.run_gate(
+            baseline,
+            candidate,
+            corpus,
+            environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
+        )
+        self.assertEqual(code, 0, report)
+        records = self.logged_args()
+        init_records = [record for record in records if "init" in record["args"]]
+        self.assertEqual(len(init_records), 2, records)
+        workspaces = []
+        for record in records:
+            if "init" in record["args"]:
+                index = record["args"].index("--workspace")
+                workspaces.append(record["args"][index + 1])
+                self.assertEqual(
+                    record["args"][index + 2:],
+                    ["init", "--mode", "port", "--name", "alpha"],
+                )
+            if "check" in record["args"]:
+                self.assertIn("--no-revalidate", record["args"])
+        self.assertEqual(len(set(workspaces)), 2, workspaces)
+        # Every check ran in an export its own bundle just initialized.
+        for index, record in enumerate(records):
+            if "check" in record["args"]:
+                workspace = record["args"][record["args"].index("--workspace") + 1]
+                self.assertEqual(records[index - 1]["release"], record["release"])
+                self.assertEqual(
+                    records[index - 1]["args"][
+                        records[index - 1]["args"].index("--workspace") + 1
+                    ],
+                    workspace,
+                )
+
+    def test_initialized_export_is_repinned_with_migrate_before_check(self) -> None:
+        payload = document(0, findings=[finding("info")])
+        init_ok = document(0)
+        baseline = self.make_release(
+            "v1.5.2", {"alpha": payload, "baseline": init_ok, "candidate": init_ok}
+        )
+        candidate = self.make_release(
+            "v1.6.0", {"alpha": payload, "baseline": init_ok, "candidate": init_ok}
+        )
+        pilot = self.make_repo(
+            self.root / "installed-pilot",
+            {
+                "project-descriptor.json": json.dumps({"schema_version": "1.0"}),
+                "ci/manifest/installation.json": json.dumps({"mode": "port"}) + "\n",
+            },
+        )
+        commit = subprocess.check_output(
+            ["git", "-C", str(pilot), "rev-parse", "HEAD"], text=True
+        ).strip()
+        corpus = self.root / "corpus-installed.json"
+        corpus.write_text(
+            json.dumps(
+                [{"name": "alpha", "root": str(pilot), "commit": commit}]
+            ),
+            encoding="utf-8",
+        )
+        code, report, _ = self.run_gate(
+            baseline,
+            candidate,
+            corpus,
+            environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
+        )
+        self.assertEqual(code, 0, report)
+        records = self.logged_args()
+        upgrades = [record for record in records if "migrate" in record["args"]]
+        self.assertEqual(len(upgrades), 2, records)
+        for record in upgrades:
+            index = record["args"].index("--workspace")
+            self.assertEqual(record["args"][index + 2:], ["migrate", "--upgrade"])
+
+    def test_report_records_bundle_sha256_and_provenance_content_hash(self) -> None:
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        code, report, _ = self.run_gate(baseline, candidate, self.write_corpus())
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            report["baseline"]["sha256"],
+            "sha256:" + hashlib.sha256(baseline.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            report["candidate"]["sha256"],
+            "sha256:" + hashlib.sha256(candidate.read_bytes()).hexdigest(),
+        )
+        self.assertIsNone(report["baseline"]["content_hash"])
+
     # -- supporting behavior --------------------------------------------
     def test_revalidate_flag_opts_back_in(self) -> None:
         payload = document(0, findings=[finding("info")])
@@ -421,6 +569,233 @@ class CheckNoRevalidateFlagTest(unittest.TestCase):
         ) as build, redirect_stdout(io.StringIO()):
             self.assertEqual(pipeline.cmd_check(args), 0)
         self.assertTrue(build.call_args.kwargs["revalidate_kani"])
+
+
+class RepoReleaseCorpusTest(unittest.TestCase):
+    GOLDEN = FIXTURE_ROOT / "repo_corpus"
+    BASELINE = ROOT / "releases" / "v1.7.0" / "ligature.pyz"
+    CANDIDATE = ROOT / "releases" / "v1.7.1" / "ligature.pyz"
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory(prefix="ligature-release-corpus-test-")
+        self.root = Path(self._temporary.name)
+        self.addCleanup(self._temporary.cleanup)
+
+    def test_golden_cases_materialize_deterministically_and_match_pins(self) -> None:
+        import release_diff_corpus as corpus
+
+        expected_path, expected = corpus.load_expected(self.GOLDEN)
+        self.assertTrue(expected_path.is_file())
+        self.assertEqual(
+            [case.name for case in corpus.load_manifest(self.GOLDEN)[1]],
+            [
+                "clean",
+                "blocking-protected-write",
+                "warning",
+                "invalid-descriptor",
+                "stale-evidence",
+            ],
+        )
+        _meta1, first = corpus.materialize_all(self.GOLDEN, self.root / "first")
+        _meta2, second = corpus.materialize_all(self.GOLDEN, self.root / "second")
+        corpus.verify_regeneration(first, expected)
+        corpus.verify_regeneration(second, expected)
+        self.assertEqual(
+            [item.git_commit for item in first],
+            [item.git_commit for item in second],
+        )
+        self.assertEqual(
+            [item.inputs_sha256 for item in first],
+            [item.inputs_sha256 for item in second],
+        )
+        observations = {
+            name: record["baseline"] for name, record in expected["cases"].items()
+        }
+        self.assertEqual(observations["clean"]["exit_code"], 0)
+        self.assertEqual(observations["blocking-protected-write"]["exit_code"], 1)
+        self.assertEqual(observations["warning"]["exit_code"], 0)
+        self.assertTrue(
+            any(finding["gate_id"] == "G5" for finding in observations["warning"]["findings"])
+        )
+        self.assertEqual(observations["invalid-descriptor"]["exit_code"], 5)
+        self.assertEqual(observations["stale-evidence"]["exit_code"], 1)
+
+    def test_golden_input_drift_blocks_regeneration(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden = self.root / "golden"
+        shutil.copytree(self.GOLDEN, golden)
+        changed = golden / "cases" / "clean" / "crates" / "alpha-core" / "src" / "lib.rs"
+        changed.write_text(changed.read_text(encoding="utf-8") + "// drift\n", encoding="utf-8")
+        _expected_path, expected = corpus.load_expected(golden)
+        _meta, materialized = corpus.materialize_all(golden, self.root / "repos")
+        with self.assertRaises(corpus.GateBlocked) as raised:
+            corpus.verify_regeneration(materialized, expected)
+        self.assertIn("clean", str(raised.exception))
+
+    @unittest.skipUnless(
+        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
+        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.0 and v1.7.1 bundles are required",
+    )
+    def test_real_previous_and_candidate_bundles_pass_and_archive_hashes(self) -> None:
+        import release_diff_corpus as corpus
+
+        archive = self.root / "archive"
+        out = self.root / "report.json"
+        code = corpus.main(
+            [
+                "--baseline", str(self.BASELINE),
+                "--candidate", str(self.CANDIDATE),
+                "--golden-root", str(self.GOLDEN),
+                "--allowlist", str(ROOT / "release-diff-allowlist.json"),
+                "--archive", str(archive),
+                "--out", str(out),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertEqual(report, json.loads(out.read_text(encoding="utf-8")))
+        self.assertTrue(report["ok"])
+        self.assertFalse(report["revalidation"])
+        self.assertEqual(report["summary"]["projects"], 5)
+        self.assertEqual(report["summary"]["unchanged"], 5)
+        self.assertEqual(report["summary"]["unmapped"], 0)
+        self.assertEqual(report["summary"]["errors"], 0)
+        self.assertEqual(report["unused_allowlist_entries"], [])
+        self.assertTrue(report["baseline"]["no_revalidate_supported"])
+        self.assertTrue(report["candidate"]["no_revalidate_supported"])
+        self.assertEqual(
+            report["baseline"]["sha256"],
+            "sha256:" + hashlib.sha256(self.BASELINE.read_bytes()).hexdigest(),
+        )
+        self.assertEqual(
+            report["candidate"]["sha256"],
+            "sha256:" + hashlib.sha256(self.CANDIDATE.read_bytes()).hexdigest(),
+        )
+        hashes = json.loads((archive / "bundle-hashes.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashes["baseline"]["sha256"], report["baseline"]["sha256"])
+        self.assertEqual(hashes["candidate"]["sha256"], report["candidate"]["sha256"])
+        self.assertEqual(hashes["baseline"]["content_hash"], report["baseline"]["content_hash"])
+        self.assertEqual(
+            len(hashes["corpus"]["cases"]),
+            5,
+        )
+
+    @unittest.skipUnless(
+        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
+        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.0 and v1.7.1 bundles are required",
+    )
+    def test_real_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
+        import release_diff_corpus as corpus
+
+        allowlist = self.root / "stale-allowlist.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "entries": [
+                        {
+                            "id": "stale-corpus-entry",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        archive = self.root / "blocked-archive"
+        code = corpus.main(
+            [
+                "--baseline", str(self.BASELINE),
+                "--candidate", str(self.CANDIDATE),
+                "--golden-root", str(self.GOLDEN),
+                "--allowlist", str(allowlist),
+                "--archive", str(archive),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 1)
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["unused_allowlist_entries"], ["stale-corpus-entry"])
+        self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    @unittest.skipUnless(
+        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
+        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.0 and v1.7.1 bundles are required",
+    )
+    def test_real_initialized_port_workspace_is_repinned_per_bundle(self) -> None:
+        workspace = self.root / "port-workspace"
+        workspace.mkdir()
+        init = subprocess.run(
+            [
+                sys.executable, "-I", str(self.BASELINE),
+                "--workspace", str(workspace),
+                "init", "--mode", "port", "--name", "alpha",
+            ],
+            cwd=str(self.root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(init.returncode, 0, init.stdout + init.stderr)
+        env = dict(os.environ)
+        env.update(
+            {
+                "GIT_AUTHOR_NAME": "Release Diff Test",
+                "GIT_AUTHOR_EMAIL": "release-diff@example.invalid",
+                "GIT_COMMITTER_NAME": "Release Diff Test",
+                "GIT_COMMITTER_EMAIL": "release-diff@example.invalid",
+            }
+        )
+        subprocess.run(["git", "init", "-q", str(workspace)], check=True)
+        subprocess.run(["git", "-C", str(workspace), "add", "-A"], check=True)
+        subprocess.run(
+            ["git", "-C", str(workspace), "commit", "-q", "-m", "initialized port"], check=True, env=env
+        )
+        commit = subprocess.check_output(
+            ["git", "-C", str(workspace), "rev-parse", "HEAD"], text=True
+        ).strip()
+        corpus_path = self.root / "installed-corpus.json"
+        corpus_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "alpha",
+                        "root": str(workspace),
+                        "commit": commit,
+                        "descriptor": "project-descriptor.json",
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
+        out = self.root / "installed-report.json"
+        code = release_diff.main(
+            [
+                "--baseline", str(self.BASELINE),
+                "--candidate", str(self.CANDIDATE),
+                "--corpus", str(corpus_path),
+                "--out", str(out),
+                "--quiet",
+            ]
+        )
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(code, 0, report)
+        self.assertTrue(report["ok"])
+        project = report["projects"][0]
+        self.assertEqual(project["status"], "unchanged")
+        self.assertEqual(project["differences"], [])
+        self.assertNotIn("gate_integrity_failed", project["baseline"]["conditions"])
+        self.assertNotIn("gate_integrity_failed", project["candidate"]["conditions"])
 
 
 if __name__ == "__main__":

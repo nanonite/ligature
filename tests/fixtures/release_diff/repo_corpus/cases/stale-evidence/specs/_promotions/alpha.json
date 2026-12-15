@@ -1,0 +1,17 @@
+{
+  "schema": "promotion-receipt/1.0",
+  "promotion_id": "PROM-ALPHA-001",
+  "cluster": "alpha",
+  "reviewer": "fixture-reviewer",
+  "policy_version": "reliance-policy@1.0",
+  "schema_versions": {
+    "boundary": "1.0"
+  },
+  "accepted_at": "2026-12-01",
+  "artifact_manifest": [
+    {
+      "path": "crates/alpha-core/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json",
+      "hash": "sha256:3144bbdd7501eb5bae04df3b8a4cfa237bd22ca5ed02ff19ae2a0f0fd29845f1"
+    }
+  ]
+}

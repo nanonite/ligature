@@ -1,0 +1,136 @@
+{
+  "cases": {
+    "blocking-protected-write": {
+      "baseline": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "8b6451284b8db11f111d101f3d508ab3",
+            "gate_id": "write-set",
+            "severity": "high",
+            "subject": "ci/manifest/PROBE.json"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "files": {
+        "ci/manifest/PROBE.json": "sha256:b03c8c4e01f0e743769ab4825c0c46e1c63484acde77b8df9f7c44f419fb885b",
+        "crates/alpha-core/src/lib.rs": "sha256:46b45a664018bff46d5a42952b9089a46c3f0cf29d7411e9734407f1aac84d16",
+        "docs/reliance-policy.md": "sha256:5812d9eb236bb451a02eeb497fa63a4c62af36a0c7ce50a79a05bdb89db47a89",
+        "project-descriptor.json": "sha256:04316f6f0b3a786293503be8a882c155ea1e9da841769e3dc422d440fd806b26"
+      },
+      "git_commit": "1cfbc7fdde649aa92f390fa182417453e45485e9",
+      "inputs_sha256": "sha256:7104db2d438e1930eb4e96c29e3950c58dee991ae4b2331dbca4c5a1773940c4"
+    },
+    "clean": {
+      "baseline": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [],
+        "reported_exit_code": 0
+      },
+      "files": {
+        "crates/alpha-core/src/lib.rs": "sha256:46b45a664018bff46d5a42952b9089a46c3f0cf29d7411e9734407f1aac84d16",
+        "docs/reliance-policy.md": "sha256:5812d9eb236bb451a02eeb497fa63a4c62af36a0c7ce50a79a05bdb89db47a89",
+        "project-descriptor.json": "sha256:04316f6f0b3a786293503be8a882c155ea1e9da841769e3dc422d440fd806b26"
+      },
+      "git_commit": "abeedff9b34fcd95b2b920f9c11314d13f86e7b7",
+      "inputs_sha256": "sha256:d68e9a4aae9eb84170376aa901ec6fa43dfeb846cbf116dc10df4bedf9e861a4"
+    },
+    "invalid-descriptor": {
+      "baseline": {
+        "conditions": [
+          "blocking_findings",
+          "gate_integrity_failed",
+          "invalid_input"
+        ],
+        "exit_code": 5,
+        "findings": [
+          {
+            "dedup_key": "64131ee808e3397244ac912d70313d6b",
+            "gate_id": "P0",
+            "severity": "high",
+            "subject": "project-descriptor.json"
+          },
+          {
+            "dedup_key": "85e96db1364c8612c76c8f39127da3d4",
+            "gate_id": "gate-integrity",
+            "severity": "high",
+            "subject": "(workspace)"
+          }
+        ],
+        "reported_exit_code": 5
+      },
+      "files": {
+        "crates/alpha-core/src/lib.rs": "sha256:46b45a664018bff46d5a42952b9089a46c3f0cf29d7411e9734407f1aac84d16",
+        "docs/reliance-policy.md": "sha256:5812d9eb236bb451a02eeb497fa63a4c62af36a0c7ce50a79a05bdb89db47a89",
+        "project-descriptor.json": "sha256:5b7ece159d466ed26154ff1c204ad7363c0de26d3ab935e4ed3e9ed6c487b6ca"
+      },
+      "git_commit": "b9c07330d4901e95f0552d8291cdbf33df2b6c1a",
+      "inputs_sha256": "sha256:a83ea9b817b440933f5c1ed61f2327d57223457cd62e27cf158f0347000c3462"
+    },
+    "stale-evidence": {
+      "baseline": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "34b0ae8da6a74cf35b1c542662f19647",
+            "gate_id": "promotion-integrity",
+            "severity": "high",
+            "subject": "crates/alpha-core/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json"
+          },
+          {
+            "dedup_key": "cc3512cfe830e74c619664a12e316742",
+            "gate_id": "stage-7",
+            "severity": "medium",
+            "subject": "ci/manifest"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "files": {
+        "crates/alpha-core/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json": "sha256:528a2dc213915a49b9a0f52829f9c14bdbbcaf43c8f3ff03172f05a2800373ef",
+        "crates/alpha-core/specs/scheduler.json": "sha256:6b2e47b6082530e1027d65a0a837b6d2fda83948f847d01a4a5034f09b81b6eb",
+        "crates/alpha-core/specs/task_queue.json": "sha256:412123added3a0c2d6bd637579f40ab044e0dcf86f81c999b9e824f34c11d722",
+        "crates/alpha-core/src/lib.rs": "sha256:46b45a664018bff46d5a42952b9089a46c3f0cf29d7411e9734407f1aac84d16",
+        "docs/reliance-policy.md": "sha256:5812d9eb236bb451a02eeb497fa63a4c62af36a0c7ce50a79a05bdb89db47a89",
+        "project-descriptor.json": "sha256:04316f6f0b3a786293503be8a882c155ea1e9da841769e3dc422d440fd806b26",
+        "specs/_promotions/alpha.json": "sha256:1e584b9849c240cd18306aa5f0d6b675792a76f55bf92bc406bc21cdd6eb7d6f"
+      },
+      "git_commit": "5fcb0b676df6d8831f1e4f6391bd20bf00f0e907",
+      "inputs_sha256": "sha256:481326fa9491ac98b9d6e226eb638c089c0efe8e367726f3cffc5c1b74311f47"
+    },
+    "warning": {
+      "baseline": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [
+          {
+            "dedup_key": "162bdea62a21e33cec7fd91d00def9e9",
+            "gate_id": "G5",
+            "severity": "medium",
+            "subject": "specs/_interactions/I-ALPHA-001.json"
+          }
+        ],
+        "reported_exit_code": 0
+      },
+      "files": {
+        "crates/alpha-core/specs/scheduler.json": "sha256:6b2e47b6082530e1027d65a0a837b6d2fda83948f847d01a4a5034f09b81b6eb",
+        "crates/alpha-core/specs/task_queue.json": "sha256:412123added3a0c2d6bd637579f40ab044e0dcf86f81c999b9e824f34c11d722",
+        "crates/alpha-core/src/lib.rs": "sha256:46b45a664018bff46d5a42952b9089a46c3f0cf29d7411e9734407f1aac84d16",
+        "docs/reliance-policy.md": "sha256:5812d9eb236bb451a02eeb497fa63a4c62af36a0c7ce50a79a05bdb89db47a89",
+        "project-descriptor.json": "sha256:04316f6f0b3a786293503be8a882c155ea1e9da841769e3dc422d440fd806b26",
+        "specs/_interactions/I-ALPHA-001.json": "sha256:2227ac8cb2545e39faac330aa49e62a9d408c98bf3ff700554c8bd8be7c67261"
+      },
+      "git_commit": "41dfb84f1cc667c1180f0512711da7abb8c271b6",
+      "inputs_sha256": "sha256:0b61c44267530ace029a3c2a9c0981fd6b01d08fb1ba9be6981c86c9b5417e54"
+    }
+  },
+  "schema_version": "1.0"
+}

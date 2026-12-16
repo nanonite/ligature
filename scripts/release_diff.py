@@ -64,6 +64,7 @@ If a bundle does not advertise ``migrate --upgrade``, or the ``migrate
 Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``)::
 
     {"schema_version": "1.0",
+     "scope": "pilot",
      "entries": [
        {"id": "226-g1b-rationale",
         "project": "icl-creusot-verus",
@@ -79,6 +80,15 @@ Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``
 
 Every entry must name at least a ``changelog`` or a ``decision_record``.
 Fields that are present constrain the match; absent fields are wildcards.
+The optional file-level ``scope`` is ``pilot`` (the default for this gate and
+for legacy files without a scope, including bare lists) or ``repo-corpus``
+(used by ``release_diff_corpus.py``); an unknown or mismatched scope is a
+configuration error (exit 2).
+
+If any project errored, allowlist entries that matched nothing are reported as
+``unevaluated_allowlist_entries`` instead of ``unused_allowlist_entries``: the
+run error still blocks the release, and stale-entry detection resumes on the
+next clean run.
 
 Exit codes: 0 no unmapped difference and no unused allowlist entry; 1 an
 unmapped difference, a pilot-run/reinstall failure, or an unused allowlist
@@ -101,6 +111,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCHEMA_VERSION = "1.0"
+ALLOWLIST_SCOPES = ("pilot", "repo-corpus")
 NO_REVALIDATE_FLAG = "--no-revalidate"
 SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 _ENV_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
@@ -309,13 +320,35 @@ def load_corpus(path: Path) -> list[CorpusEntry]:
     return entries
 
 
-def load_allowlist(path: Path | None) -> list[dict]:
+def load_allowlist(path: Path | None, *, scope: str = "pilot") -> list[dict]:
     if path is None:
         return []
+    if scope not in ALLOWLIST_SCOPES:
+        raise ReleaseDiffError(f"unknown allowlist scope {scope!r}")
     document = _load_json(path)
     if isinstance(document, dict):
+        declared_scope = document.get("scope")
+        if declared_scope is not None and declared_scope not in ALLOWLIST_SCOPES:
+            raise ReleaseDiffError(
+                f"{path}: allowlist scope {declared_scope!r} is unknown "
+                f"(expected one of {', '.join(ALLOWLIST_SCOPES)})"
+            )
+        # Missing scope is the legacy shape and is pilot-only, including bare
+        # lists. A mismatched scope is refused even when the file has no
+        # entries, so swapped allowlist files cannot silently pass.
+        effective_scope = declared_scope if declared_scope is not None else "pilot"
+        if effective_scope != scope:
+            raise ReleaseDiffError(
+                f"{path}: allowlist scope {effective_scope!r} does not match "
+                f"this gate's expected scope {scope!r}"
+            )
         entries = document.get("entries")
     else:
+        if scope != "pilot":
+            raise ReleaseDiffError(
+                f"{path}: unscoped legacy allowlist is pilot-only and does not match "
+                f"this gate's expected scope {scope!r}"
+            )
         entries = document
     if entries is None:
         entries = []
@@ -909,11 +942,21 @@ def build_report(
                 project["reinstall_skipped"] = reinstall_skipped
             projects.append(project)
 
-    unused = [
+    unmatched = [
         str(entry.get("id") or f"allowlist[{index}]")
         for index, entry in enumerate(allowlist)
         if index not in used_allowlist
     ]
+    has_errors = any(project["status"] == "error" for project in projects)
+    if has_errors:
+        # An errored project never reached map_differences, so entries that
+        # matched nothing could not be evaluated. The error itself blocks the
+        # release; never also report this ambiguity as stale entries.
+        unevaluated = unmatched
+        unused: list[str] = []
+    else:
+        unevaluated = []
+        unused = unmatched
     counts = {
         "projects": len(projects),
         "unchanged": sum(1 for project in projects if project["status"] == "unchanged"),
@@ -926,6 +969,7 @@ def build_report(
             for project in projects
         ),
         "unused_allowlist_entries": len(unused),
+        "unevaluated_allowlist_entries": len(unevaluated),
     }
     ok = counts["unmapped"] == 0 and counts["errors"] == 0 and not unused
     return {
@@ -947,6 +991,7 @@ def build_report(
         "revalidation": revalidate,
         "projects": projects,
         "unused_allowlist_entries": unused,
+        "unevaluated_allowlist_entries": unevaluated,
         "summary": counts,
         "ok": ok,
     }
@@ -989,6 +1034,12 @@ def _summary_text(report: dict) -> str:
             elif difference.get("kind") == "run-error":
                 detail += f" [{difference.get('stage')}] {difference.get('message')}"
             lines.append(f"    - {detail} ({mapping})")
+    if report.get("unevaluated_allowlist_entries"):
+        lines.append(
+            "  unevaluated allowlist entries (not counted as unused because a project "
+            "errored; the run error still blocks): "
+            + ", ".join(report["unevaluated_allowlist_entries"])
+        )
     if report["unused_allowlist_entries"]:
         lines.append(
             "  unused allowlist entries (block release): "
@@ -1014,6 +1065,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="allowlist JSON mapping reviewed differences to changelog entries/decision records",
     )
     parser.add_argument(
+        "--scope",
+        choices=ALLOWLIST_SCOPES,
+        default="pilot",
+        help="expected allowlist file scope (default: pilot; corpus gate passes repo-corpus)",
+    )
+    parser.add_argument(
         "--revalidate",
         action="store_true",
         help="opt into expensive Kani/Verus revalidation; off by default",
@@ -1035,7 +1092,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         corpus_path = args.corpus.resolve()
         entries = load_corpus(corpus_path)
-        allowlist = load_allowlist(args.allowlist)
+        allowlist = load_allowlist(args.allowlist, scope=args.scope)
         baseline = bundle_from_path(args.baseline)
         candidate = bundle_from_path(args.candidate)
         report = build_report(

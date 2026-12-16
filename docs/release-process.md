@@ -28,24 +28,42 @@ refusing, so the release manager must read it.
 
 ```sh
 python3 scripts/release_diff_corpus.py \
-  --baseline releases/v1.7.0/ligature.pyz \
+  --baseline releases/v1.7.1/ligature.pyz \
   --candidate dist/ligature.pyz \
-  --allowlist release-diff-allowlist.json \
+  --allowlist release-diff-corpus-allowlist.json \
   --archive build/release-archive
 ```
+
+The corpus gate uses its own allowlist,
+[`release-diff-corpus-allowlist.json`](../release-diff-corpus-allowlist.json),
+and passes `--scope repo-corpus` to the shared diff engine. External pilots use
+[`release-diff-allowlist.json`](../release-diff-allowlist.json) (scope
+`pilot`), so a reviewed pilot-only entry never makes the corpus gate fail as
+unused and vice versa.
 
 The golden inputs live under
 `tests/fixtures/release_diff/repo_corpus/cases/`:
 `clean`, `blocking-protected-write`, `warning`, `invalid-descriptor` and
 `stale-evidence`. `manifest.json` records the frozen Git metadata (branch,
 author/committer names and emails, commit timestamp, message) and
-`expected.json` pins each case's input tree hash, per-file hashes, Git commit
-and expected baseline `check --json` observation (exit code, conditions and
-finding fingerprints). The script materializes the inputs into fresh
-temporary repositories without using ambient Git identity, hooks, filters or
-paths; regeneration must reproduce every pinned value exactly. A deliberate
-fixture update is regenerated and reviewed with
-`scripts/release_diff_corpus.py --baseline <bundle> --update-expected`.
+`expected.json` pins the baseline release identity (`version`, artifact
+`sha256` and attested `content_hash`), each case's input tree hash, per-file
+hashes, Git commit and expected baseline `check --json` observation (exit
+code, conditions and finding fingerprints). The script materializes the inputs
+into fresh temporary repositories without using ambient Git identity, hooks,
+filters or paths; regeneration must reproduce every pinned value exactly. A
+supplied baseline whose release identity differs from the pin blocks the gate
+with exit 1, even when all observations coincide; the message names the
+pinned and supplied bundles and says to re-pin after publishing.
+
+A deliberate fixture update or baseline rollover is regenerated and reviewed
+with `scripts/release_diff_corpus.py --baseline <published-bundle>
+--update-expected`, which runs that bundle on both sides. Regeneration must
+succeed before `expected.json` is written; a failed regeneration preserves the
+existing pins. `--update-expected` is a re-pin, never a verification: it refuses
+`--candidate`, `--out` and `--archive`, and verification never regenerates
+pins automatically. Review observation changes separately from unexpected
+input-hash changes, commit the pins, then rerun the gate normally.
 
 Each case runs through `scripts/release_diff.py` with revalidation off
 (`check --no-revalidate`), and each bundle first installs its own fresh
@@ -77,7 +95,12 @@ blocked** on any of:
 * an unmapped difference, or
 * an unused allowlist entry,
 
-and likewise on a golden-corpus regeneration or baseline-observation mismatch.
+and likewise on a golden-corpus regeneration or baseline-observation identity
+mismatch. If any project errors, `release_diff.py` reports allowlist entries
+that matched nothing as `unevaluated_allowlist_entries` instead of
+`unused_allowlist_entries`: the execution error still blocks with exit 1, the
+ambiguous entries are not also blamed as stale, and stale-entry detection
+resumes on the next clean run. Entries that already matched remain used.
 Exit codes: `0` pass; `1` gate blocked; `2` usage, fixture, corpus or bundle
 input error.
 
@@ -87,19 +110,24 @@ Compare additional real pilot repositories with the same gate:
 
 ```sh
 python3 scripts/release_diff.py \
-  --baseline releases/v1.7.0/ligature.pyz \
+  --baseline releases/v1.7.1/ligature.pyz \
   --candidate dist/ligature.pyz \
   --corpus /path/outside/the/repo/release-corpus.json \
   --allowlist release-diff-allowlist.json \
   --out build/release-diff.json
 ```
 
+The shared engine defaults to the `pilot` allowlist scope. Pilot allowlist
+entries are only exercised when the supplemental external pilot run happens;
+the repo-hosted corpus gate checks only its dedicated corpus file and does not
+validate pilot entries.
+
 Exit codes:
 
 | code | meaning |
 |---|---|
 | 0 | every project's behavior is unchanged, or every difference is allowlisted, with no unused allowlist entries |
-| 1 | an unmapped difference, an execution/reinstall error, or an unused allowlist entry |
+| 1 | an unmapped difference, an execution/reinstall error, or an unused allowlist entry (unmatched entries are reported as unevaluated when a project errors; the error still blocks) |
 | 2 | usage, corpus, allowlist, or input-bundle error |
 
 The report is machine-readable JSON. Per project it records the process exit
@@ -161,13 +189,25 @@ compare against older releases.
 ### Allowlist
 
 Every difference must map to a changelog entry or a decision record. An
-unmapped difference blocks the release, and so does an unused entry. The
-repository-level allowlist is
-[`release-diff-allowlist.json`](../release-diff-allowlist.json); its shape is:
+unmapped difference blocks the release, and so does an unused entry. The two
+gates have separate allowlist files with disjoint review lifecycles:
+
+* [`release-diff-allowlist.json`](../release-diff-allowlist.json) is for
+  supplemental external pilots (`scope: "pilot"`). Its entries are only
+  exercised when the external pilot run actually runs.
+* [`release-diff-corpus-allowlist.json`](../release-diff-corpus-allowlist.json)
+  is for the deterministic repo-hosted corpus (`scope: "repo-corpus"`), and is
+  the corpus gate's default.
+
+The optional file-level `scope` must be `pilot` or `repo-corpus`; an unknown
+scope, or a scope that does not match the gate (including the swapped or
+empty allowlist file), exits 2. Legacy files with no `scope`, bare lists and
+unversioned objects are accepted as pilot-only. The shape is:
 
 ```json
 {
   "schema_version": "1.0",
+  "scope": "pilot",
   "entries": [
     {
       "id": "226-g1b-rationale",
@@ -189,7 +229,10 @@ repository-level allowlist is
 Every entry must name at least a `changelog` or a `decision_record`. Fields
 that are present constrain the match; absent fields are wildcards. An entry
 that matches nothing is reported under `unused_allowlist_entries` and exits 1
-(blocking publication), so stale allowances cannot linger unnoticed.
+(blocking publication), so stale allowances cannot linger unnoticed. If any
+project errored, unmatched entries are reported under
+`unevaluated_allowlist_entries` instead (counted separately in `summary`, and
+shown in the human report); the execution error still exits 1.
 
 ## 3. Breaking-change policy
 
@@ -232,11 +275,13 @@ The decision record for this policy is
       `source_dirty` recorded.
 - [ ] Repo-hosted golden corpus gate
       (`scripts/release_diff_corpus.py --archive <dir>`) exits 0: no
-      execution errors, no unmapped differences and no unused allowlist
-      entries; regeneration reproduces the pinned input hashes/commits and
-      baseline observations.
+      execution errors, no unmapped differences, no unused entries in
+      `release-diff-corpus-allowlist.json`, and the supplied baseline matches
+      the identity pinned in `expected.json`; regeneration reproduces the
+      pinned input hashes/commits and baseline observations.
 - [ ] `release-diff.json` and `bundle-hashes.json` are archived with the
-      release record (bundle SHA-256 plus attested content hash).
+      release record (bundle SHA-256 plus attested content hash, and the
+      corpus allowlist hash).
 - [ ] External pilots, when run as supplemental coverage, also exit 0 or
       every difference is allowlisted and reviewed; no stale allowlist entry
       remains.
@@ -245,4 +290,10 @@ The decision record for this policy is
       decision record.
 - [ ] Allowlist entries cite the release's changelog entry (and a decision
       record when breaking); there are no unused entries.
+- [ ] After publishing the release, roll the pins forward with
+      `python3 scripts/release_diff_corpus.py --baseline releases/<new-version>/ligature.pyz --update-expected`
+      (the published bundle runs on both sides), review the observation
+      changes separately from any unexpected input-hash changes, commit the
+      `expected.json` pins in their own reviewed commit, then rerun the corpus
+      gate normally and confirm it exits 0.
 - [ ] `python3 -m pytest -q` passes.

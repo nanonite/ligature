@@ -11,10 +11,14 @@ test installs its own fresh export before ``check --json`` runs.  That keeps
 ``ci/manifest/installation.json``'s adjudicator pin from being reported as a
 behavior difference between the two releases.
 
-The committed ``expected.json`` pins each case's input tree hash, file hashes,
-Git commit and the baseline bundle's observable ``check --json`` fingerprint.
-Regeneration must reproduce all of them exactly; changing a fixture is a
-reviewed act (``--update-expected`` rewrites ``expected.json`` for review).
+The committed ``expected.json`` pins the baseline bundle's release identity
+(``version``, artifact ``sha256`` and attested ``content_hash``), each case's
+input tree hash, file hashes, Git commit, and the baseline bundle's observable
+``check --json`` fingerprint.  Regeneration must reproduce all of them exactly;
+changing a fixture or rolling the baseline forward is a reviewed act
+(``--update-expected`` rewrites ``expected.json`` for review and never runs
+during verification).  A supplied baseline whose identity differs from the pin
+blocks the gate with exit 1 even when the observations coincide.
 
 Publication is blocked (exit 1) on any execution error, unmapped difference,
 unused allowlist entry, registration/regeneration mismatch, or baseline
@@ -48,7 +52,8 @@ if str(ROOT / "scripts") not in sys.path:
 import release_diff
 
 DEFAULT_GOLDEN_ROOT = ROOT / "tests" / "fixtures" / "release_diff" / "repo_corpus"
-DEFAULT_ALLOWLIST = ROOT / "release-diff-allowlist.json"
+DEFAULT_ALLOWLIST = ROOT / "release-diff-corpus-allowlist.json"
+ALLOWLIST_SCOPE = "repo-corpus"
 SCHEMA_VERSION = "1.0"
 CASE_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
 PROJECT_NAME_RE = re.compile(r"^[a-z][a-z0-9-]*$")
@@ -309,7 +314,16 @@ def expected_document(materialized: Sequence[MaterializedCase], report: Mapping)
             "files": dict(item.files),
             "baseline": observations[name],
         }
-    return {"schema_version": SCHEMA_VERSION, "cases": cases}
+    baseline_record = report.get("baseline") or {}
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "baseline": {
+            "version": baseline_record.get("version"),
+            "sha256": baseline_record.get("sha256"),
+            "content_hash": baseline_record.get("content_hash"),
+        },
+        "cases": cases,
+    }
 
 
 def load_expected(golden_root: Path) -> tuple[Path, dict]:
@@ -354,6 +368,38 @@ def verify_regeneration(materialized: Sequence[MaterializedCase], expected: Mapp
             "golden corpus regeneration does not equal the committed expectation; review the "
             "fixture change and regenerate deliberately with --update-expected:\n  - "
             + "\n  - ".join(problems)
+        )
+
+
+def _baseline_identity_label(record: Mapping) -> str:
+    version = record.get("version")
+    version_text = str(version) if version is not None else "unknown version"
+    sha256 = record.get("sha256")
+    content_hash = record.get("content_hash")
+    parts = [version_text, f"artifact {sha256}"]
+    if content_hash is not None:
+        parts.append(f"content_hash {content_hash}")
+    return " (".join([parts[0], ", ".join(parts[1:]) + ")"])
+
+
+def verify_baseline_identity(expected: Mapping, report: Mapping) -> None:
+    """Require the supplied baseline to be the bundle that made the pins."""
+    pinned = expected.get("baseline")
+    if not isinstance(pinned, Mapping):
+        raise GateBlocked(
+            "expected.json does not pin a baseline identity; run --update-expected "
+            "with the published bundle in its own reviewed commit"
+        )
+    actual = report.get("baseline")
+    if not isinstance(actual, Mapping):
+        raise GateBlocked("release-diff report does not record the baseline identity")
+    fields = ("version", "sha256", "content_hash")
+    if any(pinned.get(field) != actual.get(field) for field in fields):
+        raise GateBlocked(
+            f"baseline identity drift: pins were made for "
+            f"{_baseline_identity_label(pinned)}; supplied baseline is "
+            f"{_baseline_identity_label(actual)}; after publishing run "
+            "--update-expected with the published bundle in its own reviewed commit"
         )
 
 
@@ -422,7 +468,7 @@ def _run_release_diff(
         "--quiet",
     ]
     if allowlist is not None:
-        argv.extend(["--allowlist", str(allowlist)])
+        argv.extend(["--allowlist", str(allowlist), "--scope", ALLOWLIST_SCOPE])
     return release_diff.main(argv)
 
 
@@ -476,6 +522,11 @@ def regenerate(
     candidate: Path,
     timeout: float,
 ) -> tuple[Path, dict]:
+    if baseline.resolve() != candidate.resolve():
+        raise CorpusError(
+            "regenerating expected observations uses the published bundle on both "
+            "sides; pass it as --baseline"
+        )
     with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-regen-") as temporary:
         temporary_path = Path(temporary)
         _metadata, materialized = materialize_all(golden_root, temporary_path / "repos")
@@ -484,7 +535,7 @@ def regenerate(
         report_path = temporary_path / "report.json"
         code = _run_release_diff(
             baseline=baseline,
-            candidate=candidate,
+            candidate=baseline,
             corpus=corpus_path,
             allowlist=None,
             report_path=report_path,
@@ -493,6 +544,17 @@ def regenerate(
         if code == 2 or not report_path.is_file():
             raise CorpusError("release_diff refused to run while regenerating expected observations")
         report = json.loads(report_path.read_text(encoding="utf-8"))
+        if code != 0 or report.get("ok") is not True:
+            errors = [
+                f"{project.get('name')}: {project.get('error')}"
+                for project in report.get("projects", [])
+                if isinstance(project, dict) and project.get("status") == "error"
+            ]
+            detail = "; ".join(errors) or f"release_diff exited {code}"
+            raise GateBlocked(
+                "regeneration requires successful execution; existing pins were "
+                f"preserved ({detail})"
+            )
         document = expected_document(materialized, report)
     path = golden_root / "expected.json"
     path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -553,6 +615,7 @@ def _write_blocked_archive(
         "revalidation": False,
         "projects": [],
         "unused_allowlist_entries": [],
+        "unevaluated_allowlist_entries": [],
         "summary": {
             "projects": len(materialized),
             "unchanged": 0,
@@ -562,6 +625,7 @@ def _write_blocked_archive(
             "differences": 0,
             "unmapped_differences": 0,
             "unused_allowlist_entries": 0,
+            "unevaluated_allowlist_entries": 0,
         },
     }
     report_text = _report_json(report)
@@ -660,7 +724,12 @@ def run_gate(
                 )
                 return 2
             report = json.loads(report_path.read_text(encoding="utf-8"))
-            problems = verify_baseline_observations(materialized, expected, report)
+            problems: list[str] = []
+            try:
+                verify_baseline_identity(expected, report)
+            except GateBlocked as exc:
+                problems.append(str(exc))
+            problems.extend(verify_baseline_observations(materialized, expected, report))
             report_ok = (
                 code == 0
                 and report.get("ok") is True
@@ -676,6 +745,9 @@ def run_gate(
                     "release_diff reported a blocking result "
                     f"(exit code {code}, ok={report.get('ok')!r})"
                 ]
+            if problems:
+                report["ok"] = False
+                report["problems"] = list(problems)
             _print_summary(report, problems, quiet)
             report_text = _report_json(report)
             if out is not None:
@@ -762,13 +834,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     candidate = args.candidate
     if args.update_expected:
-        if candidate is None:
-            candidate = args.baseline
+        conflicting = [
+            flag
+            for value, flag in (
+                (args.candidate, "--candidate"),
+                (args.out, "--out"),
+                (args.archive, "--archive"),
+            )
+            if value is not None
+        ]
+        if conflicting:
+            sys.stderr.write(
+                "--update-expected is a re-pin, not a verification; do not combine "
+                f"it with {', '.join(conflicting)} (run the gate separately)\n"
+            )
+            return 2
         try:
             path, _document = regenerate(
                 golden_root=args.golden_root.resolve(),
                 baseline=args.baseline.resolve(),
-                candidate=candidate.resolve(),
+                candidate=args.baseline.resolve(),
                 timeout=args.timeout,
             )
         except CorpusError as exc:

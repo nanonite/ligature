@@ -1,4 +1,9 @@
 {
+  "baseline": {
+    "content_hash": "sha256:2ee4d69801e77b92aaeca2fa15c5d904ec6a029e2466933cb03e6293330a9226",
+    "sha256": "sha256:298e429e8290cde310a2011ab93fd53efc911ff09ed9e86a63894fa3dd121f3e",
+    "version": "1.7.0"
+  },
   "cases": {
     "blocking-protected-write": {
       "baseline": {

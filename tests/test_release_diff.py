@@ -132,6 +132,24 @@ class ReleaseDiffTest(unittest.TestCase):
         path.write_text(json.dumps([entry]), encoding="utf-8")
         return path
 
+    def write_allowlist(
+        self,
+        name: str,
+        entries: list[dict],
+        *,
+        scope: str | None = None,
+        version: str | None = "1.0",
+    ) -> Path:
+        document: dict[str, object] = {}
+        if version is not None:
+            document["schema_version"] = version
+        if scope is not None:
+            document["scope"] = scope
+        document["entries"] = entries
+        path = self.root / name
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
     def run_gate(
         self,
         baseline: Path,
@@ -298,6 +316,135 @@ class ReleaseDiffTest(unittest.TestCase):
         self.assertEqual(report["unused_allowlist_entries"], ["stale-entry"])
         self.assertEqual(report["summary"]["unused_allowlist_entries"], 1)
         self.assertEqual(report["projects"][0]["status"], "unchanged")
+
+    def test_allowlist_scope_defaults_legacy_as_pilot_and_rejects_mismatch(self) -> None:
+        entries = [
+            {
+                "id": "pilot-entry",
+                "project": "alpha",
+                "kind": "exit-code",
+                "changelog": "1.6.0",
+            }
+        ]
+        pilot = self.write_allowlist("pilot-allowlist.json", entries, scope="pilot")
+        self.assertEqual(len(release_diff.load_allowlist(pilot)), 1)
+        with self.assertRaises(release_diff.ReleaseDiffError) as raised:
+            release_diff.load_allowlist(pilot, scope="repo-corpus")
+        self.assertIn("does not match", str(raised.exception))
+
+        unknown = self.write_allowlist("unknown-scope.json", entries, scope="bogus")
+        with self.assertRaises(release_diff.ReleaseDiffError) as raised:
+            release_diff.load_allowlist(unknown)
+        self.assertIn("unknown", str(raised.exception))
+
+        legacy = self.write_allowlist("legacy-allowlist.json", [], version=None)
+        self.assertEqual(release_diff.load_allowlist(legacy), [])
+        with self.assertRaises(release_diff.ReleaseDiffError):
+            release_diff.load_allowlist(legacy, scope="repo-corpus")
+
+        empty_no_scope = self.write_allowlist("empty-no-scope.json", [])
+        self.assertEqual(release_diff.load_allowlist(empty_no_scope), [])
+        with self.assertRaises(release_diff.ReleaseDiffError):
+            release_diff.load_allowlist(empty_no_scope, scope="repo-corpus")
+
+        bare = self.root / "bare-allowlist.json"
+        bare.write_text(json.dumps(entries), encoding="utf-8")
+        self.assertEqual(len(release_diff.load_allowlist(bare)), 1)
+        with self.assertRaises(release_diff.ReleaseDiffError):
+            release_diff.load_allowlist(bare, scope="repo-corpus")
+
+        swapped = self.write_allowlist("swapped.json", [], scope="repo-corpus")
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = release_diff.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--corpus", str(self.write_corpus()),
+                    "--allowlist", str(swapped),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("does not match", err.getvalue())
+
+    def test_unmatched_allowlist_entries_unevaluated_when_a_project_errors(self) -> None:
+        payload = document(0, findings=[finding("info")])
+        # beta has no canned response, so its run fails and never reaches
+        # map_differences; alpha still maps its reviewed difference.
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        candidate = self.make_release(
+            "v1.6.0", {"alpha": document(1, findings=[finding("info")])}
+        )
+        beta = self.make_repo(
+            self.root / "beta-pilot",
+            {
+                "project-descriptor.json": json.dumps({"schema_version": "1.0"}),
+                "src/lib.rs": "pub fn beta() -> u32 { 0 }\n",
+            },
+        )
+        beta_commit = subprocess.check_output(
+            ["git", "-C", str(beta), "rev-parse", "HEAD"], text=True
+        ).strip()
+        corpus = self.root / "two-project-corpus.json"
+        corpus.write_text(
+            json.dumps(
+                [
+                    {
+                        "name": "alpha",
+                        "root": str(self.pilot),
+                        "commit": self.commit,
+                        "descriptor": "project-descriptor.json",
+                    },
+                    {
+                        "name": "beta",
+                        "root": str(beta),
+                        "commit": beta_commit,
+                        "descriptor": "project-descriptor.json",
+                    },
+                ]
+            ),
+            encoding="utf-8",
+        )
+        allowlist = self.write_allowlist(
+            "unevaluated-allowlist.json",
+            [
+                {
+                    "id": "matched-exit",
+                    "project": "alpha",
+                    "kind": "exit-code",
+                    "exit_code_from": 0,
+                    "exit_code_to": 1,
+                    "changelog": "1.6.0",
+                },
+                {
+                    "id": "stale-entry",
+                    "project": "alpha",
+                    "kind": "exit-code",
+                    "exit_code_from": 7,
+                    "exit_code_to": 8,
+                    "changelog": "1.6.0",
+                },
+            ],
+            scope="pilot",
+        )
+        code, report, _ = self.run_gate(baseline, candidate, corpus, allowlist=allowlist)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["summary"]["errors"], 1)
+        self.assertEqual(report["unused_allowlist_entries"], [])
+        self.assertEqual(report["unevaluated_allowlist_entries"], ["stale-entry"])
+        self.assertEqual(report["summary"]["unused_allowlist_entries"], 0)
+        self.assertEqual(report["summary"]["unevaluated_allowlist_entries"], 1)
+        projects = {project["name"]: project for project in report["projects"]}
+        self.assertEqual(projects["alpha"]["status"], "mapped")
+        self.assertEqual(projects["beta"]["status"], "error")
+        summary = release_diff._summary_text(report)
+        self.assertIn("unevaluated allowlist entries", summary)
+        self.assertNotIn("unused allowlist entries", summary)
 
     def test_reinstall_runs_init_per_bundle_into_its_own_fresh_export(self) -> None:
         payload = document(0, findings=[finding("info")])
@@ -751,6 +898,7 @@ class ReleaseDiffTest(unittest.TestCase):
             json.dumps(
                 {
                     "schema_version": "1.0",
+                    "scope": "repo-corpus",
                     "entries": [
                         {
                             "id": "stale-entry",
@@ -780,6 +928,47 @@ class ReleaseDiffTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("blocked:", err.getvalue())
 
+
+    def test_corpus_gate_default_allowlist_and_mismatched_scope(self) -> None:
+        import release_diff_corpus as corpus
+
+        self.assertEqual(
+            corpus.DEFAULT_ALLOWLIST,
+            ROOT / "release-diff-corpus-allowlist.json",
+        )
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        # A pilot-scoped (or legacy unscoped) allowlist is refused by the
+        # corpus gate with exit 2 before any bundle runs.
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.run_gate(
+                baseline=Path(baseline),
+                candidate=Path(candidate),
+                golden_root=FIXTURE_ROOT / "repo_corpus",
+                allowlist=ROOT / "release-diff-allowlist.json",
+                out=None,
+                archive=None,
+                timeout=10,
+                quiet=True,
+            )
+        self.assertEqual(code, 2)
+        legacy = self.write_allowlist(
+            "legacy-corpus-allowlist.json", [], version=None
+        )
+        with redirect_stderr(io.StringIO()):
+            code = corpus.run_gate(
+                baseline=Path(baseline),
+                candidate=Path(candidate),
+                golden_root=FIXTURE_ROOT / "repo_corpus",
+                allowlist=legacy,
+                out=None,
+                archive=None,
+                timeout=10,
+                quiet=True,
+            )
+        self.assertEqual(code, 2)
 
     def test_corpus_blocked_out_is_written_and_unwritable_archive_keeps_error(self):
         import release_diff_corpus as corpus
@@ -979,6 +1168,23 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.root = Path(self._temporary.name)
         self.addCleanup(self._temporary.cleanup)
 
+    def make_release(self, name: str, responses: dict[str, dict]) -> Path:
+        release = self.root / name
+        (release / "responses").mkdir(parents=True, exist_ok=True)
+        launcher = release / "ligature"
+        launcher.write_text(
+            "#!/bin/sh\n"
+            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_BINARY))} "
+            f"{shlex.quote(str(release))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+        for project, payload in responses.items():
+            (release / "responses" / f"{project}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+        return launcher
+
     def test_golden_cases_materialize_deterministically_and_match_pins(self) -> None:
         import release_diff_corpus as corpus
 
@@ -1031,6 +1237,160 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             corpus.verify_regeneration(materialized, expected)
         self.assertIn("clean", str(raised.exception))
 
+    def _clean_golden(self) -> Path:
+        golden = self.root / "golden-clean"
+        shutil.copytree(self.GOLDEN / "cases" / "clean", golden / "cases" / "clean")
+        manifest = json.loads((self.GOLDEN / "manifest.json").read_text(encoding="utf-8"))
+        manifest["cases"] = [
+            case for case in manifest["cases"] if case["name"] == "clean"
+        ]
+        (golden / "manifest.json").write_text(
+            json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        return golden
+
+    def _clean_response(self) -> dict:
+        expected = json.loads((self.GOLDEN / "expected.json").read_text(encoding="utf-8"))
+        base = expected["cases"]["clean"]["baseline"]
+        return {
+            "result": {
+                "exit_code": base["reported_exit_code"],
+                "conditions": base["conditions"],
+            },
+            "findings": base["findings"],
+        }
+
+    def test_baseline_identity_rollover_fails_before_repin_and_passes_after(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        old_baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        code = corpus.main(
+            [
+                "--baseline", str(old_baseline),
+                "--update-expected",
+                "--golden-root", str(golden),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+        expected_path = golden / "expected.json"
+        pinned = json.loads(expected_path.read_text(encoding="utf-8"))
+        self.assertEqual(pinned["baseline"]["version"], "1.5.2")
+        self.assertEqual(
+            pinned["baseline"]["sha256"],
+            "sha256:" + hashlib.sha256(Path(old_baseline).read_bytes()).hexdigest(),
+        )
+        self.assertIsNone(pinned["baseline"]["content_hash"])
+
+        # The unpinned corpus allowlist default is empty and this unchanged
+        # synthetic corpus passes with the pinned baseline.
+        code = corpus.main(
+            [
+                "--baseline", str(old_baseline),
+                "--candidate", str(candidate),
+                "--golden-root", str(golden),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+        new_baseline = self.make_release("v1.7.9", response)
+        before = expected_path.read_bytes()
+        rollover_report = self.root / "rollover-report.json"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(new_baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(rollover_report),
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("pins were made for", err.getvalue())
+        self.assertIn("--update-expected", err.getvalue())
+        self.assertEqual(expected_path.read_bytes(), before)
+        report = json.loads(rollover_report.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(
+            any("pins were made for" in problem for problem in report["problems"])
+        )
+
+        code = corpus.main(
+            [
+                "--baseline", str(new_baseline),
+                "--update-expected",
+                "--golden-root", str(golden),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+        repinned = json.loads(expected_path.read_text(encoding="utf-8"))
+        self.assertEqual(repinned["baseline"]["version"], "1.7.9")
+        code = corpus.main(
+            [
+                "--baseline", str(new_baseline),
+                "--candidate", str(candidate),
+                "--golden-root", str(golden),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+
+    def test_failed_regeneration_preserves_existing_pins_and_rejects_mixed_modes(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        code = corpus.main(
+            [
+                "--baseline", str(baseline),
+                "--update-expected",
+                "--golden-root", str(golden),
+                "--quiet",
+            ]
+        )
+        self.assertEqual(code, 0)
+        expected_path = golden / "expected.json"
+        before = expected_path.read_bytes()
+
+        failing = self.make_release("v1.8.0", {})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(failing),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("existing pins were preserved", err.getvalue())
+        self.assertEqual(expected_path.read_bytes(), before)
+
+        candidate = self.make_release("v1.6.0", response)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2)
+        self.assertIn("--candidate", err.getvalue())
+        self.assertEqual(expected_path.read_bytes(), before)
+
     @unittest.skipUnless(
         (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
         and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
@@ -1046,7 +1406,7 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 "--baseline", str(self.BASELINE),
                 "--candidate", str(self.CANDIDATE),
                 "--golden-root", str(self.GOLDEN),
-                "--allowlist", str(ROOT / "release-diff-allowlist.json"),
+                "--allowlist", str(ROOT / "release-diff-corpus-allowlist.json"),
                 "--archive", str(archive),
                 "--out", str(out),
                 "--quiet",
@@ -1094,6 +1454,7 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             json.dumps(
                 {
                     "schema_version": "1.0",
+                    "scope": "repo-corpus",
                     "entries": [
                         {
                             "id": "stale-corpus-entry",

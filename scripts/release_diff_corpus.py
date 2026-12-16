@@ -414,13 +414,109 @@ def verify_baseline_identity(expected: Mapping, report: Mapping) -> None:
         )
 
 
+def _json_type_name(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, (int, float)):
+        return "number"
+    return type(value).__name__
+
+
+def validate_report_fields(report: Mapping) -> None:
+    """Reject malformed report fields before any gate processing consumes them."""
+    projects = report.get("projects")
+    if not isinstance(projects, list):
+        raise CorpusError(
+            "release_diff report field 'projects' must be a JSON array, got "
+            f"{_json_type_name(projects)}"
+        )
+    for field in ("baseline", "candidate"):
+        value = report.get(field)
+        if not isinstance(value, dict):
+            raise CorpusError(
+                f"release_diff report field {field!r} must be a JSON object, got "
+                f"{_json_type_name(value)}"
+            )
+    for index, project in enumerate(projects):
+        if not isinstance(project, dict):
+            raise CorpusError(
+                f"release_diff report field 'projects[{index}]' must be a JSON object, got "
+                f"{_json_type_name(project)}"
+            )
+        for field in ("name", "status"):
+            if not isinstance(project.get(field), str):
+                raise CorpusError(
+                    f"release_diff report field 'projects[{index}].{field}' must be a "
+                    f"string, got {_json_type_name(project.get(field))}"
+                )
+        if not isinstance(project.get("differences"), list):
+            raise CorpusError(
+                f"release_diff report field 'projects[{index}].differences' must be a "
+                f"JSON array, got {_json_type_name(project.get('differences'))}"
+            )
+        for difference_index, difference in enumerate(project["differences"]):
+            if not isinstance(difference, dict):
+                raise CorpusError(
+                    f"release_diff report field "
+                    f"'projects[{index}].differences[{difference_index}]' must be a "
+                    f"JSON object, got {_json_type_name(difference)}"
+                )
+        if "reinstall_skipped" in project:
+            skipped = project["reinstall_skipped"]
+            if not isinstance(skipped, list):
+                raise CorpusError(
+                    f"release_diff report field 'projects[{index}].reinstall_skipped' "
+                    f"must be a JSON array, got {_json_type_name(skipped)}"
+                )
+            for skipped_index, item in enumerate(skipped):
+                if not isinstance(item, dict):
+                    raise CorpusError(
+                        f"release_diff report field "
+                        f"'projects[{index}].reinstall_skipped[{skipped_index}]' must "
+                        f"be a JSON object, got {_json_type_name(item)}"
+                    )
+    summary = report.get("summary")
+    if not isinstance(summary, dict):
+        raise CorpusError(
+            "release_diff report field 'summary' must be a JSON object, got "
+            f"{_json_type_name(summary)}"
+        )
+    for field in ("unused_allowlist_entries", "unevaluated_allowlist_entries"):
+        value = report.get(field)
+        if not isinstance(value, list):
+            raise CorpusError(
+                f"release_diff report field {field!r} must be a JSON array, got "
+                f"{_json_type_name(value)}"
+            )
+        for entry_index, entry in enumerate(value):
+            if not isinstance(entry, str):
+                raise CorpusError(
+                    f"release_diff report field {field!r}[{entry_index}] must be a "
+                    f"string, got {_json_type_name(entry)}"
+                )
+
+
 def verify_baseline_observations(
     materialized: Sequence[MaterializedCase], expected: Mapping, report: Mapping
 ) -> list[str]:
     expected_cases = expected.get("cases") or {}
+    raw_projects = report.get("projects")
+    if not isinstance(raw_projects, list):
+        raise CorpusError(
+            "release_diff report field 'projects' must be a JSON array, got "
+            f"{_json_type_name(raw_projects)}"
+        )
     projects = {
         project.get("name"): project
-        for project in report.get("projects", [])
+        for project in raw_projects
         if isinstance(project, dict)
     }
     problems: list[str] = []
@@ -756,11 +852,15 @@ def run_gate(
                 reason = str(exc) or exc.__class__.__name__
                 record_blocked(reason)
                 raise CorpusError(reason) from exc
-            if code == 2 or not report_path.is_file():
+            if code == 2:
                 reason = f"release_diff could not produce a report (exit code {code})"
                 record_blocked(reason)
                 return ARCHIVE_WRITE_FAILED if archive_failed else 2
             try:
+                if not report_path.is_file():
+                    reason = f"release_diff could not produce a report (exit code {code})"
+                    record_blocked(reason)
+                    return ARCHIVE_WRITE_FAILED if archive_failed else 2
                 report = json.loads(report_path.read_text(encoding="utf-8"))
             except OSError as exc:
                 reason = str(exc) or exc.__class__.__name__
@@ -785,6 +885,11 @@ def run_gate(
                 )
                 record_blocked(reason)
                 raise CorpusError(reason)
+            try:
+                validate_report_fields(report)
+            except CorpusError as exc:
+                record_blocked(str(exc))
+                raise
             problems: list[str] = []
             try:
                 verify_baseline_identity(expected, report)
@@ -794,9 +899,9 @@ def run_gate(
             report_ok = (
                 code == 0
                 and report.get("ok") is True
-                and not report.get("unused_allowlist_entries")
-                and not (report.get("summary") or {}).get("unmapped")
-                and not (report.get("summary") or {}).get("errors")
+                and not report["unused_allowlist_entries"]
+                and not report["summary"].get("unmapped")
+                and not report["summary"].get("errors")
             )
             if not report_ok and not problems:
                 # release_diff already printed its summary to stderr; report

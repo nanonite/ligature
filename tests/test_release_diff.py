@@ -1345,6 +1345,292 @@ class ReleaseDiffTest(unittest.TestCase):
                 self.assertTrue(out_report.get("blocked"))
                 self.assertTrue(out_report["blocked_reason"])
 
+    def test_corpus_report_metadata_oserror_gets_blocked_archive_and_replaces_stale_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "report-metadata-archive"
+        out_path = self.root / "report-metadata-out.json"
+        out_path.write_text('{"ok": true}\n', encoding="utf-8")
+        real_is_file = Path.is_file
+
+        def fake_run_release_diff(*, report_path, **_kwargs):
+            report_path.write_text('{"ok": true}', encoding="utf-8")
+            return 0
+
+        def flaky_is_file(path, *args, **kwargs):
+            if path.name == "report.json":
+                raise PermissionError("report metadata denied")
+            return real_is_file(path, *args, **kwargs)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "_run_release_diff", side_effect=fake_run_release_diff
+            ),
+            mock.patch.object(Path, "is_file", flaky_is_file),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("report metadata denied", err.getvalue())
+        out_report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(out_report["ok"])
+        self.assertTrue(out_report.get("blocked"))
+        self.assertIn("report metadata denied", out_report["blocked_reason"])
+        archived_report = json.loads(
+            (archive / "release-diff.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(archived_report, out_report)
+        self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_report_metadata_oserror_returns_3_when_explicit_archive_fails(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "report-metadata-failed-archive"
+        archive.write_text("not a directory\n", encoding="utf-8")
+        out_path = self.root / "report-metadata-failed-out.json"
+        out_path.write_text('{"ok": true}\n', encoding="utf-8")
+        real_is_file = Path.is_file
+
+        def fake_run_release_diff(*, report_path, **_kwargs):
+            report_path.write_text('{"ok": true}', encoding="utf-8")
+            return 0
+
+        def flaky_is_file(path, *args, **kwargs):
+            if path.name == "report.json":
+                raise PermissionError("report metadata denied")
+            return real_is_file(path, *args, **kwargs)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "_run_release_diff", side_effect=fake_run_release_diff
+            ),
+            mock.patch.object(Path, "is_file", flaky_is_file),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 3, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("archive", err.getvalue().lower())
+        out_report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(out_report["ok"])
+        self.assertTrue(out_report.get("blocked"))
+        self.assertIn("report metadata denied", out_report["blocked_reason"])
+
+    def test_corpus_malformed_report_structures_get_blocked_archive_and_replace_stale_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        base_report = {
+            "schema_version": "1.0",
+            "ok": True,
+            "baseline": {
+                "version": "1.5.2",
+                "sha256": "sha256:baseline",
+                "content_hash": None,
+            },
+            "candidate": {
+                "version": "1.6.0",
+                "sha256": "sha256:candidate",
+                "content_hash": None,
+            },
+            "projects": [],
+            "unused_allowlist_entries": [],
+            "unevaluated_allowlist_entries": [],
+            "summary": {"projects": 0, "unmapped": 0, "errors": 0},
+        }
+        cases = [
+            ("projects-null", {"projects": None}, "'projects'"),
+            ("projects-entry-null", {"projects": [None]}, "'projects[0]'"),
+            ("baseline-null", {"baseline": None}, "'baseline'"),
+            ("candidate-list", {"candidate": []}, "'candidate'"),
+            ("summary-null", {"summary": None}, "'summary'"),
+            (
+                "unused-allowlist-null",
+                {"unused_allowlist_entries": None},
+                "'unused_allowlist_entries'",
+            ),
+            (
+                "unevaluated-allowlist-object",
+                {"unevaluated_allowlist_entries": {}},
+                "'unevaluated_allowlist_entries'",
+            ),
+            (
+                "project-differences-null",
+                {
+                    "projects": [
+                        {"name": "clean", "status": "unchanged", "differences": None}
+                    ]
+                },
+                "differences",
+            ),
+        ]
+        for label, changes, reason_fragment in cases:
+            with self.subTest(report=label):
+                archive = self.root / f"malformed-report-{label}-archive"
+                out_path = self.root / f"malformed-report-{label}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                malformed = dict(base_report)
+                malformed.update(changes)
+                report_bytes = json.dumps(malformed).encode("utf-8")
+
+                def fake_run_release_diff(
+                    *, report_path, _report_bytes=report_bytes, **_kwargs
+                ):
+                    report_path.write_bytes(_report_bytes)
+                    return 0
+
+                err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        corpus, "_run_release_diff", side_effect=fake_run_release_diff
+                    ),
+                    redirect_stderr(err),
+                ):
+                    code = corpus.main(
+                        [
+                            "--baseline", str(baseline),
+                            "--candidate", str(candidate),
+                            "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                            "--out", str(out_path),
+                            "--archive", str(archive),
+                            "--quiet",
+                        ]
+                    )
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertIn(reason_fragment, err.getvalue())
+                out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(out_report["ok"])
+                self.assertTrue(out_report.get("blocked"))
+                self.assertIn(reason_fragment, out_report["blocked_reason"])
+                archived_report = json.loads(
+                    (archive / "release-diff.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(archived_report, out_report)
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_malformed_report_structures_return_3_when_explicit_archive_fails(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        base_report = {
+            "schema_version": "1.0",
+            "ok": True,
+            "baseline": {
+                "version": "1.5.2",
+                "sha256": "sha256:baseline",
+                "content_hash": None,
+            },
+            "candidate": {
+                "version": "1.6.0",
+                "sha256": "sha256:candidate",
+                "content_hash": None,
+            },
+            "projects": [],
+            "unused_allowlist_entries": [],
+            "unevaluated_allowlist_entries": [],
+            "summary": {"projects": 0, "unmapped": 0, "errors": 0},
+        }
+        cases = [
+            ("projects-null", {"projects": None}, "'projects'"),
+            ("projects-entry-null", {"projects": [None]}, "'projects[0]'"),
+            ("baseline-null", {"baseline": None}, "'baseline'"),
+            ("candidate-list", {"candidate": []}, "'candidate'"),
+            ("summary-null", {"summary": None}, "'summary'"),
+            (
+                "unused-allowlist-null",
+                {"unused_allowlist_entries": None},
+                "'unused_allowlist_entries'",
+            ),
+            (
+                "unevaluated-allowlist-object",
+                {"unevaluated_allowlist_entries": {}},
+                "'unevaluated_allowlist_entries'",
+            ),
+            (
+                "project-differences-null",
+                {
+                    "projects": [
+                        {"name": "clean", "status": "unchanged", "differences": None}
+                    ]
+                },
+                "differences",
+            ),
+        ]
+        for label, changes, reason_fragment in cases:
+            with self.subTest(report=label):
+                archive = self.root / f"malformed-report-failed-{label}-archive"
+                archive.write_text("not a directory\n", encoding="utf-8")
+                out_path = self.root / f"malformed-report-failed-{label}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                malformed = dict(base_report)
+                malformed.update(changes)
+                report_bytes = json.dumps(malformed).encode("utf-8")
+
+                def fake_run_release_diff(
+                    *, report_path, _report_bytes=report_bytes, **_kwargs
+                ):
+                    report_path.write_bytes(_report_bytes)
+                    return 0
+
+                err = io.StringIO()
+                with (
+                    mock.patch.object(
+                        corpus, "_run_release_diff", side_effect=fake_run_release_diff
+                    ),
+                    redirect_stderr(err),
+                ):
+                    code = corpus.main(
+                        [
+                            "--baseline", str(baseline),
+                            "--candidate", str(candidate),
+                            "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                            "--out", str(out_path),
+                            "--archive", str(archive),
+                            "--quiet",
+                        ]
+                    )
+                self.assertEqual(code, 3, err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertIn("warning", err.getvalue().lower())
+                self.assertIn("archive", err.getvalue().lower())
+                out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(out_report["ok"])
+                self.assertTrue(out_report.get("blocked"))
+                self.assertIn(reason_fragment, out_report["blocked_reason"])
+
     def test_corpus_materialization_oserror_gets_blocked_archive_and_out(self):
         import release_diff_corpus as corpus
 

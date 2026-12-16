@@ -749,11 +749,6 @@ def run_gate(
                     report_path=report_path,
                     timeout=timeout,
                 )
-                if code == 2 or not report_path.is_file():
-                    reason = f"release_diff could not produce a report (exit code {code})"
-                    record_blocked(reason)
-                    return ARCHIVE_WRITE_FAILED if archive_failed else 2
-                report = json.loads(report_path.read_text(encoding="utf-8"))
             except (CorpusError, release_diff.ReleaseDiffError) as exc:
                 record_blocked(str(exc))
                 raise
@@ -761,10 +756,35 @@ def run_gate(
                 reason = str(exc) or exc.__class__.__name__
                 record_blocked(reason)
                 raise CorpusError(reason) from exc
+            if code == 2 or not report_path.is_file():
+                reason = f"release_diff could not produce a report (exit code {code})"
+                record_blocked(reason)
+                return ARCHIVE_WRITE_FAILED if archive_failed else 2
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except OSError as exc:
+                reason = str(exc) or exc.__class__.__name__
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
+            except UnicodeDecodeError as exc:
+                reason = f"release_diff report is not valid UTF-8: {exc}"
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
             except json.JSONDecodeError as exc:
                 reason = f"release_diff report is not valid JSON: {exc}"
                 record_blocked(reason)
                 raise CorpusError(reason) from exc
+            except ValueError as exc:
+                reason = f"release_diff report is not valid JSON: {exc}"
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
+            if not isinstance(report, dict):
+                reason = (
+                    "release_diff report must be a JSON object, got "
+                    f"{type(report).__name__}"
+                )
+                record_blocked(reason)
+                raise CorpusError(reason)
             problems: list[str] = []
             try:
                 verify_baseline_identity(expected, report)

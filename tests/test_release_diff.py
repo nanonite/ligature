@@ -1305,10 +1305,40 @@ class CheckNoRevalidateFlagTest(unittest.TestCase):
         self.assertTrue(build.call_args.kwargs["revalidate_kani"])
 
 
+def _published_release_bundles() -> list[Path]:
+    import re
+
+    releases_dir = ROOT / "releases"
+    found: list[tuple[tuple[int, ...], Path]] = []
+    if releases_dir.is_dir():
+        for path in releases_dir.iterdir():
+            match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", path.name)
+            if not match:
+                continue
+            bundle = path / "ligature.pyz"
+            if bundle.is_file():
+                found.append((tuple(int(part) for part in match.groups()), bundle))
+    found.sort(key=lambda item: item[0])
+    return [bundle for _version, bundle in found]
+
+
+def _select_release_pair(bundles: list[Path]) -> tuple[Path | None, Path | None]:
+    if not bundles:
+        return None, None
+    if len(bundles) > 1:
+        return bundles[-2], bundles[-1]
+    return bundles[0], bundles[0]
+
+
+_RELEASE_BUNDLES = _published_release_bundles()
+_RELEASE_BASELINE, _RELEASE_CANDIDATE = _select_release_pair(_RELEASE_BUNDLES)
+_HAS_RELEASE_PAIR = len(_RELEASE_BUNDLES) > 1
+
+
 class RepoReleaseCorpusTest(unittest.TestCase):
     GOLDEN = FIXTURE_ROOT / "repo_corpus"
-    BASELINE = ROOT / "releases" / "v1.7.1" / "ligature.pyz"
-    CANDIDATE = BASELINE
+    BASELINE = _RELEASE_BASELINE
+    CANDIDATE = _RELEASE_CANDIDATE
 
     def setUp(self) -> None:
         self._temporary = tempfile.TemporaryDirectory(prefix="ligature-release-corpus-test-")
@@ -1331,6 +1361,34 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 json.dumps(payload), encoding="utf-8"
             )
         return launcher
+
+    def _golden_for_baseline(self, baseline: Path) -> Path:
+        """Copy the committed corpus and pin its baseline identity to ``baseline``.
+
+        The committed expected.json pins the newest published release for the
+        release gate.  The real-bundle tests compare the previous release as
+        baseline with the newest as candidate, so only the baseline identity
+        pin is adjusted in a temporary copy; the committed observation, input
+        and commit pins remain enforced unchanged.
+        """
+        if baseline is None:
+            self.fail("no published release bundles found")
+        golden = self.root / f"golden-{baseline.parent.name}"
+        if not golden.exists():
+            shutil.copytree(self.GOLDEN, golden)
+            expected_path = golden / "expected.json"
+            expected = json.loads(expected_path.read_text(encoding="utf-8"))
+            bundle = release_diff.bundle_from_path(baseline)
+            expected["baseline"] = {
+                "version": bundle.version,
+                "sha256": bundle.sha256,
+                "content_hash": bundle.content_hash,
+            }
+            expected_path.write_text(
+                json.dumps(expected, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        return golden
 
     def test_golden_cases_materialize_deterministically_and_match_pins(self) -> None:
         import release_diff_corpus as corpus
@@ -1385,28 +1443,37 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertIn("clean", str(raised.exception))
 
     def test_committed_baseline_pin_is_newest_release_bundle(self) -> None:
-        import re
-
         import release_diff_corpus as corpus
 
         _expected_path, expected = corpus.load_expected(self.GOLDEN)
-        releases: list[tuple[tuple[int, ...], str]] = []
-        for path in (ROOT / "releases").iterdir():
-            match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", path.name)
-            if match and (path / "ligature.pyz").is_file():
-                releases.append(
-                    (tuple(int(part) for part in match.groups()), path.name)
-                )
-        self.assertTrue(releases, "no releases/vX.Y.Z bundles found")
-        _version, newest = max(releases)
-        newest_version = newest.removeprefix("v")
+        self.assertTrue(_RELEASE_BUNDLES, "no releases/vX.Y.Z bundles found")
+        newest = _RELEASE_BUNDLES[-1]
+        newest_name = newest.parent.name
+        newest_version = newest_name.removeprefix("v")
         self.assertEqual(
             expected["baseline"]["version"],
             newest_version,
             f"expected.json baseline pin is {expected['baseline']['version']!r} "
-            f"but the newest releases/vX.Y.Z bundle is {newest!r}; re-pin with "
-            f"--update-expected --baseline releases/{newest}/ligature.pyz",
+            f"but the newest releases/vX.Y.Z bundle is {newest_name!r}; re-pin with "
+            f"--update-expected --baseline releases/{newest_name}/ligature.pyz",
         )
+
+    def test_release_pair_selection_matches_available_bundles(self) -> None:
+        bundles = _published_release_bundles()
+        if _HAS_RELEASE_PAIR:
+            self.assertGreaterEqual(len(bundles), 2)
+            self.assertEqual(self.BASELINE, bundles[-2])
+            self.assertEqual(self.CANDIDATE, bundles[-1])
+            self.assertNotEqual(self.BASELINE, self.CANDIDATE)
+        else:
+            expected = bundles[-1] if bundles else None
+            self.assertEqual(self.BASELINE, expected)
+            self.assertEqual(self.CANDIDATE, expected)
+        older = Path("/releases/v1.0.0/ligature.pyz")
+        newer = Path("/releases/v1.1.0/ligature.pyz")
+        self.assertEqual(_select_release_pair([older, newer]), (older, newer))
+        self.assertEqual(_select_release_pair([newer]), (newer, newer))
+        self.assertEqual(_select_release_pair([]), (None, None))
 
     def test_regenerate_has_no_candidate_parameter(self) -> None:
         import inspect
@@ -1934,20 +2001,25 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertIn("--candidate", err.getvalue())
         self.assertEqual(expected_path.read_bytes(), before)
 
-    @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.1 bundle is required",
-    )
-    def test_real_previous_and_candidate_bundles_pass_and_archive_hashes(self) -> None:
+    def _check_real_release_pass_and_archive_hashes(
+        self, *, expect_two_bundles: bool
+    ) -> None:
         import release_diff_corpus as corpus
 
+        self.assertIsNotNone(self.BASELINE)
+        self.assertIsNotNone(self.CANDIDATE)
+        if expect_two_bundles:
+            self.assertNotEqual(self.BASELINE, self.CANDIDATE)
+        else:
+            self.assertEqual(self.CANDIDATE, self.BASELINE)
+        golden = self._golden_for_baseline(self.BASELINE)
         archive = self.root / "archive"
         out = self.root / "report.json"
         code = corpus.main(
             [
                 "--baseline", str(self.BASELINE),
                 "--candidate", str(self.CANDIDATE),
-                "--golden-root", str(self.GOLDEN),
+                "--golden-root", str(golden),
                 "--allowlist", str(ROOT / "release-diff-corpus-allowlist.json"),
                 "--archive", str(archive),
                 "--out", str(out),
@@ -1965,31 +2037,32 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertEqual(report["summary"]["errors"], 0)
         self.assertEqual(report["unused_allowlist_entries"], [])
         self.assertTrue(report["baseline"]["no_revalidate_supported"])
-        self.assertTrue(report["candidate"]["no_revalidate_supported"])
         self.assertEqual(
             report["baseline"]["sha256"],
             "sha256:" + hashlib.sha256(self.BASELINE.read_bytes()).hexdigest(),
         )
-        self.assertEqual(
-            report["candidate"]["sha256"],
-            "sha256:" + hashlib.sha256(self.CANDIDATE.read_bytes()).hexdigest(),
-        )
         hashes = json.loads((archive / "bundle-hashes.json").read_text(encoding="utf-8"))
         self.assertEqual(hashes["baseline"]["sha256"], report["baseline"]["sha256"])
-        self.assertEqual(hashes["candidate"]["sha256"], report["candidate"]["sha256"])
         self.assertEqual(hashes["baseline"]["content_hash"], report["baseline"]["content_hash"])
+        if expect_two_bundles:
+            self.assertTrue(report["candidate"]["no_revalidate_supported"])
+            self.assertEqual(
+                report["candidate"]["sha256"],
+                "sha256:" + hashlib.sha256(self.CANDIDATE.read_bytes()).hexdigest(),
+            )
+            self.assertNotEqual(report["baseline"]["sha256"], report["candidate"]["sha256"])
+            self.assertEqual(hashes["candidate"]["sha256"], report["candidate"]["sha256"])
         self.assertEqual(
             len(hashes["corpus"]["cases"]),
             5,
         )
 
-    @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.1 bundle is required",
-    )
-    def test_real_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
+    def _check_real_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
         import release_diff_corpus as corpus
 
+        self.assertIsNotNone(self.BASELINE)
+        self.assertIsNotNone(self.CANDIDATE)
+        golden = self._golden_for_baseline(self.BASELINE)
         allowlist = self.root / "stale-allowlist.json"
         allowlist.write_text(
             json.dumps(
@@ -2015,7 +2088,7 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             [
                 "--baseline", str(self.BASELINE),
                 "--candidate", str(self.CANDIDATE),
-                "--golden-root", str(self.GOLDEN),
+                "--golden-root", str(golden),
                 "--allowlist", str(allowlist),
                 "--archive", str(archive),
                 "--quiet",
@@ -2027,11 +2100,15 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertEqual(report["unused_allowlist_entries"], ["stale-corpus-entry"])
         self.assertTrue((archive / "bundle-hashes.json").is_file())
 
-    @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.1 bundle is required",
-    )
-    def test_real_initialized_port_workspace_is_repinned_per_bundle(self) -> None:
+    def _check_real_initialized_port_workspace_is_repinned(
+        self, *, expect_two_bundles: bool
+    ) -> None:
+        self.assertIsNotNone(self.BASELINE)
+        self.assertIsNotNone(self.CANDIDATE)
+        if expect_two_bundles:
+            self.assertNotEqual(self.BASELINE, self.CANDIDATE)
+        else:
+            self.assertEqual(self.CANDIDATE, self.BASELINE)
         workspace = self.root / "port-workspace"
         workspace.mkdir()
         init = subprocess.run(
@@ -2090,11 +2167,41 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         report = json.loads(out.read_text(encoding="utf-8"))
         self.assertEqual(code, 0, report)
         self.assertTrue(report["ok"])
+        self.assertEqual(
+            report["baseline"]["version"], self.BASELINE.parent.name.removeprefix("v")
+        )
+        if expect_two_bundles:
+            self.assertEqual(
+                report["candidate"]["version"], self.CANDIDATE.parent.name.removeprefix("v")
+            )
+            self.assertNotEqual(report["baseline"]["sha256"], report["candidate"]["sha256"])
         project = report["projects"][0]
         self.assertEqual(project["status"], "unchanged")
         self.assertEqual(project["differences"], [])
         self.assertNotIn("gate_integrity_failed", project["baseline"]["conditions"])
         self.assertNotIn("gate_integrity_failed", project["candidate"]["conditions"])
+
+    if _HAS_RELEASE_PAIR:
+
+        def test_real_previous_and_candidate_bundles_pass_and_archive_hashes(self) -> None:
+            self._check_real_release_pass_and_archive_hashes(expect_two_bundles=True)
+
+        def test_real_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
+            self._check_real_corpus_gate_blocks_unused_allowlist_entry()
+
+        def test_real_initialized_port_workspace_is_repinned_per_bundle(self) -> None:
+            self._check_real_initialized_port_workspace_is_repinned(expect_two_bundles=True)
+
+    elif _RELEASE_BUNDLES:
+
+        def test_real_single_release_bundle_passes_and_archive_hashes(self) -> None:
+            self._check_real_release_pass_and_archive_hashes(expect_two_bundles=False)
+
+        def test_real_single_release_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
+            self._check_real_corpus_gate_blocks_unused_allowlist_entry()
+
+        def test_real_initialized_port_workspace_is_repinned(self) -> None:
+            self._check_real_initialized_port_workspace_is_repinned(expect_two_bundles=False)
 
 
 if __name__ == "__main__":

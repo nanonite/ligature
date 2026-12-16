@@ -4089,7 +4089,7 @@ def _registered_agent_pending_remedy(
     code = separation_error.code
     actor = getattr(separation_error, "actor", None)
     if actor not in ("author", "verifier"):
-        actor = "author" if "author" in code else "verifier"
+        actor = None
     verify_command = _verify_stage_command(
         stage=stage,
         target_rel=target_rel,
@@ -4098,10 +4098,15 @@ def _registered_agent_pending_remedy(
         policy_rel=policy_rel,
         risk_tier=risk_tier,
     )
-    register_command = (
-        f"ligature register-agent --role {actor} --identity <{actor}-id> "
-        f"--run <{actor}-run>"
-    )
+    if actor is not None:
+        register_command = (
+            f"ligature register-agent --role {actor} --identity <{actor}-id> "
+            f"--run <{actor}-run>"
+        )
+    else:
+        register_command = (
+            "ligature register-agent --role <role> --identity <id> --run <run>"
+        )
     human_command = (
         f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
     )
@@ -4158,15 +4163,22 @@ def _registered_agent_pending_remedy(
         acceptance_policy.REG_VERIFIER_UNDECLARED,
     ):
         command = human_command
-        if "human lane" not in reason:
-            reason += "; edit the descriptor/policy to declare a distinct verifier or use the human lane"
-    elif code in (
-        acceptance_policy.REG_RECORD_MALFORMED,
-        acceptance_policy.REG_LEDGER_PROBLEM,
-    ):
+        reason += (
+            "; edit the descriptor/policy to declare a distinct verifier or "
+            "use the human lane"
+        )
+    elif code == acceptance_policy.REG_RECORD_MALFORMED:
         command = verify_command
+    elif code == acceptance_policy.REG_LEDGER_PROBLEM:
+        reason += (
+            f"; inspect and repair {acceptance_policy.AGENT_REGISTRATIONS_REL} "
+            "using `ligature doctor acceptance`, then re-run `ligature verify-stage`"
+        )
+        command = "ligature doctor acceptance"
     else:
-        command = verify_command
+        raise PipelineError(
+            f"unknown registered-agent refusal code {code!r}; cannot choose a remedy"
+        )
     return reason, command
 
 
@@ -6131,6 +6143,10 @@ def cmd_register_agent(args: argparse.Namespace) -> int:
     if not workspace.is_dir():
         print(f"error: workspace {workspace} does not exist", file=sys.stderr)
         return 2
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    warnings: list[str] = []
     try:
         record = acceptance_policy.register_agent(
             workspace,
@@ -6138,10 +6154,17 @@ def cmd_register_agent(args: argparse.Namespace) -> int:
             identity=args.identity,
             run_id=args.run,
             model=args.model,
+            descriptor_path=getattr(args, "descriptor", None),
+            policy_path=policy_path,
+            warnings=warnings,
         )
     except (acceptance_policy.AcceptanceError, OSError) as exc:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
         print(f"error: {exc}", file=sys.stderr)
         return 2
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     print(
         f"registered agent: role={record['role']} identity={record['identity']} "
         f"run={record['run_id']} registration_id={record['registration_id']}"
@@ -8124,6 +8147,13 @@ def build_parser() -> argparse.ArgumentParser:
     register_agent_p.add_argument("--identity", required=True, help="agent identity being registered")
     register_agent_p.add_argument("--run", required=True, help="the agent run id being registered")
     register_agent_p.add_argument("--model", default=None, help="optional model identifier for audit")
+    register_agent_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy path whose reviewer identity "
+            f"is also refused (default: {acceptance_policy.DEFAULT_POLICY_REL})"
+        ),
+    )
     register_agent_p.set_defaults(func=cmd_register_agent)
 
     verify_stage_p = sub.add_parser(

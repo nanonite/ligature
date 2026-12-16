@@ -31,6 +31,9 @@ def main() -> int:
         sys.stdout.write("usage: ligature check [--json]\n" + flag)
         return 0
     if "migrate" in args and "--help" in args:
+        if (here / "migrate-help-fails").exists():
+            sys.stderr.write("error: migrate probe exploded\n")
+            return 2
         flag = "" if (here / "no-migrate-upgrade").exists() else "  --upgrade\n"
         sys.stdout.write("usage: ligature migrate [--json]\n" + flag)
         return 0

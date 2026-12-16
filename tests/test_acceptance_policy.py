@@ -5344,6 +5344,29 @@ class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
         self.assertIn("verify-stage", malformed_command)
         self.assertNotIn("register-agent", malformed_command)
 
+        ledger_reason, ledger_command = remedy(acceptance_policy.REG_LEDGER_PROBLEM)
+        self.assertIn("ligature doctor acceptance", ledger_command)
+        self.assertNotIn("verify-stage", ledger_command)
+        self.assertNotIn("register-agent", ledger_command)
+        self.assertIn("ledger", ledger_reason.lower())
+        self.assertIn("repair", ledger_reason.lower())
+
+        # The human-lane hint is always present, even when the failure prose
+        # already mentions the human lane.
+        human_reason, _human_command = remedy(
+            acceptance_policy.REG_VERIFIER_HUMAN, "verifier"
+        )
+        self.assertIn("descriptor", human_reason)
+        self.assertIn("human lane", human_reason)
+
+        # The actor comes from the structured actor field, never a substring
+        # derived from the code.
+        _reason, no_actor_command = remedy(
+            acceptance_policy.REG_AUTHOR_UNREGISTERED, None
+        )
+        self.assertNotIn("--role author", no_actor_command)
+        self.assertNotIn("--role verifier", no_actor_command)
+
     def test_passing_verification_ids_reads_registration_ledger_once(self):
         self.write_registered_policy()
         self.register_both()
@@ -5489,3 +5512,98 @@ class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
         self.assertTrue(
             any(item["code"] == acceptance_policy.REG_AFTER_RECORD for item in failures)
         )
+
+    def test_doctor_buckets_registration_failures_by_explicit_constants(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        # A code containing the substrings "role" and "unregistered" but not
+        # one of the explicit REG_* constants must stay in record_failures.
+        fake_code = "registered-agent-role-unregistered-probe"
+        fake = acceptance_policy.SeparationFailure(fake_code, f"{fake_code}: probe")
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with mock.patch.object(
+            acceptance_policy, "registered_agent_separation_error", return_value=fake
+        ):
+            report = acceptance_policy.acceptance_doctor(
+                self.workspace,
+                descriptor,
+                self.descriptor_path,
+                policy_path=self.workspace / POLICY_REL,
+            )
+        registrations = report["registrations"]
+        self.assertEqual(registrations["role_mismatched"], [])
+        self.assertEqual(registrations["unregistered"], [])
+        self.assertTrue(
+            any(item["code"] == fake_code for item in registrations["record_failures"])
+        )
+
+    def test_register_agent_uses_custom_descriptor_path_for_human_reviewer(self):
+        custom = json.loads(self.descriptor_path.read_text())
+        custom["review"]["reviewer"] = "custom-human"
+        custom_path = self.workspace / "alt-descriptor.json"
+        self.write_json(custom_path, custom)
+        code, out, err = self.run_cli(
+            "--descriptor",
+            str(custom_path),
+            "register-agent",
+            "--role",
+            "verifier",
+            "--identity",
+            "custom-human",
+            "--run",
+            "run-verifier",
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("human reviewer", err)
+        ledger = self.workspace / acceptance_policy.AGENT_REGISTRATIONS_REL
+        self.assertFalse(ledger.exists() and ledger.read_text().strip())
+
+    def test_register_agent_uses_custom_policy_path_for_human_reviewer(self):
+        alt_policy_rel = "docs/alt-acceptance-policy.json"
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["write_set"]["protected_roots"] = list(
+            dict.fromkeys(
+                list(descriptor["write_set"]["protected_roots"]) + [alt_policy_rel]
+            )
+        )
+        self.write_json(self.descriptor_path, descriptor)
+        self.write_json(self.workspace / alt_policy_rel, _policy_document())
+        code, out, err = self.sign(reviewer="bob", policy=alt_policy_rel)
+        self.assertEqual(code, 0, out + err)
+        code, out, err = self.run_cli(
+            "register-agent",
+            "--policy",
+            alt_policy_rel,
+            "--role",
+            "verifier",
+            "--identity",
+            "bob",
+            "--run",
+            "run-verifier",
+        )
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("human reviewer", err)
+
+    def test_register_agent_warns_when_human_reviewer_check_cannot_load_descriptor(self):
+        self.descriptor_path.unlink()
+        code, out, err = self.register("verifier", "some-agent", "run-verifier")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("warning", err.lower())
+        self.assertIn("descriptor", err.lower())
+        self.assertIn("human-reviewer", err.lower())
+
+    def test_register_agent_warns_when_human_reviewer_check_cannot_load_policy(self):
+        self.write_registered_policy()
+        policy_path = self.workspace / POLICY_REL
+        policy_path.write_text(policy_path.read_text() + "\n", encoding="utf-8")
+        code, out, err = self.register("verifier", "some-agent", "run-verifier")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("warning", err.lower())
+        self.assertIn("policy", err.lower())
+        self.assertIn("human-reviewer", err.lower())

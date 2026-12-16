@@ -623,6 +623,54 @@ class ReleaseDiffTest(unittest.TestCase):
         ]
         self.assertEqual(len(upgrades), 1, upgrades)
         self.assertEqual(upgrades[0]["release"], "v1.6.0")
+        skipped = report["projects"][0].get("reinstall_skipped")
+        self.assertTrue(skipped, report)
+        self.assertEqual(skipped[0]["label"], "baseline")
+        self.assertEqual(skipped[0]["reason"], "not-advertised")
+        self.assertIn("does not advertise", skipped[0]["detail"])
+        self.assertIn("re-pin skipped", release_diff._summary_text(report))
+
+    def test_auto_repin_records_failed_migrate_probe_distinctly(self):
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        (Path(baseline).parent / "migrate-help-fails").write_text(
+            "", encoding="utf-8"
+        )
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        pilot, commit = self._installed_pilot()
+        corpus = self.root / "corpus-installed.json"
+        corpus.write_text(
+            json.dumps(
+                [{"name": "alpha", "root": str(pilot), "commit": commit}]
+            ),
+            encoding="utf-8",
+        )
+        code, report, _ = self.run_gate(
+            baseline,
+            candidate,
+            corpus,
+            environ={"RELEASE_DIFF_FAKE_ARGV_LOG": str(self.argv_log)},
+        )
+        self.assertEqual(code, 0, report)
+        skipped = report["projects"][0].get("reinstall_skipped")
+        self.assertTrue(skipped, report)
+        self.assertEqual(skipped[0]["label"], "baseline")
+        self.assertEqual(skipped[0]["reason"], "probe-failed")
+        self.assertIn("exited", skipped[0]["detail"])
+        self.assertNotIn("does not advertise", skipped[0]["detail"])
+        self.assertIn("probe-failed", release_diff._summary_text(report))
+
+    def test_migrate_upgrade_probe_timeout_is_recorded_as_probe_failure(self):
+        bundle = release_diff.Bundle(path=Path("/missing/ligature"), version="x")
+        with mock.patch.object(
+            release_diff.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["ligature", "migrate", "--help"], 1),
+        ):
+            probe = release_diff._probe_migrate_upgrade(bundle, self.root, 1.0)
+        self.assertFalse(probe.supported)
+        self.assertEqual(probe.reason, "probe-failed")
+        self.assertIn("timed out", probe.detail.lower())
 
     def test_corpus_archive_is_written_when_regeneration_blocks(self):
         import release_diff_corpus as corpus
@@ -731,6 +779,163 @@ class ReleaseDiffTest(unittest.TestCase):
             )
         self.assertEqual(code, 1)
         self.assertIn("blocked:", err.getvalue())
+
+
+    def test_corpus_blocked_out_is_written_and_unwritable_archive_keeps_error(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        missing_golden = self.root / "missing-golden"
+        out_path = self.root / "blocked-out.json"
+        archive = self.root / "archive-is-a-file"
+        archive.write_text("not a directory\n", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(missing_golden),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("expected.json", err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertIn("expected.json", report["blocked_reason"])
+
+    def test_corpus_blocked_out_is_honoured_without_archive(self):
+        import release_diff_corpus as corpus
+
+        golden = self.root / "golden-blocked-out"
+        shutil.copytree(FIXTURE_ROOT / "repo_corpus", golden)
+        changed = golden / "cases" / "clean" / "crates" / "alpha-core" / "src" / "lib.rs"
+        changed.write_text(changed.read_text(encoding="utf-8") + "// drift\n", encoding="utf-8")
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        out_path = self.root / "regen-blocked-out.json"
+        code = corpus.run_gate(
+            baseline=Path(baseline),
+            candidate=Path(candidate),
+            golden_root=golden,
+            allowlist=None,
+            out=out_path,
+            archive=None,
+            timeout=10,
+            quiet=True,
+        )
+        self.assertEqual(code, 1)
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report.get("blocked"))
+
+    def test_corpus_blocked_archive_survives_bundle_hash_error(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "blocked-hash-archive"
+        out_path = self.root / "blocked-hash-out.json"
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "_bundle_hashes", side_effect=OSError("hash boom")
+            ),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(self.root / "missing-golden"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("expected.json", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertTrue(out_path.is_file())
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+
+    def test_corpus_early_release_diff_error_gets_blocked_archive_and_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "release-diff-error-archive"
+        out_path = self.root / "release-diff-error-out.json"
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus.release_diff,
+                "main",
+                side_effect=release_diff.ReleaseDiffError("bad bundle input"),
+            ),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("bad bundle input", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        for path in (out_path, archive / "release-diff.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertIn("bad bundle input", report["blocked_reason"])
+
+    def test_corpus_materialization_oserror_gets_blocked_archive_and_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "materialize-error-archive"
+        out_path = self.root / "materialize-error-out.json"
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "materialize_case", side_effect=OSError("git binary missing")
+            ),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("git binary missing", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        for path in (out_path, archive / "release-diff.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertIn("git binary missing", report["blocked_reason"])
 
 
 class CheckNoRevalidateFlagTest(unittest.TestCase):

@@ -95,6 +95,7 @@ try:  # Unix-only, but the pipeline is a POSIX tool.
 except ImportError:  # pragma: no cover -- Windows is outside the supported matrix
     pwd = None  # type: ignore[assignment]
 
+import project_descriptor
 import resources
 import write_authorization
 from atomic_write import write_atomically
@@ -708,6 +709,9 @@ def register_agent(
     identity: str,
     run_id: str,
     model: str | None = None,
+    descriptor_path: Path | None = None,
+    policy_path: Path | None = None,
+    warnings: list[str] | None = None,
 ) -> dict:
     """Append one self-hashed agent role declaration before the agent acts."""
     record = build_agent_registration(
@@ -716,7 +720,12 @@ def register_agent(
     validated, reason = validate_agent_registration(record)
     if validated is None:  # pragma: no cover -- built above
         raise AcceptanceError(f"refusing to write an invalid agent registration: {reason}")
-    human_reviewers = _workspace_human_reviewer_identities(workspace)
+    human_reviewers = _workspace_human_reviewer_identities(
+        workspace,
+        descriptor_path=descriptor_path,
+        policy_path=policy_path,
+        warnings=warnings,
+    )
     if record["identity"] in human_reviewers:
         raise AcceptanceError(
             f"register-agent refuses identity {record['identity']!r} for role {record['role']}: "
@@ -796,26 +805,49 @@ def _human_reviewer_identities(policy: Policy | None, descriptor: dict | None) -
     return identities
 
 
-def _workspace_human_reviewer_identities(workspace: Path) -> set[str]:
+def _workspace_human_reviewer_identities(
+    workspace: Path,
+    *,
+    descriptor_path: Path | None = None,
+    policy_path: Path | None = None,
+    warnings: list[str] | None = None,
+) -> set[str]:
     """Human reviewer identities known in *workspace*, best effort.
 
     Used by `register_agent` to refuse an identity that verify-time would
-    reject as the human reviewer. Missing or unusable descriptor/policy files
-    simply contribute no identity here; verify-time still fails closed.
+    reject as the human reviewer. Uses the same descriptor loader and
+    policy path resolution as the acceptance commands; when either cannot be
+    loaded, appends a warning instead of silently skipping the check.
     """
     descriptor: dict | None = None
+    resolved_descriptor = descriptor_path or (workspace / "project-descriptor.json")
     try:
-        loaded = json.loads((workspace / "project-descriptor.json").read_text())
-        if isinstance(loaded, dict):
-            descriptor = loaded
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        descriptor = project_descriptor.load_project_descriptor(resolved_descriptor)
+    except (project_descriptor.ProjectDescriptorError, OSError) as exc:
+        if warnings is not None:
+            warnings.append(
+                "human-reviewer check could not load project descriptor "
+                f"{resolved_descriptor}: {exc}"
+            )
         descriptor = None
     policy: Policy | None = None
-    policy_path = workspace / DEFAULT_POLICY_REL
-    if descriptor is not None and policy_path.is_file():
+    explicit_policy = policy_path is not None
+    resolved_policy = policy_path or (workspace / DEFAULT_POLICY_REL)
+    if policy_path is not None and not resolved_policy.is_absolute():
+        resolved_policy = workspace / resolved_policy
+    if descriptor is not None and (resolved_policy.exists() or explicit_policy):
         try:
-            policy = load_policy(workspace, descriptor, policy_path=policy_path)
-        except (AcceptanceError, OSError):
+            policy = load_policy(
+                workspace,
+                descriptor,
+                policy_path=resolved_policy if explicit_policy else None,
+            )
+        except (AcceptanceError, OSError) as exc:
+            if warnings is not None:
+                warnings.append(
+                    "human-reviewer check could not load acceptance policy "
+                    f"{resolved_policy}: {exc}"
+                )
             policy = None
     return _human_reviewer_identities(policy, descriptor)
 
@@ -6818,9 +6850,15 @@ def acceptance_doctor(
                 "code": failure.code,
                 "message": str(failure),
             }
-            if "role" in failure.code:
+            if failure.code in (
+                REG_AUTHOR_ROLE_MISMATCH,
+                REG_VERIFIER_ROLE_MISMATCH,
+            ):
                 role_mismatched_records.append(detail)
-            elif "unregistered" in failure.code:
+            elif failure.code in (
+                REG_AUTHOR_UNREGISTERED,
+                REG_VERIFIER_UNREGISTERED,
+            ):
                 unregistered_records.append(detail)
             else:
                 registration_record_failures.append(detail)

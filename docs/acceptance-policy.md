@@ -477,11 +477,14 @@ Under `registered-agent`:
   record is expected, so it is not reported as `same-user-verification`; a
   corrupt registration ledger is reported once and per-record separation
   checks are skipped until it is fixed. `register-agent` refuses the
-  signed-policy/descriptor human reviewer identity up front. A record with a
-  missing/non-string identity or run id is refused as
+  signed-policy/descriptor human reviewer identity up front, resolving the
+  descriptor and policy through the real `--descriptor`/`--policy` paths, and
+  warns when either load fails so the check did not silently run. A record
+  with a missing/non-string identity or run id is refused as
   `registered-agent-record-malformed` (re-verify), and pending approve-stage
   remedies name the code's real action (distinct identity/run re-verify,
-  register then verify, or descriptor edit/human lane).
+  register then verify, ledger inspect/repair via `ligature doctor acceptance`
+  for a corrupt registration ledger, or descriptor edit/human lane).
 
 **Honest limit.** Registered-agent separation is **self-declared and not
 tamper-resistant**: an agent running in the same account can forge a

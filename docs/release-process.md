@@ -54,7 +54,11 @@ runs that bundle's `init --mode port --name alpha`, while an export that
 already carries `ci/manifest/installation.json` is re-pinned with that
 bundle's `migrate --upgrade` when the bundle advertises the command. A corpus
 entry can opt out of automatic re-pinning with `"reinstall": null` or
-`{"reinstall": {"mode": "none"}}`. This is the chosen fix for the #301 finding
+`{"reinstall": {"mode": "none"}}`. If a bundle does not advertise
+`migrate --upgrade` or its `migrate --help` probe fails, the skipped re-pin is
+recorded in the project's `reinstall_skipped` entries with distinct
+`not-advertised` and `probe-failed` reasons (and in the summary output), never
+silently dropped. This is the chosen fix for the #301 finding
 that a workspace installed by one release diffed as unmapped
 `gate_integrity_failed` / `exit-code 1<->5` / `high gate-integrity:@adjudicator`
 differences under the other release. Reinstall is deterministic, so the
@@ -63,8 +67,11 @@ corpus needs no standing allowlist entry for that expected difference.
 The gate writes `release-diff.json` plus `bundle-hashes.json` (both bundles'
 artifact SHA-256 and attested `content_hash`, and the corpus/allowlist hashes)
 into the `--archive` directory, including a minimal blocked report and the
-bundle hashes when regeneration or bundle input fails before a full report is
-produced. **Publication is blocked** on any of:
+bundle hashes when regeneration, fixture/git materialization or bundle input
+fails before a full report is produced; the same blocked report is written to
+`--out` when given. An unwritable `--archive` or `--out` path only emits a
+warning and never replaces the original error or exit code. **Publication is
+blocked** on any of:
 
 * an execution error (a project could not be exported, installed, or checked),
 * an unmapped difference, or

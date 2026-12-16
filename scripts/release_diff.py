@@ -56,6 +56,10 @@ command, unless ``reinstall`` says otherwise. An explicit ``"reinstall": null``
 or ``{"mode": "none"}`` opts out of the automatic re-pin for that export, so
 the comparison measures policy rather than which bundle installed the
 workspace while still allowing a corpus entry to test an untouched install.
+If a bundle does not advertise ``migrate --upgrade``, or the ``migrate
+--help`` probe fails, the skipped re-pin is recorded under the project's
+``reinstall_skipped`` entries with a distinct ``not-advertised`` or
+``probe-failed`` reason instead of disappearing silently.
 
 Allowlist shape (a bare list, or ``{"schema_version": "1.0", "entries": [...]}``)::
 
@@ -118,6 +122,16 @@ class ReinstallStep:
             return base + ["migrate", "--upgrade"]
         assert self.mode is not None and self.name is not None
         return base + ["init", "--mode", self.mode, "--name", self.name]
+
+
+@dataclass(frozen=True)
+class MigrateUpgradeProbe:
+    supported: bool
+    reason: str
+    detail: str = ""
+
+    def __bool__(self) -> bool:
+        return self.supported
 
 
 @dataclass(frozen=True)
@@ -459,7 +473,7 @@ def _supports_no_revalidate(bundle: Bundle, cwd: Path, timeout: float) -> bool:
     return completed.returncode == 0 and NO_REVALIDATE_FLAG in output
 
 
-def _supports_migrate_upgrade(bundle: Bundle, cwd: Path, timeout: float) -> bool:
+def _probe_migrate_upgrade(bundle: Bundle, cwd: Path, timeout: float) -> MigrateUpgradeProbe:
     try:
         completed = subprocess.run(
             bundle.command() + ["migrate", "--help"],
@@ -469,10 +483,37 @@ def _supports_migrate_upgrade(bundle: Bundle, cwd: Path, timeout: float) -> bool
             timeout=timeout,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    output = (completed.stdout or "") + (completed.stderr or "")
-    return completed.returncode == 0 and "--upgrade" in output
+    except subprocess.TimeoutExpired as exc:
+        return MigrateUpgradeProbe(
+            False,
+            "probe-failed",
+            f"`migrate --help` timed out after {exc.timeout}s",
+        )
+    except OSError as exc:
+        return MigrateUpgradeProbe(
+            False,
+            "probe-failed",
+            f"`migrate --help` could not run: {exc}",
+        )
+    output = ((completed.stdout or "") + (completed.stderr or "")).strip()
+    if completed.returncode != 0:
+        detail = f"`migrate --help` exited {completed.returncode}"
+        if output:
+            detail += f": {output[:200]}"
+        return MigrateUpgradeProbe(False, "probe-failed", detail)
+    if "--upgrade" not in (completed.stdout or "") + (completed.stderr or ""):
+        return MigrateUpgradeProbe(
+            False,
+            "not-advertised",
+            "bundle does not advertise `migrate --upgrade` in `migrate --help`",
+        )
+    return MigrateUpgradeProbe(True, "supported")
+
+
+# Kept as an alias so callers (and tests) that patched the pre-#309 probe
+# name still control the automatic re-pin decision; the probe result itself
+# is truthy exactly when the bundle supports `migrate --upgrade`.
+_supports_migrate_upgrade = _probe_migrate_upgrade
 
 
 def _run_json(
@@ -720,7 +761,7 @@ def build_report(
         temporary_path = Path(temporary)
         baseline_support = _supports_no_revalidate(baseline, temporary_path, timeout)
         candidate_support = _supports_no_revalidate(candidate, temporary_path, timeout)
-        migrate_upgrade_support: dict[str, bool] = {}
+        migrate_upgrade_probes: dict[str, MigrateUpgradeProbe] = {}
         if not revalidate and not (baseline_support and candidate_support):
             # One side would revalidate (rerun Kani/Verus) while the other
             # does not, so the diff would measure verifier availability, not
@@ -756,6 +797,7 @@ def build_report(
                 continue
             runs: dict[str, dict] = {}
             errors: list[dict] = []
+            reinstall_skipped: list[dict] = []
             for label, bundle, supports in (
                 ("baseline", baseline, baseline_support),
                 ("candidate", candidate, candidate_support),
@@ -775,12 +817,33 @@ def build_report(
                         # only when the bundle advertises `migrate --upgrade`.
                         # A corpus entry can opt out explicitly with
                         # `"reinstall": null` or `{"mode": "none"}`.
-                        if label not in migrate_upgrade_support:
-                            migrate_upgrade_support[label] = _supports_migrate_upgrade(
+                        if label not in migrate_upgrade_probes:
+                            probe = _supports_migrate_upgrade(
                                 bundle, temporary_path, timeout
                             )
-                        if migrate_upgrade_support[label]:
+                            if not isinstance(probe, MigrateUpgradeProbe):
+                                probe = MigrateUpgradeProbe(
+                                    bool(probe),
+                                    "supported" if probe else "not-advertised",
+                                    (
+                                        ""
+                                        if probe
+                                        else "bundle does not advertise `migrate --upgrade` "
+                                        "in `migrate --help`"
+                                    ),
+                                )
+                            migrate_upgrade_probes[label] = probe
+                        probe = migrate_upgrade_probes[label]
+                        if probe.supported:
                             step = ReinstallStep(upgrade=True)
+                        else:
+                            reinstall_skipped.append(
+                                {
+                                    "label": label,
+                                    "reason": probe.reason,
+                                    "detail": probe.detail,
+                                }
+                            )
                     if step is not None:
                         try:
                             _run_reinstall(
@@ -815,34 +878,36 @@ def build_report(
                     message = str(exc) if str(exc) else exc.__class__.__name__
                     errors.append({"kind": "run-error", "stage": label, "message": message})
             if errors:
-                projects.append(
-                    {
-                        "name": entry.name,
-                        "commit": entry.commit,
-                        "descriptor": entry.descriptor,
-                        "status": "error",
-                        "error": "; ".join(item["message"] for item in errors),
-                        "differences": errors,
-                    }
-                )
+                project = {
+                    "name": entry.name,
+                    "commit": entry.commit,
+                    "descriptor": entry.descriptor,
+                    "status": "error",
+                    "error": "; ".join(item["message"] for item in errors),
+                    "differences": errors,
+                }
+                if reinstall_skipped:
+                    project["reinstall_skipped"] = reinstall_skipped
+                projects.append(project)
                 continue
             differences = diff_fingerprints(runs["baseline"], runs["candidate"])
             mapped, used = map_differences(entry.name, differences, allowlist)
             used_allowlist |= used
             unmapped = [difference for difference in mapped if not difference["mapped_by"]]
             status = "unchanged" if not mapped else ("unmapped" if unmapped else "mapped")
-            projects.append(
-                {
-                    "name": entry.name,
-                    "commit": entry.commit,
-                    "descriptor": entry.descriptor,
-                    "status": status,
-                    "baseline": runs["baseline"],
-                    "candidate": runs["candidate"],
-                    "differences": mapped,
-                    "unmapped_differences": len(unmapped),
-                }
-            )
+            project = {
+                "name": entry.name,
+                "commit": entry.commit,
+                "descriptor": entry.descriptor,
+                "status": status,
+                "baseline": runs["baseline"],
+                "candidate": runs["candidate"],
+                "differences": mapped,
+                "unmapped_differences": len(unmapped),
+            }
+            if reinstall_skipped:
+                project["reinstall_skipped"] = reinstall_skipped
+            projects.append(project)
 
     unused = [
         str(entry.get("id") or f"allowlist[{index}]")
@@ -899,6 +964,11 @@ def _summary_text(report: dict) -> str:
         )
     ]
     for project in report["projects"]:
+        for skipped in project.get("reinstall_skipped") or []:
+            lines.append(
+                f"  {project['name']}: {skipped['label']} re-pin skipped "
+                f"({skipped['reason']}): {skipped.get('detail', '')}"
+            )
         if project["status"] == "unchanged":
             continue
         lines.append(f"  {project['name']}: {project['status']}")

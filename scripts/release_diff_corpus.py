@@ -21,7 +21,10 @@ unused allowlist entry, registration/regeneration mismatch, or baseline
 observation mismatch.  ``--archive DIR`` writes the report JSON and
 ``bundle-hashes.json`` (both bundles' artifact SHA-256 and attested content
 hash plus the corpus/allowlist hashes) for release records, including a
-minimal blocked report plus the hashes on early gate/input failure paths.
+minimal blocked report (written to ``--out`` too when given) plus the hashes
+on early gate/input failure paths, including fixture/git materialization and
+release-diff input errors. An unwritable archive or report path only warns and
+never replaces the original error or exit code.
 
 Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error.
 """
@@ -528,6 +531,7 @@ def _write_archive_files(archive: Path, report_text: str, hashes: Mapping) -> No
 def _write_blocked_archive(
     *,
     archive: Path | None,
+    out: Path | None = None,
     baseline: Path,
     candidate: Path,
     golden_root: Path,
@@ -536,7 +540,7 @@ def _write_blocked_archive(
     materialized: Sequence[MaterializedCase],
     reason: str,
 ) -> None:
-    if archive is None:
+    if archive is None and out is None:
         return
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -560,8 +564,35 @@ def _write_blocked_archive(
             "unused_allowlist_entries": 0,
         },
     }
-    hashes = _bundle_hashes(golden_root, expected_path, allowlist, materialized, report)
-    _write_archive_files(archive, _report_json(report), hashes)
+    report_text = _report_json(report)
+    if out is not None:
+        try:
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(report_text, encoding="utf-8")
+        except Exception as exc:
+            sys.stderr.write(
+                f"warning: could not write blocked report to {out}: {exc}\n"
+            )
+    if archive is not None:
+        try:
+            hashes = _bundle_hashes(
+                golden_root, expected_path, allowlist, materialized, report
+            )
+            _write_archive_files(archive, report_text, hashes)
+        except Exception as exc:
+            sys.stderr.write(
+                f"warning: could not write blocked archive to {archive}: {exc}\n"
+            )
+
+
+def _record_blocked(**kwargs) -> None:
+    """Best-effort blocked-report write that never masks the original error."""
+    try:
+        _write_blocked_archive(**kwargs)
+    except Exception as exc:
+        sys.stderr.write(
+            f"warning: could not write blocked report/archive: {exc}\n"
+        )
 
 
 def run_gate(
@@ -591,8 +622,9 @@ def run_gate(
             except GateBlocked as exc:
                 reason = str(exc)
                 sys.stderr.write(f"error: {reason}\n")
-                _write_blocked_archive(
+                _record_blocked(
                     archive=archive,
+                    out=out,
                     baseline=baseline,
                     candidate=candidate,
                     golden_root=golden_root,
@@ -615,8 +647,9 @@ def run_gate(
             )
             if code == 2 or not report_path.is_file():
                 reason = f"release_diff could not produce a report (exit code {code})"
-                _write_blocked_archive(
+                _record_blocked(
                     archive=archive,
+                    out=out,
                     baseline=baseline,
                     candidate=candidate,
                     golden_root=golden_root,
@@ -654,9 +687,10 @@ def run_gate(
                 )
                 _write_archive_files(archive, report_text, hashes)
             return 0 if report_ok and not problems else 1
-    except CorpusError as exc:
-        _write_blocked_archive(
+    except (CorpusError, release_diff.ReleaseDiffError) as exc:
+        _record_blocked(
             archive=archive,
+            out=out,
             baseline=baseline,
             candidate=candidate,
             golden_root=golden_root,
@@ -666,6 +700,20 @@ def run_gate(
             reason=str(exc),
         )
         raise
+    except OSError as exc:
+        reason = str(exc) or exc.__class__.__name__
+        _record_blocked(
+            archive=archive,
+            out=out,
+            baseline=baseline,
+            candidate=candidate,
+            golden_root=golden_root,
+            expected_path=expected_path,
+            allowlist=allowlist,
+            materialized=materialized,
+            reason=reason,
+        )
+        raise CorpusError(reason) from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -746,7 +794,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=args.timeout,
             quiet=args.quiet,
         )
-    except CorpusError as exc:
+    except (CorpusError, release_diff.ReleaseDiffError) as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
 

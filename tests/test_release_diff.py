@@ -1019,7 +1019,7 @@ class ReleaseDiffTest(unittest.TestCase):
                     "--quiet",
                 ]
             )
-        self.assertEqual(code, 2, err.getvalue())
+        self.assertEqual(code, 3, err.getvalue())
         self.assertIn("expected.json", err.getvalue())
         self.assertIn("warning", err.getvalue().lower())
         self.assertNotIn("Traceback", err.getvalue())
@@ -1078,8 +1078,10 @@ class ReleaseDiffTest(unittest.TestCase):
                     "--quiet",
                 ]
             )
-        self.assertEqual(code, 2, err.getvalue())
+        self.assertEqual(code, 3, err.getvalue())
         self.assertIn("expected.json", err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("archive", err.getvalue().lower())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertTrue(out_path.is_file())
         report = json.loads(out_path.read_text(encoding="utf-8"))
@@ -1420,7 +1422,7 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 timeout=1,
             )
 
-    def test_corpus_normal_path_unwritable_archive_warns_and_keeps_pass_exit(self):
+    def test_corpus_normal_path_unwritable_archive_returns_distinct_nonzero_exit(self):
         import release_diff_corpus as corpus
 
         golden = self._clean_golden()
@@ -1453,7 +1455,7 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                     "--quiet",
                 ]
             )
-        self.assertEqual(code, 0, err.getvalue())
+        self.assertEqual(code, 3, err.getvalue())
         self.assertIn("warning", err.getvalue().lower())
         self.assertIn("archive", err.getvalue().lower())
         self.assertNotIn("Traceback", err.getvalue())
@@ -1461,6 +1463,142 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertTrue(report["ok"])
         self.assertFalse(report.get("blocked", False))
         self.assertEqual(len(report["projects"]), 1)
+
+    def test_corpus_normal_path_unwritable_archive_keeps_blocked_verdict_code(self):
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        allowlist = self.root / "stale-archive-allowlist.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "scope": "repo-corpus",
+                    "entries": [
+                        {
+                            "id": "stale-entry",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_path = self.root / "blocked-full-report.json"
+        archive = self.root / "archive-is-a-file-blocked"
+        archive.write_text("not a directory\n", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--allowlist", str(allowlist),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 3, err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("archive", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertFalse(report.get("blocked", False))
+        self.assertEqual(report["projects"][0]["name"], "clean")
+
+    def test_corpus_early_regeneration_block_unwritable_archive_returns_archive_exit(self):
+        import release_diff_corpus as corpus
+
+        golden = self.root / "golden-blocked-unwritable"
+        shutil.copytree(FIXTURE_ROOT / "repo_corpus", golden)
+        changed = golden / "cases" / "clean" / "crates" / "alpha-core" / "src" / "lib.rs"
+        changed.write_text(changed.read_text(encoding="utf-8") + "// drift\n", encoding="utf-8")
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "blocked-archive-is-a-file"
+        archive.write_text("not a directory\n", encoding="utf-8")
+        out_path = self.root / "blocked-out.json"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 3, err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("archive", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["blocked"])
+
+    def test_corpus_normal_path_unwritable_out_warns_and_keeps_pass_exit(self):
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        out_path = self.root / "out-is-a-directory-pass"
+        out_path.mkdir()
+        archive = self.root / "pass-verdict-archive"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("report", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertTrue(report["ok"])
 
     def test_corpus_normal_path_unwritable_out_warns_and_keeps_blocked_exit(self):
         import release_diff_corpus as corpus

@@ -223,3 +223,15 @@ whichever of #56/#57/#58 next changes `main()`'s dispatch, per #55's own
 scope boundary (inventory and contracts, not the state engine). The
 registered-command matrix above records the runtime result until a separate
 behavior change deliberately reconciles this mismatch.
+
+## Standalone release gate (`scripts/release_diff_corpus.py`)
+
+The repo-hosted release-diff corpus gate is a standalone script, not a
+`ligature` command, and uses the standalone `0`/`1`/`2` convention for its gate
+verdict: `0` pass, `1` blocked, `2` usage, fixture, corpus or bundle input
+error. When an explicitly requested `--archive` output (its `release-diff.json`
+and `bundle-hashes.json` audit trail) cannot be written, it keeps the verdict
+and the original error or warning but returns the distinct code **3** instead
+of `0`/`1`/`2`; an unwritable `--out` report path remains only a warning. For
+this script code `3` means "archive write failed", not "human decision
+required".

@@ -27,10 +27,14 @@ observation mismatch.  ``--archive DIR`` writes the report JSON and
 hash plus the corpus/allowlist hashes) for release records, including a
 minimal blocked report (written to ``--out`` too when given) plus the hashes
 on early gate/input failure paths, including fixture/git materialization and
-release-diff input errors. An unwritable archive or report path only warns and
-never replaces the original error or exit code.
+release-diff input errors. An unwritable ``--out`` report path only warns and
+never replaces the original error or exit code. A failed write to an explicitly
+requested ``--archive`` also keeps the gate's verdict and warning, but returns
+the distinct archive-write exit code 3 instead of 0/1/2 so a run whose audit
+archive is missing is never mistaken for a complete one.
 
-Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error.
+Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error;
+3 an explicitly requested --archive could not be written.
 """
 from __future__ import annotations
 
@@ -65,6 +69,13 @@ class CorpusError(Exception):
 
 class GateBlocked(Exception):
     """A release-gate failure that must block publication (exit 1)."""
+
+
+ARCHIVE_WRITE_FAILED = 3
+
+
+class _ArchiveNotWrittenError(CorpusError):
+    """Original gate error preserved, but its archive was not written (exit 3)."""
 
 
 @dataclass(frozen=True)
@@ -596,9 +607,10 @@ def _write_blocked_archive(
     allowlist: Path | None,
     materialized: Sequence[MaterializedCase],
     reason: str,
-) -> None:
+) -> bool:
     if archive is None and out is None:
-        return
+        return False
+    archive_failed = False
     report = {
         "schema_version": SCHEMA_VERSION,
         "ok": False,
@@ -648,16 +660,22 @@ def _write_blocked_archive(
             sys.stderr.write(
                 f"warning: could not write blocked archive to {archive}: {exc}\n"
             )
+            archive_failed = True
+    return archive_failed
 
 
-def _record_blocked(**kwargs) -> None:
-    """Best-effort blocked-report write that never masks the original error."""
+def _record_blocked(**kwargs) -> bool:
+    """Best-effort blocked-report write that never masks the original error.
+
+    Returns whether an explicitly requested archive remains unwritten.
+    """
     try:
-        _write_blocked_archive(**kwargs)
+        return _write_blocked_archive(**kwargs)
     except Exception as exc:
         sys.stderr.write(
             f"warning: could not write blocked report/archive: {exc}\n"
         )
+        return kwargs.get("archive") is not None
 
 
 def run_gate(
@@ -674,17 +692,18 @@ def run_gate(
     expected_path = golden_root / "expected.json"
     materialized: list[MaterializedCase] = []
     blocked_recorded = False
+    archive_failed = False
     # Only the full report written by this run is protected from the blocked
     # writer; a stale report left at --out by an earlier run must be replaced
     # so consumers never read a passing report for a blocked run.
     full_report_written = False
 
     def record_blocked(reason: str) -> None:
-        nonlocal blocked_recorded
+        nonlocal blocked_recorded, archive_failed
         if blocked_recorded:
             return
         blocked_recorded = True
-        _record_blocked(
+        archive_failed = _record_blocked(
             archive=archive,
             out=out,
             preserve_out=full_report_written,
@@ -719,7 +738,7 @@ def run_gate(
                 reason = str(exc)
                 sys.stderr.write(f"error: {reason}\n")
                 record_blocked(reason)
-                return 1
+                return ARCHIVE_WRITE_FAILED if archive_failed else 1
             report_path = temporary_path / "report.json"
             try:
                 code = _run_release_diff(
@@ -733,7 +752,7 @@ def run_gate(
                 if code == 2 or not report_path.is_file():
                     reason = f"release_diff could not produce a report (exit code {code})"
                     record_blocked(reason)
-                    return 2
+                    return ARCHIVE_WRITE_FAILED if archive_failed else 2
                 report = json.loads(report_path.read_text(encoding="utf-8"))
             except (CorpusError, release_diff.ReleaseDiffError) as exc:
                 record_blocked(str(exc))
@@ -794,9 +813,15 @@ def run_gate(
                     sys.stderr.write(
                         f"warning: could not write archive to {archive}: {exc}\n"
                     )
-            return 0 if report_ok and not problems else 1
+                    archive_failed = True
+            verdict = 0 if report_ok and not problems else 1
+            if archive_failed:
+                return ARCHIVE_WRITE_FAILED
+            return verdict
     except (CorpusError, release_diff.ReleaseDiffError) as exc:
         record_blocked(str(exc))
+        if archive_failed:
+            raise _ArchiveNotWrittenError(str(exc)) from exc
         raise
 
 
@@ -892,6 +917,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except (CorpusError, release_diff.ReleaseDiffError) as exc:
         sys.stderr.write(f"error: {exc}\n")
+        if isinstance(exc, _ArchiveNotWrittenError):
+            return ARCHIVE_WRITE_FAILED
         return 2
 
 

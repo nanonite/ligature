@@ -88,9 +88,13 @@ into the `--archive` directory, including a minimal blocked report and the
 bundle hashes when regeneration, fixture/git materialization or bundle input
 fails before a full report is produced; the same blocked report is written to
 `--out` when given, replacing any stale report from an earlier run so a
-consumer cannot read an old pass for a blocked run. An unwritable `--archive`
-or `--out` path only emits a warning and never replaces the original error or
-exit code. **Publication is
+consumer cannot read an old pass for a blocked run. An unwritable `--out` path
+only emits a warning and never replaces the original error or exit code. If an
+explicitly requested `--archive` cannot be written (including the minimal
+blocked archive on an early failure), the gate still reports its verdict and
+the original error or warning, but exits `3` rather than `0`/`1`/`2`, so a run
+missing the archived `release-diff.json` and `bundle-hashes.json` audit trail
+is never mistaken for a complete one. **Publication is
 blocked** on any of:
 
 * an execution error (a project could not be exported, installed, or checked),
@@ -104,7 +108,8 @@ that matched nothing as `unevaluated_allowlist_entries` instead of
 ambiguous entries are not also blamed as stale, and stale-entry detection
 resumes on the next clean run. Entries that already matched remain used.
 Exit codes: `0` pass; `1` gate blocked; `2` usage, fixture, corpus or bundle
-input error.
+input error; `3` an explicitly requested `--archive` could not be written (the
+gate verdict is still reported).
 
 ### Supplemental external pilots
 

@@ -738,6 +738,14 @@ def run_gate(
             except (CorpusError, release_diff.ReleaseDiffError) as exc:
                 record_blocked(str(exc))
                 raise
+            except OSError as exc:
+                reason = str(exc) or exc.__class__.__name__
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
+            except json.JSONDecodeError as exc:
+                reason = f"release_diff report is not valid JSON: {exc}"
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
             problems: list[str] = []
             try:
                 verify_baseline_identity(expected, report)

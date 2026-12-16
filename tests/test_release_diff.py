@@ -1120,6 +1120,124 @@ class ReleaseDiffTest(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertIn("bad bundle input", report["blocked_reason"])
 
+    def test_corpus_release_diff_oserror_gets_blocked_archive_and_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "release-diff-oserror-archive"
+        out_path = self.root / "release-diff-oserror-out.json"
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus,
+                "_run_release_diff",
+                side_effect=OSError("release_diff io boom"),
+            ),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("release_diff io boom", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        for path in (out_path, archive / "release-diff.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertIn("release_diff io boom", report["blocked_reason"])
+
+    def test_corpus_report_read_oserror_gets_blocked_archive_and_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "report-read-archive"
+        out_path = self.root / "report-read-out.json"
+        real_read_text = Path.read_text
+
+        def fake_run_release_diff(*, report_path, **_kwargs):
+            report_path.write_text("{}", encoding="utf-8")
+            return 0
+
+        def flaky_read_text(path, *args, **kwargs):
+            if path.name == "report.json":
+                raise OSError("report read boom")
+            return real_read_text(path, *args, **kwargs)
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "_run_release_diff", side_effect=fake_run_release_diff
+            ),
+            mock.patch.object(Path, "read_text", flaky_read_text),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("report read boom", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        for path in (out_path, archive / "release-diff.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertIn("report read boom", report["blocked_reason"])
+
+    def test_corpus_report_parse_error_gets_blocked_archive_and_out(self):
+        import release_diff_corpus as corpus
+
+        payload = document(0)
+        baseline = self.make_release("v1.5.2", {"clean": payload})
+        candidate = self.make_release("v1.6.0", {"clean": payload})
+        archive = self.root / "report-parse-archive"
+        out_path = self.root / "report-parse-out.json"
+
+        def fake_run_release_diff(*, report_path, **_kwargs):
+            report_path.write_text("{not valid json", encoding="utf-8")
+            return 0
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(
+                corpus, "_run_release_diff", side_effect=fake_run_release_diff
+            ),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(FIXTURE_ROOT / "repo_corpus"),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2, err.getvalue())
+        self.assertIn("not valid JSON", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        for path in (out_path, archive / "release-diff.json"):
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(report["ok"])
+            self.assertIn("not valid JSON", report["blocked_reason"])
+
     def test_corpus_materialization_oserror_gets_blocked_archive_and_out(self):
         import release_diff_corpus as corpus
 

@@ -87,8 +87,10 @@ artifact SHA-256 and attested `content_hash`, and the corpus/allowlist hashes)
 into the `--archive` directory, including a minimal blocked report and the
 bundle hashes when regeneration, fixture/git materialization or bundle input
 fails before a full report is produced; the same blocked report is written to
-`--out` when given. An unwritable `--archive` or `--out` path only emits a
-warning and never replaces the original error or exit code. **Publication is
+`--out` when given, replacing any stale report from an earlier run so a
+consumer cannot read an old pass for a blocked run. An unwritable `--archive`
+or `--out` path only emits a warning and never replaces the original error or
+exit code. **Publication is
 blocked** on any of:
 
 * an execution error (a project could not be exported, installed, or checked),

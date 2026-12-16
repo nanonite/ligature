@@ -1408,17 +1408,18 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertTrue(report["projects"])
         self.assertEqual(report["projects"][0]["name"], "clean")
 
-    def test_blocked_writer_never_overwrites_existing_full_report(self):
+    def test_blocked_writer_overwrites_stale_full_report(self):
         import release_diff_corpus as corpus
 
-        out_path = self.root / "existing-full-report.json"
-        full = {
+        out_path = self.root / "stale-full-report.json"
+        stale = {
             "ok": True,
             "projects": [{"name": "clean", "status": "unchanged"}],
             "summary": {"projects": 1},
         }
-        original = json.dumps(full, indent=2, sort_keys=True) + "\n"
-        out_path.write_text(original, encoding="utf-8")
+        out_path.write_text(
+            json.dumps(stale, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
         err = io.StringIO()
         with redirect_stderr(err):
             corpus._record_blocked(
@@ -1432,8 +1433,96 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 materialized=[],
                 reason="late blocked report",
             )
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["blocked"])
+        self.assertEqual(report["blocked_reason"], "late blocked report")
+        self.assertNotIn("not overwriting", err.getvalue())
+
+    def test_blocked_writer_preserves_full_report_written_by_current_run(self):
+        import release_diff_corpus as corpus
+
+        out_path = self.root / "current-full-report.json"
+        full = {
+            "ok": True,
+            "projects": [{"name": "clean", "status": "unchanged"}],
+            "summary": {"projects": 1},
+        }
+        original = json.dumps(full, indent=2, sort_keys=True) + "\n"
+        out_path.write_text(original, encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            corpus._record_blocked(
+                archive=None,
+                out=out_path,
+                preserve_out=True,
+                baseline=self.root / "baseline",
+                candidate=self.root / "candidate",
+                golden_root=self.root / "golden",
+                expected_path=self.root / "golden" / "expected.json",
+                allowlist=None,
+                materialized=[],
+                reason="late blocked report",
+            )
         self.assertEqual(out_path.read_text(encoding="utf-8"), original)
         self.assertIn("not overwriting", err.getvalue())
+
+    def test_blocked_run_replaces_stale_passing_report_at_out(self):
+        import release_diff_corpus as corpus
+
+        stale = {
+            "ok": True,
+            "blocked": False,
+            "projects": [{"name": "clean", "status": "unchanged"}],
+            "summary": {"projects": 1},
+        }
+        stale_text = json.dumps(stale, indent=2, sort_keys=True) + "\n"
+        baseline = self.make_release("v1.5.2", {})
+        candidate = self.make_release("v1.6.0", {})
+
+        # Exit 2 early failure (unreadable input): no full report is produced,
+        # but the stale passing report at --out must still be replaced.
+        out_path = self.root / "stale-out-input.json"
+        out_path.write_text(stale_text, encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(self.root / "missing-golden"),
+                    "--out", str(out_path),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 2)
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["blocked"])
+        self.assertIn("expected.json", report["blocked_reason"])
+
+        # Exit 1 golden-corpus regeneration drift: also blocked before a full
+        # report is produced.
+        golden = self.root / "stale-out-golden"
+        shutil.copytree(FIXTURE_ROOT / "repo_corpus", golden)
+        changed = golden / "cases" / "clean" / "crates" / "alpha-core" / "src" / "lib.rs"
+        changed.write_text(changed.read_text(encoding="utf-8") + "// drift\n", encoding="utf-8")
+        out_path = self.root / "stale-out-drift.json"
+        out_path.write_text(stale_text, encoding="utf-8")
+        with redirect_stderr(io.StringIO()):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(out_path),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 1)
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertTrue(report["blocked"])
+        self.assertIn("regeneration", report["blocked_reason"])
 
     def _clean_golden(self) -> Path:
         golden = self.root / "golden-clean"

@@ -584,23 +584,11 @@ def _write_archive_files(archive: Path, report_text: str, hashes: Mapping) -> No
     )
 
 
-def _is_full_report(path: Path) -> bool:
-    """Whether `path` already holds a complete release-diff report."""
-    try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
-    return (
-        isinstance(document, Mapping)
-        and document.get("blocked") is not True
-        and isinstance(document.get("projects"), list)
-    )
-
-
 def _write_blocked_archive(
     *,
     archive: Path | None,
     out: Path | None = None,
+    preserve_out: bool = False,
     baseline: Path,
     candidate: Path,
     golden_root: Path,
@@ -637,9 +625,9 @@ def _write_blocked_archive(
     }
     report_text = _report_json(report)
     if out is not None:
-        if _is_full_report(out):
+        if preserve_out:
             sys.stderr.write(
-                f"warning: not overwriting existing full report at {out} "
+                f"warning: not overwriting the full report this run wrote to {out} "
                 "with a blocked report\n"
             )
         else:
@@ -686,6 +674,10 @@ def run_gate(
     expected_path = golden_root / "expected.json"
     materialized: list[MaterializedCase] = []
     blocked_recorded = False
+    # Only the full report written by this run is protected from the blocked
+    # writer; a stale report left at --out by an earlier run must be replaced
+    # so consumers never read a passing report for a blocked run.
+    full_report_written = False
 
     def record_blocked(reason: str) -> None:
         nonlocal blocked_recorded
@@ -695,6 +687,7 @@ def run_gate(
         _record_blocked(
             archive=archive,
             out=out,
+            preserve_out=full_report_written,
             baseline=baseline,
             candidate=candidate,
             golden_root=golden_root,
@@ -778,6 +771,7 @@ def run_gate(
                 try:
                     out.parent.mkdir(parents=True, exist_ok=True)
                     out.write_text(report_text, encoding="utf-8")
+                    full_report_written = True
                 except OSError as exc:
                     sys.stderr.write(
                         f"warning: could not write report to {out}: {exc}\n"

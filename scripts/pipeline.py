@@ -4182,9 +4182,14 @@ def _registered_agent_pending_remedy(
         command = "ligature doctor acceptance"
     else:
         # A future registered-agent-* code must never abort the whole
-        # approve-stage batch: keep the raw refusal reason and fall back to a
-        # re-verify command rather than raising. Tests assert the explicit
+        # approve-stage batch, but the generic re-verify fallback must still
+        # name the raw code so an unmapped refusal is diagnosable instead of
+        # silently looping on a verify-stage command. Tests assert the explicit
         # code list above covers every registered-agent refusal code.
+        reason = (
+            f"{reason} (unmapped registered-agent refusal code {code!r}; "
+            "no specific remedy is known, so re-verify and inspect the refusal)"
+        )
         command = verify_command
     return reason, command
 

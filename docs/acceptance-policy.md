@@ -458,9 +458,11 @@ Under `registered-agent`:
   `review.reviewer` or the descriptor's); and one identity may not be
   registered under both roles. Unregistered or role-mismatched actors are
   refused with a structured `registered-agent-*` code and an exact
-  `ligature register-agent` remedy. The original OS-uid split is not
-  consulted in this mode; the record still carries the uid evidence for
-  audit.
+  `ligature register-agent` remedy; a dual-role identity
+  (`registered-agent-identity-role-conflict`) is a separate refusal whose
+  remedy is a distinct identity, not re-registering the same one. The
+  original OS-uid split is not consulted in this mode; the record still
+  carries the uid evidence for audit.
 * Verifier-agent approval is allowed only at **`low`** risk tier, never
   medium or above, and `spot_check_rate` must be **> 0** (the loader refuses
   a zero rate rather than clamping it). Call-site decisions keep their
@@ -470,9 +472,12 @@ Under `registered-agent`:
 * Every approval row records the author and verifier registration ids;
   `acceptance-audit` lists those ids with each approval.
 * `ligature doctor acceptance` reports `separation-mode: registered-agent`
-  (or `os-user`), unregistered or role-mismatched verification records, other
-  per-record registration failures (`record_failures`), registrations without
-  matching verification activity, and the signing-key exposure
+  (or `os-user`), unregistered, role-mismatched, or identity-conflicted
+  verification records (`unregistered`, `role_mismatched` and its own
+  `identity_conflicts` bucket, since a dual-role identity needs a distinct
+  identity rather than a different role registration), other per-record
+  registration failures (`record_failures`), registrations without matching
+  verification activity, and the signing-key exposure
   (`SSH_AUTH_SOCK` visibility). In registered-agent mode a same-OS-user
   record is expected, so it is not reported as `same-user-verification`; a
   corrupt registration ledger is reported once and per-record separation

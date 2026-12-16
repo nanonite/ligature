@@ -891,7 +891,10 @@ def _registration_actor_error(
     roles_for_identity = {row.get("role") for row in registrations if row.get("identity") == identity}
     if len(roles_for_identity) > 1:
         code = REG_IDENTITY_CONFLICT
-        remedy = _registration_remedy(role, identity, run_id)
+        remedy = (
+            f"ligature register-agent --role {role} --identity <distinct-identity> "
+            f"--run {shlex.quote(run_id or '<run>')}"
+        )
         return SeparationFailure(
             code,
             f"{code}: identity {identity!r} is registered under more than one role "
@@ -6766,6 +6769,7 @@ def acceptance_doctor(
     legacy_records: list[dict] = []
     unregistered_records: list[dict] = []
     role_mismatched_records: list[dict] = []
+    identity_conflict_records: list[dict] = []
     registration_record_failures: list[dict] = []
     for record in records:
         author = record.get("author") or {}
@@ -6850,10 +6854,11 @@ def acceptance_doctor(
                 "code": failure.code,
                 "message": str(failure),
             }
-            if failure.code in (
+            if failure.code == REG_IDENTITY_CONFLICT:
+                identity_conflict_records.append(detail)
+            elif failure.code in (
                 REG_AUTHOR_ROLE_MISMATCH,
                 REG_VERIFIER_ROLE_MISMATCH,
-                REG_IDENTITY_CONFLICT,
             ):
                 role_mismatched_records.append(detail)
             elif failure.code in (
@@ -7003,6 +7008,7 @@ def acceptance_doctor(
             "problems": list(registration_problems),
             "unregistered": unregistered_records,
             "role_mismatched": role_mismatched_records,
+            "identity_conflicts": identity_conflict_records,
             "record_failures": registration_record_failures,
             "without_activity": without_activity,
         },

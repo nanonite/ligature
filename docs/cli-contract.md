@@ -26,7 +26,7 @@ Two levels: `ligature <top-level-verb> [<argument>] [flags...]`.
 ```
 ligature init [--mode greenfield|port]      # #58
 ligature doctor                              # #57/#58
-ligature doctor acceptance [--strict] [--policy PATH] [--json]  # #285/#306 -- OS-separation deployment check: separation-mode (os-user|registered-agent), writable policy/descriptor/ledgers, same-user verifier runs or unregistered/role-mismatched registrations, registrations without activity, SSH_AUTH_SOCK signing-key exposure, ssh-keygen, and the missing/malformed/mismatched allowed-signers anchor (#288)
+ligature doctor acceptance [--strict] [--policy PATH] [--json]  # #285/#306 -- OS-separation deployment check: separation-mode (os-user|registered-agent), writable policy/descriptor/ledgers, same-user verifier runs or unregistered/role-mismatched/identity-conflicted registrations, registrations without activity, SSH_AUTH_SOCK signing-key exposure, ssh-keygen, and the missing/malformed/mismatched allowed-signers anchor (#288)
 ligature version [--verify]                  # #57
 ligature toolchain list|show|plan|lock|check [--json]  # #174 -- tested verifier matrix + per-root reproducible Nix toolchains
 ligature schema list [--json]                # #157 -- inspect schemas packaged with this binary
@@ -216,15 +216,17 @@ start time) to `ci/results/agent_registrations.jsonl`. `verify-stage`,
 predates the verification record, distinct identities and run ids, a
 descriptor-declared verifier and no human-reviewer identity (and one identity
 cannot register under both roles); refusals carry structured
-`registered-agent-*` codes and a `register-agent` remedy. Verifier-agent
+`registered-agent-*` codes and a `register-agent` remedy, except a dual-role
+identity conflict, whose remedy is a distinct identity. Verifier-agent
 approval is allowed only at `low` tier and the loader refuses a zero
 `spot_check_rate`; call-site and auto-on-mechanical-pass keep their existing
 limits and reserved/high/critical/promotion/closure stay human. Approval rows
 and `acceptance-audit` list the author/verifier registration ids.
 `doctor acceptance` reports `separation-mode: registered-agent`
 (self-declared, not tamper-resistance) or `os-user`, unregistered or
-role-mismatched verification records, registrations without activity and
-`SSH_AUTH_SOCK` signing-key exposure. The hard boundary remains the human
+role-mismatched verification records, identity-conflicted records in their
+own `identity_conflicts` bucket (distinct-identity remedy), registrations
+without activity and `SSH_AUTH_SOCK` signing-key exposure. The hard boundary remains the human
 key (policy signature, spot-check confirm, revocation): protect it with a
 passphrase, `ssh-agent` confirmation or hardware token and keep
 `SSH_AUTH_SOCK` out of agent environments.
@@ -2865,7 +2867,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 | `render-witness` | internal operation `check` may recommend, never runs (§7) |
 | `status` | stable project-state query (#56, §8); does not rerun Kani by default, while `--revalidate` opts into G14 Kani reruns (#166); active unverifiable regions appear on `clusters[].scope_reductions`, top-level `scope_reductions` and as `scope_reduced` obligations, never as achieved (#240) |
 | `check` | stable read-only consolidated gate run + one recommended next action (#56, §7); G14 reruns Kani evidence and can take minutes and several GB per harness (#166); active unverifiable regions appear as G14 findings and structured `scope_reductions` (#240) |
-| `doctor` | stable capability/install-diagnostics report; owns the capability text `status` used to print, verifies the skill authority hash (§8, #58), reports the used verifiers' exact supported versions and exits 1 for an absent/unsupported/mismatched pin (#245), reports/verifies the executable's own build attestation (#57), and fails closed on the descriptor `--descriptor` names (§8, #74/#109). `doctor acceptance [--strict] [--json]` (#285/#306) reports separation-mode (`os-user` or `registered-agent`), writable policy/descriptor/ledger files, same-user verification runs or unregistered/role-mismatched registrations, registrations without activity, `SSH_AUTH_SOCK` signing-key exposure, ssh-keygen availability and the missing/malformed/mismatched allowed-signers anchor (#288); `--strict` exits 1 on any finding |
+| `doctor` | stable capability/install-diagnostics report; owns the capability text `status` used to print, verifies the skill authority hash (§8, #58), reports the used verifiers' exact supported versions and exits 1 for an absent/unsupported/mismatched pin (#245), reports/verifies the executable's own build attestation (#57), and fails closed on the descriptor `--descriptor` names (§8, #74/#109). `doctor acceptance [--strict] [--json]` (#285/#306) reports separation-mode (`os-user` or `registered-agent`), writable policy/descriptor/ledger files, same-user verification runs or unregistered/role-mismatched/identity-conflicted registrations, registrations without activity, `SSH_AUTH_SOCK` signing-key exposure, ssh-keygen availability and the missing/malformed/mismatched allowed-signers anchor (#288); `--strict` exits 1 on any finding |
 | `version` | stable; reports product version and the executable's build identity, `--verify` recomputes and checks the embedded attestation, and both report the build's source provenance (`source_commit`, and `source_dirty`/`working_tree_diff_hash` for a dirty tree) (§1, §8, #57, #64) |
 | `toolchain` | stable; read-only tested verifier/toolchain matrix (`list`, `show`) and per-project-root selection (`plan`, `lock`, `check`). `list`/`show`/`check`/`plan` accept `--json`; `plan` resolves to exact pins and source identity, `lock` prints the lockable Nix document, and `check` rechecks Creusot/creusot-std compatibility, matrix evidence hashes and any declared `flake.lock` (#174) |
 | `gate` | stable; nested cross-artifact gate runner, `gate <gate-id>` dispatches the six standalone gates in §3; `gate g14 --json` emits `ligature.g14-report.v1` (#57 grammar v1.0, #159) |

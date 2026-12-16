@@ -7096,6 +7096,10 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         print(
             f"    - role-mismatched: {row['verification_id']} ({row['artifact']}, {row['code']})"
         )
+    for row in registrations.get("identity_conflicts") or []:
+        print(
+            f"    - identity conflict: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
     for row in registrations.get("record_failures") or []:
         print(
             f"    - record failure: {row['verification_id']} ({row['artifact']}, {row['code']})"

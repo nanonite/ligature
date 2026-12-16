@@ -5640,40 +5640,51 @@ class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
             any(item["code"] == fake_code for item in registrations["record_failures"])
         )
 
-    def test_doctor_buckets_identity_conflict_as_role_mismatch(self):
+    def test_doctor_buckets_identity_conflict_separately(self):
         self.write_registered_policy()
-        self.register_both()
+        # Register one identity as both author and verifier so the record
+        # carries a genuine dual-role identity conflict.
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        self.assertEqual(self.register("verifier", AUTHOR, "run-verifier")[0], 0)
+        self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
         self.synthetic_verification(
             draft=self.workspace / (BOUNDARY_REL + ".draft"),
             target_rel=BOUNDARY_REL,
             kind="boundary",
             risk_tier="low",
         )
-        conflict = acceptance_policy.SeparationFailure(
-            acceptance_policy.REG_IDENTITY_CONFLICT,
-            f"{acceptance_policy.REG_IDENTITY_CONFLICT}: registered under both roles",
-        )
-        descriptor = json.loads(self.descriptor_path.read_text())
-        with mock.patch.object(
-            acceptance_policy, "registered_agent_separation_error", return_value=conflict
-        ):
-            report = acceptance_policy.acceptance_doctor(
-                self.workspace,
-                descriptor,
-                self.descriptor_path,
-                policy_path=self.workspace / POLICY_REL,
-            )
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        report = json.loads(out)
         registrations = report["registrations"]
+        conflicts = registrations.get("identity_conflicts") or []
         self.assertTrue(
             any(
                 item["code"] == acceptance_policy.REG_IDENTITY_CONFLICT
-                for item in registrations["role_mismatched"]
+                for item in conflicts
             )
+        )
+        self.assertNotIn(
+            acceptance_policy.REG_IDENTITY_CONFLICT,
+            [item["code"] for item in registrations["role_mismatched"]],
         )
         self.assertNotIn(
             acceptance_policy.REG_IDENTITY_CONFLICT,
             [item["code"] for item in registrations["record_failures"]],
         )
+        findings = [
+            item
+            for item in report["findings"]
+            if item["code"] == acceptance_policy.REG_IDENTITY_CONFLICT
+        ]
+        self.assertTrue(findings)
+        self.assertIn("distinct identity", findings[0]["message"])
+
+        code, out, err = self.run_cli("doctor", "acceptance")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("- identity conflict:", out)
+        self.assertIn(acceptance_policy.REG_IDENTITY_CONFLICT, out)
+        self.assertNotIn("- role-mismatched:", out)
 
     def test_register_agent_uses_custom_descriptor_path_for_human_reviewer(self):
         custom = json.loads(self.descriptor_path.read_text())

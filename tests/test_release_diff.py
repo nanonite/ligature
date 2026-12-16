@@ -819,6 +819,33 @@ class ReleaseDiffTest(unittest.TestCase):
         self.assertEqual(probe.reason, "probe-failed")
         self.assertIn("timed out", probe.detail.lower())
 
+    def test_migrate_probe_is_called_directly_without_legacy_alias(self):
+        self.assertFalse(hasattr(release_diff, "_supports_migrate_upgrade"))
+        payload = document(0, findings=[finding("info")])
+        baseline = self.make_release("v1.5.2", {"alpha": payload})
+        candidate = self.make_release("v1.6.0", {"alpha": payload})
+        pilot, commit = self._installed_pilot()
+        corpus = self.root / "corpus-probe-direct.json"
+        corpus.write_text(
+            json.dumps([{"name": "alpha", "root": str(pilot), "commit": commit}]),
+            encoding="utf-8",
+        )
+        probes = [
+            release_diff.MigrateUpgradeProbe(False, "probe-failed", "mocked probe detail"),
+            release_diff.MigrateUpgradeProbe(True, "supported"),
+        ]
+        with mock.patch.object(
+            release_diff, "_probe_migrate_upgrade", side_effect=probes
+        ) as probe:
+            code, report, _ = self.run_gate(baseline, candidate, corpus)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(probe.call_count, 2)
+        skipped = report["projects"][0].get("reinstall_skipped") or []
+        self.assertEqual(len(skipped), 1, report)
+        self.assertEqual(skipped[0]["label"], "baseline")
+        self.assertEqual(skipped[0]["reason"], "probe-failed")
+        self.assertIn("mocked probe detail", skipped[0]["detail"])
+
     def test_corpus_archive_is_written_when_regeneration_blocks(self):
         import release_diff_corpus as corpus
 
@@ -1160,8 +1187,8 @@ class CheckNoRevalidateFlagTest(unittest.TestCase):
 
 class RepoReleaseCorpusTest(unittest.TestCase):
     GOLDEN = FIXTURE_ROOT / "repo_corpus"
-    BASELINE = ROOT / "releases" / "v1.7.0" / "ligature.pyz"
-    CANDIDATE = ROOT / "releases" / "v1.7.1" / "ligature.pyz"
+    BASELINE = ROOT / "releases" / "v1.7.1" / "ligature.pyz"
+    CANDIDATE = BASELINE
 
     def setUp(self) -> None:
         self._temporary = tempfile.TemporaryDirectory(prefix="ligature-release-corpus-test-")
@@ -1236,6 +1263,177 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         with self.assertRaises(corpus.GateBlocked) as raised:
             corpus.verify_regeneration(materialized, expected)
         self.assertIn("clean", str(raised.exception))
+
+    def test_committed_baseline_pin_is_newest_release_bundle(self) -> None:
+        import re
+
+        import release_diff_corpus as corpus
+
+        _expected_path, expected = corpus.load_expected(self.GOLDEN)
+        releases: list[tuple[tuple[int, ...], str]] = []
+        for path in (ROOT / "releases").iterdir():
+            match = re.fullmatch(r"v(\d+)\.(\d+)\.(\d+)", path.name)
+            if match and (path / "ligature.pyz").is_file():
+                releases.append(
+                    (tuple(int(part) for part in match.groups()), path.name)
+                )
+        self.assertTrue(releases, "no releases/vX.Y.Z bundles found")
+        _version, newest = max(releases)
+        newest_version = newest.removeprefix("v")
+        self.assertEqual(
+            expected["baseline"]["version"],
+            newest_version,
+            f"expected.json baseline pin is {expected['baseline']['version']!r} "
+            f"but the newest releases/vX.Y.Z bundle is {newest!r}; re-pin with "
+            f"--update-expected --baseline releases/{newest}/ligature.pyz",
+        )
+
+    def test_regenerate_has_no_candidate_parameter(self) -> None:
+        import inspect
+
+        import release_diff_corpus as corpus
+
+        self.assertNotIn("candidate", inspect.signature(corpus.regenerate).parameters)
+        with self.assertRaises(TypeError):
+            corpus.regenerate(
+                golden_root=self.root,
+                baseline=self.root / "bundle",
+                candidate=self.root / "bundle",
+                timeout=1,
+            )
+
+    def test_corpus_normal_path_unwritable_archive_warns_and_keeps_pass_exit(self):
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        out_path = self.root / "full-report.json"
+        archive = self.root / "archive-is-a-file"
+        archive.write_text("not a directory\n", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 0, err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("archive", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertTrue(report["ok"])
+        self.assertFalse(report.get("blocked", False))
+        self.assertEqual(len(report["projects"]), 1)
+
+    def test_corpus_normal_path_unwritable_out_warns_and_keeps_blocked_exit(self):
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        allowlist = self.root / "stale-allowlist.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "scope": "repo-corpus",
+                    "entries": [
+                        {
+                            "id": "stale-entry",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        out_path = self.root / "out-is-a-directory"
+        out_path.mkdir()
+        archive = self.root / "blocked-verdict-archive"
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--allowlist", str(allowlist),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+            )
+        self.assertEqual(code, 1, err.getvalue())
+        self.assertIn("warning", err.getvalue().lower())
+        self.assertIn("report", err.getvalue().lower())
+        self.assertNotIn("Traceback", err.getvalue())
+        report = json.loads((archive / "release-diff.json").read_text(encoding="utf-8"))
+        self.assertFalse(report["ok"])
+        self.assertFalse(report.get("blocked", False))
+        self.assertTrue(report["projects"])
+        self.assertEqual(report["projects"][0]["name"], "clean")
+
+    def test_blocked_writer_never_overwrites_existing_full_report(self):
+        import release_diff_corpus as corpus
+
+        out_path = self.root / "existing-full-report.json"
+        full = {
+            "ok": True,
+            "projects": [{"name": "clean", "status": "unchanged"}],
+            "summary": {"projects": 1},
+        }
+        original = json.dumps(full, indent=2, sort_keys=True) + "\n"
+        out_path.write_text(original, encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            corpus._record_blocked(
+                archive=None,
+                out=out_path,
+                baseline=self.root / "baseline",
+                candidate=self.root / "candidate",
+                golden_root=self.root / "golden",
+                expected_path=self.root / "golden" / "expected.json",
+                allowlist=None,
+                materialized=[],
+                reason="late blocked report",
+            )
+        self.assertEqual(out_path.read_text(encoding="utf-8"), original)
+        self.assertIn("not overwriting", err.getvalue())
 
     def _clean_golden(self) -> Path:
         golden = self.root / "golden-clean"
@@ -1392,9 +1590,8 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertEqual(expected_path.read_bytes(), before)
 
     @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
-        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.0 and v1.7.1 bundles are required",
+        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.1 bundle is required",
     )
     def test_real_previous_and_candidate_bundles_pass_and_archive_hashes(self) -> None:
         import release_diff_corpus as corpus
@@ -1442,9 +1639,8 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         )
 
     @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
-        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.0 and v1.7.1 bundles are required",
+        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.1 bundle is required",
     )
     def test_real_corpus_gate_blocks_unused_allowlist_entry(self) -> None:
         import release_diff_corpus as corpus
@@ -1487,9 +1683,8 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.assertTrue((archive / "bundle-hashes.json").is_file())
 
     @unittest.skipUnless(
-        (ROOT / "releases" / "v1.7.0" / "ligature.pyz").is_file()
-        and (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
-        "published v1.7.0 and v1.7.1 bundles are required",
+        (ROOT / "releases" / "v1.7.1" / "ligature.pyz").is_file(),
+        "published v1.7.1 bundle is required",
     )
     def test_real_initialized_port_workspace_is_repinned_per_bundle(self) -> None:
         workspace = self.root / "port-workspace"

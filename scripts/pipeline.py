@@ -4157,8 +4157,13 @@ def _registered_agent_pending_remedy(
                 author_run_placeholder="<distinct-author-run>",
             )
         command = distinct_verify
+    elif code == acceptance_policy.REG_AUTHOR_HUMAN:
+        command = human_command
+        reason += (
+            "; choose a different author identity (not the human reviewer) "
+            "or use the human lane"
+        )
     elif code in (
-        acceptance_policy.REG_AUTHOR_HUMAN,
         acceptance_policy.REG_VERIFIER_HUMAN,
         acceptance_policy.REG_VERIFIER_UNDECLARED,
     ):
@@ -4176,9 +4181,11 @@ def _registered_agent_pending_remedy(
         )
         command = "ligature doctor acceptance"
     else:
-        raise PipelineError(
-            f"unknown registered-agent refusal code {code!r}; cannot choose a remedy"
-        )
+        # A future registered-agent-* code must never abort the whole
+        # approve-stage batch: keep the raw refusal reason and fall back to a
+        # re-verify command rather than raising. Tests assert the explicit
+        # code list above covers every registered-agent refusal code.
+        command = verify_command
     return reason, command
 
 

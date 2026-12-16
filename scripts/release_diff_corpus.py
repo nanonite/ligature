@@ -519,14 +519,8 @@ def regenerate(
     *,
     golden_root: Path,
     baseline: Path,
-    candidate: Path,
     timeout: float,
 ) -> tuple[Path, dict]:
-    if baseline.resolve() != candidate.resolve():
-        raise CorpusError(
-            "regenerating expected observations uses the published bundle on both "
-            "sides; pass it as --baseline"
-        )
     with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-regen-") as temporary:
         temporary_path = Path(temporary)
         _metadata, materialized = materialize_all(golden_root, temporary_path / "repos")
@@ -590,6 +584,19 @@ def _write_archive_files(archive: Path, report_text: str, hashes: Mapping) -> No
     )
 
 
+def _is_full_report(path: Path) -> bool:
+    """Whether `path` already holds a complete release-diff report."""
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(document, Mapping)
+        and document.get("blocked") is not True
+        and isinstance(document.get("projects"), list)
+    )
+
+
 def _write_blocked_archive(
     *,
     archive: Path | None,
@@ -630,13 +637,19 @@ def _write_blocked_archive(
     }
     report_text = _report_json(report)
     if out is not None:
-        try:
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(report_text, encoding="utf-8")
-        except Exception as exc:
+        if _is_full_report(out):
             sys.stderr.write(
-                f"warning: could not write blocked report to {out}: {exc}\n"
+                f"warning: not overwriting existing full report at {out} "
+                "with a blocked report\n"
             )
+        else:
+            try:
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(report_text, encoding="utf-8")
+            except Exception as exc:
+                sys.stderr.write(
+                    f"warning: could not write blocked report to {out}: {exc}\n"
+                )
     if archive is not None:
         try:
             hashes = _bundle_hashes(
@@ -672,58 +685,66 @@ def run_gate(
 ) -> int:
     expected_path = golden_root / "expected.json"
     materialized: list[MaterializedCase] = []
+    blocked_recorded = False
+
+    def record_blocked(reason: str) -> None:
+        nonlocal blocked_recorded
+        if blocked_recorded:
+            return
+        blocked_recorded = True
+        _record_blocked(
+            archive=archive,
+            out=out,
+            baseline=baseline,
+            candidate=candidate,
+            golden_root=golden_root,
+            expected_path=expected_path,
+            allowlist=allowlist,
+            materialized=materialized,
+            reason=reason,
+        )
+
     try:
         expected_path, expected = load_expected(golden_root)
         metadata, cases = load_manifest(golden_root)
         with tempfile.TemporaryDirectory(prefix="ligature-release-corpus-") as temporary:
             temporary_path = Path(temporary)
-            materialized = [
-                materialize_case(case, temporary_path / "repos" / case.name, metadata)
-                for case in cases
-            ]
+            corpus_path = temporary_path / "corpus.json"
+            try:
+                materialized = [
+                    materialize_case(case, temporary_path / "repos" / case.name, metadata)
+                    for case in cases
+                ]
+                _write_corpus(corpus_path, materialized)
+            except OSError as exc:
+                reason = str(exc) or exc.__class__.__name__
+                record_blocked(reason)
+                raise CorpusError(reason) from exc
             try:
                 verify_regeneration(materialized, expected)
             except GateBlocked as exc:
                 reason = str(exc)
                 sys.stderr.write(f"error: {reason}\n")
-                _record_blocked(
-                    archive=archive,
-                    out=out,
-                    baseline=baseline,
-                    candidate=candidate,
-                    golden_root=golden_root,
-                    expected_path=expected_path,
-                    allowlist=allowlist,
-                    materialized=materialized,
-                    reason=reason,
-                )
+                record_blocked(reason)
                 return 1
-            corpus_path = temporary_path / "corpus.json"
-            _write_corpus(corpus_path, materialized)
             report_path = temporary_path / "report.json"
-            code = _run_release_diff(
-                baseline=baseline,
-                candidate=candidate,
-                corpus=corpus_path,
-                allowlist=allowlist,
-                report_path=report_path,
-                timeout=timeout,
-            )
-            if code == 2 or not report_path.is_file():
-                reason = f"release_diff could not produce a report (exit code {code})"
-                _record_blocked(
-                    archive=archive,
-                    out=out,
+            try:
+                code = _run_release_diff(
                     baseline=baseline,
                     candidate=candidate,
-                    golden_root=golden_root,
-                    expected_path=expected_path,
+                    corpus=corpus_path,
                     allowlist=allowlist,
-                    materialized=materialized,
-                    reason=reason,
+                    report_path=report_path,
+                    timeout=timeout,
                 )
-                return 2
-            report = json.loads(report_path.read_text(encoding="utf-8"))
+                if code == 2 or not report_path.is_file():
+                    reason = f"release_diff could not produce a report (exit code {code})"
+                    record_blocked(reason)
+                    return 2
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (CorpusError, release_diff.ReleaseDiffError) as exc:
+                record_blocked(str(exc))
+                raise
             problems: list[str] = []
             try:
                 verify_baseline_identity(expected, report)
@@ -750,42 +771,31 @@ def run_gate(
                 report["problems"] = list(problems)
             _print_summary(report, problems, quiet)
             report_text = _report_json(report)
+            # A normal-path output failure must only warn: it must never turn
+            # the gate's own verdict into exit 2 or let the blocked-report
+            # writer replace the full report with a skeleton.
             if out is not None:
-                out.parent.mkdir(parents=True, exist_ok=True)
-                out.write_text(report_text, encoding="utf-8")
+                try:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(report_text, encoding="utf-8")
+                except OSError as exc:
+                    sys.stderr.write(
+                        f"warning: could not write report to {out}: {exc}\n"
+                    )
             if archive is not None:
-                hashes = _bundle_hashes(
-                    golden_root, expected_path, allowlist, materialized, report
-                )
-                _write_archive_files(archive, report_text, hashes)
+                try:
+                    hashes = _bundle_hashes(
+                        golden_root, expected_path, allowlist, materialized, report
+                    )
+                    _write_archive_files(archive, report_text, hashes)
+                except OSError as exc:
+                    sys.stderr.write(
+                        f"warning: could not write archive to {archive}: {exc}\n"
+                    )
             return 0 if report_ok and not problems else 1
     except (CorpusError, release_diff.ReleaseDiffError) as exc:
-        _record_blocked(
-            archive=archive,
-            out=out,
-            baseline=baseline,
-            candidate=candidate,
-            golden_root=golden_root,
-            expected_path=expected_path,
-            allowlist=allowlist,
-            materialized=materialized,
-            reason=str(exc),
-        )
+        record_blocked(str(exc))
         raise
-    except OSError as exc:
-        reason = str(exc) or exc.__class__.__name__
-        _record_blocked(
-            archive=archive,
-            out=out,
-            baseline=baseline,
-            candidate=candidate,
-            golden_root=golden_root,
-            expected_path=expected_path,
-            allowlist=allowlist,
-            materialized=materialized,
-            reason=reason,
-        )
-        raise CorpusError(reason) from exc
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -853,7 +863,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             path, _document = regenerate(
                 golden_root=args.golden_root.resolve(),
                 baseline=args.baseline.resolve(),
-                candidate=args.baseline.resolve(),
                 timeout=args.timeout,
             )
         except CorpusError as exc:

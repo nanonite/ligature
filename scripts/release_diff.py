@@ -543,12 +543,6 @@ def _probe_migrate_upgrade(bundle: Bundle, cwd: Path, timeout: float) -> Migrate
     return MigrateUpgradeProbe(True, "supported")
 
 
-# Kept as an alias so callers (and tests) that patched the pre-#309 probe
-# name still control the automatic re-pin decision; the probe result itself
-# is truthy exactly when the bundle supports `migrate --upgrade`.
-_supports_migrate_upgrade = _probe_migrate_upgrade
-
-
 def _run_json(
     bundle: Bundle,
     workspace: Path,
@@ -851,21 +845,9 @@ def build_report(
                         # A corpus entry can opt out explicitly with
                         # `"reinstall": null` or `{"mode": "none"}`.
                         if label not in migrate_upgrade_probes:
-                            probe = _supports_migrate_upgrade(
+                            migrate_upgrade_probes[label] = _probe_migrate_upgrade(
                                 bundle, temporary_path, timeout
                             )
-                            if not isinstance(probe, MigrateUpgradeProbe):
-                                probe = MigrateUpgradeProbe(
-                                    bool(probe),
-                                    "supported" if probe else "not-advertised",
-                                    (
-                                        ""
-                                        if probe
-                                        else "bundle does not advertise `migrate --upgrade` "
-                                        "in `migrate --help`"
-                                    ),
-                                )
-                            migrate_upgrade_probes[label] = probe
                         probe = migrate_upgrade_probes[label]
                         if probe.supported:
                             step = ReinstallStep(upgrade=True)

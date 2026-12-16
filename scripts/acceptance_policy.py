@@ -6853,6 +6853,7 @@ def acceptance_doctor(
             if failure.code in (
                 REG_AUTHOR_ROLE_MISMATCH,
                 REG_VERIFIER_ROLE_MISMATCH,
+                REG_IDENTITY_CONFLICT,
             ):
                 role_mismatched_records.append(detail)
             elif failure.code in (

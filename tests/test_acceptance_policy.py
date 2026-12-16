@@ -5367,6 +5367,113 @@ class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
         self.assertNotIn("--role author", no_actor_command)
         self.assertNotIn("--role verifier", no_actor_command)
 
+    def test_unmapped_registered_agent_code_falls_back_without_abort(self):
+        base = {
+            "stage": "stage-3",
+            "target_rel": BOUNDARY_REL,
+            "approver": VERIFIER,
+            "approver_run": "run-verifier",
+            "policy_rel": POLICY_REL,
+            "risk_tier": None,
+        }
+        failure = acceptance_policy.SeparationFailure(
+            "registered-agent-future-code",
+            "registered-agent-future-code: raw refusal reason",
+            actor="author",
+        )
+        reason, command = pipeline._registered_agent_pending_remedy(failure, **base)
+        self.assertIn("registered-agent-future-code: raw refusal reason", reason)
+        self.assertIn("verify-stage", command)
+
+    def test_registered_agent_remedy_code_list_is_exhaustive(self):
+        expected_names = {
+            "REG_AUTHOR_UNREGISTERED",
+            "REG_VERIFIER_UNREGISTERED",
+            "REG_AUTHOR_ROLE_MISMATCH",
+            "REG_VERIFIER_ROLE_MISMATCH",
+            "REG_IDENTITY_CONFLICT",
+            "REG_IDENTITIES_EQUAL",
+            "REG_RUNS_EQUAL",
+            "REG_AFTER_RECORD",
+            "REG_AUTHOR_HUMAN",
+            "REG_VERIFIER_HUMAN",
+            "REG_VERIFIER_UNDECLARED",
+            "REG_LEDGER_PROBLEM",
+            "REG_INVALID_TIMESTAMP",
+            "REG_RECORD_MALFORMED",
+        }
+        constants = {
+            name: value
+            for name, value in vars(acceptance_policy).items()
+            if name.startswith("REG_") and isinstance(value, str)
+        }
+        self.assertEqual(set(constants), expected_names)
+        base = {
+            "stage": "stage-3",
+            "target_rel": BOUNDARY_REL,
+            "approver": VERIFIER,
+            "approver_run": "run-verifier",
+            "policy_rel": POLICY_REL,
+            "risk_tier": None,
+        }
+        register_verify = {
+            "REG_AUTHOR_UNREGISTERED",
+            "REG_VERIFIER_UNREGISTERED",
+            "REG_AUTHOR_ROLE_MISMATCH",
+            "REG_VERIFIER_ROLE_MISMATCH",
+            "REG_AFTER_RECORD",
+            "REG_INVALID_TIMESTAMP",
+        }
+        re_verify = {
+            "REG_IDENTITY_CONFLICT",
+            "REG_IDENTITIES_EQUAL",
+            "REG_RUNS_EQUAL",
+            "REG_RECORD_MALFORMED",
+        }
+        human = {
+            "REG_AUTHOR_HUMAN",
+            "REG_VERIFIER_HUMAN",
+            "REG_VERIFIER_UNDECLARED",
+        }
+        for name, code in constants.items():
+            actor = "verifier" if name.startswith("REG_VERIFIER") else "author"
+            failure = acceptance_policy.SeparationFailure(
+                code, f"{code}: raw reason", actor=actor
+            )
+            reason, command = pipeline._registered_agent_pending_remedy(failure, **base)
+            self.assertIn(code, reason)
+            if name in register_verify:
+                self.assertIn("register-agent", command)
+                self.assertIn("verify-stage", command)
+            elif name in re_verify:
+                self.assertIn("verify-stage", command)
+                self.assertNotIn("register-agent", command)
+            elif name in human:
+                self.assertIn("ligature approve", command)
+                self.assertNotIn("register-agent", command)
+            else:
+                self.assertEqual(name, "REG_LEDGER_PROBLEM")
+                self.assertIn("ligature doctor acceptance", command)
+
+    def test_author_human_remedy_uses_author_specific_text(self):
+        failure = acceptance_policy.SeparationFailure(
+            acceptance_policy.REG_AUTHOR_HUMAN,
+            f"{acceptance_policy.REG_AUTHOR_HUMAN}: identity is the human reviewer",
+            actor="author",
+        )
+        reason, command = pipeline._registered_agent_pending_remedy(
+            failure,
+            stage="stage-3",
+            target_rel=BOUNDARY_REL,
+            approver=VERIFIER,
+            approver_run="run-verifier",
+            policy_rel=POLICY_REL,
+            risk_tier=None,
+        )
+        self.assertIn("ligature approve", command)
+        self.assertIn("different author identity", reason)
+        self.assertNotIn("declare a distinct verifier", reason)
+
     def test_passing_verification_ids_reads_registration_ledger_once(self):
         self.write_registered_policy()
         self.register_both()
@@ -5541,6 +5648,41 @@ class Acceptance308RegisteredAgentNitsTest(AcceptanceFixture):
         self.assertEqual(registrations["unregistered"], [])
         self.assertTrue(
             any(item["code"] == fake_code for item in registrations["record_failures"])
+        )
+
+    def test_doctor_buckets_identity_conflict_as_role_mismatch(self):
+        self.write_registered_policy()
+        self.register_both()
+        self.synthetic_verification(
+            draft=self.workspace / (BOUNDARY_REL + ".draft"),
+            target_rel=BOUNDARY_REL,
+            kind="boundary",
+            risk_tier="low",
+        )
+        conflict = acceptance_policy.SeparationFailure(
+            acceptance_policy.REG_IDENTITY_CONFLICT,
+            f"{acceptance_policy.REG_IDENTITY_CONFLICT}: registered under both roles",
+        )
+        descriptor = json.loads(self.descriptor_path.read_text())
+        with mock.patch.object(
+            acceptance_policy, "registered_agent_separation_error", return_value=conflict
+        ):
+            report = acceptance_policy.acceptance_doctor(
+                self.workspace,
+                descriptor,
+                self.descriptor_path,
+                policy_path=self.workspace / POLICY_REL,
+            )
+        registrations = report["registrations"]
+        self.assertTrue(
+            any(
+                item["code"] == acceptance_policy.REG_IDENTITY_CONFLICT
+                for item in registrations["role_mismatched"]
+            )
+        )
+        self.assertNotIn(
+            acceptance_policy.REG_IDENTITY_CONFLICT,
+            [item["code"] for item in registrations["record_failures"]],
         )
 
     def test_register_agent_uses_custom_descriptor_path_for_human_reviewer(self):

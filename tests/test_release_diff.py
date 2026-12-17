@@ -1455,18 +1455,28 @@ class ReleaseDiffTest(unittest.TestCase):
             "ok": True,
             "baseline": {
                 "version": "1.5.2",
-                "sha256": "sha256:baseline",
+                "sha256": "sha256:" + "a" * 64,
                 "content_hash": None,
             },
             "candidate": {
                 "version": "1.6.0",
-                "sha256": "sha256:candidate",
+                "sha256": "sha256:" + "b" * 64,
                 "content_hash": None,
             },
             "projects": [],
             "unused_allowlist_entries": [],
             "unevaluated_allowlist_entries": [],
-            "summary": {"projects": 0, "unmapped": 0, "errors": 0},
+            "summary": {
+                "projects": 0,
+                "unchanged": 0,
+                "mapped": 0,
+                "unmapped": 0,
+                "errors": 0,
+                "differences": 0,
+                "unmapped_differences": 0,
+                "unused_allowlist_entries": 0,
+                "unevaluated_allowlist_entries": 0,
+            },
         }
         cases = [
             ("projects-null", {"projects": None}, "'projects'"),
@@ -1550,18 +1560,28 @@ class ReleaseDiffTest(unittest.TestCase):
             "ok": True,
             "baseline": {
                 "version": "1.5.2",
-                "sha256": "sha256:baseline",
+                "sha256": "sha256:" + "a" * 64,
                 "content_hash": None,
             },
             "candidate": {
                 "version": "1.6.0",
-                "sha256": "sha256:candidate",
+                "sha256": "sha256:" + "b" * 64,
                 "content_hash": None,
             },
             "projects": [],
             "unused_allowlist_entries": [],
             "unevaluated_allowlist_entries": [],
-            "summary": {"projects": 0, "unmapped": 0, "errors": 0},
+            "summary": {
+                "projects": 0,
+                "unchanged": 0,
+                "mapped": 0,
+                "unmapped": 0,
+                "errors": 0,
+                "differences": 0,
+                "unmapped_differences": 0,
+                "unused_allowlist_entries": 0,
+                "unevaluated_allowlist_entries": 0,
+            },
         }
         cases = [
             ("projects-null", {"projects": None}, "'projects'"),
@@ -1736,7 +1756,13 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         self.root = Path(self._temporary.name)
         self.addCleanup(self._temporary.cleanup)
 
-    def make_release(self, name: str, responses: dict[str, dict]) -> Path:
+    def make_release(
+        self,
+        name: str,
+        responses: dict[str, dict],
+        *,
+        provenance: dict | None = None,
+    ) -> Path:
         release = self.root / name
         (release / "responses").mkdir(parents=True, exist_ok=True)
         launcher = release / "ligature"
@@ -1747,6 +1773,10 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             encoding="utf-8",
         )
         launcher.chmod(0o755)
+        if provenance is not None:
+            (release / "PROVENANCE.json").write_text(
+                json.dumps(provenance), encoding="utf-8"
+            )
         for project, payload in responses.items():
             (release / "responses" / f"{project}.json").write_text(
                 json.dumps(payload), encoding="utf-8"
@@ -2261,6 +2291,493 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             },
             "findings": base["findings"],
         }
+
+    def _genuine_clean_report(self):
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.5.2", response)
+        candidate = self.make_release("v1.6.0", response)
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        report_path = self.root / "genuine-clean-report.json"
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(report_path),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        return golden, baseline, candidate, json.loads(report_path.read_text(encoding="utf-8"))
+
+    def _run_gate_with_report_bytes(
+        self,
+        *,
+        corpus,
+        golden: Path,
+        baseline: Path,
+        candidate: Path,
+        report_bytes: bytes,
+        quiet: bool,
+        out: Path,
+        archive: Path | None = None,
+    ) -> tuple[int, str]:
+        def fake_run_release_diff(*, report_path, **_kwargs):
+            report_path.write_bytes(report_bytes)
+            return 0
+
+        argv = [
+            "--baseline", str(baseline),
+            "--candidate", str(candidate),
+            "--golden-root", str(golden),
+            "--out", str(out),
+        ]
+        if archive is not None:
+            argv.extend(["--archive", str(archive)])
+        if quiet:
+            argv.append("--quiet")
+        err = io.StringIO()
+        with (
+            mock.patch.object(corpus, "_run_release_diff", side_effect=fake_run_release_diff),
+            redirect_stderr(err),
+        ):
+            code = corpus.main(argv)
+        return code, err.getvalue()
+
+    def _field_malformed_report_cases(self, report: dict):
+        def summary_empty(mutation):
+            mutation["summary"] = {}
+
+        def summary_counter_type(mutation):
+            mutation["summary"]["projects"] = "1"
+
+        def summary_counter_negative(mutation):
+            mutation["summary"]["errors"] = -1
+
+        def skipped_empty_entry(mutation):
+            mutation["projects"][0]["reinstall_skipped"] = [{}]
+
+        def skipped_missing_reason(mutation):
+            mutation["projects"][0]["reinstall_skipped"] = [
+                {"label": "baseline", "detail": "x"}
+            ]
+
+        def skipped_detail_type(mutation):
+            mutation["projects"][0]["reinstall_skipped"] = [
+                {"label": "baseline", "reason": "not-advertised", "detail": 1}
+            ]
+
+        def mapped_by_non_string(mutation):
+            mutation["projects"][0]["status"] = "mapped"
+            mutation["projects"][0]["differences"] = [{"mapped_by": [1]}]
+
+        def mapped_by_not_array(mutation):
+            mutation["projects"][0]["status"] = "mapped"
+            mutation["projects"][0]["differences"] = [{"mapped_by": "entry"}]
+
+        def finding_base():
+            return {
+                "kind": "finding-added",
+                "mapped_by": [],
+                "gate_id": "g1b",
+                "subject": "alpha::widget",
+                "dedup_key": "g1b:alpha::widget:key",
+                "severity": "high",
+            }
+
+        def finding_missing_field(mutation):
+            difference = finding_base()
+            difference["finding"] = {
+                "severity": "high",
+                "gate_id": "g1b",
+                "subject": "alpha::widget",
+            }
+            mutation["projects"][0]["status"] = "unmapped"
+            mutation["projects"][0]["differences"] = [difference]
+
+        def finding_non_object(mutation):
+            difference = finding_base()
+            difference["finding"] = [1]
+            mutation["projects"][0]["status"] = "unmapped"
+            mutation["projects"][0]["differences"] = [difference]
+
+        def finding_field_type(mutation):
+            difference = finding_base()
+            difference["finding"] = {
+                "severity": 7,
+                "gate_id": "g1b",
+                "subject": "alpha::widget",
+                "dedup_key": "g1b:alpha::widget:key",
+            }
+            mutation["projects"][0]["status"] = "unmapped"
+            mutation["projects"][0]["differences"] = [difference]
+
+        return [
+            ("summary-empty", summary_empty, "summary.projects"),
+            ("summary-counter-type", summary_counter_type, "summary.projects"),
+            ("summary-counter-negative", summary_counter_negative, "summary.errors"),
+            ("skipped-empty-entry", skipped_empty_entry, "reinstall_skipped[0].label"),
+            ("skipped-missing-reason", skipped_missing_reason, "reinstall_skipped[0].reason"),
+            ("skipped-detail-type", skipped_detail_type, "reinstall_skipped[0].detail"),
+            ("mapped-by-non-string", mapped_by_non_string, "mapped_by[0]"),
+            ("mapped-by-not-array", mapped_by_not_array, "mapped_by"),
+            ("finding-missing-field", finding_missing_field, "finding.dedup_key"),
+            ("finding-non-object", finding_non_object, "finding"),
+            ("finding-field-type", finding_field_type, "finding.severity"),
+        ]
+
+    def _candidate_malformed_report_cases(self, report: dict):
+        def absent(mutation):
+            del mutation["candidate"]
+
+        def empty(mutation):
+            mutation["candidate"] = {}
+
+        def missing_version(mutation):
+            del mutation["candidate"]["version"]
+
+        def missing_sha256(mutation):
+            del mutation["candidate"]["sha256"]
+
+        def missing_content_hash(mutation):
+            del mutation["candidate"]["content_hash"]
+
+        def empty_version(mutation):
+            mutation["candidate"]["version"] = ""
+
+        def empty_sha256(mutation):
+            mutation["candidate"]["sha256"] = ""
+
+        def empty_content_hash(mutation):
+            mutation["candidate"]["content_hash"] = ""
+
+        def all_empty(mutation):
+            mutation["candidate"] = {
+                "version": "",
+                "sha256": "",
+                "content_hash": "",
+            }
+
+        return [
+            ("candidate-absent", absent, "'candidate'"),
+            ("candidate-empty-object", empty, "candidate.version"),
+            ("candidate-missing-version", missing_version, "candidate.version"),
+            ("candidate-missing-sha256", missing_sha256, "candidate.sha256"),
+            ("candidate-missing-content-hash", missing_content_hash, "candidate.content_hash"),
+            ("candidate-empty-version", empty_version, "candidate.version"),
+            ("candidate-empty-sha256", empty_sha256, "candidate.sha256"),
+            ("candidate-empty-content-hash", empty_content_hash, "candidate.content_hash"),
+            ("candidate-all-empty", all_empty, "candidate.version"),
+        ]
+
+    def _assert_malformed_report_case(
+        self,
+        *,
+        corpus,
+        golden: Path,
+        baseline: Path,
+        candidate: Path,
+        mutation,
+        report: dict,
+        fragment: str,
+        quiet: bool,
+        label: str,
+    ) -> None:
+        mutated = json.loads(json.dumps(report))
+        mutation(mutated)
+        mode = "quiet" if quiet else "normal"
+        out_path = self.root / f"mutated-{mode}-{label}-out.json"
+        out_path.write_text('{"ok": true}\n', encoding="utf-8")
+        archive = self.root / f"mutated-{mode}-{label}-archive"
+        code, err = self._run_gate_with_report_bytes(
+            corpus=corpus,
+            golden=golden,
+            baseline=baseline,
+            candidate=candidate,
+            report_bytes=json.dumps(mutated).encode("utf-8"),
+            quiet=quiet,
+            out=out_path,
+            archive=archive,
+        )
+        self.assertEqual(code, 2, err)
+        self.assertNotIn("Traceback", err)
+        self.assertIn(fragment, err)
+        out_report = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(out_report["ok"])
+        self.assertTrue(out_report.get("blocked"))
+        self.assertIn(fragment, out_report["blocked_reason"])
+        archived_report = json.loads(
+            (archive / "release-diff.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(archived_report, out_report)
+        hashes = json.loads((archive / "bundle-hashes.json").read_text(encoding="utf-8"))
+        self.assertEqual(hashes["candidate"]["version"], report["candidate"]["version"])
+        self.assertEqual(hashes["candidate"]["sha256"], report["candidate"]["sha256"])
+        self.assertEqual(
+            hashes["candidate"]["content_hash"], report["candidate"]["content_hash"]
+        )
+
+    def test_corpus_mutated_report_fields_block_in_normal_and_quiet_modes(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+        for quiet in (False, True):
+            for label, mutation, fragment in self._field_malformed_report_cases(report):
+                with self.subTest(quiet=quiet, mutation=label):
+                    self._assert_malformed_report_case(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        mutation=mutation,
+                        report=report,
+                        fragment=fragment,
+                        quiet=quiet,
+                        label=label,
+                    )
+
+    def test_corpus_candidate_identity_missing_or_empty_is_malformed(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+        for quiet in (False, True):
+            for label, mutation, fragment in self._candidate_malformed_report_cases(report):
+                with self.subTest(quiet=quiet, mutation=label):
+                    self._assert_malformed_report_case(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        mutation=mutation,
+                        report=report,
+                        fragment=fragment,
+                        quiet=quiet,
+                        label=label,
+                    )
+
+    def test_corpus_mutated_report_archive_failure_returns_3_and_keeps_blocked_out(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+        cases = self._field_malformed_report_cases(report) + self._candidate_malformed_report_cases(report)
+        selected = {
+            "summary-empty",
+            "skipped-empty-entry",
+            "mapped-by-non-string",
+            "finding-missing-field",
+            "candidate-empty-object",
+            "candidate-missing-sha256",
+        }
+        for quiet in (False, True):
+            for label, mutation, fragment in cases:
+                if label not in selected:
+                    continue
+                with self.subTest(quiet=quiet, mutation=label):
+                    mutated = json.loads(json.dumps(report))
+                    mutation(mutated)
+                    mode = "quiet" if quiet else "normal"
+                    out_path = self.root / f"archive-failed-{mode}-{label}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"archive-failed-{mode}-{label}-archive"
+                    archive.write_text("not a directory\n", encoding="utf-8")
+                    code, err = self._run_gate_with_report_bytes(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        report_bytes=json.dumps(mutated).encode("utf-8"),
+                        quiet=quiet,
+                        out=out_path,
+                        archive=archive,
+                    )
+                    self.assertEqual(code, 3, err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertIn("warning", err.lower())
+                    self.assertIn("archive", err.lower())
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(out_report.get("blocked"))
+                    self.assertIn(fragment, out_report["blocked_reason"])
+
+    def test_corpus_candidate_identity_mismatch_blocks_in_normal_and_quiet_modes(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+        mutations = [
+            (
+                "version",
+                lambda mutation: mutation["candidate"].__setitem__("version", "9.9.9"),
+            ),
+            (
+                "sha256",
+                lambda mutation: mutation["candidate"].__setitem__(
+                    "sha256", "sha256:" + "0" * 64
+                ),
+            ),
+            (
+                "content_hash",
+                lambda mutation: mutation["candidate"].__setitem__(
+                    "content_hash", "sha256:" + "1" * 64
+                ),
+            ),
+        ]
+        for quiet in (False, True):
+            for field, mutate_field in mutations:
+                with self.subTest(quiet=quiet, field=field):
+                    mutated = json.loads(json.dumps(report))
+                    mutate_field(mutated)
+                    mode = "quiet" if quiet else "normal"
+                    out_path = self.root / f"identity-mismatch-{mode}-{field}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"identity-mismatch-{mode}-{field}-archive"
+                    code, err = self._run_gate_with_report_bytes(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        report_bytes=json.dumps(mutated).encode("utf-8"),
+                        quiet=quiet,
+                        out=out_path,
+                        archive=archive,
+                    )
+                    self.assertEqual(code, 1, err)
+                    self.assertNotIn("Traceback", err)
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(
+                        any(
+                            "candidate identity mismatch" in problem
+                            and field in problem
+                            for problem in out_report.get("problems", [])
+                        ),
+                        out_report,
+                    )
+                    archived_report = json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(archived_report, out_report)
+                    self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_same_version_candidate_with_different_content_matches_identity(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        response = {"clean": self._clean_response()}
+        baseline = self.make_release("v1.7.1", response)
+        attested_hash = "sha256:" + "2" * 64
+        candidate = self.make_release(
+            "v1.6.0",
+            response,
+            provenance={"product_version": "1.7.1", "content_hash": attested_hash},
+        )
+        self.assertNotEqual(baseline.read_bytes(), candidate.read_bytes())
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        actual = release_diff.bundle_from_path(candidate)
+        self.assertEqual(actual.version, "1.7.1")
+        self.assertEqual(actual.content_hash, attested_hash)
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet):
+                mode = "quiet" if quiet else "normal"
+                out_path = self.root / f"same-version-{mode}-out.json"
+                archive = self.root / f"same-version-{mode}-archive"
+                self.assertEqual(
+                    corpus.main(
+                        [
+                            "--baseline", str(baseline),
+                            "--candidate", str(candidate),
+                            "--golden-root", str(golden),
+                            "--out", str(out_path),
+                            "--archive", str(archive),
+                        ]
+                        + (["--quiet"] if quiet else [])
+                    ),
+                    0,
+                )
+                report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["baseline"]["version"], "1.7.1")
+                self.assertEqual(report["candidate"]["version"], "1.7.1")
+                self.assertNotEqual(report["baseline"]["sha256"], report["candidate"]["sha256"])
+                self.assertEqual(report["candidate"]["sha256"], actual.sha256)
+                self.assertEqual(report["candidate"]["content_hash"], attested_hash)
+                hashes = json.loads(
+                    (archive / "bundle-hashes.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(hashes["candidate"]["sha256"], actual.sha256)
+                self.assertEqual(hashes["candidate"]["content_hash"], attested_hash)
+                self.assertEqual(
+                    json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    ),
+                    report,
+                )
+        # A report that drops the attested content hash must still block.
+        good_path = self.root / "same-version-genuine-report.json"
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(good_path),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        genuine = json.loads(good_path.read_text(encoding="utf-8"))
+        mutated = json.loads(json.dumps(genuine))
+        mutated["candidate"]["content_hash"] = None
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet, dropped_content_hash=True):
+                mode = "quiet" if quiet else "normal"
+                out_path = self.root / f"same-version-mismatch-{mode}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                code, err = self._run_gate_with_report_bytes(
+                    corpus=corpus,
+                    golden=golden,
+                    baseline=baseline,
+                    candidate=candidate,
+                    report_bytes=json.dumps(mutated).encode("utf-8"),
+                    quiet=quiet,
+                    out=out_path,
+                    archive=self.root / f"same-version-mismatch-{mode}-archive",
+                )
+                self.assertEqual(code, 1, err)
+                report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(report["ok"])
+                self.assertTrue(
+                    any(
+                        "candidate identity mismatch" in problem
+                        and "content_hash" in problem
+                        for problem in report.get("problems", [])
+                    )
+                )
 
     def test_baseline_identity_rollover_fails_before_repin_and_passes_after(self) -> None:
         import release_diff_corpus as corpus

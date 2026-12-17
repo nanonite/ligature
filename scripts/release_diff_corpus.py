@@ -430,6 +430,155 @@ def _json_type_name(value: object) -> str:
     return type(value).__name__
 
 
+_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+_PROJECT_STATUSES = ("unchanged", "mapped", "unmapped", "error")
+_DIFFERENCE_KINDS = (
+    "exit-code",
+    "condition-added",
+    "condition-removed",
+    "finding-added",
+    "finding-removed",
+    "severity-change",
+    "run-error",
+)
+_SUMMARY_COUNTERS = (
+    "projects",
+    "unchanged",
+    "mapped",
+    "unmapped",
+    "errors",
+    "differences",
+    "unmapped_differences",
+    "unused_allowlist_entries",
+    "unevaluated_allowlist_entries",
+)
+
+
+def _require_report_key(container: Mapping, key: str, path: str) -> object:
+    if key not in container:
+        raise CorpusError(f"release_diff report field '{path}' is missing")
+    return container[key]
+
+
+def _require_report_string(
+    container: Mapping,
+    key: str,
+    path: str,
+    *,
+    allow_none: bool = False,
+    non_empty: bool = False,
+) -> str | None:
+    value = _require_report_key(container, key, path)
+    if allow_none and value is None:
+        return None
+    if not isinstance(value, str):
+        expected = "a string or null" if allow_none else "a string"
+        raise CorpusError(
+            f"release_diff report field '{path}' must be {expected}, got "
+            f"{_json_type_name(value)}"
+        )
+    if non_empty and not value:
+        raise CorpusError(f"release_diff report field '{path}' must be a non-empty string")
+    return value
+
+
+def _validate_bundle_identity_record(record: Mapping, label: str) -> None:
+    _require_report_string(record, "version", f"{label}.version", non_empty=True)
+    sha256 = _require_report_string(record, "sha256", f"{label}.sha256", non_empty=True)
+    assert isinstance(sha256, str)
+    if not _HASH_RE.fullmatch(sha256):
+        raise CorpusError(
+            f"release_diff report field '{label}.sha256' must be a sha256 digest, "
+            f"got {sha256!r}"
+        )
+    if "content_hash" not in record:
+        raise CorpusError(f"release_diff report field '{label}.content_hash' is missing")
+    content_hash = record["content_hash"]
+    if content_hash is not None and (
+        not isinstance(content_hash, str) or not _HASH_RE.fullmatch(content_hash)
+    ):
+        raise CorpusError(
+            f"release_diff report field '{label}.content_hash' must be null or a "
+            f"sha256 digest, got {content_hash!r}"
+        )
+
+
+def _validate_difference(index: int, difference_index: int, difference: Mapping) -> None:
+    path = f"projects[{index}].differences[{difference_index}]"
+    if "mapped_by" in difference:
+        mapped_by = difference["mapped_by"]
+        if not isinstance(mapped_by, list):
+            raise CorpusError(
+                f"release_diff report field '{path}.mapped_by' must be a JSON array, "
+                f"got {_json_type_name(mapped_by)}"
+            )
+        for mapping_index, item in enumerate(mapped_by):
+            if not isinstance(item, str) or not item:
+                raise CorpusError(
+                    f"release_diff report field '{path}.mapped_by[{mapping_index}]' "
+                    f"must be a non-empty string, got {_json_type_name(item)}"
+                )
+    kind = _require_report_string(difference, "kind", f"{path}.kind", non_empty=True)
+    assert isinstance(kind, str)
+    if kind not in _DIFFERENCE_KINDS:
+        raise CorpusError(
+            f"release_diff report field '{path}.kind' has unknown kind {kind!r}"
+        )
+    if kind != "run-error" and "mapped_by" not in difference:
+        raise CorpusError(f"release_diff report field '{path}.mapped_by' is missing")
+    if kind == "severity-change":
+        _require_report_string(difference, "gate_id", f"{path}.gate_id", allow_none=True)
+        _require_report_string(difference, "subject", f"{path}.subject", allow_none=True)
+        if "dedup_key" in difference:
+            _require_report_string(
+                difference, "dedup_key", f"{path}.dedup_key", allow_none=True
+            )
+        for field in ("from", "to"):
+            value = _require_report_key(difference, field, f"{path}.{field}")
+            if isinstance(value, str):
+                continue
+            if (
+                isinstance(value, list)
+                and value
+                and all(isinstance(item, str) for item in value)
+            ):
+                continue
+            raise CorpusError(
+                f"release_diff report field '{path}.{field}' must be a string or a "
+                f"non-empty array of strings, got {_json_type_name(value)}"
+            )
+    elif kind in ("finding-added", "finding-removed"):
+        for field in ("gate_id", "subject", "dedup_key", "severity"):
+            _require_report_string(
+                difference, field, f"{path}.{field}", allow_none=True
+            )
+        finding = _require_report_key(difference, "finding", f"{path}.finding")
+        if not isinstance(finding, dict):
+            raise CorpusError(
+                f"release_diff report field '{path}.finding' must be a JSON object, "
+                f"got {_json_type_name(finding)}"
+            )
+        for field in ("severity", "gate_id", "subject", "dedup_key"):
+            _require_report_string(
+                finding, field, f"{path}.finding.{field}", allow_none=True
+            )
+    elif kind in ("condition-added", "condition-removed"):
+        _require_report_string(
+            difference, "condition", f"{path}.condition", non_empty=True
+        )
+    elif kind == "exit-code":
+        for field in ("from", "to"):
+            value = _require_report_key(difference, field, f"{path}.{field}")
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise CorpusError(
+                    f"release_diff report field '{path}.{field}' must be an integer, "
+                    f"got {_json_type_name(value)}"
+                )
+    elif kind == "run-error":
+        _require_report_string(difference, "stage", f"{path}.stage", non_empty=True)
+        _require_report_string(difference, "message", f"{path}.message", non_empty=True)
+
+
 def validate_report_fields(report: Mapping) -> None:
     """Reject malformed report fields before any gate processing consumes them."""
     projects = report.get("projects")
@@ -445,30 +594,42 @@ def validate_report_fields(report: Mapping) -> None:
                 f"release_diff report field {field!r} must be a JSON object, got "
                 f"{_json_type_name(value)}"
             )
+    _validate_bundle_identity_record(report["baseline"], "baseline")
+    _validate_bundle_identity_record(report["candidate"], "candidate")
     for index, project in enumerate(projects):
         if not isinstance(project, dict):
             raise CorpusError(
                 f"release_diff report field 'projects[{index}]' must be a JSON object, got "
                 f"{_json_type_name(project)}"
             )
-        for field in ("name", "status"):
-            if not isinstance(project.get(field), str):
-                raise CorpusError(
-                    f"release_diff report field 'projects[{index}].{field}' must be a "
-                    f"string, got {_json_type_name(project.get(field))}"
-                )
-        if not isinstance(project.get("differences"), list):
+        _require_report_string(
+            project, "name", f"projects[{index}].name", non_empty=True
+        )
+        status = _require_report_string(
+            project, "status", f"projects[{index}].status", non_empty=True
+        )
+        assert isinstance(status, str)
+        if status not in _PROJECT_STATUSES:
+            raise CorpusError(
+                f"release_diff report field 'projects[{index}].status' must be one "
+                f"of {', '.join(_PROJECT_STATUSES)}, got {status!r}"
+            )
+        differences = _require_report_key(
+            project, "differences", f"projects[{index}].differences"
+        )
+        if not isinstance(differences, list):
             raise CorpusError(
                 f"release_diff report field 'projects[{index}].differences' must be a "
-                f"JSON array, got {_json_type_name(project.get('differences'))}"
+                f"JSON array, got {_json_type_name(differences)}"
             )
-        for difference_index, difference in enumerate(project["differences"]):
+        for difference_index, difference in enumerate(differences):
             if not isinstance(difference, dict):
                 raise CorpusError(
                     f"release_diff report field "
                     f"'projects[{index}].differences[{difference_index}]' must be a "
                     f"JSON object, got {_json_type_name(difference)}"
                 )
+            _validate_difference(index, difference_index, difference)
         if "reinstall_skipped" in project:
             skipped = project["reinstall_skipped"]
             if not isinstance(skipped, list):
@@ -483,12 +644,41 @@ def validate_report_fields(report: Mapping) -> None:
                         f"'projects[{index}].reinstall_skipped[{skipped_index}]' must "
                         f"be a JSON object, got {_json_type_name(item)}"
                     )
+                _require_report_string(
+                    item,
+                    "label",
+                    f"projects[{index}].reinstall_skipped[{skipped_index}].label",
+                    non_empty=True,
+                )
+                _require_report_string(
+                    item,
+                    "reason",
+                    f"projects[{index}].reinstall_skipped[{skipped_index}].reason",
+                    non_empty=True,
+                )
+                if "detail" in item:
+                    _require_report_string(
+                        item,
+                        "detail",
+                        f"projects[{index}].reinstall_skipped[{skipped_index}].detail",
+                    )
     summary = report.get("summary")
     if not isinstance(summary, dict):
         raise CorpusError(
             "release_diff report field 'summary' must be a JSON object, got "
             f"{_json_type_name(summary)}"
         )
+    for field in _SUMMARY_COUNTERS:
+        value = _require_report_key(summary, field, f"summary.{field}")
+        if (
+            not isinstance(value, int)
+            or isinstance(value, bool)
+            or value < 0
+        ):
+            raise CorpusError(
+                f"release_diff report field 'summary.{field}' must be a "
+                f"non-negative integer, got {_json_type_name(value)}"
+            )
     for field in ("unused_allowlist_entries", "unevaluated_allowlist_entries"):
         value = report.get(field)
         if not isinstance(value, list):
@@ -502,7 +692,33 @@ def validate_report_fields(report: Mapping) -> None:
                     f"release_diff report field {field!r}[{entry_index}] must be a "
                     f"string, got {_json_type_name(entry)}"
                 )
+    if not isinstance(report.get("ok"), bool):
+        raise CorpusError(
+            "release_diff report field 'ok' must be a boolean, got "
+            f"{_json_type_name(report.get('ok'))}"
+        )
 
+
+def verify_candidate_identity(candidate: Path, report: Mapping) -> None:
+    """Require the report's candidate identity to match the supplied bundle."""
+    actual = release_diff.bundle_from_path(candidate)
+    reported = report["candidate"]
+    assert isinstance(reported, Mapping)
+    mismatches: list[str] = []
+    for field, supplied_value in (
+        ("version", actual.version),
+        ("sha256", actual.sha256),
+        ("content_hash", actual.content_hash),
+    ):
+        reported_value = reported.get(field)
+        if reported_value != supplied_value:
+            mismatches.append(
+                f"{field} (report {reported_value!r}, supplied {supplied_value!r})"
+            )
+    if mismatches:
+        raise GateBlocked(
+            "candidate identity mismatch: " + "; ".join(mismatches)
+        )
 
 def verify_baseline_observations(
     materialized: Sequence[MaterializedCase], expected: Mapping, report: Mapping
@@ -893,6 +1109,10 @@ def run_gate(
             problems: list[str] = []
             try:
                 verify_baseline_identity(expected, report)
+            except GateBlocked as exc:
+                problems.append(str(exc))
+            try:
+                verify_candidate_identity(candidate, report)
             except GateBlocked as exc:
                 problems.append(str(exc))
             problems.extend(verify_baseline_observations(materialized, expected, report))

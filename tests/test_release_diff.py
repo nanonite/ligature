@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -1761,27 +1762,70 @@ class RepoReleaseCorpusTest(unittest.TestCase):
         name: str,
         responses: dict[str, dict],
         *,
-        provenance: dict | None = None,
+        version: str | None = None,
+        extra_files: dict[str, bytes] | None = None,
     ) -> Path:
+        """Build a small attested zipapp release with matching provenance."""
+        import adjudicator
+
         release = self.root / name
+        release.mkdir(parents=True, exist_ok=True)
         (release / "responses").mkdir(parents=True, exist_ok=True)
-        launcher = release / "ligature"
-        launcher.write_text(
-            "#!/bin/sh\n"
-            f"exec {shlex.quote(sys.executable)} {shlex.quote(str(FAKE_BINARY))} "
-            f"{shlex.quote(str(release))} \"$@\"\n",
+        release_version = version if version is not None else name.removeprefix("v")
+        artifact = release / "ligature.pyz"
+        main_source = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            "release = str(Path(sys.argv[0]).resolve().parent)\n"
+            "sys.argv = [sys.argv[0], release, *sys.argv[1:]]\n"
+            "from fake_ligature import main\n"
+            "raise SystemExit(main())\n"
+        )
+        members = {
+            "__main__.py": main_source.encode("utf-8"),
+            "fake_ligature.py": FAKE_BINARY.read_bytes(),
+        }
+        for arcname, data in (extra_files or {}).items():
+            members[arcname] = data
+        manifest = {
+            arcname: "sha256:" + hashlib.sha256(data).hexdigest()
+            for arcname, data in sorted(members.items())
+        }
+        content_hash = adjudicator.hash_manifest(manifest)
+        attestation = {
+            "attestation_version": "1.0",
+            "product_name": adjudicator.PRODUCT_NAME,
+            "product_version": release_version,
+            "content_hash": content_hash,
+            "bundle_file_count": len(manifest),
+            "bundle_manifest": manifest,
+        }
+        with zipfile.ZipFile(artifact, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+            for arcname, data in sorted(members.items()):
+                archive.writestr(arcname, data)
+            archive.writestr(
+                adjudicator.ATTESTATION_ARCNAME,
+                json.dumps(attestation, indent=2, sort_keys=True) + "\n",
+            )
+        artifact_sha256 = "sha256:" + hashlib.sha256(artifact.read_bytes()).hexdigest()
+        provenance = {
+            "provenance_version": "1.0",
+            "product_name": adjudicator.PRODUCT_NAME,
+            "product_version": release_version,
+            "artifact": artifact.name,
+            "artifact_sha256": artifact_sha256,
+            "content_hash": content_hash,
+            "bundle_file_count": len(manifest),
+        }
+        (release / "PROVENANCE.json").write_text(
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
-        launcher.chmod(0o755)
-        if provenance is not None:
-            (release / "PROVENANCE.json").write_text(
-                json.dumps(provenance), encoding="utf-8"
-            )
         for project, payload in responses.items():
             (release / "responses" / f"{project}.json").write_text(
                 json.dumps(payload), encoding="utf-8"
             )
-        return launcher
+        return artifact
 
     def _golden_for_baseline(self, baseline: Path) -> Path:
         """Copy the committed corpus and pin its baseline identity to ``baseline``.
@@ -2678,13 +2722,16 @@ class RepoReleaseCorpusTest(unittest.TestCase):
 
         golden = self._clean_golden()
         response = {"clean": self._clean_response()}
+        import adjudicator
+
         baseline = self.make_release("v1.7.1", response)
-        attested_hash = "sha256:" + "2" * 64
         candidate = self.make_release(
-            "v1.6.0",
+            "v1.7.1-alt",
             response,
-            provenance={"product_version": "1.7.1", "content_hash": attested_hash},
+            version="1.7.1",
+            extra_files={"variant.txt": b"same version, different content\n"},
         )
+        attested_hash, _manifest = adjudicator.compute_content_hash(candidate)
         self.assertNotEqual(baseline.read_bytes(), candidate.read_bytes())
         self.assertEqual(
             corpus.main(
@@ -2779,6 +2826,415 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                     )
                 )
 
+    def _copy_genuine_release(self, label: str, mutate=None) -> Path:
+        source = ROOT / "releases" / "v1.7.1"
+        destination = self.root / label
+        destination.mkdir(parents=True, exist_ok=True)
+        bundle = destination / "ligature.pyz"
+        sidecar = destination / "PROVENANCE.json"
+        shutil.copy2(source / "ligature.pyz", bundle)
+        shutil.copy2(source / "PROVENANCE.json", sidecar)
+        if mutate is not None:
+            mutate(bundle, sidecar)
+        return bundle
+
+    def _rewrite_attestation(self, bundle: Path, mutate) -> None:
+        temporary = bundle.with_suffix(".pyz.tmp")
+        with zipfile.ZipFile(bundle) as source_zip, zipfile.ZipFile(
+            temporary, "w", compression=zipfile.ZIP_DEFLATED
+        ) as target_zip:
+            for info in source_zip.infolist():
+                data = source_zip.read(info.filename)
+                if info.filename == "ligature_data/BUILD_ATTESTATION.json":
+                    attestation = json.loads(data.decode("utf-8"))
+                    mutate(attestation)
+                    data = (json.dumps(attestation, indent=2, sort_keys=True) + "\n").encode(
+                        "utf-8"
+                    )
+                target_zip.writestr(info.filename, data)
+        temporary.replace(bundle)
+
+    def test_genuine_release_copy_passes_and_sidecar_mismatches_block(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, _candidate, _report = self._genuine_clean_report()
+        release_dir = ROOT / "releases" / "v1.7.1"
+        genuine_provenance = json.loads(
+            (release_dir / "PROVENANCE.json").read_text(encoding="utf-8")
+        )
+
+        def change_sidecar(**changes):
+            def mutate(bundle, sidecar):
+                document = json.loads(sidecar.read_text(encoding="utf-8"))
+                document.update(changes)
+                sidecar.write_text(json.dumps(document), encoding="utf-8")
+
+            return mutate
+
+        def remove_sidecar(bundle, sidecar):
+            sidecar.unlink()
+
+        def invalid_sidecar(bundle, sidecar):
+            sidecar.write_text("{not valid json", encoding="utf-8")
+
+        def missing_content_hash(bundle, sidecar):
+            document = json.loads(sidecar.read_text(encoding="utf-8"))
+            document.pop("content_hash")
+            sidecar.write_text(json.dumps(document), encoding="utf-8")
+
+        def append_byte(bundle, sidecar):
+            bundle.write_bytes(bundle.read_bytes() + b"\n")
+
+        def tamper_embedded_version(bundle, sidecar):
+            self._rewrite_attestation(
+                bundle, lambda attestation: attestation.__setitem__("product_version", "9.9.9")
+            )
+
+        def tamper_embedded_content_hash(bundle, sidecar):
+            self._rewrite_attestation(
+                bundle,
+                lambda attestation: attestation.__setitem__(
+                    "content_hash", "sha256:" + "a" * 64
+                ),
+            )
+
+        # A genuine copy with matching evidence passes and is accepted as the
+        # same-version, different-content candidate the build now is.
+        genuine = self._copy_genuine_release("genuine-release-copy")
+        for quiet in (False, True):
+            with self.subTest(case="genuine", quiet=quiet):
+                out_path = self.root / f"genuine-copy-{'quiet' if quiet else 'normal'}-out.json"
+                archive = self.root / f"genuine-copy-{'quiet' if quiet else 'normal'}-archive"
+                code = corpus.main(
+                    [
+                        "--baseline", str(baseline),
+                        "--candidate", str(genuine),
+                        "--golden-root", str(golden),
+                        "--out", str(out_path),
+                        "--archive", str(archive),
+                    ]
+                    + (["--quiet"] if quiet else [])
+                )
+                self.assertEqual(code, 0)
+                report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertTrue(report["ok"])
+                self.assertEqual(
+                    report["candidate"]["sha256"],
+                    "sha256:" + hashlib.sha256(genuine.read_bytes()).hexdigest(),
+                )
+                self.assertEqual(
+                    report["candidate"]["content_hash"],
+                    genuine_provenance["content_hash"],
+                )
+                self.assertEqual(json.loads((archive / "release-diff.json").read_text()), report)
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+        mismatches = [
+            (
+                "sidecar-version",
+                lambda bundle, sidecar: change_sidecar(product_version="9.9.9")(bundle, sidecar),
+                "product_version",
+            ),
+            (
+                "sidecar-content-hash",
+                lambda bundle, sidecar: change_sidecar(
+                    content_hash="sha256:" + "a" * 64
+                )(bundle, sidecar),
+                "content_hash",
+            ),
+            (
+                "sidecar-version-and-content-hash",
+                lambda bundle, sidecar: change_sidecar(
+                    product_version="9.9.9",
+                    content_hash="sha256:" + "a" * 64,
+                )(bundle, sidecar),
+                "content_hash",
+            ),
+            ("sidecar-removed", remove_sidecar, "PROVENANCE.json"),
+            ("sidecar-invalid-json", invalid_sidecar, "PROVENANCE.json"),
+            (
+                "sidecar-artifact-sha",
+                lambda bundle, sidecar: change_sidecar(
+                    artifact_sha256="sha256:" + "0" * 64
+                )(bundle, sidecar),
+                "artifact_sha256",
+            ),
+            ("sidecar-missing-field", missing_content_hash, "content_hash"),
+            ("artifact-bytes-appended", append_byte, "artifact_sha256"),
+            (
+                "embedded-version",
+                tamper_embedded_version,
+                "product_version",
+            ),
+            (
+                "embedded-content-hash",
+                tamper_embedded_content_hash,
+                "content_hash",
+            ),
+        ]
+        for label, mutate, fragment in mismatches:
+            with self.subTest(case=label):
+                candidate = self._copy_genuine_release(f"copy-{label}", mutate)
+                out_path = self.root / f"{label}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                archive = self.root / f"{label}-archive"
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    code = corpus.main(
+                        [
+                            "--baseline", str(baseline),
+                            "--candidate", str(candidate),
+                            "--golden-root", str(golden),
+                            "--out", str(out_path),
+                            "--archive", str(archive),
+                            "--quiet",
+                        ]
+                    )
+                self.assertEqual(code, 1, err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(report["ok"])
+                self.assertTrue(
+                    any(
+                        "candidate identity" in problem and fragment in problem
+                        for problem in report.get("problems", [])
+                    ),
+                    report,
+                )
+                archived = json.loads(
+                    (archive / "release-diff.json").read_text(encoding="utf-8")
+                )
+                self.assertEqual(archived, report)
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_contradictory_report_is_rejected_in_both_modes(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+
+        def unmapped_difference_but_passing(mutation):
+            mutation["projects"][0]["status"] = "unmapped"
+            mutation["projects"][0]["differences"] = [
+                {"kind": "exit-code", "from": 0, "to": 1, "mapped_by": []}
+            ]
+
+        def wrong_summary_counter(mutation):
+            mutation["summary"]["unchanged"] = 2
+
+        def wrong_verdict(mutation):
+            mutation["ok"] = False
+
+        def wrong_allowlist_count(mutation):
+            mutation["unused_allowlist_entries"] = ["ghost"]
+            mutation["summary"]["unused_allowlist_entries"] = 1
+
+        contradictions = [
+            (
+                "unmapped-difference-but-passing",
+                unmapped_difference_but_passing,
+                "unmapped",
+            ),
+            ("wrong-summary-counter", wrong_summary_counter, "summary.unchanged"),
+            ("wrong-verdict", wrong_verdict, "ok reports"),
+            ("wrong-allowlist-count", wrong_allowlist_count, "unused_allowlist_entries"),
+        ]
+        for quiet in (False, True):
+            for label, mutate, fragment in contradictions:
+                with self.subTest(quiet=quiet, contradiction=label):
+                    mutated = json.loads(json.dumps(report))
+                    mutate(mutated)
+                    mode = "quiet" if quiet else "normal"
+                    out_path = self.root / f"contradiction-{mode}-{label}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"contradiction-{mode}-{label}-archive"
+                    code, err = self._run_gate_with_report_bytes(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        report_bytes=json.dumps(mutated).encode("utf-8"),
+                        quiet=quiet,
+                        out=out_path,
+                        archive=archive,
+                    )
+                    self.assertEqual(code, 2, err)
+                    self.assertNotIn("Traceback", err)
+                    self.assertIn(fragment, err)
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(out_report["blocked"])
+                    self.assertIn("contradicts", out_report["blocked_reason"])
+                    self.assertIn(fragment, out_report["blocked_reason"])
+                    archived = json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(archived, out_report)
+                    self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_contradiction_preserves_archive_exit_3_and_out_warning(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+        mutated = json.loads(json.dumps(report))
+        mutated["projects"][0]["status"] = "unmapped"
+        mutated["projects"][0]["differences"] = [
+            {"kind": "exit-code", "from": 0, "to": 1, "mapped_by": []}
+        ]
+        for quiet in (False, True):
+            with self.subTest(quiet=quiet, archive_failure=True):
+                mode = "quiet" if quiet else "normal"
+                out_path = self.root / f"contradiction-archive-fail-{mode}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                archive = self.root / f"contradiction-archive-fail-{mode}-archive"
+                archive.write_text("not a directory\n", encoding="utf-8")
+                code, err = self._run_gate_with_report_bytes(
+                    corpus=corpus,
+                    golden=golden,
+                    baseline=baseline,
+                    candidate=candidate,
+                    report_bytes=json.dumps(mutated).encode("utf-8"),
+                    quiet=quiet,
+                    out=out_path,
+                    archive=archive,
+                )
+                self.assertEqual(code, 3, err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn("warning", err.lower())
+                self.assertIn("archive", err.lower())
+                out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(out_report["ok"])
+                self.assertTrue(out_report["blocked"])
+                self.assertIn("contradicts", out_report["blocked_reason"])
+
+            with self.subTest(quiet=quiet, out_failure=True):
+                mode = "quiet" if quiet else "normal"
+                out_path = self.root / f"contradiction-out-dir-{mode}"
+                out_path.mkdir()
+                archive = self.root / f"contradiction-out-dir-{mode}-archive"
+                code, err = self._run_gate_with_report_bytes(
+                    corpus=corpus,
+                    golden=golden,
+                    baseline=baseline,
+                    candidate=candidate,
+                    report_bytes=json.dumps(mutated).encode("utf-8"),
+                    quiet=quiet,
+                    out=out_path,
+                    archive=archive,
+                )
+                self.assertEqual(code, 2, err)
+                self.assertNotIn("Traceback", err)
+                self.assertIn("warning", err.lower())
+                self.assertIn("report", err.lower())
+                archived = json.loads(
+                    (archive / "release-diff.json").read_text(encoding="utf-8")
+                )
+                self.assertFalse(archived["ok"])
+                self.assertTrue(archived["blocked"])
+                self.assertIn("contradicts", archived["blocked_reason"])
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_accepts_genuine_mapped_blocked_error_and_unchanged_reports(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden = self._clean_golden()
+        clean = self._clean_response()
+        changed = json.loads(json.dumps(clean))
+        changed["result"]["exit_code"] = 1
+        responses = {"clean": clean}
+        baseline = self.make_release("v1.5.2", responses)
+        candidate_unchanged = self.make_release("v1.6.0", responses)
+        candidate_mapped = self.make_release("v1.6.1", {"clean": changed})
+        candidate_error = self.make_release("v1.6.2", {})
+        self.assertEqual(
+            corpus.main(
+                [
+                    "--baseline", str(baseline),
+                    "--update-expected",
+                    "--golden-root", str(golden),
+                    "--quiet",
+                ]
+            ),
+            0,
+        )
+        allowlist = self.root / "reviewed-exit.json"
+        allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "scope": "repo-corpus",
+                    "entries": [
+                        {
+                            "id": "reviewed-exit",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 0,
+                            "exit_code_to": 1,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        stale_allowlist = self.root / "stale-error-allowlist.json"
+        stale_allowlist.write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "scope": "repo-corpus",
+                    "entries": [
+                        {
+                            "id": "stale-error-entry",
+                            "project": "clean",
+                            "kind": "exit-code",
+                            "exit_code_from": 7,
+                            "exit_code_to": 8,
+                            "changelog": "1.6.0",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cases = [
+            ("unchanged", candidate_unchanged, None, 0, "unchanged"),
+            ("mapped", candidate_mapped, allowlist, 0, "mapped"),
+            ("blocked", candidate_mapped, None, 1, "unmapped"),
+            ("error", candidate_error, stale_allowlist, 1, "error"),
+        ]
+        for label, candidate, allowlist_path, expected_code, expected_status in cases:
+            with self.subTest(case=label):
+                out_path = self.root / f"genuine-{label}-out.json"
+                archive = self.root / f"genuine-{label}-archive"
+                argv = [
+                    "--baseline", str(baseline),
+                    "--candidate", str(candidate),
+                    "--golden-root", str(golden),
+                    "--out", str(out_path),
+                    "--archive", str(archive),
+                    "--quiet",
+                ]
+                if allowlist_path is not None:
+                    argv.extend(["--allowlist", str(allowlist_path)])
+                code = corpus.main(argv)
+                self.assertEqual(code, expected_code)
+                report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(report.get("blocked", False), report)
+                self.assertEqual(report["projects"][0]["status"], expected_status)
+                if expected_status == "error":
+                    self.assertEqual(report["unevaluated_allowlist_entries"], ["stale-error-entry"])
+                    self.assertEqual(report["unused_allowlist_entries"], [])
+                if expected_status == "mapped":
+                    self.assertEqual(report["projects"][0]["differences"][0]["mapped_by"], ["reviewed-exit"])
+                    self.assertTrue(report["ok"])
+                if expected_status == "unmapped":
+                    self.assertFalse(report["ok"])
+                self.assertEqual(
+                    json.loads((archive / "release-diff.json").read_text(encoding="utf-8")),
+                    report,
+                )
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
     def test_baseline_identity_rollover_fails_before_repin_and_passes_after(self) -> None:
         import release_diff_corpus as corpus
 
@@ -2802,7 +3258,11 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             pinned["baseline"]["sha256"],
             "sha256:" + hashlib.sha256(Path(old_baseline).read_bytes()).hexdigest(),
         )
-        self.assertIsNone(pinned["baseline"]["content_hash"])
+        self.assertEqual(
+            pinned["baseline"]["content_hash"],
+            release_diff.bundle_from_path(old_baseline).content_hash,
+        )
+        self.assertIsNotNone(pinned["baseline"]["content_hash"])
 
         # The unpinned corpus allowlist default is empty and this unchanged
         # synthetic corpus passes with the pinned baseline.

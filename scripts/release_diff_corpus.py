@@ -46,6 +46,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import zipfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
+import adjudicator
 import release_diff
 
 DEFAULT_GOLDEN_ROOT = ROOT / "tests" / "fixtures" / "release_diff" / "repo_corpus"
@@ -699,26 +701,326 @@ def validate_report_fields(report: Mapping) -> None:
         )
 
 
+def _is_sha256(value: object) -> bool:
+    return isinstance(value, str) and _HASH_RE.fullmatch(value) is not None
+
+
+def _candidate_identity_evidence(
+    candidate: Path,
+) -> tuple[dict[str, str | None], list[str]]:
+    """Read the candidate's identity from its bytes, embedded attestation and
+    release sidecar independently of the report producer.
+
+    Returns ``(truth, problems)``. ``truth`` holds the best independent values
+    for ``version``, ``sha256`` and ``content_hash``; ``problems`` lists any
+    absent, invalid or contradictory evidence. Never raises for bad evidence:
+    the caller fails closed on either list.
+    """
+    problems: list[str] = []
+    truth: dict[str, str | None] = {
+        "version": None,
+        "sha256": None,
+        "content_hash": None,
+    }
+    try:
+        artifact_bytes = candidate.read_bytes()
+    except OSError as exc:
+        problems.append(f"cannot read candidate artifact {candidate}: {exc}")
+        return truth, problems
+    artifact_sha256 = "sha256:" + hashlib.sha256(artifact_bytes).hexdigest()
+    truth["sha256"] = artifact_sha256
+
+    provenance_path = candidate.parent / "PROVENANCE.json"
+    provenance: dict | None = None
+    try:
+        raw_provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        problems.append(f"missing or unreadable release provenance {provenance_path}: {exc}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        problems.append(f"invalid release provenance {provenance_path}: {exc}")
+    else:
+        if not isinstance(raw_provenance, dict):
+            problems.append(
+                f"invalid release provenance {provenance_path}: expected a JSON object"
+            )
+        else:
+            provenance = raw_provenance
+            required_strings = (
+                "provenance_version",
+                "product_name",
+                "product_version",
+                "artifact",
+                "artifact_sha256",
+                "content_hash",
+            )
+            for field in required_strings:
+                value = provenance.get(field)
+                if not isinstance(value, str) or not value:
+                    problems.append(
+                        f"release provenance {provenance_path} field {field!r} must be "
+                        f"a non-empty string, got {value!r}"
+                    )
+            if isinstance(provenance.get("product_version"), str) and provenance["product_version"]:
+                truth["version"] = provenance["product_version"]
+            artifact_name = provenance.get("artifact")
+            if isinstance(artifact_name, str) and artifact_name and artifact_name != candidate.name:
+                problems.append(
+                    f"release provenance {provenance_path} names artifact "
+                    f"{artifact_name!r}, but supplied bundle is {candidate.name!r}"
+                )
+            recorded_sha = provenance.get("artifact_sha256")
+            if not _is_sha256(recorded_sha):
+                problems.append(
+                    f"release provenance {provenance_path} field 'artifact_sha256' "
+                    f"must be a sha256 digest, got {recorded_sha!r}"
+                )
+            elif recorded_sha != artifact_sha256:
+                problems.append(
+                    f"provenance artifact_sha256 mismatch: provenance records "
+                    f"{recorded_sha!r}, bytes hash to {artifact_sha256!r}"
+                )
+            recorded_content = provenance.get("content_hash")
+            if not _is_sha256(recorded_content):
+                problems.append(
+                    f"release provenance {provenance_path} field 'content_hash' "
+                    f"must be a sha256 digest, got {recorded_content!r}"
+                )
+
+    embedded: dict | None = None
+    computed_content_hash: str | None = None
+    computed_manifest: dict[str, str] | None = None
+    try:
+        computed_content_hash, computed_manifest = adjudicator.compute_content_hash(candidate)
+    except (OSError, zipfile.BadZipFile) as exc:
+        problems.append(f"cannot read candidate archive {candidate}: {exc}")
+    try:
+        with zipfile.ZipFile(candidate) as archive:
+            raw_attestation = archive.read(adjudicator.ATTESTATION_ARCNAME)
+    except (OSError, KeyError, zipfile.BadZipFile) as exc:
+        problems.append(
+            f"candidate embeds no readable {adjudicator.ATTESTATION_ARCNAME}: {exc}"
+        )
+    else:
+        try:
+            parsed = json.loads(raw_attestation.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            problems.append(f"embedded build attestation is not valid JSON: {exc}")
+        else:
+            if not isinstance(parsed, dict):
+                problems.append("embedded build attestation must be a JSON object")
+            else:
+                embedded = parsed
+                embedded_version = embedded.get("product_version")
+                if not isinstance(embedded_version, str) or not embedded_version:
+                    problems.append(
+                        "embedded build attestation field 'product_version' must be "
+                        f"a non-empty string, got {embedded_version!r}"
+                    )
+                else:
+                    truth["version"] = embedded_version
+                embedded_content = embedded.get("content_hash")
+                if not _is_sha256(embedded_content):
+                    problems.append(
+                        "embedded build attestation field 'content_hash' must be a "
+                        f"sha256 digest, got {embedded_content!r}"
+                    )
+                embedded_manifest = embedded.get("bundle_manifest")
+                if not isinstance(embedded_manifest, dict):
+                    problems.append(
+                        "embedded build attestation field 'bundle_manifest' must be a JSON object"
+                    )
+                elif computed_manifest is not None and embedded_manifest != computed_manifest:
+                    problems.append(
+                        "embedded build attestation bundle_manifest does not match "
+                        "the candidate archive contents"
+                    )
+                if computed_content_hash is not None:
+                    truth["content_hash"] = computed_content_hash
+                    if embedded_content != computed_content_hash:
+                        problems.append(
+                            "attested content_hash mismatch: embedded build attestation "
+                            f"records {embedded_content!r}, archive hashes to "
+                            f"{computed_content_hash!r}"
+                        )
+                embedded_name = embedded.get("product_name")
+                if not isinstance(embedded_name, str) or not embedded_name:
+                    problems.append(
+                        "embedded build attestation field 'product_name' must be a "
+                        f"non-empty string, got {embedded_name!r}"
+                    )
+                if provenance is not None:
+                    if (
+                        isinstance(embedded_version, str)
+                        and embedded_version
+                        and isinstance(provenance.get("product_version"), str)
+                        and embedded_version != provenance["product_version"]
+                    ):
+                        problems.append(
+                            "embedded product_version contradicts release provenance: "
+                            f"embedded {embedded_version!r}, provenance "
+                            f"{provenance.get('product_version')!r}"
+                        )
+                    if (
+                        isinstance(embedded_content, str)
+                        and isinstance(provenance.get("content_hash"), str)
+                        and embedded_content != provenance.get("content_hash")
+                    ):
+                        problems.append(
+                            "embedded content_hash contradicts release provenance: "
+                            f"embedded {embedded_content!r}, provenance "
+                            f"{provenance.get('content_hash')!r}"
+                        )
+                    if (
+                        isinstance(embedded_name, str)
+                        and embedded_name
+                        and isinstance(provenance.get("product_name"), str)
+                        and embedded_name != provenance.get("product_name")
+                    ):
+                        problems.append(
+                            "embedded product_name contradicts release provenance: "
+                            f"embedded {embedded_name!r}, provenance "
+                            f"{provenance.get('product_name')!r}"
+                        )
+    return truth, problems
+
+
+def reconcile_report(report: Mapping, allowlist: Sequence[Mapping]) -> None:
+    """Recompute summary counters, allowlist evidence and the verdict from
+    project outcomes, rejecting any report that contradicts its own evidence."""
+    problems: list[str] = []
+    projects = report["projects"]
+    used_allowlist: set[int] = set()
+    has_errors = False
+    for index, project in enumerate(projects):
+        status = project["status"]
+        differences = project["differences"]
+        if status == "error":
+            has_errors = True
+            if not differences:
+                problems.append(
+                    f"projects[{index}].status is 'error' but it records no run-error differences"
+                )
+            for difference_index, difference in enumerate(differences):
+                path = f"projects[{index}].differences[{difference_index}]"
+                if difference.get("kind") != "run-error":
+                    problems.append(
+                        f"{path}.kind is {difference.get('kind')!r} on an errored project "
+                        "(expected 'run-error')"
+                    )
+                if difference.get("mapped_by"):
+                    problems.append(
+                        f"{path}.mapped_by must be empty on an errored project"
+                    )
+            continue
+        for difference_index, difference in enumerate(differences):
+            if difference.get("kind") == "run-error":
+                problems.append(
+                    f"projects[{index}].differences[{difference_index}] is a run-error on "
+                    f"a project whose status is {status!r}"
+                )
+        expected_status = release_diff.project_status(differences)
+        if status != expected_status:
+            problems.append(
+                f"projects[{index}].status is {status!r} but its differences imply "
+                f"{expected_status!r}"
+            )
+        expected_unmapped = sum(
+            1 for difference in differences if not difference.get("mapped_by")
+        )
+        if "unmapped_differences" not in project:
+            problems.append(f"projects[{index}].unmapped_differences is missing")
+        else:
+            value = project["unmapped_differences"]
+            if (
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 0
+                or value != expected_unmapped
+            ):
+                problems.append(
+                    f"projects[{index}].unmapped_differences is {value!r} but its "
+                    f"differences imply {expected_unmapped}"
+                )
+        expected_mapped, used = release_diff.map_differences(
+            project["name"], differences, allowlist
+        )
+        used_allowlist |= used
+        for difference_index, (actual, expected) in enumerate(
+            zip(differences, expected_mapped)
+        ):
+            if actual.get("mapped_by") != expected.get("mapped_by"):
+                problems.append(
+                    f"projects[{index}].differences[{difference_index}].mapped_by "
+                    f"reports {actual.get('mapped_by')!r} but allowlist evidence "
+                    f"gives {expected.get('mapped_by')!r}"
+                )
+    unmatched = [
+        release_diff.allowlist_entry_label(entry, index)
+        for index, entry in enumerate(allowlist)
+        if index not in used_allowlist
+    ]
+    if has_errors:
+        expected_unused: list[str] = []
+        expected_unevaluated = unmatched
+    else:
+        expected_unused = unmatched
+        expected_unevaluated = []
+    if list(report["unused_allowlist_entries"]) != expected_unused:
+        problems.append(
+            "unused_allowlist_entries reports "
+            f"{list(report['unused_allowlist_entries'])!r} but allowlist evidence "
+            f"gives {expected_unused!r}"
+        )
+    if list(report["unevaluated_allowlist_entries"]) != expected_unevaluated:
+        problems.append(
+            "unevaluated_allowlist_entries reports "
+            f"{list(report['unevaluated_allowlist_entries'])!r} but allowlist "
+            f"evidence gives {expected_unevaluated!r}"
+        )
+    counts, ok = release_diff.summarize_projects(
+        projects,
+        unused_allowlist_entries=expected_unused,
+        unevaluated_allowlist_entries=expected_unevaluated,
+    )
+    for field in _SUMMARY_COUNTERS:
+        reported_count = report["summary"][field]
+        if reported_count != counts[field]:
+            problems.append(
+                f"summary.{field} reports {reported_count!r} but project evidence "
+                f"recomputes {counts[field]!r}"
+            )
+    if report["ok"] != ok:
+        problems.append(
+            f"ok reports {report['ok']!r} but project evidence recomputes {ok!r}"
+        )
+    if problems:
+        raise CorpusError(
+            "release_diff report contradicts its project evidence: " + "; ".join(problems)
+        )
+
+
 def verify_candidate_identity(candidate: Path, report: Mapping) -> None:
-    """Require the report's candidate identity to match the supplied bundle."""
-    actual = release_diff.bundle_from_path(candidate)
+    """Require the report's candidate identity to match independent evidence."""
+    truth, evidence_problems = _candidate_identity_evidence(candidate)
     reported = report["candidate"]
     assert isinstance(reported, Mapping)
     mismatches: list[str] = []
-    for field, supplied_value in (
-        ("version", actual.version),
-        ("sha256", actual.sha256),
-        ("content_hash", actual.content_hash),
-    ):
+    for field in ("version", "sha256", "content_hash"):
         reported_value = reported.get(field)
+        supplied_value = truth.get(field)
+        if supplied_value is None:
+            continue
         if reported_value != supplied_value:
             mismatches.append(
                 f"{field} (report {reported_value!r}, supplied {supplied_value!r})"
             )
+    parts: list[str] = []
     if mismatches:
-        raise GateBlocked(
-            "candidate identity mismatch: " + "; ".join(mismatches)
-        )
+        parts.append("candidate identity mismatch: " + "; ".join(mismatches))
+    if evidence_problems:
+        parts.append("candidate identity evidence invalid: " + "; ".join(evidence_problems))
+    if parts:
+        raise GateBlocked("; ".join(parts))
 
 def verify_baseline_observations(
     materialized: Sequence[MaterializedCase], expected: Mapping, report: Mapping
@@ -1103,7 +1405,13 @@ def run_gate(
                 raise CorpusError(reason)
             try:
                 validate_report_fields(report)
-            except CorpusError as exc:
+                allowlist_entries = (
+                    release_diff.load_allowlist(allowlist, scope=ALLOWLIST_SCOPE)
+                    if allowlist is not None
+                    else []
+                )
+                reconcile_report(report, allowlist_entries)
+            except (CorpusError, release_diff.ReleaseDiffError) as exc:
                 record_blocked(str(exc))
                 raise
             problems: list[str] = []

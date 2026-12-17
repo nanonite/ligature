@@ -46,6 +46,10 @@ def main() -> int:
     if log_path:
         with Path(log_path).open("a", encoding="utf-8") as log:
             log.write(json.dumps({"release": here.name, "args": args}) + "\n")
+    if "init" in args or ("migrate" in args and "--upgrade" in args):
+        # install/re-pin steps do not emit a check report; they succeed even
+        # when the release's canned check response models a failing check.
+        return 0
     response = here / "responses" / f"{project}.json"
     if not response.is_file():
         sys.stderr.write(f"no canned response for project {project!r} in {here}\n")

@@ -741,6 +741,11 @@ def _entry_matches(entry: Mapping, project: str, difference: Mapping) -> bool:
     return not ("exit_code_to" in entry and entry["exit_code_to"] != difference.get("to"))
 
 
+def allowlist_entry_label(entry: Mapping, index: int) -> str:
+    """The stable id a report uses for one allowlist entry."""
+    return str(entry.get("id") or f"allowlist[{index}]")
+
+
 def map_differences(
     project: str, differences: list[dict], allowlist: Sequence[Mapping]
 ) -> tuple[list[dict], set[int]]:
@@ -757,7 +762,7 @@ def map_differences(
             used.add(index)
         enriched = dict(difference)
         enriched["mapped_by"] = [
-            str(entry.get("id") or f"allowlist[{index}]") for index, entry in matches
+            allowlist_entry_label(entry, index) for index, entry in matches
         ]
         if matches:
             first = matches[0][1]
@@ -765,6 +770,47 @@ def map_differences(
             enriched["decision_record"] = first.get("decision_record")
         mapped.append(enriched)
     return mapped, used
+
+
+def project_status(differences: Sequence[Mapping]) -> str:
+    """Derive a project's outcome from its enriched differences."""
+    if not differences:
+        return "unchanged"
+    if any(not difference.get("mapped_by") for difference in differences):
+        return "unmapped"
+    return "mapped"
+
+
+def summarize_projects(
+    projects: Sequence[Mapping],
+    *,
+    unused_allowlist_entries: Sequence[str],
+    unevaluated_allowlist_entries: Sequence[str],
+) -> tuple[dict[str, int], bool]:
+    """Recompute the report summary counters and verdict from project evidence.
+
+    Shared by the report producer and the release gate's consistency check so
+    a report cannot claim a passing verdict while its project differences say
+    otherwise.
+    """
+    counts = {
+        "projects": len(projects),
+        "unchanged": sum(1 for project in projects if project["status"] == "unchanged"),
+        "mapped": sum(1 for project in projects if project["status"] == "mapped"),
+        "unmapped": sum(1 for project in projects if project["status"] == "unmapped"),
+        "errors": sum(1 for project in projects if project["status"] == "error"),
+        "differences": sum(len(project["differences"]) for project in projects),
+        "unmapped_differences": sum(
+            1
+            for project in projects
+            for difference in project["differences"]
+            if not difference.get("mapped_by")
+        ),
+        "unused_allowlist_entries": len(unused_allowlist_entries),
+        "unevaluated_allowlist_entries": len(unevaluated_allowlist_entries),
+    }
+    ok = counts["unmapped"] == 0 and counts["errors"] == 0 and not unused_allowlist_entries
+    return counts, ok
 
 
 def _version(bundle: Bundle) -> str | None:
@@ -909,7 +955,7 @@ def build_report(
             mapped, used = map_differences(entry.name, differences, allowlist)
             used_allowlist |= used
             unmapped = [difference for difference in mapped if not difference["mapped_by"]]
-            status = "unchanged" if not mapped else ("unmapped" if unmapped else "mapped")
+            status = project_status(mapped)
             project = {
                 "name": entry.name,
                 "commit": entry.commit,
@@ -925,7 +971,7 @@ def build_report(
             projects.append(project)
 
     unmatched = [
-        str(entry.get("id") or f"allowlist[{index}]")
+        allowlist_entry_label(entry, index)
         for index, entry in enumerate(allowlist)
         if index not in used_allowlist
     ]
@@ -939,21 +985,11 @@ def build_report(
     else:
         unevaluated = []
         unused = unmatched
-    counts = {
-        "projects": len(projects),
-        "unchanged": sum(1 for project in projects if project["status"] == "unchanged"),
-        "mapped": sum(1 for project in projects if project["status"] == "mapped"),
-        "unmapped": sum(1 for project in projects if project["status"] == "unmapped"),
-        "errors": sum(1 for project in projects if project["status"] == "error"),
-        "differences": sum(len(project["differences"]) for project in projects),
-        "unmapped_differences": sum(
-            int(project.get("unmapped_differences", len(project["differences"])))
-            for project in projects
-        ),
-        "unused_allowlist_entries": len(unused),
-        "unevaluated_allowlist_entries": len(unevaluated),
-    }
-    ok = counts["unmapped"] == 0 and counts["errors"] == 0 and not unused
+    counts, ok = summarize_projects(
+        projects,
+        unused_allowlist_entries=unused,
+        unevaluated_allowlist_entries=unevaluated,
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "baseline": {

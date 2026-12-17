@@ -210,7 +210,11 @@ def _load_json(path: Path) -> object:
         return json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise ReleaseDiffError(f"cannot read {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ReleaseDiffError(f"{path} is not valid UTF-8: {exc}") from exc
     except json.JSONDecodeError as exc:
+        raise ReleaseDiffError(f"{path} is not valid JSON: {exc}") from exc
+    except ValueError as exc:
         raise ReleaseDiffError(f"{path} is not valid JSON: {exc}") from exc
 
 
@@ -381,12 +385,31 @@ def bundle_from_path(path: Path) -> Bundle:
     if provenance.is_file():
         try:
             document = json.loads(provenance.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            document = {}
-        value = document.get("product_version") if isinstance(document, dict) else None
+        except OSError as exc:
+            raise ReleaseDiffError(
+                f"cannot read release provenance {provenance}: {exc}"
+            ) from exc
+        except UnicodeDecodeError as exc:
+            raise ReleaseDiffError(
+                f"release provenance {provenance} is not valid UTF-8: {exc}"
+            ) from exc
+        except json.JSONDecodeError as exc:
+            raise ReleaseDiffError(
+                f"release provenance {provenance} is not valid JSON: {exc}"
+            ) from exc
+        except ValueError as exc:
+            raise ReleaseDiffError(
+                f"release provenance {provenance} is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(document, dict):
+            raise ReleaseDiffError(
+                f"release provenance {provenance} must be a JSON object, got "
+                f"{type(document).__name__}"
+            )
+        value = document.get("product_version")
         if isinstance(value, str):
             version = value
-        recorded = document.get("content_hash") if isinstance(document, dict) else None
+        recorded = document.get("content_hash")
         if isinstance(recorded, str):
             content_hash = recorded
     if version is None:
@@ -577,7 +600,7 @@ def _run_json(
     )
     try:
         document = json.loads(completed.stdout)
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, ValueError) as exc:
         stderr = (completed.stderr or "").strip()
         raise ReleaseDiffError(
             f"project {project!r}: check --json did not emit JSON "

@@ -2854,6 +2854,246 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 target_zip.writestr(info.filename, data)
         temporary.replace(bundle)
 
+    def _replace_attestation_bytes(self, bundle: Path, data: bytes) -> None:
+        temporary = bundle.with_suffix(".pyz.tmp")
+        with zipfile.ZipFile(bundle) as source_zip, zipfile.ZipFile(
+            temporary, "w", compression=zipfile.ZIP_DEFLATED
+        ) as target_zip:
+            for info in source_zip.infolist():
+                member = source_zip.read(info.filename)
+                if info.filename == "ligature_data/BUILD_ATTESTATION.json":
+                    member = data
+                target_zip.writestr(info.filename, member)
+        temporary.replace(bundle)
+
+    def test_bundle_from_path_rejects_unreadable_provenance(self) -> None:
+        malformed = [
+            ("invalid-utf8", b"\xff", "UTF-8"),
+            ("big-int", b'{"product_version": ' + b"9" * 5000 + b"}\n", "JSON"),
+            ("invalid-json", b"{not valid json", "JSON"),
+            ("non-object", b"[]", "JSON object"),
+        ]
+        for label, payload, fragment in malformed:
+            with self.subTest(case=label):
+                bundle = self._copy_genuine_release(
+                    f"bundle-from-path-{label}",
+                    lambda _bundle, sidecar, _payload=payload: sidecar.write_bytes(_payload),
+                )
+                with self.assertRaises(release_diff.ReleaseDiffError) as raised:
+                    release_diff.bundle_from_path(bundle)
+                self.assertIn("PROVENANCE.json", str(raised.exception))
+                self.assertIn(fragment, str(raised.exception))
+
+    def test_malformed_provenance_blocks_with_archive_and_replaces_stale_out(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, _report = self._genuine_clean_report()
+        malformed = [
+            ("invalid-utf8", b"\xff", "UTF-8"),
+            ("big-int", b'{"product_version": ' + b"9" * 5000 + b"}\n", "JSON"),
+            ("invalid-json", b"{not valid json", "JSON"),
+        ]
+        for quiet in (False, True):
+            mode = "quiet" if quiet else "normal"
+            for label, payload, fragment in malformed:
+                with self.subTest(quiet=quiet, case=label):
+                    mutated_candidate = self._copy_genuine_release(
+                        f"malformed-provenance-{mode}-{label}",
+                        lambda _bundle, sidecar, _payload=payload: sidecar.write_bytes(_payload),
+                    )
+                    out_path = self.root / f"malformed-provenance-{mode}-{label}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"malformed-provenance-{mode}-{label}-archive"
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        code = corpus.main(
+                            [
+                                "--baseline", str(baseline),
+                                "--candidate", str(mutated_candidate),
+                                "--golden-root", str(golden),
+                                "--out", str(out_path),
+                                "--archive", str(archive),
+                            ]
+                            + (["--quiet"] if quiet else [])
+                        )
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    self.assertIn("PROVENANCE.json", err.getvalue())
+                    self.assertIn(fragment, err.getvalue())
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(out_report.get("blocked"))
+                    self.assertIn("PROVENANCE.json", out_report["blocked_reason"])
+                    self.assertIn(fragment, out_report["blocked_reason"])
+                    archived_report = json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(archived_report, out_report)
+                    hashes = json.loads(
+                        (archive / "bundle-hashes.json").read_text(encoding="utf-8")
+                    )
+                    self.assertIn("baseline", hashes)
+                    self.assertIn("candidate", hashes)
+                    self.assertIn("corpus", hashes)
+
+            with self.subTest(quiet=quiet, case="baseline-malformed"):
+                mutated_baseline = self._copy_genuine_release(
+                    f"malformed-provenance-baseline-{mode}",
+                    lambda _bundle, sidecar: sidecar.write_bytes(b"\xff"),
+                )
+                out_path = self.root / f"malformed-provenance-baseline-{mode}-out.json"
+                out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                archive = self.root / f"malformed-provenance-baseline-{mode}-archive"
+                err = io.StringIO()
+                with redirect_stderr(err):
+                    code = corpus.main(
+                        [
+                            "--baseline", str(mutated_baseline),
+                            "--candidate", str(candidate),
+                            "--golden-root", str(golden),
+                            "--out", str(out_path),
+                            "--archive", str(archive),
+                        ]
+                        + (["--quiet"] if quiet else [])
+                    )
+                self.assertEqual(code, 2, err.getvalue())
+                self.assertNotIn("Traceback", err.getvalue())
+                self.assertIn("PROVENANCE.json", err.getvalue())
+                out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                self.assertFalse(out_report["ok"])
+                self.assertTrue(out_report.get("blocked"))
+                self.assertIn("PROVENANCE.json", out_report["blocked_reason"])
+                self.assertEqual(
+                    json.loads((archive / "release-diff.json").read_text(encoding="utf-8")),
+                    out_report,
+                )
+                self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_malformed_provenance_archive_failure_and_out_warning(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, _candidate, _report = self._genuine_clean_report()
+        malformed = [
+            ("invalid-utf8", b"\xff", "UTF-8"),
+            ("big-int", b'{"product_version": ' + b"9" * 5000 + b"}\n", "JSON"),
+        ]
+        for quiet in (False, True):
+            mode = "quiet" if quiet else "normal"
+            for label, payload, fragment in malformed:
+                with self.subTest(quiet=quiet, case=label, failure="archive"):
+                    candidate = self._copy_genuine_release(
+                        f"copy-malformed-archive-{mode}-{label}",
+                        lambda _bundle, sidecar, _payload=payload: sidecar.write_bytes(_payload),
+                    )
+                    out_path = self.root / f"malformed-archive-{mode}-{label}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"malformed-archive-{mode}-{label}"
+                    archive.write_text("not a directory\n", encoding="utf-8")
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        code = corpus.main(
+                            [
+                                "--baseline", str(baseline),
+                                "--candidate", str(candidate),
+                                "--golden-root", str(golden),
+                                "--out", str(out_path),
+                                "--archive", str(archive),
+                            ]
+                            + (["--quiet"] if quiet else [])
+                        )
+                    self.assertEqual(code, 3, err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    self.assertIn("warning", err.getvalue().lower())
+                    self.assertIn("archive", err.getvalue().lower())
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(out_report.get("blocked"))
+                    self.assertIn(fragment, out_report["blocked_reason"])
+
+                with self.subTest(quiet=quiet, case=label, failure="out"):
+                    candidate = self._copy_genuine_release(
+                        f"copy-malformed-out-{mode}-{label}",
+                        lambda _bundle, sidecar, _payload=payload: sidecar.write_bytes(_payload),
+                    )
+                    out_path = self.root / f"malformed-out-{mode}-{label}"
+                    out_path.mkdir()
+                    archive = self.root / f"malformed-out-{mode}-{label}-archive"
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        code = corpus.main(
+                            [
+                                "--baseline", str(baseline),
+                                "--candidate", str(candidate),
+                                "--golden-root", str(golden),
+                                "--out", str(out_path),
+                                "--archive", str(archive),
+                            ]
+                            + (["--quiet"] if quiet else [])
+                        )
+                    self.assertEqual(code, 2, err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    self.assertIn("warning", err.getvalue().lower())
+                    self.assertIn("report", err.getvalue().lower())
+                    archived_report = json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    )
+                    self.assertFalse(archived_report["ok"])
+                    self.assertTrue(archived_report.get("blocked"))
+                    self.assertIn(fragment, archived_report["blocked_reason"])
+                    self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_malformed_embedded_attestation_blocks_without_traceback(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, _candidate, _report = self._genuine_clean_report()
+        malformed = [
+            ("invalid-utf8", b"\xff", "UTF-8"),
+            ("big-int", b'{"product_version": ' + b"9" * 5000 + b"}\n", "JSON"),
+        ]
+        for quiet in (False, True):
+            mode = "quiet" if quiet else "normal"
+            for label, payload, fragment in malformed:
+                with self.subTest(quiet=quiet, case=label):
+                    candidate = self._copy_genuine_release(
+                        f"malformed-attestation-{mode}-{label}",
+                        lambda bundle, _sidecar, _payload=payload: self._replace_attestation_bytes(
+                            bundle, _payload
+                        ),
+                    )
+                    out_path = self.root / f"malformed-attestation-{mode}-{label}-out.json"
+                    out_path.write_text('{"ok": true}\n', encoding="utf-8")
+                    archive = self.root / f"malformed-attestation-{mode}-{label}-archive"
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        code = corpus.main(
+                            [
+                                "--baseline", str(baseline),
+                                "--candidate", str(candidate),
+                                "--golden-root", str(golden),
+                                "--out", str(out_path),
+                                "--archive", str(archive),
+                            ]
+                            + (["--quiet"] if quiet else [])
+                        )
+                    self.assertEqual(code, 1, err.getvalue())
+                    self.assertNotIn("Traceback", err.getvalue())
+                    out_report = json.loads(out_path.read_text(encoding="utf-8"))
+                    self.assertFalse(out_report["ok"])
+                    self.assertTrue(
+                        any(
+                            "candidate identity evidence invalid" in problem
+                            and "embedded build attestation" in problem
+                            and fragment in problem
+                            for problem in out_report.get("problems", [])
+                        ),
+                        out_report,
+                    )
+                    archived_report = json.loads(
+                        (archive / "release-diff.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(archived_report, out_report)
+                    self.assertTrue((archive / "bundle-hashes.json").is_file())
+
     def test_genuine_release_copy_passes_and_sidecar_mismatches_block(self) -> None:
         import release_diff_corpus as corpus
 
@@ -2873,9 +3113,6 @@ class RepoReleaseCorpusTest(unittest.TestCase):
 
         def remove_sidecar(bundle, sidecar):
             sidecar.unlink()
-
-        def invalid_sidecar(bundle, sidecar):
-            sidecar.write_text("{not valid json", encoding="utf-8")
 
         def missing_content_hash(bundle, sidecar):
             document = json.loads(sidecar.read_text(encoding="utf-8"))
@@ -2951,7 +3188,6 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 "content_hash",
             ),
             ("sidecar-removed", remove_sidecar, "PROVENANCE.json"),
-            ("sidecar-invalid-json", invalid_sidecar, "PROVENANCE.json"),
             (
                 "sidecar-artifact-sha",
                 lambda bundle, sidecar: change_sidecar(
@@ -3006,6 +3242,92 @@ class RepoReleaseCorpusTest(unittest.TestCase):
                 )
                 self.assertEqual(archived, report)
                 self.assertTrue((archive / "bundle-hashes.json").is_file())
+
+    def test_corpus_observation_mutations_are_rejected_in_both_modes(self) -> None:
+        import release_diff_corpus as corpus
+
+        golden, baseline, candidate, report = self._genuine_clean_report()
+
+        def remove_candidate(mutation):
+            del mutation["projects"][0]["candidate"]
+
+        def remove_baseline(mutation):
+            del mutation["projects"][0]["baseline"]
+
+        def change_candidate_exit(mutation):
+            observation = mutation["projects"][0]["candidate"]
+            observation["exit_code"] = 1
+            observation["reported_exit_code"] = 1
+
+        def change_baseline_exit(mutation):
+            observation = mutation["projects"][0]["baseline"]
+            observation["exit_code"] = 1
+            observation["reported_exit_code"] = 1
+
+        def change_candidate_conditions(mutation):
+            mutation["projects"][0]["candidate"]["conditions"] = ["blocking_findings"]
+
+        def non_object_candidate(mutation):
+            mutation["projects"][0]["candidate"] = []
+
+        def candidate_exit_type(mutation):
+            mutation["projects"][0]["candidate"]["exit_code"] = "0"
+
+        def missing_reported_exit(mutation):
+            del mutation["projects"][0]["candidate"]["reported_exit_code"]
+
+        def malformed_conditions(mutation):
+            mutation["projects"][0]["candidate"]["conditions"] = "clean"
+
+        def malformed_finding(mutation):
+            mutation["projects"][0]["candidate"]["findings"] = [{"severity": "high"}]
+
+        mutations = [
+            ("remove-candidate", remove_candidate, "'projects[0].candidate'"),
+            ("remove-baseline", remove_baseline, "'projects[0].baseline'"),
+            (
+                "change-candidate-exit",
+                change_candidate_exit,
+                "baseline/candidate observations",
+            ),
+            (
+                "change-baseline-exit",
+                change_baseline_exit,
+                "baseline/candidate observations",
+            ),
+            (
+                "change-candidate-conditions",
+                change_candidate_conditions,
+                "baseline/candidate observations",
+            ),
+            ("non-object-candidate", non_object_candidate, "'projects[0].candidate'"),
+            ("candidate-exit-type", candidate_exit_type, "candidate.exit_code"),
+            (
+                "missing-reported-exit",
+                missing_reported_exit,
+                "candidate.reported_exit_code",
+            ),
+            ("malformed-conditions", malformed_conditions, "candidate.conditions"),
+            (
+                "malformed-finding",
+                malformed_finding,
+                "candidate.findings[0]",
+            ),
+        ]
+        for quiet in (False, True):
+            for label, mutation, fragment in mutations:
+                with self.subTest(quiet=quiet, mutation=label):
+                    self._assert_malformed_report_case(
+                        corpus=corpus,
+                        golden=golden,
+                        baseline=baseline,
+                        candidate=candidate,
+                        mutation=mutation,
+                        report=report,
+                        fragment=fragment,
+                        quiet=quiet,
+                        label=f"observation-{label}",
+                    )
 
     def test_corpus_contradictory_report_is_rejected_in_both_modes(self) -> None:
         import release_diff_corpus as corpus

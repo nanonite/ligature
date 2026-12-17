@@ -39,7 +39,9 @@ Exit codes: 0 gate passed; 1 gate blocked; 2 usage, fixture or input error;
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -140,7 +142,11 @@ def _load_json(path: Path) -> object:
         return json.loads(path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise CorpusError(f"cannot read {path}: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise CorpusError(f"{path} is not valid UTF-8: {exc}") from exc
     except json.JSONDecodeError as exc:
+        raise CorpusError(f"{path} is not valid JSON: {exc}") from exc
+    except ValueError as exc:
         raise CorpusError(f"{path} is not valid JSON: {exc}") from exc
 
 
@@ -581,6 +587,57 @@ def _validate_difference(index: int, difference_index: int, difference: Mapping)
         _require_report_string(difference, "message", f"{path}.message", non_empty=True)
 
 
+def _validate_observation(index: int, label: str, project: Mapping) -> None:
+    path = f"projects[{index}].{label}"
+    if label not in project:
+        raise CorpusError(f"release_diff report field '{path}' is missing")
+    observation = project[label]
+    if not isinstance(observation, dict):
+        raise CorpusError(
+            f"release_diff report field '{path}' must be a JSON object, got "
+            f"{_json_type_name(observation)}"
+        )
+    for field in ("exit_code", "reported_exit_code"):
+        value = _require_report_key(observation, field, f"{path}.{field}")
+        if not isinstance(value, int) or isinstance(value, bool):
+            raise CorpusError(
+                f"release_diff report field '{path}.{field}' must be an integer, got "
+                f"{_json_type_name(value)}"
+            )
+    conditions = _require_report_key(observation, "conditions", f"{path}.conditions")
+    if not isinstance(conditions, list):
+        raise CorpusError(
+            f"release_diff report field '{path}.conditions' must be a JSON array, got "
+            f"{_json_type_name(conditions)}"
+        )
+    for condition_index, condition in enumerate(conditions):
+        if not isinstance(condition, str):
+            raise CorpusError(
+                f"release_diff report field '{path}.conditions[{condition_index}]' "
+                f"must be a string, got {_json_type_name(condition)}"
+            )
+    findings = _require_report_key(observation, "findings", f"{path}.findings")
+    if not isinstance(findings, list):
+        raise CorpusError(
+            f"release_diff report field '{path}.findings' must be a JSON array, got "
+            f"{_json_type_name(findings)}"
+        )
+    for finding_index, finding in enumerate(findings):
+        finding_path = f"{path}.findings[{finding_index}]"
+        if not isinstance(finding, dict):
+            raise CorpusError(
+                f"release_diff report field '{finding_path}' must be a JSON object, got "
+                f"{_json_type_name(finding)}"
+            )
+        for field in ("severity", "gate_id", "subject", "dedup_key"):
+            value = _require_report_key(finding, field, f"{finding_path}.{field}")
+            if value is not None and not isinstance(value, str):
+                raise CorpusError(
+                    f"release_diff report field '{finding_path}.{field}' must be a "
+                    f"string or null, got {_json_type_name(value)}"
+                )
+
+
 def validate_report_fields(report: Mapping) -> None:
     """Reject malformed report fields before any gate processing consumes them."""
     projects = report.get("projects")
@@ -632,6 +689,9 @@ def validate_report_fields(report: Mapping) -> None:
                     f"JSON object, got {_json_type_name(difference)}"
                 )
             _validate_difference(index, difference_index, difference)
+        if status != "error":
+            for label in ("baseline", "candidate"):
+                _validate_observation(index, label, project)
         if "reinstall_skipped" in project:
             skipped = project["reinstall_skipped"]
             if not isinstance(skipped, list):
@@ -736,7 +796,13 @@ def _candidate_identity_evidence(
         raw_provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
     except OSError as exc:
         problems.append(f"missing or unreadable release provenance {provenance_path}: {exc}")
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except UnicodeDecodeError as exc:
+        problems.append(
+            f"invalid release provenance {provenance_path}: not valid UTF-8: {exc}"
+        )
+    except json.JSONDecodeError as exc:
+        problems.append(f"invalid release provenance {provenance_path}: {exc}")
+    except ValueError as exc:
         problems.append(f"invalid release provenance {provenance_path}: {exc}")
     else:
         if not isinstance(raw_provenance, dict):
@@ -803,7 +869,13 @@ def _candidate_identity_evidence(
     else:
         try:
             parsed = json.loads(raw_attestation.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except UnicodeDecodeError as exc:
+            problems.append(
+                f"embedded build attestation is not valid UTF-8: {exc}"
+            )
+        except json.JSONDecodeError as exc:
+            problems.append(f"embedded build attestation is not valid JSON: {exc}")
+        except ValueError as exc:
             problems.append(f"embedded build attestation is not valid JSON: {exc}")
         else:
             if not isinstance(parsed, dict):
@@ -885,8 +957,9 @@ def _candidate_identity_evidence(
 
 
 def reconcile_report(report: Mapping, allowlist: Sequence[Mapping]) -> None:
-    """Recompute summary counters, allowlist evidence and the verdict from
-    project outcomes, rejecting any report that contradicts its own evidence."""
+    """Recompute differences, mappings, summary counters and the verdict from
+    project observations and outcomes, rejecting any report that contradicts
+    its own evidence."""
     problems: list[str] = []
     projects = report["projects"]
     used_allowlist: set[int] = set()
@@ -918,14 +991,41 @@ def reconcile_report(report: Mapping, allowlist: Sequence[Mapping]) -> None:
                     f"projects[{index}].differences[{difference_index}] is a run-error on "
                     f"a project whose status is {status!r}"
                 )
-        expected_status = release_diff.project_status(differences)
+        _validate_observation(index, "baseline", project)
+        _validate_observation(index, "candidate", project)
+        recomputed_differences = release_diff.diff_fingerprints(
+            project["baseline"], project["candidate"]
+        )
+        expected_mapped, used = release_diff.map_differences(
+            project["name"], recomputed_differences, allowlist
+        )
+        used_allowlist |= used
+        if differences != expected_mapped:
+            reported_count = len(differences)
+            expected_count = len(expected_mapped)
+            if reported_count != expected_count:
+                problems.append(
+                    f"projects[{index}].differences reports {reported_count} "
+                    f"difference(s) but baseline/candidate observations recompute "
+                    f"{expected_count}"
+                )
+            for difference_index in range(min(reported_count, expected_count)):
+                actual = differences[difference_index]
+                expected = expected_mapped[difference_index]
+                if actual != expected:
+                    problems.append(
+                        f"projects[{index}].differences[{difference_index}] reports "
+                        f"{actual!r} but baseline/candidate observations recompute "
+                        f"{expected!r}"
+                    )
+        expected_status = release_diff.project_status(expected_mapped)
         if status != expected_status:
             problems.append(
-                f"projects[{index}].status is {status!r} but its differences imply "
-                f"{expected_status!r}"
+                f"projects[{index}].status is {status!r} but its baseline/candidate "
+                f"observations and differences imply {expected_status!r}"
             )
         expected_unmapped = sum(
-            1 for difference in differences if not difference.get("mapped_by")
+            1 for difference in expected_mapped if not difference.get("mapped_by")
         )
         if "unmapped_differences" not in project:
             problems.append(f"projects[{index}].unmapped_differences is missing")
@@ -939,12 +1039,8 @@ def reconcile_report(report: Mapping, allowlist: Sequence[Mapping]) -> None:
             ):
                 problems.append(
                     f"projects[{index}].unmapped_differences is {value!r} but its "
-                    f"differences imply {expected_unmapped}"
+                    f"baseline/candidate observations recompute {expected_unmapped}"
                 )
-        expected_mapped, used = release_diff.map_differences(
-            project["name"], differences, allowlist
-        )
-        used_allowlist |= used
         for difference_index, (actual, expected) in enumerate(
             zip(differences, expected_mapped)
         ):
@@ -1354,15 +1450,17 @@ def run_gate(
                 record_blocked(reason)
                 return ARCHIVE_WRITE_FAILED if archive_failed else 1
             report_path = temporary_path / "report.json"
+            release_diff_stderr = io.StringIO()
             try:
-                code = _run_release_diff(
-                    baseline=baseline,
-                    candidate=candidate,
-                    corpus=corpus_path,
-                    allowlist=allowlist,
-                    report_path=report_path,
-                    timeout=timeout,
-                )
+                with contextlib.redirect_stderr(release_diff_stderr):
+                    code = _run_release_diff(
+                        baseline=baseline,
+                        candidate=candidate,
+                        corpus=corpus_path,
+                        allowlist=allowlist,
+                        report_path=report_path,
+                        timeout=timeout,
+                    )
             except (CorpusError, release_diff.ReleaseDiffError) as exc:
                 record_blocked(str(exc))
                 raise
@@ -1370,8 +1468,14 @@ def run_gate(
                 reason = str(exc) or exc.__class__.__name__
                 record_blocked(reason)
                 raise CorpusError(reason) from exc
+            release_diff_error = release_diff_stderr.getvalue().strip()
+            if release_diff_error:
+                sys.stderr.write(release_diff_error + "\n")
             if code == 2:
-                reason = f"release_diff could not produce a report (exit code {code})"
+                reason = (
+                    release_diff_error
+                    or f"release_diff could not produce a report (exit code {code})"
+                )
                 record_blocked(reason)
                 return ARCHIVE_WRITE_FAILED if archive_failed else 2
             try:

@@ -24,6 +24,8 @@ Outputs (into --out, default `dist/`):
   SHA256SUMS              sha256 of the archive bytes
   PROVENANCE.json         build/adjudicator metadata + bundle manifest
   NOTICE                  project notice
+  LICENSE, LICENSES/      project terms and full license texts
+  COMMERCIAL-LICENSING.md commercial licensing information
   THIRD_PARTY_NOTICES.txt vendored component licenses
 
 Source provenance (chainlink #64): both the embedded attestation and
@@ -86,9 +88,10 @@ repository's gate_integrity pins the content hash of the executable that
 initialized it.
 
 Third-party components bundled with, or invoked by, this distribution are
-listed in THIRD_PARTY_NOTICES.txt. This project does not ship a LICENSE
-file; treat this artifact's licensing status as undetermined until one is
-added by the project owners.
+listed in THIRD_PARTY_NOTICES.txt and retain their own terms.
+
+See LICENSE for the project terms and required notices. Keep the license
+files with this distribution.
 """
 
 
@@ -389,6 +392,13 @@ def build(out_dir: Path, *, source_root: Path = ROOT) -> dict:
     (out_dir / "SHA256SUMS").write_text(f"{artifact_sha256.split(':', 1)[1]}  {ARTIFACT_NAME}\n")
     (out_dir / "PROVENANCE.json").write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
     (out_dir / "NOTICE").write_text(_NOTICE)
+    # Historical source trees may predate the separate license texts.
+    for name in ("LICENSE", "COMMERCIAL-LICENSING.md"):
+        if (source_root / name).is_file():
+            shutil.copyfile(source_root / name, out_dir / name)
+    for license_file in (source_root / "LICENSES").glob("*.txt"):
+        (out_dir / "LICENSES").mkdir(exist_ok=True)
+        shutil.copyfile(license_file, out_dir / "LICENSES" / license_file.name)
     (out_dir / "THIRD_PARTY_NOTICES.txt").write_text(_third_party_notices(inventory, source_root))
 
     return {

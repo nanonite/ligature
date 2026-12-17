@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- Ligature now distributes its original software under PolyForm Noncommercial 1.0.0 and original documentation and content under CC BY-NC 4.0. See [LICENSE](LICENSE) and [commercial licensing](COMMERCIAL-LICENSING.md). Earlier grants and third-party terms remain in effect.
+
 ### Added
 
 - #302: adds the deterministic repo-hosted release-diff corpus and release gate. Committed golden project inputs under `tests/fixtures/release_diff/repo_corpus/` cover clean, blocking protected-write, warning, invalid descriptor and stale evidence; `scripts/release_diff_corpus.py` materializes them as temporary Git repositories with frozen timestamps/identities/paths, pins input hashes, commits and baseline `check --json` observations in `expected.json`, requires regeneration equality, and runs the previous and candidate bundles through `scripts/release_diff.py` with revalidation off. Fixes #301's cross-release installation-pin false diff by choosing per-binary reinstall: each bundle installs its own fresh export (`init --mode port` when the corpus asks for it, `migrate --upgrade` for an already-initialized export) before `check`, so no standing allowlist entry is needed for `gate_integrity_failed`. `release_diff.py` now blocks on unused allowlist entries and records bundle SHA-256 and attested content hashes in its report; `release_diff_corpus.py --archive` writes the report plus `bundle-hashes.json`. `docs/release-process.md` makes the repo-hosted corpus release-blocking, blocks publication on execution errors, unmapped differences, unused allowlist entries and fixture/baseline drift, and keeps external pilots supplemental. No product version bump, bundle or vendor edit.

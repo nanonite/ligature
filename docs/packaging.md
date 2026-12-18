@@ -193,6 +193,7 @@ writes into `dist/`:
 | `SHA256SUMS` | sha256 of the archive bytes (distribution integrity) |
 | `PROVENANCE.json` | product version, artifact hash, content hash, source commit + dirty state (`source_dirty`, `working_tree_diff_hash`), bundle derivation and bundled schema set |
 | `NOTICE` | project notice |
+| `LICENSE`, `LICENSES/`, `COMMERCIAL-LICENSING.md` | project terms, full license texts and commercial licensing information |
 | `THIRD_PARTY_NOTICES.txt` | licenses of bundled vendored components |
 
 The archive-byte hash in `SHA256SUMS` is the artifact's distribution

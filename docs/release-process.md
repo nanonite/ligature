@@ -28,7 +28,7 @@ refusing, so the release manager must read it.
 
 ```sh
 python3 scripts/release_diff_corpus.py \
-  --baseline releases/v1.7.1/ligature.pyz \
+  --baseline releases/v1.8.0/ligature.pyz \
   --candidate dist/ligature.pyz \
   --allowlist release-diff-corpus-allowlist.json \
   --archive build/release-archive
@@ -117,7 +117,7 @@ Compare additional real pilot repositories with the same gate:
 
 ```sh
 python3 scripts/release_diff.py \
-  --baseline releases/v1.7.1/ligature.pyz \
+  --baseline releases/v1.8.0/ligature.pyz \
   --candidate dist/ligature.pyz \
   --corpus /path/outside/the/repo/release-corpus.json \
   --allowlist release-diff-allowlist.json \

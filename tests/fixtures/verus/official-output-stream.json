@@ -1,0 +1,38 @@
+{
+  "verus": {
+    "profile": "release",
+    "version": "0.2026.12.06.d8ac11a",
+    "platform": "linux",
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+  },
+  "verification-results": {
+    "success": true,
+    "verified": 12,
+    "errors": 0,
+    "is-verifying-entire-crate": false
+  }
+}
+{
+  "verus": {
+    "profile": "release",
+    "version": "0.2026.12.06.d8ac11a",
+    "platform": "linux",
+    "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+    "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f"
+  },
+  "verification-results": {
+    "success": true,
+    "verified": 149,
+    "errors": 0,
+    "is-verifying-entire-crate": true
+  },
+  "func-details": {
+    "scheduler::check_dispatch": {
+      "obligation_proof_notes": [
+        "ligature:Scheduler.C001"
+      ],
+      "failed_proof_notes": []
+    }
+  }
+}

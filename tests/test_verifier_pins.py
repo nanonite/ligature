@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import pipeline
 import verifier_matrix
 import verifier_pins
+from bridge_harness import verifier_for_manifest_harness
 
 
 def run_cli(*args: str) -> tuple[int, str, str]:
@@ -60,9 +61,9 @@ class UnresolvedSelectionTest(unittest.TestCase):
 class SupportedTableTest(unittest.TestCase):
     def test_table_is_the_matrix_tested_selectable_versions(self):
         table = verifier_pins.supported_version_table()
-        self.assertEqual(table["creusot"], ["0.12.0-dev"])
-        self.assertEqual(table["kani"], ["0.67.0"])
-        self.assertEqual(table["verus"], ["0.2026.05.24.ecee80a"])
+        self.assertEqual(table["creusot"], ["0.16.0"])
+        self.assertEqual(table["kani"], ["0.68.0"])
+        self.assertEqual(table["verus"], ["0.2026.12.06.d8ac11a"])
         # The 0.14 declared shell is explicitly unverified and not supported.
         self.assertNotIn("0.14.0-dev", table["creusot"])
 
@@ -139,7 +140,7 @@ class ObservationTest(unittest.TestCase):
         self.assertEqual(observation.state, verifier_pins.ABSENT)
         self.assertTrue(observation.enforced)
         self.assertEqual(observation.code, "verifier-version-unsupported")
-        self.assertIn("0.67.0", observation.message)
+        self.assertIn("0.68.0", observation.message)
 
     def test_unsupported_version_is_a_finding(self):
         executable = _script(self.workspace / "cargo-kani", "cargo-kani 9.9.9")
@@ -151,15 +152,81 @@ class ObservationTest(unittest.TestCase):
         self.assertIn("never downgrades", observation.message)
 
     def test_exact_supported_version_is_accepted(self):
-        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.67.0")
+        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.68.0")
         observation = verifier_pins.observe(
             "kani", self.workspace, self.descriptor(executable)
         )
         self.assertTrue(observation.ok)
-        self.assertEqual(observation.observed_version, "0.67.0")
+        self.assertEqual(observation.observed_version, "0.68.0")
+
+    def test_a_kani_banner_does_not_match_across_a_newline(self):
+        self.assertIsNone(
+            verifier_pins.normalize_version(
+                "kani", "Kani Rust Verifier\n0.68.0 (cargo plugin)"
+            )
+        )
+
+    def test_unstripped_crlf_and_multiline_shapes_use_the_shared_patterns(self):
+        pattern = verifier_pins.KANI_VERSION_RE
+        match = pattern.search("cargo-kani 0.68.0\r\n")
+        self.assertEqual(match.group(1), "0.68.0")
+        banner = pattern.search("Kani Rust Verifier 0.68.0 (cargo plugin)\r\nCBMC 6.11.0\r\n")
+        self.assertEqual(banner.group(2), "0.68.0")
+        self.assertIsNone(pattern.search("Kani Rust Verifier 0.68.0 (cargo\nplugin)"))
+        self.assertIsNone(
+            verifier_pins.normalize_version("creusot", "cargo-creusot\n0.16.0")
+        )
+        self.assertEqual(
+            verifier_pins.normalize_version("creusot", "cargo-creusot 0.16.0\r\n"),
+            "0.16.0",
+        )
+
+    def test_crlf_kani_output_still_parses(self):
+        for output in ("cargo-kani 0.68.0\r\n", "Kani Rust Verifier 0.68.0 (cargo plugin)\r\nCBMC 6.11.0\r\n"):
+            with self.subTest(output=output):
+                self.assertEqual(verifier_pins.normalize_version("kani", output), "0.68.0")
+
+    def test_a_bare_kani_line_does_not_match_the_next_line(self):
+        for output in ("kani\n0.68.0", "cargo-kani\n0.68.0"):
+            with self.subTest(output=output):
+                self.assertIsNone(verifier_pins.normalize_version("kani", output))
+
+    def test_configure_crate_shares_the_kani_version_pattern(self):
+        import configure_crate_profile
+
+        self.assertIs(
+            configure_crate_profile._KANI_VERSION_LINE_RE,
+            verifier_pins.KANI_VERSION_RE,
+        )
+
+    def test_real_kani_release_banner_is_normalized(self):
+        for output, expected in (
+            ("Kani Rust Verifier 0.68.0 (cargo plugin)", "0.68.0"),
+            (
+                "Kani Rust Verifier 0.68.0 (kani-0.68.0) (cargo plugin)\n"
+                "using rustc 1.100.0-nightly (8925ea358 2026-08-20)\n"
+                "CBMC 6.11.0",
+                "0.68.0",
+            ),
+            ("cargo-kani 0.68.0", "0.68.0"),
+            ("kani 0.68.0", "0.68.0"),
+        ):
+            with self.subTest(output=output.splitlines()[0]):
+                self.assertEqual(
+                    verifier_pins.normalize_version("kani", output), expected
+                )
+        executable = _script(
+            self.workspace / "cargo-kani",
+            "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0",
+        )
+        observation = verifier_pins.observe(
+            "kani", self.workspace, self.descriptor(executable)
+        )
+        self.assertTrue(observation.ok)
+        self.assertEqual(observation.observed_version, "0.68.0")
 
     def test_declared_binary_hash_mismatch_is_a_finding(self):
-        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.67.0")
+        executable = _script(self.workspace / "cargo-kani", "cargo-kani 0.68.0")
         matrix = copy.deepcopy(verifier_matrix.load_matrix())
         kani = next(entry for entry in matrix["entries"] if entry["verifier"] == "kani")
         kani["binary_sha256"] = "sha256:" + "0" * 64
@@ -184,10 +251,19 @@ class ObservationTest(unittest.TestCase):
 
     def test_evidence_version_must_match_a_supported_or_pinned_pin(self):
         version, problem = verifier_pins.check_evidence_version(
+            "verus", "0.2026.12.06.d8ac11a", self.workspace, None
+        )
+        self.assertEqual(version, "0.2026.12.06.d8ac11a")
+        self.assertIsNone(problem)
+
+        # The previous pin is unsupported after the stable slot moved; an old
+        # artifact or run record is a finding, never a silent pass.
+        version, problem = verifier_pins.check_evidence_version(
             "verus", "0.2026.05.24.ecee80a", self.workspace, None
         )
-        self.assertEqual(version, "0.2026.05.24.ecee80a")
-        self.assertIsNone(problem)
+        self.assertIsNone(version)
+        self.assertIsNotNone(problem)
+        self.assertEqual(problem.state, verifier_pins.UNSUPPORTED)
 
         version, problem = verifier_pins.check_evidence_version(
             "verus", "0.2026.10.01", self.workspace, None
@@ -202,6 +278,21 @@ class ObservationTest(unittest.TestCase):
         self.assertIsNone(version)
         self.assertIsNotNone(problem)
         self.assertEqual(problem.state, verifier_pins.UNAVAILABLE)
+
+
+class HarnessMappingTest(unittest.TestCase):
+    def test_harness_mapping_is_shared_with_the_bridge_compiler(self):
+        # chainlink #251: two independent mappings could disagree about what
+        # a manifest harness names. verifier_for_harness is the bridge
+        # compiler's mapping, narrowed to a known verifier.
+        for harness in ("creusot", "verus", "kani", "kani_queue"):
+            self.assertEqual(
+                verifier_pins.verifier_for_harness(harness),
+                verifier_for_manifest_harness(harness),
+            )
+        self.assertEqual(verifier_pins.verifier_for_harness("kani_queue"), "kani")
+        self.assertIsNone(verifier_pins.verifier_for_harness("external-dudect"))
+        self.assertIsNone(verifier_pins.verifier_for_harness(None))
 
 
 class DoctorAndCheckTest(unittest.TestCase):
@@ -274,9 +365,77 @@ class DoctorAndCheckTest(unittest.TestCase):
         )
         self.assertEqual(code, 1)
 
+    def test_doctor_continues_past_a_blocking_verifier_problem(self):
+        # chainlink #251: a blocking verifier state must not return before
+        # the rest of the report, and its summary must not claim "ok".
+        missing = self.workspace / "missing" / "cargo-creusot"
+        self.declare_backend(f"{missing} creusot version")
+
+        code, stdout, _stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("verifier versions: 1 not ok (1 blocking)", stdout)
+        self.assertNotIn("verifier versions: ok", stdout)
+        self.assertIn("Crate build profiles:", stdout)
+
+    def test_doctor_does_not_report_a_manifest_only_absence_as_ok(self):
+        # A manifest-only absence is visible but not required. It is still
+        # not "ok", and doctor still prints the later sections.
+        (self.workspace / "ci" / "manifest").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "ci" / "manifest" / "WP-VERUS.json").write_text(
+            json.dumps(
+                {
+                    "work_package": "WP-VERUS",
+                    "definition_of_done": {
+                        "provided_guarantees": [
+                            {"obligation_id": "Q.C001", "harness": "verus"}
+                        ]
+                    },
+                }
+            )
+        )
+
+        _code, stdout, _stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertIn("not required: no local verifier declared", stdout)
+        self.assertIn("verifier versions: 1 not ok (none blocking)", stdout)
+        self.assertNotIn("verifier versions: ok", stdout)
+        self.assertIn("Crate build profiles:", stdout)
+
+    def test_doctor_reports_a_manifest_function_with_no_matching_crate_directory(self):
+        # chainlink #222: the swisstable-verus baseline's functions[] were
+        # concept/type names, so run-verifier could not resolve a crate at all.
+        path = self.workspace / "project-descriptor.json"
+        descriptor = json.loads(path.read_text())
+        descriptor["crates"][0]["crate_dir"] = "rust/swisstable-verus-core"
+        path.write_text(json.dumps(descriptor, indent=2) + "\n")
+        (self.workspace / "ci" / "manifest").mkdir(parents=True, exist_ok=True)
+        (self.workspace / "ci" / "manifest" / "WP-SWISSTABLE.json").write_text(
+            json.dumps(
+                {
+                    "work_package": "WP-SWISSTABLE",
+                    "functions": ["ControlBytes::is_empty"],
+                    "definition_of_done": {
+                        "provided_guarantees": [{"harness": "verus"}]
+                    },
+                }
+            )
+        )
+
+        code, stdout, _stderr = run_cli(
+            "--workspace", str(self.workspace), "doctor"
+        )
+
+        self.assertEqual(code, 1)
+        self.assertIn("Work-package manifests:", stdout)
+        self.assertIn("ControlBytes", stdout)
+        self.assertIn(
+            "no project-descriptor crates[].crate_dir normalizes", stdout
+        )
+        self.assertIn("swisstable_verus_core::ControlBytes::is_empty", stdout)
+        self.assertIn("generate-work-package", stdout)
+
     def test_doctor_accepts_an_exact_supported_used_verifier(self):
         executable = _script(
-            self.workspace / "cargo-creusot", "cargo-creusot 0.12.0-dev"
+            self.workspace / "cargo-creusot", "cargo-creusot 0.16.0"
         )
         self.declare_backend(f"{executable} creusot version")
 

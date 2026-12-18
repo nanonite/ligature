@@ -271,3 +271,140 @@ check (#82) answering a question about a shape the artifact does not
 carry. Because there is no upstream `$def` for a top-level property to
 drift from, the drift guard here is that read: a change to this
 pipeline's review-block shape reaches the concept spec too, or not at all.
+
+### 8. Free-function operations: receiverless queries and command-only concepts — decided: extend the schema
+
+Found by the LevelDB mixed-verifier port (port workspace #280, chainlink
+#259): the shared codec/CRC helpers are module free functions, not
+`&self` methods. Two independent parts of the vendored schema made that
+shape inexpressible, and both were reproduced on the 1.6.7 bundle:
+
+1. **No receiverless pure query.** `$defs.query.properties.rust_sig` is
+   `^fn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(&self[),]`, so a pure scalar observer
+   such as `fn mask(crc: u32) -> u32` was refused with **G1a/error** and
+   could only be written as a command — even though a command says
+   "state change" and `mask` has neither a receiver nor state.
+2. **No command-only concept.** The struct/trait conditional
+   (`allOf/0/then`) requires `queries`, and `queries` has `minItems: 1`.
+   A concept made only of free functions therefore had to invent a
+   meaningless `&self` query; omitting `queries` failed at
+   **allOf/0/then/required**, and `"queries": []` failed at `minItems`.
+
+**Decided: apply three tightly-scoped extensions in memory**, recorded
+field-for-field in `docs/concept-to-code-free-function-operations-schema.json`
+and applied by `scripts/validate_concept_spec.load_extended_concept_spec_schema()`:
+
+- `query.rust_sig` accepts a receiverless pure function beside the
+  existing `&self` form. The `&self` alternative is unchanged, and
+  `&mut self` remains rejected: a mutable receiver is a command, not an
+  observation. `self` by value is also rejected.
+- `queries` may be empty or omitted from the struct/trait conditional, so
+  a command-only concept is expressible.
+- A struct/trait concept must still declare at least one query **or**
+  command. This keeps "no receiver observation" from silently becoming
+  "no operations", which would make an empty spec look purposeful.
+
+Query references already match by the function name embedded in
+`rust_sig`, so witnesses and G18 resolve a free-function query with no
+further change; the acceptance tests pin that. Command-only concepts are
+also inert to `emit_stubs.py`, which iterates the query array and uses
+`.get()` throughout.
+
+Tracked as chainlink issue #259. **Implementation status:** not applied
+upstream; `vendor/concept-to-code` remains an unmodified read-only pin.
+The extractor half — binding module free-function calls (including
+distinct owners sharing a source file via `#[path]`) to
+`CS-...` callsites — now lands in `extract-c-static` 0.4.1 (chainlink #260),
+with the round-four source-set and shadowing fixes in 0.4.2 (chainlink
+#262).
+A direct `module::function(...)` or an imported `function(...)` resolves to
+the free function's own source identity (module path plus owning crate), and
+it binds to the receiverless concept operation whose `rust_sig` names it.
+An explicit `specs_search_root` (the descriptor's `crates[].specs_search_root`
+/ `--specs-search-root`) wins over the default upward walk, so a broad
+ancestor `specs/` cannot shadow the narrower root the operator named; without
+one, the nearest crate-owned `specs/` directory supplies the operation. Two
+verifier crates that compile the same shared file bind their own operations
+(e.g. LevelDB's `StorageCodec` in the Verus owner and `Codec` in the Kani
+owner) rather than collapsing into one concept. Files reached through
+`#[path]` join that owner's `source_binding`, so the shared source is part of
+both identities; only a `#[path]` that is really code (not a comment or
+string) and is followed by `mod NAME;` (with any visibility, including
+`pub mod` and `pub(crate) mod`) is followed, and a target outside the
+workspace is refused. Extraction and G1b's recomputation share the same
+`#[path]` resolution helper, so both views of the source tree follow and
+refuse exactly the same modules. A same-basename function in a nested module
+(the fixture's `wrong_target::mask`) has a different module identity and is
+counted out-of-scope, never bound. Resolution uses the call site's innermost
+inline module too: a bare name follows Rust's order (the module's own item,
+then an explicit `use`, then every glob import) and never falls back to an
+unimported crate-root function, while `<Self as Trait>::mask(..)` and
+`Bar::<T>::mask(..)` are not treated as plain identifier paths. Multiple
+glob imports are all kept and `use a::{b, *}` is understood; generic
+signatures (`fn mask<T: Copy>(x: T) -> T`, including a closure return arrow
+such as `Fn(u32) -> u32`) name their operation like any other, and a
+signature the extractor cannot parse is skipped rather than being mistaken
+for a receiver, is warned about on stderr, and is recorded in the report as
+`attribution_scope.skipped_concept_operations` (chainlink #261, #262). An
+explicit search root that reaches several `specs/` levels shadows per method
+name: the nearest declaration of a name wins even when it is a method or has
+an unparseable signature, so a farther receiverless function cannot bind
+underneath it. Duplicate `(concept, method)` declarations are resolved by
+score before de-duplication, and a score tie prefers the bindable
+declaration over an `&self` or unparseable one, so a command-style method
+cannot block the receiverless query for the same concept; an operation
+declared only at a farther level is still kept. The unparseable-signature
+warning and `skipped_concept_operations` entry describe only the nearest
+declaration of a name, so a duplicate displaced by a nearer declaration is
+not reported and one declaration produces one entry (chainlink #264). Two
+concepts at one level naming the same function stay ambiguous and unbound.
+The workspace bound applies to `#[path]` targets only,
+so a symlinked crate keeps its ordinary `mod x;` children. The source set
+always includes every `.rs` file under the crate directory; a file outside
+it joins only when the module walk follows a `#[path]` to it (a `#[path]` in
+an unreachable file adds nothing, and G1b's shape index applies the same
+workspace bound). `src/bin/*.rs` and `src/bin/*/main.rs` are entry points, so
+a bin-only crate still walks its modules, and when no entry point exists the
+globbed sources are walked. A file reached through `#[path]` is a mod-rs
+root: its own `mod x;` resolves beside it (`shared/inner.rs`), while a
+`#[path]` on a `mod x;` inside an inline module resolves under that module's
+directory (`dir/inline/x.rs`). The callee stays `general`: the
+extractor binds the call edge by source identity but does not lift a
+provider's bounded evidence or assumptions across the boundary, so a
+consumer input longer than the provider's bounded domain remains open for
+R1/G16 rather than being discharged here.
+
+Free functions resolve inside the caller's own crate target (chainlink
+#263): the lib and each `src/bin` entry point are separate targets with
+separate module trees and imports, as in rustc. A crate with no standard
+entry point uses the `[lib]`/`[[bin]]` paths in `Cargo.toml` and every
+`lib.rs`/`main.rs` the crate glob finds outside `tests/`, `examples/` and
+`benches/` as its own target with the root module (chainlink #269), exactly as the
+standard-roots path does; the `mod` walk places every other file, so
+`core/codec.rs` declared by `core/lib.rs` is module `codec`. A source file
+declared as a module by several targets (`lib.rs` and `main.rs` both declaring
+`mod util;`, or a bin and its sibling file) is walked once per target, so each
+target indexes and resolves its own copy and a call binds if any target's tree
+resolves it. A file no target reaches (`include!`, a `cfg_attr` path, an
+orphan, a stray `mod.rs`, or a separate crate such as `tests/`, `examples/`,
+`benches/` or the crate-root `build.rs`) is not resolved at all: its
+free-function calls stay unbound and the file is listed in
+`attribution_scope.unreached_sources` (chainlink #267/#268), because binding
+it would mean guessing an owner. A crate with no such entry at all has
+no targets, so all of its files are unreached. `attribution_scope.local_concepts`
+stays crate-wide: a concept whose operation function exists in any target
+counts as local. `lib.rs` and `main.rs` in one fallback directory are two
+targets. Same-score spec ties resolve deterministically (bindable, then
+parseable, then the smaller spec path). **Known limits (chainlink #266, #272):** a workspace member in a root-level `examples/`, `tests/` or `benches/` directory is treated as a separate crate in the no-entry fallback and stays unreached;
+ambiguity is judged per target, so a call ambiguous in one target of a shared
+file can still bind through another; and an unparseable declaration shadowed
+by a nearer declaration of the same method name on a *different* concept is
+not listed in `skipped_concept_operations`.
+
+**Known limits (chainlink #260 rework):** a `use` declared *inside a function
+body* is not scanned; it therefore contributes no binding (the bare call
+stays out-of-scope rather than being guessed). A concept operation is
+identified by its `rust_sig` name; if two module-scope functions of the same
+name exist in different modules, only a call that resolves to one of them by
+module path binds, and the extractor does not invent which one the concept
+"owns" beyond that resolution.

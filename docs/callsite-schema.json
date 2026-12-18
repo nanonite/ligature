@@ -145,7 +145,7 @@
           "type": "array",
           "uniqueItems": true,
           "items": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]*$" },
-          "description": "The concept universe this report is scoped to: every type with an impl block in the scanned sources. C is a relation between local concept methods, so a call whose callee cannot be any of these is out of the graph's domain (counted in out_of_scope_call_sites), not an unresolved edge -- tiering `HashMap::new()` as a medium-risk unresolved call site would bury the real dispatch risk in noise. Recorded here so the scoping decision is auditable rather than implicit."
+          "description": "The concept universe this report is scoped to: every type with an impl block in the scanned sources, plus every concept whose receiverless free-function operation has a matching module-scope function in this owner's source. C is a relation between local concept methods, so a call whose callee cannot be any of these is out of the graph's domain (counted in out_of_scope_call_sites), not an unresolved edge -- tiering `HashMap::new()` as a medium-risk unresolved call site would bury the real dispatch risk in noise. Recorded here so the scoping decision is auditable rather than implicit."
         },
         "unattributed_call_sites": {
           "type": "integer",
@@ -155,12 +155,24 @@
         "out_of_scope_call_sites": {
           "type": "integer",
           "minimum": 0,
-          "description": "Call sites inside a scanned method whose callee cannot be any local concept method (see local_concepts) -- calls into std, other crates, or free functions. Out of C's domain by construction, not unresolved edges."
+          "description": "Call sites inside a scanned method whose callee cannot be any local concept operation (see local_concepts) -- calls into std, other crates, or a free function that does not resolve to this owner's declared operation. Out of C's domain by construction, not unresolved edges."
         },
         "macro_invocations": {
           "type": "integer",
           "minimum": 0,
           "description": "Macro invocations encountered. A macro can expand to calls that are not present in the source token stream at all; this count makes that blind spot visible."
+        },
+        "skipped_concept_operations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[A-Z][A-Za-z0-9]*\\.[A-Za-z_][A-Za-z0-9_]*$" },
+          "description": "Concept operations (Concept.method) whose rust_sig the extractor could not parse and therefore did not bind (chainlink #261). Only the nearest surviving declaration of a name is listed, once, even if it shadows a farther receiverless function (chainlink #264). Absent when none were skipped; present so a skipped operation is visible in the artifact instead of only on stderr."
+        },
+        "unreached_sources": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Rust files no target's module walk reaches (an include!, a cfg_attr path, an orphan, or a separate crate such as tests/, examples/, benches/ or build.rs). Paths are workspace-relative, or absolute when the file is outside the workspace -- the same form as callsite `path` values. Their free-function calls are never bound to concept operations; listing them makes that gap visible instead of silent (chainlink #267, fallback placement simplified in #268). Absent when every source file is reached."
         }
       }
     },
@@ -232,8 +244,8 @@
         },
         "risk_tier_source": {
           "type": "string",
-          "enum": ["not-applicable", "extractor-default", "human"],
-          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a human decision and carries its own review block, and it is provenance only when `ligature decide-callsites` recorded the decision in ci/results/callsite_decisions.jsonl (G1b rejects a hand-set `human` tier with no matching ledger entry)."
+          "enum": ["not-applicable", "extractor-default", "human", "verifier-agent"],
+          "description": "Where risk_tier came from. The extractor only ever emits `extractor-default` with tier `medium` -- it has no basis for critical/high, and `low` would silently accept a limitation nobody looked at. Moving a tier off the default is a reviewed decision and carries its own review block: `human` for the default decide-callsites lane, or `verifier-agent` for the low-tier lane under a signed policy (chainlink #292/#293). Either source is provenance only when `ligature decide-callsites` recorded the decision in ci/results/callsite_decisions.jsonl (G1b rejects a hand-set tier with no matching ledger entry)."
         },
         "risk_review": { "$ref": "#/$defs/review" },
         "required_bridges": {
@@ -260,7 +272,7 @@
           },
           "else": {
             "required": ["risk_tier", "unresolved_expression"],
-            "properties": { "risk_tier_source": { "enum": ["extractor-default", "human"] } },
+            "properties": { "risk_tier_source": { "enum": ["extractor-default", "human", "verifier-agent"] } },
             "not": { "required": ["callee"] }
           }
         },
@@ -301,13 +313,45 @@
           }
         },
         {
-          "description": "A human-set tier carries its own review block; an extractor default must not carry one, since no human signed off on it.",
+          "description": "A reviewed tier carries its own review block; an extractor default must not carry one, since no reviewer signed off on it. Chainlink #292/#293: both the human and the verifier-agent lanes produce a reviewed tier.",
           "if": {
-            "properties": { "risk_tier_source": { "const": "human" } },
+            "properties": { "risk_tier_source": { "enum": ["human", "verifier-agent"] } },
             "required": ["risk_tier_source"]
           },
           "then": { "required": ["risk_review"] },
           "else": { "not": { "required": ["risk_review"] } }
+        },
+        {
+          "description": "Chainlink #292: a verifier-agent decision carries both the verification record id and the signed-policy hash, or neither.",
+          "if": {
+            "required": ["risk_review"],
+            "properties": {
+              "risk_review": { "required": ["verification_id"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "risk_review": {
+                "required": ["verification_id", "policy_sha256"]
+              }
+            }
+          }
+        },
+        {
+          "description": "Chainlink #293: the reverse implication. A signed-policy hash without the verification record it belongs to would be a half-binding an agent could splice onto another record, so the pair is required together in both directions.",
+          "if": {
+            "required": ["risk_review"],
+            "properties": {
+              "risk_review": { "required": ["policy_sha256"] }
+            }
+          },
+          "then": {
+            "properties": {
+              "risk_review": {
+                "required": ["verification_id", "policy_sha256"]
+              }
+            }
+          }
         }
       ]
     },
@@ -348,6 +392,16 @@
           "type": "string",
           "minLength": 1,
           "description": "Why this site was judged to carry this tier -- e.g. 'Verus open spec fn only in asserts/invariants' or 'intra-concept inherent helper'. Required by G1b for every `risk_tier_source: human` record (chainlink #211): a tier with no stated reason is a decision whose basis is lost from the artifact, which is exactly what made the earlier hand-edited pilot decisions unreviewable in bulk."
+        },
+        "verification_id": {
+          "type": "string",
+          "pattern": "^VR-[0-9a-f]{16}$",
+          "description": "Chainlink #292: present only on a low-tier decision made by a verifier-agent. It names the passing, OS-separated verification record the decision relied on; G1b requires it to match the latest verifier-agent ledger entry."
+        },
+        "policy_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Chainlink #292: the signed acceptance policy hash the verifier-agent decision was made under. Present only with `verification_id`; G1b requires it to match the latest verifier-agent ledger entry."
         }
       }
     }

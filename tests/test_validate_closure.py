@@ -1,9 +1,11 @@
 import copy
+import io
 import json
 import shutil
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +63,27 @@ def valid_degradation() -> dict:
         "ceiling": "harness-tested",
         "capability_gap": "CG1",
         "tracking_issue": "chainlink:713",
+        "review": dict(REVIEW),
+    }
+
+
+BOUNDARY_RELATIVE = (
+    "crates/scheduler/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json"
+)
+
+
+def valid_boundary() -> dict:
+    """The real boundary `valid_degradation()`'s bare legacy target names.
+
+    chainlink #253 makes `affected_edges` cross-reference real artifacts,
+    so a workspace that wants a usable record has to contain the target
+    it names -- exactly as a real workspace does."""
+    return {
+        "schema_version": "1.0",
+        "boundary_id": "scheduler_dispatch__to__task_queue_pop_ready",
+        "caller": {"concept": "Scheduler", "method": "dispatch"},
+        "callee": {"concept": "TaskQueue", "method": "pop_ready"},
+        "callee_guarantees": ["TaskQueue.C001"],
         "review": dict(REVIEW),
     }
 
@@ -190,6 +213,13 @@ class DegradationSchemaTest(unittest.TestCase):
             with self.subTest(condition=key):
                 record = valid_degradation()
                 record["failed_conditions"] = [key]
+                if key == "generic_callees_type_universal_or_creusot_owned":
+                    # chainlink #253: CG3 and per-instantiation are one
+                    # contract; this test is about the vocabulary only.
+                    record["ceiling"] = "per-instantiation"
+                    record["capability_gap"] = "CG3"
+                else:
+                    record.pop("capability_gap", None)
                 self.assertEqual(findings_for(record, DEGRADATION_PATH), [])
 
     def test_a_record_cannot_excuse_something_that_is_not_a_closure_condition(self):
@@ -220,6 +250,71 @@ class DegradationSchemaTest(unittest.TestCase):
         self.assertEqual(findings_for(record, DEGRADATION_PATH), [])
         record["capability_gap"] = "CG9"
         self.assertTrue(findings_for(record, DEGRADATION_PATH))
+
+    # -- chainlink #253: target spelling and CG3 ceiling ------------------
+
+    def test_target_kind_prefix_vocabulary_is_closed(self):
+        record = valid_degradation()
+        record["affected_edges"] = ["edge:looks-located"]
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(
+            any("unsupported target kind" in f and "edge" in f for f in findings), findings
+        )
+
+    def test_a_typed_target_needs_an_id(self):
+        record = valid_degradation()
+        record["affected_edges"] = ["boundary:"]
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(any("names no id" in f for f in findings), findings)
+
+    def test_a_target_cannot_carry_whitespace(self):
+        record = valid_degradation()
+        record["affected_edges"] = [" boundary:scheduler_dispatch__to__task_queue_pop_ready"]
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(any("whitespace" in f for f in findings), findings)
+
+    def test_cg3_requires_per_instantiation_not_harness_tested(self):
+        """`harness-tested` is CG1's ceiling. A CG3 record that uses it
+        states that harnesses ran, not what CG3's type-quantification
+        limit leaves open (chainlink #253)."""
+        record = valid_degradation()
+        record["failed_conditions"] = ["generic_callees_type_universal_or_creusot_owned"]
+        record["capability_gap"] = "CG3"
+        record["ceiling"] = "harness-tested"
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(
+            any("CG3 record must use ceiling 'per-instantiation'" in f for f in findings),
+            findings,
+        )
+
+    def test_per_instantiation_is_reserved_for_cg3(self):
+        record = valid_degradation()
+        record["ceiling"] = "per-instantiation"
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(any("reserved for CG3" in f for f in findings), findings)
+
+    def test_a_cg3_capability_gap_must_name_the_cg3_condition(self):
+        record = valid_degradation()
+        record["failed_conditions"] = ["single_verifier_system"]
+        record["capability_gap"] = "CG3"
+        record["ceiling"] = "per-instantiation"
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(any("must name the condition it excuses" in f for f in findings), findings)
+
+    def test_a_cg3_condition_cannot_declare_another_capability_gap(self):
+        record = valid_degradation()
+        record["failed_conditions"] = ["generic_callees_type_universal_or_creusot_owned"]
+        record["ceiling"] = "per-instantiation"
+        record["capability_gap"] = "CG1"
+        findings = findings_for(record, DEGRADATION_PATH)
+        self.assertTrue(any("which is CG3" in f for f in findings), findings)
+
+    def test_a_cg3_record_with_per_instantiation_passes(self):
+        record = valid_degradation()
+        record["failed_conditions"] = ["generic_callees_type_universal_or_creusot_owned"]
+        record["ceiling"] = "per-instantiation"
+        record["capability_gap"] = "CG3"
+        self.assertEqual(findings_for(record, DEGRADATION_PATH), [])
 
 
 class NamingTest(unittest.TestCase):
@@ -274,6 +369,7 @@ class WorkspaceTest(unittest.TestCase):
         self.workspace = Path(self._tmp.name)
         self.canonical = closure_dir_for(self.workspace)
         self.canonical.mkdir(parents=True)
+        self.write(BOUNDARY_RELATIVE, valid_boundary())
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -401,6 +497,7 @@ class DegradationRecordLoaderTest(unittest.TestCase):
         self.workspace = Path(self._tmp.name)
         self.canonical = closure_dir_for(self.workspace)
         self.canonical.mkdir(parents=True)
+        self.write(BOUNDARY_RELATIVE, valid_boundary())
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -676,6 +773,184 @@ class DegradationRecordLoaderTest(unittest.TestCase):
                     self.assertEqual(
                         {p.name for p in records.invalid}, {p.name for p in refused_by_gate}
                     )
+
+
+class AffectedEdgesSemanticsTest(unittest.TestCase):
+    """chainlink #253: the schema checks the target spelling; these are
+    the workspace-level cross-references that stop an arbitrary string
+    from being read as a located edge."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._tmp.name)
+        self.canonical = closure_dir_for(self.workspace)
+        self.canonical.mkdir(parents=True)
+        self.write(BOUNDARY_RELATIVE, valid_boundary())
+        self.write(
+            "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json",
+            {"bridge_id": "BR-SCHED-TQ-001"},
+        )
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def write(self, relative: str, data: dict) -> Path:
+        path = self.workspace / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+        return path
+
+    def write_manifest(self, obligations=("BoundedScanners.C001",)) -> None:
+        self.write(
+            "ci/manifest/WP-LOCAL.json",
+            {
+                "work_package": "WP-LOCAL",
+                "definition_of_done": {
+                    "provided_guarantees": [
+                        {"obligation_id": obligation} for obligation in obligations
+                    ],
+                    "required_guarantees": [],
+                },
+            },
+        )
+
+    def pair(self, record: dict, profile: dict | None = None) -> None:
+        if profile is None:
+            profile = valid_profile()
+            profile["conditions"]["single_verifier_system"] = False
+            profile["closure_kind"] = "bounded"
+        self.write("specs/_closure/scheduler-core.json", profile)
+        self.write("specs/_closure/scheduler-core.degradation.json", record)
+
+    def reasons(self, record: dict) -> list[str]:
+        self.pair(record)
+        return [str(f) for f in validate(self.workspace)]
+
+    def test_a_real_typed_boundary_target_resolves(self):
+        record = valid_degradation()
+        record["affected_edges"] = [
+            "boundary:scheduler_dispatch__to__task_queue_pop_ready"
+        ]
+        self.assertEqual(self.reasons(record), [])
+
+    def test_a_real_typed_bridge_target_resolves(self):
+        record = valid_degradation()
+        record["affected_edges"] = ["bridge:BR-SCHED-TQ-001"]
+        self.assertEqual(self.reasons(record), [])
+
+    def test_an_obligation_locates_a_cluster_local_cg3_gap_with_no_edge(self):
+        """The pilot's no-boundary/no-bridge Kani cluster: the real
+        obligations are the located targets, and no edge is invented."""
+        self.write_manifest()
+        # No boundary or bridge artifact exists in this cluster.
+        (self.workspace / BOUNDARY_RELATIVE).unlink()
+        (self.workspace / "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json").unlink()
+        record = valid_degradation()
+        record["failed_conditions"] = ["generic_callees_type_universal_or_creusot_owned"]
+        record["ceiling"] = "per-instantiation"
+        record["capability_gap"] = "CG3"
+        record["affected_edges"] = [
+            "obligation:BoundedScanners.C001",
+            "BoundedScanners.C001",  # bare form resolves to the same real obligation
+        ]
+        profile = valid_profile()
+        self.pair(record, profile)
+        findings = [str(f) for f in validate(self.workspace)]
+        # The bare duplicate of a typed target is refused explicitly.
+        self.assertTrue(any("repeats target" in f for f in findings), findings)
+        record["affected_edges"] = ["obligation:BoundedScanners.C001"]
+        self.write("specs/_closure/scheduler-core.degradation.json", record)
+        self.assertEqual([str(f) for f in validate(self.workspace)], [])
+
+    def test_an_unknown_target_is_refused_with_its_reason(self):
+        record = valid_degradation()
+        record["affected_edges"] = ["boundary:does-not-exist"]
+        findings = self.reasons(record)
+        self.assertTrue(
+            any(
+                "does not resolve to any real boundary target" in f
+                and "never an invented id" in f
+                for f in findings
+            ),
+            findings,
+        )
+
+    def test_a_wrong_kind_target_is_refused_and_the_correction_named(self):
+        record = valid_degradation()
+        record["affected_edges"] = [
+            "obligation:scheduler_dispatch__to__task_queue_pop_ready"
+        ]
+        findings = self.reasons(record)
+        self.assertTrue(
+            any(
+                "names a boundary contract, not an obligation declared by a work-package "
+                "manifest" in f
+                and "'boundary:scheduler_dispatch__to__task_queue_pop_ready'" in f
+                for f in findings
+            ),
+            findings,
+        )
+
+    def test_a_bare_id_that_names_two_kinds_is_ambiguous(self):
+        self.write_manifest(obligations=("scheduler_dispatch__to__task_queue_pop_ready",))
+        record = valid_degradation()
+        findings = self.reasons(record)
+        self.assertTrue(any("is ambiguous" in f for f in findings), findings)
+
+    def test_schema_accepts_a_bare_string_but_the_workspace_gate_does_not(self):
+        """Distinguish the structural schema from the semantic gate: the
+        JSON Schema cannot know which ids exist, so `invented-edge` is
+        structurally valid; validate-closure still refuses it."""
+        record = valid_degradation()
+        record["affected_edges"] = ["invented-edge-that-does-not-exist"]
+        self.assertTrue(
+            load_validators()["degradation"].is_valid(record),
+            "the schema is structural and must accept the bare spelling",
+        )
+        findings = self.reasons(record)
+        self.assertTrue(
+            any("invented-edge-that-does-not-exist" in f for f in findings), findings
+        )
+        self.assertEqual(main([str(self.workspace)]), 1)
+
+
+class LocalCg3FixtureCliTest(unittest.TestCase):
+    """Reproducible CLI-level regression on the disposable fixture
+    `tests/fixtures/closure/local_cg3`: a cluster-local CG3 gap with no
+    boundary/bridge artifacts, located on its real obligations. The
+    fixture is not an approval; its `fixture-human` review is disposable
+    test data (chainlink #253)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self._tmp.name)
+        shutil.copytree(CLOSURE_FIXTURES / "local_cg3", self.workspace, dirs_exist_ok=True)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def record_path(self) -> Path:
+        return self.workspace / "specs" / "_closure" / "local-cg3.degradation.json"
+
+    def test_the_disposable_fixture_passes_the_cli(self):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = main([str(self.workspace)])
+        self.assertEqual(code, 0, buffer.getvalue())
+        self.assertIn("closure artifacts", buffer.getvalue())
+
+    def test_an_invented_target_fails_the_same_fixture_through_the_cli(self):
+        record = json.loads(self.record_path().read_text())
+        record["affected_edges"] = ["invented-edge-that-does-not-exist"]
+        # Structural schema acceptance is not the semantic verdict.
+        self.assertTrue(load_validators()["degradation"].is_valid(record))
+        self.record_path().write_text(json.dumps(record))
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = main([str(self.workspace)])
+        self.assertEqual(code, 1)
+        self.assertIn("invented-edge-that-does-not-exist", buffer.getvalue())
+        self.assertIn("never an invented id", buffer.getvalue())
 
 
 class DraftExclusionTest(unittest.TestCase):

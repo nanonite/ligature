@@ -54,6 +54,7 @@ import resources  # noqa: E402
 import scaffold_crate  # noqa: E402
 import toolchain as toolchain_selection  # noqa: E402
 import verifier_matrix  # noqa: E402
+import verifier_pins  # noqa: E402
 import write_authorization  # noqa: E402
 from project_descriptor import ProjectDescriptorError, load_project_descriptor  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
@@ -115,9 +116,9 @@ _ASSIGNMENT_RE = re.compile(r"^\s*(?:([A-Za-z0-9_-]+)|\"([^\"]+)\"|'([^']+)')\s*
 #: plugin answers the ``version`` subcommand (the argv cargo passes for
 #: ``cargo creusot version``); it does not implement ``--version`` at all, so
 #: probing that flag proves nothing about the installed identity.
-_CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
-_KANI_VERSION_LINE_RE = re.compile(r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$")
-_CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain\s+(\S+)\s*$")
+_CREUSOT_VERSION_LINE_RE = re.compile(r"(?m)^cargo-creusot[ \t]+(\S+)[ \t\r]*$")
+_KANI_VERSION_LINE_RE = verifier_pins.KANI_VERSION_RE
+_CREUSOT_TOOLCHAIN_LINE_RE = re.compile(r"(?m)^Rust toolchain[ \t]+(\S+)[ \t\r]*$")
 
 
 class CrateProfileError(Exception):
@@ -1122,7 +1123,7 @@ def _verifier_executable(profile: str, entry: dict[str, Any]) -> tuple[Path, str
     """Locate the installed plugin executable and say how it was found.
 
     ``cargo creusot --version`` is not a supported cargo-creusot command (the
-    0.12.0-dev wrapper treats it as a build request and rejects it), so the
+    cargo-creusot wrapper treats it as a build request and rejects it), so the
     identity probe runs the executable itself with the argv cargo would pass.
     A PATH executable wins because that is what ``cargo creusot``/``cargo kani``
     would dispatch to; the selected matrix wrapper is the fallback so a
@@ -1198,7 +1199,7 @@ def _verifier_identity(profile: str, entry: dict[str, Any], workspace: Path) -> 
             + (f": {detail[-600:]!r}" if detail else " (no output)"),
             [f"verify the selected {profile} toolchain reports its version with `{label}`"],
         )
-    observed = match.group(1)
+    observed = match.group(1) or match.group(2)
     expected = str(entry.get("toolchain", {}).get("primary", {}).get("version", ""))
     if observed != expected:
         raise CrateProfileError(
@@ -1706,8 +1707,14 @@ def _usable_grant(
     path_rel: str,
     issue: int,
     grant_id: str | None,
+    workspace: Path,
 ) -> write_authorization.Grant | None:
-    statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
+    statuses = ledger.statuses(
+        issue=issue,
+        supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
+    )
     usable = [
         grant for grant, status in statuses
         if status == write_authorization.STATUS_ACTIVE
@@ -1726,6 +1733,7 @@ def _authorize(
     manifest_rel: str,
     issue: int,
     grant_id: str | None,
+    workspace: Path,
 ) -> write_authorization.Grant:
     allowed_roots, protected_roots = _write_set_roots(descriptor)
     allowed = write_authorization.protecting_pattern(allowed_roots, manifest_rel)
@@ -1737,10 +1745,15 @@ def _authorize(
     ledger_protected = write_authorization.ledger_protected_by(protected_roots, write_authorization.GRANT_LEDGER_REL)
     if ledger_protected:
         raise CrateProfileError("ledger-protected", f"protected-write ledger is under protected_roots pattern {ledger_protected!r}, so it cannot authorize writes")
-    grant = _usable_grant(ledger, descriptor, manifest_rel, issue, grant_id)
+    grant = _usable_grant(ledger, descriptor, manifest_rel, issue, grant_id, workspace)
     if grant is not None:
         return grant
-    statuses = ledger.statuses(issue=issue, supervisors=write_authorization.supervisor_authorities(descriptor))
+    statuses = ledger.statuses(
+        issue=issue,
+        supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
+    )
     matching = [grant for grant, _status in statuses if grant.covers(manifest_rel)]
     if grant_id is not None:
         matching = [grant for grant in matching if grant.grant_id == grant_id]
@@ -1759,6 +1772,7 @@ def _authorize_build_file(
     path_rel: str,
     issue: int,
     grant_id: str | None,
+    workspace: Path,
 ) -> write_authorization.Grant | None:
     """Authorize a non-manifest profile build file.
 
@@ -1779,7 +1793,7 @@ def _authorize_build_file(
     ledger_protected = write_authorization.ledger_protected_by(protected_roots, write_authorization.GRANT_LEDGER_REL)
     if ledger_protected:
         raise CrateProfileError("ledger-protected", f"protected-write ledger is under protected_roots pattern {ledger_protected!r}, so it cannot authorize writes")
-    grant = _usable_grant(ledger, descriptor, path_rel, issue, grant_id)
+    grant = _usable_grant(ledger, descriptor, path_rel, issue, grant_id, workspace)
     if grant is None:
         raise CrateProfileError(
             "missing-or-invalid-grant",
@@ -2157,7 +2171,7 @@ def configure_crate_profile(
             raise CrateProfileError("unsafe-ledger-path", "protected-write ledger is not a stable regular file")
         original_ledger_size = fd_stat.st_size
         ledger, events = _read_ledger(ledger_fd, ledger_path)
-        manifest_grant = _authorize(ledger, descriptor, target.manifest_rel, issue, grant_id)
+        manifest_grant = _authorize(ledger, descriptor, target.manifest_rel, issue, grant_id, workspace)
         crate_manifests_before = _crate_manifest_snapshot(workspace, descriptor)
         # Metadata is read-only for the lockfile (``--no-deps --locked``), so
         # the Cargo root is known before the first command that could resolve
@@ -2181,7 +2195,7 @@ def configure_crate_profile(
         allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel)
         protected_lock = write_authorization.protecting_pattern(protected_roots, lock_rel)
         if profile != PROFILE_VERUS and allowed_lock is None and protected_lock is not None:
-            lock_grant = _usable_grant(ledger, descriptor, lock_rel, issue, None)
+            lock_grant = _usable_grant(ledger, descriptor, lock_rel, issue, None, workspace)
             if lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
                 # A spent one-shot grant must not authorize another write, but
                 # it must not block an idempotent rerun that needs no change
@@ -2317,7 +2331,7 @@ def configure_crate_profile(
             if plan["role"] == "manifest":
                 plan["grant"] = manifest_grant
             elif plan["changed"]:
-                plan["grant"] = _authorize_build_file(ledger, descriptor, plan["path"], issue, None)
+                plan["grant"] = _authorize_build_file(ledger, descriptor, plan["path"], issue, None, workspace)
             else:
                 plan["grant"] = None
             plan_grant = plan.get("grant")

@@ -1,0 +1,52 @@
+{
+  "allowlist": {
+    "path": "release-diff-corpus-allowlist.json",
+    "sha256": "sha256:fff69941faccb2ce438f1c81c319d13b9ccde9c4a67fe54270b9624767262263"
+  },
+  "baseline": {
+    "bundle": "releases/v1.7.1/ligature.pyz",
+    "content_hash": "sha256:aa0448850e2b1e6f79fc03e1f7392672b9f6e86c163a056af1de7f7adc8e9ed2",
+    "no_revalidate_supported": true,
+    "sha256": "sha256:80f9a6384f954c551147749cfa5d9a32aaa86be6fb6f6296ef6f3862238a66e7",
+    "version": "1.7.1"
+  },
+  "candidate": {
+    "bundle": "releases/v1.8.0/ligature.pyz",
+    "content_hash": "sha256:549265db7608186ad0a80b070711abb8cada87f9024d855affc9afb773218b7c",
+    "no_revalidate_supported": true,
+    "sha256": "sha256:2a4362e2e5f97a435d3305174b665bae85a6d07ff33e2bf8a47e1c6b9081e5db",
+    "version": "1.8.0"
+  },
+  "corpus": {
+    "cases": [
+      {
+        "git_commit": "abeedff9b34fcd95b2b920f9c11314d13f86e7b7",
+        "inputs_sha256": "sha256:d68e9a4aae9eb84170376aa901ec6fa43dfeb846cbf116dc10df4bedf9e861a4",
+        "name": "clean"
+      },
+      {
+        "git_commit": "1cfbc7fdde649aa92f390fa182417453e45485e9",
+        "inputs_sha256": "sha256:7104db2d438e1930eb4e96c29e3950c58dee991ae4b2331dbca4c5a1773940c4",
+        "name": "blocking-protected-write"
+      },
+      {
+        "git_commit": "41dfb84f1cc667c1180f0512711da7abb8c271b6",
+        "inputs_sha256": "sha256:0b61c44267530ace029a3c2a9c0981fd6b01d08fb1ba9be6981c86c9b5417e54",
+        "name": "warning"
+      },
+      {
+        "git_commit": "b9c07330d4901e95f0552d8291cdbf33df2b6c1a",
+        "inputs_sha256": "sha256:a83ea9b817b440933f5c1ed61f2327d57223457cd62e27cf158f0347000c3462",
+        "name": "invalid-descriptor"
+      },
+      {
+        "git_commit": "5fcb0b676df6d8831f1e4f6391bd20bf00f0e907",
+        "inputs_sha256": "sha256:481326fa9491ac98b9d6e226eb638c089c0efe8e367726f3cffc5c1b74311f47",
+        "name": "stale-evidence"
+      }
+    ],
+    "expected_sha256": "sha256:ab89a8d5bee7ccc6256ad86444c75d59663212f2cf1bda6f68a8d0b5c66be198",
+    "manifest_sha256": "sha256:8e87c593060225243159efe10792296596c516b693d42ba42bafa7f20cadf396"
+  },
+  "schema_version": "1.0"
+}

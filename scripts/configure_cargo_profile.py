@@ -509,6 +509,7 @@ def _authorize(
     expected_grant_id: str | None,
     *,
     now: datetime | None,
+    workspace: Path,
 ) -> write_authorization.Grant:
     write_set = descriptor.get("write_set")
     write_set = write_set if isinstance(write_set, dict) else {}
@@ -538,7 +539,9 @@ def _authorize(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
         now=now,
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     matching = [grant for grant, _status in statuses if grant.covers(MANIFEST_REL)]
     if expected_grant_id is not None:
@@ -681,7 +684,7 @@ def configure_profile(
             raise ProfileConfigurationError("unsafe-ledger-path", "protected-write ledger is not a stable regular file")
         original_ledger_size = fd_stat.st_size
         _rows, ledger, history = _read_ledger(ledger_fd, ledger_path)
-        grant = _authorize(ledger, descriptor, issue, grant_id, now=now)
+        grant = _authorize(ledger, descriptor, issue, grant_id, now=now, workspace=workspace)
         if grant.one_shot and any(
             event["grant_id"] == grant.grant_id and event["result"] == "updated"
             for event in history

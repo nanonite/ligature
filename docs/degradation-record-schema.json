@@ -43,18 +43,23 @@
       "type": "array",
       "minItems": 1,
       "uniqueItems": true,
-      "items": { "type": "string", "minLength": 1 },
-      "description": "The boundary_ids (or bridge_ids) the shortfall actually lands on -- plan.md §4's own field. Non-empty by construction: a degradation with no located edge is an unfalsifiable claim about the whole cluster."
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?:(?:boundary|bridge|obligation):)?[^:\\s]+$",
+        "description": "A located target: a real boundary contract's boundary_id, a real bridge specification's bridge_id, or an obligation_id declared by a work-package manifest. Canonical spelling is `boundary:<id>`, `bridge:<id>` or `obligation:<id>`; a bare id is accepted for compatibility only when it resolves to exactly one of those kinds. This schema checks the spelling and kind prefix; scripts/validate_closure.py cross-references the id against real workspace artifacts, and gate-g14 adds the cluster-scoped association at release (a bridge named by an in-scope work package's required_preconditions_to_establish[], a boundary named by an in-scope bridge's boundary_id or trusted_assumptions[].assumption_ref.boundary_id, or an obligation declared by an in-scope manifest). An unknown, wrong-kind, ambiguous, or sibling-cluster-only target keeps the cluster blocked. An obligation target is the sound representation of a cluster-local CG3 gap with no boundary/bridge artifact -- never invent an edge to fill this array (chainlink #253/#254)."
+      },
+      "description": "The located targets the shortfall actually lands on -- plan.md §4's own field. Non-empty by construction: a degradation with no located target is an unfalsifiable claim about the whole cluster. Targets are real boundary_ids, bridge_ids, or manifest-declared obligation_ids; the semantic gates refuse anything else."
     },
     "ceiling": {
       "type": "string",
       "enum": ["documented", "tested", "harness-tested", "assumed", "per-instantiation", "human-risk-acceptance"],
-      "description": "The strongest thing this cluster may claim while degraded, from plan.md §3's Ceiling column and §8.1's vocabulary. CG1 (cross-verifier composition) is `harness-tested`; CG3 (generics under Kani) is `per-instantiation`; CG5 (non-falsifiable assumptions) is `human-risk-acceptance`. Never a verification-method value -- a ceiling is a limit on the claim, not a claim to have run something."
+      "description": "The strongest thing this cluster may claim while degraded, from plan.md §3's Ceiling column and §8.1's vocabulary. CG1 (cross-verifier composition) is `harness-tested`; CG3 (generics under Kani) is `per-instantiation`; CG5 (non-falsifiable assumptions) is `human-risk-acceptance`. These are not synonyms: `per-instantiation` is CG3's explicit type-quantification limit and a CG3 record must use it; `harness-tested` is CG1's evidence-method ceiling and does not name that limit. Never a verification-method value -- a ceiling is a limit on the claim, not a claim to have run something."
     },
     "capability_gap": {
       "type": "string",
       "enum": ["CG1", "CG2", "CG3", "CG4", "CG5", "CG6"],
-      "description": "The capability gap from plan.md §3 this degradation instantiates, when it instantiates one. Optional: a shortfall can be ordinary project debt rather than a permanent capability gap, and forcing every record into a CG bucket would misrepresent the fixable ones as permanent."
+      "description": "The capability gap from plan.md §3 this degradation instantiates, when it instantiates one. Optional: a shortfall can be ordinary project debt rather than a permanent capability gap, and forcing every record into a CG bucket would misrepresent the fixable ones as permanent. If present, it must agree with `failed_conditions`: CG3 may only be declared beside the CG3 condition, and a record naming that condition while declaring another gap is refused (chainlink #253)."
     },
     "tracking_issue": {
       "type": "string",

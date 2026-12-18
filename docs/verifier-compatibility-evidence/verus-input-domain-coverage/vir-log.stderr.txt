@@ -1,0 +1,15 @@
+warning: function `input_domain_Test_C001` should have a snake case name
+  --> coverage_copied_requires.rs:16:18
+   |
+16 | pub open spec fn input_domain_Test_C001(offset: usize, out_len: usize) -> bool {
+   |                  ^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `input_domain_test_c001`
+   |
+   = note: `#[warn(non_snake_case)]` (part of `#[warn(nonstandard_style)]`) on by default
+
+warning: function `domain_covered_Test_C001` should have a snake case name
+  --> coverage_copied_requires.rs:20:10
+   |
+20 | proof fn domain_covered_Test_C001(offset: usize, out_len: usize)
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `domain_covered_test_c001`
+
+warning: 2 warnings emitted

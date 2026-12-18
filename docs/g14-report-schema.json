@@ -270,11 +270,13 @@
     },
     "degradation": {
       "type": "object",
-      "required": ["ceiling", "conditions"],
+      "required": ["ceiling", "conditions", "affected_edges"],
       "additionalProperties": false,
+      "description": "chainlink #253: affected_edges are the located targets the accepted record names, preserved verbatim (bare legacy ids included) so the report shows exactly what the human ratified.",
       "properties": {
         "ceiling": { "type": ["string", "null"] },
-        "conditions": { "type": "array", "items": { "type": "string" } }
+        "conditions": { "type": "array", "items": { "type": "string" } },
+        "affected_edges": { "type": "array", "items": { "type": "string" } }
       }
     },
     "finding": {

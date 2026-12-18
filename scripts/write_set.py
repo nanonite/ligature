@@ -924,6 +924,7 @@ def _grant_audit(
     """
     ledger = write_authorization.read_grant_ledger(workspace)
     supervisors = write_authorization.supervisor_authorities(descriptor)
+    verifiers = write_authorization.verifier_agents(descriptor)
     write_set = descriptor.get("write_set") if isinstance(descriptor, dict) else None
     write_set = write_set if isinstance(write_set, dict) else {}
     protected_roots = [
@@ -937,8 +938,10 @@ def _grant_audit(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=supervisors,
+        verifiers=verifiers,
         now=now,
         ledger_protected=ledger_protected,
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     audit = GrantAudit(
         ledger=write_authorization.GRANT_LEDGER_REL if ledger.path is not None else None,

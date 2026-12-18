@@ -35,12 +35,13 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 import verifier_matrix
+from bridge_harness import verifier_for_manifest_harness
 from verus_binary import resolve_verus_binary
 
 VERIFIERS = ("creusot", "kani", "verus")
 
 # The executable cargo would dispatch to for each plugin.  The Creusot
-# plugin answers its ``version`` subcommand (0.12.0-dev rejects
+# plugin answers its ``version`` subcommand (cargo-creusot rejects
 # ``--version``); Kani and Verus answer ``--version``.
 _EXECUTABLE_NAMES = {
     "creusot": ("cargo-creusot",),
@@ -48,8 +49,18 @@ _EXECUTABLE_NAMES = {
     "verus": ("verus",),
 }
 
-_CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot\s+(\S+)\s*$")
-_KANI_VERSION_RE = re.compile(r"(?m)^(?:cargo-kani|kani)\s+(\S+)\s*$")
+_CREUSOT_VERSION_RE = re.compile(r"(?m)^cargo-creusot[ \t]+(\S+)[ \t\r]*$")
+# Kani's ``--version`` output has two shapes in the wild: the release banner
+# ``Kani Rust Verifier 0.68.0 (cargo plugin)`` (with an optional build id
+# before the plugin tag) and the legacy ``cargo-kani 0.68.0`` / standalone
+# ``kani 0.68.0`` line. The CBMC line that follows the banner is not a Kani
+# version and must not be mistaken for one.
+_KANI_VERSION_RE = re.compile(
+    r"(?m)^(?:cargo-kani|kani)[ \t]+(\S+)[ \t\r]*$"
+    r"|^(?:Kani Rust Verifier)[ \t]+(\S+)(?:[ \t]+\([^)\r\n]*\))*[ \t\r]*$"
+)
+#: Shared with configure-crate so both probes accept the same banner shapes.
+KANI_VERSION_RE = _KANI_VERSION_RE
 _VERSION_TOKEN_RE = re.compile(
     r"^[0-9]+(?:\.[0-9]+){1,4}(?:[-+.][0-9A-Za-z._+-]+)?$"
 )
@@ -153,14 +164,14 @@ def supported_version_table(matrix: dict | None = None) -> dict[str, list[str]]:
 
 
 def verifier_for_harness(harness: object) -> str | None:
-    """Map a work-package harness declaration to a verifier, else None."""
+    """Map a work-package harness declaration to a verifier, else None.
+
+    Uses ``bridge_harness.verifier_for_manifest_harness`` so this module and
+    the bridge compiler cannot drift apart on what a harness name means."""
     if not isinstance(harness, str):
         return None
-    if harness in ("creusot", "verus", "kani"):
-        return harness
-    if harness.startswith("kani_"):
-        return "kani"
-    return None
+    verifier = verifier_for_manifest_harness(harness)
+    return verifier if verifier in VERIFIERS else None
 
 
 def used_verifiers(
@@ -280,10 +291,10 @@ def normalize_version(verifier: str, text: object) -> str | None:
     if verifier == "kani":
         match = _KANI_VERSION_RE.search(stripped)
         if match is not None:
-            return match.group(1)
+            return match.group(1) or match.group(2)
     if verifier == "verus":
         # ``verus --version --output-json`` is parsed separately; a plain
-        # ``verus 0.2026.05.24.ecee80a`` line is also accepted here.
+        # ``verus 0.2026.12.06.d8ac11a`` line is also accepted here.
         match = re.search(r"(?m)^(?:verus\s+)?(\S+)\s*$", stripped)
         if match is not None and _VERSION_TOKEN_RE.match(match.group(1)):
             return match.group(1)
@@ -464,7 +475,7 @@ def _reported_version(verifier: str, output: str) -> str | None:
     if verifier == "kani":
         match = _KANI_VERSION_RE.search(output)
         if match is not None:
-            return match.group(1)
+            return match.group(1) or match.group(2)
     if verifier == "verus":
         try:
             document = json.loads(output.strip())

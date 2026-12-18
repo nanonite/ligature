@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "entries": [
+    {
+      "id": "fx-exit-code",
+      "project": "alpha",
+      "kind": "exit-code",
+      "exit_code_from": 0,
+      "exit_code_to": 1,
+      "changelog": "1.6.0",
+      "decision_record": "docs/decisions/0001-breaking-change-policy.md"
+    },
+    {
+      "id": "fx-condition",
+      "project": "alpha",
+      "kind": "condition-added",
+      "condition": "blocking_findings",
+      "changelog": "1.6.0",
+      "decision_record": "docs/decisions/0001-breaking-change-policy.md"
+    },
+    {
+      "id": "fx-g1b-escalation",
+      "project": "alpha",
+      "kind": "severity-change",
+      "gate_id": "g1b",
+      "subject": "alpha::widget",
+      "dedup_key": "g1b:alpha::widget:rationale",
+      "from": "info",
+      "to": "high",
+      "changelog": "1.6.0",
+      "decision_record": "docs/decisions/0001-breaking-change-policy.md"
+    }
+  ]
+}

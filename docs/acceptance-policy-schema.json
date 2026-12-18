@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/acceptance-policy-schema.json",
+  "title": "Stage acceptance policy \u2014 v1.0",
+  "description": "The human-signed policy that decides, per artifact kind and risk tier, whether a stage step may be approved by a verifier-agent. One document per project (or per stage) at a protected path such as docs/acceptance-policy.json. The document itself is not authority: `ligature sign-acceptance-policy` stamps the `review` block, signs the canonical policy ledger row with ssh-keygen in the fixed `ligature-policy` namespace, and appends that row to ci/results/acceptance_policy.jsonl with the exact allowed_signers bytes pinned and anchored by project-descriptor write_set.acceptance_allowed_signers_sha256. The loader recomputes the document's SHA-256 and verifies the SSH signature on every read; ssh-keygen is required and a missing binary fails closed. Reserved categories (promotion, closure, risk-tier-lowering, policy) and every high/critical tier are always human-required regardless of the rules here. Chainlink #292 additionally bounds callsite-risk-decision to low risk, and auto-on-mechanical-pass to the five low-risk stage-artifact kinds. Chainlink #295 separates the lanes that consume this document: ARTIFACT_APPROVAL (draft/stage approval and write grants) honours only the five stage-artifact kinds, and CALLSITE_DECISION (low-tier call-site verifier decisions) honours only callsite-risk-decision at low risk and never auto. A rule consumed in the other lane yields human-required. scripts/acceptance_policy.py enforces that rule set and refuses a policy that tries to override it. With no policy file the effective policy is human-required for everything (today's behaviour). Chainlink #306 adds the optional `separation` field (`os-user` default, or `registered-agent`), which is part of the signed bytes: registered-agent mode requires spot_check_rate > 0 and only permits verifier-agent approval at low risk with declared role registrations.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "policy_id",
+    "version",
+    "rules",
+    "review"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0",
+      "description": "Versioned like every other artifact schema in this pipeline: a breaking change to the record's shape takes a new value and a migration note."
+    },
+    "policy_id": {
+      "type": "string",
+      "pattern": "^AP-[a-z0-9][a-z0-9._-]*$",
+      "description": "Stable human-chosen id for this policy, e.g. AP-swisstable-stage3. Its content is pinned by policy_sha256 in the acceptance ledger; the id is for humans and audit rows, not a hash substitute."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]*@[0-9]+(?:\\.[0-9]+)*$",
+      "description": "Policy version in the same `name@major.minor` form docs/reliance-policy.md uses. A substantive policy change takes a new version and a new signature."
+    },
+    "rules": {
+      "type": "array",
+      "description": "One rule per (artifact_kind, risk_tier) pair. scripts/acceptance_policy.py refuses duplicates, and refuses a verifier-agent-allowed rule for a reserved kind or a high/critical tier. A pair with no rule is human-required.",
+      "items": {
+        "type": "object",
+        "required": [
+          "artifact_kind",
+          "risk_tier",
+          "authority"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "artifact_kind": {
+            "type": "string",
+            "enum": [
+              "concept",
+              "boundary",
+              "interaction",
+              "bridge",
+              "witness",
+              "evidence",
+              "conflict-resolution",
+              "closure-profile",
+              "degradation-record",
+              "callsite-risk-decision",
+              "promotion",
+              "closure",
+              "policy",
+              "risk-tier-lowering"
+            ],
+            "description": "The stage artifact kind. This slice honors verifier-agent-allowed for concept, boundary, interaction, bridge and witness, and for callsite-risk-decision at low risk only; every other kind stays human-required even at low tier. auto-on-mechanical-pass is honored for the five stage-artifact kinds at low risk only. Chainlink #295: a callsite-risk-decision rule is call-site authority only (CALLSITE_DECISION lane) and is human-required when consumed by draft approval or a write grant (ARTIFACT_APPROVAL lane); the five stage-artifact kinds are likewise not call-site authority."
+          },
+          "risk_tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ],
+            "description": "The artifact's risk tier. high and critical are always human-required in this slice, including high-tier call-site decisions. callsite-risk-decision is agent-eligible only at low; auto-on-mechanical-pass only at low."
+          },
+          "authority": {
+            "type": "string",
+            "enum": [
+              "human-required",
+              "verifier-agent-allowed",
+              "auto-on-mechanical-pass"
+            ],
+            "description": "Who may approve. `auto-on-mechanical-pass` is honored only for concept/boundary/interaction/bridge/witness at low risk, and only when every implemented verification check passed (no deferred check recorded as passed); the loader refuses it elsewhere (chainlink #292). Chainlink #295: this authority is still lane-scoped -- verifier-agent-allowed for a stage-artifact kind is ARTIFACT_APPROVAL authority, while verifier-agent-allowed for callsite-risk-decision/low is CALLSITE_DECISION authority and can never be used as auto."
+          }
+        }
+      }
+    },
+    "spot_check_rate": {
+      "type": "number",
+      "minimum": 0,
+      "maximum": 1,
+      "default": 0,
+      "description": "Chainlink #291/#293: fraction (0..1) of verifier-agent approvals the human wants spot-checked. 0 means none. A non-zero value requires approve-stage (and the low-tier call-site lane) to consult a human-sealed commit-reveal sampling batch: a signed commitment to a 256-bit secret, a signed ordered candidate manifest, and a signed secret reveal. Selection is HMAC-SHA256(secret, canonical_candidate) < rate*2^256, so an agent cannot see or steer the sample by re-rolling a draft or verification run. The value is part of the signed policy, so lowering it without a fresh human signature is refused."
+    },
+    "separation": {
+      "type": "string",
+      "enum": [
+        "os-user",
+        "registered-agent"
+      ],
+      "default": "os-user",
+      "description": "Chainlink #306: how the author/verifier split is demonstrated. `os-user` (default, unchanged) requires different OS users. `registered-agent` is the explicit single-account mode in which agents declare their author/verifier role with `ligature register-agent` before acting; the registration predates the verification record, the verifier is a descriptor-declared verifier and neither actor is the human reviewer. Registered-agent mode is self-declared, not tamper-resistant, allows verifier-agent approval only at LOW risk tier, requires spot_check_rate > 0, and leaves call-site/auto limits and all reserved/high/critical human decisions unchanged. This field is part of the signed policy bytes."
+    },
+    "spot_check": {
+      "type": "object",
+      "description": "Deprecated pre-#291 sampling declaration, still accepted for compatibility (rate = percentage / 100). Do not combine it with spot_check_rate: a policy declares exactly one sampling quota.",
+      "required": [
+        "percentage"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "percentage": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100,
+          "description": "Percentage of verifier-agent approvals a human wants sampled. 0 means none. Prefer spot_check_rate."
+        }
+      }
+    },
+    "default_risk_tier": {
+      "type": "string",
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "default": "high",
+      "description": "The tier an artifact gets when no artifact_risk_tiers entry matches. Chainlink #284: the caller cannot choose the tier with a flag; verify-stage/approve-stage derive it from this signed policy, and a lower --risk-tier is refused. Defaults to high, so an unmapped artifact stays human-required."
+    },
+    "artifact_risk_tiers": {
+      "type": "array",
+      "description": "Path mappings for the derived risk tier (chainlink #284). The highest matching entry wins; see default_risk_tier for the fallback. Paths are workspace-relative globs.",
+      "items": {
+        "type": "object",
+        "required": [
+          "path_glob",
+          "risk_tier"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path_glob": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A workspace-relative bounded glob, e.g. crates/*/specs/_bridges/*.json."
+          },
+          "risk_tier": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "critical"
+            ]
+          }
+        }
+      }
+    },
+    "stage_manifest": {
+      "type": "object",
+      "description": "Chainlink #294: optional pin of the stage manifest (default specs/stage-manifest.json). The digest is part of the signed policy bytes, so a manifest edit requires a fresh human signature. The manifest can only narrow policy authority (missing declaration or human approver role becomes human-required), never widen it, and cannot delegate reserved human decisions. Absent by default: no manifest keeps the pre-#294 opt-in behaviour.",
+      "required": [
+        "path",
+        "sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workspace-relative path of the stage manifest, normally specs/stage-manifest.json."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of the exact manifest bytes; the loader refuses a missing file or digest mismatch."
+        }
+      }
+    },
+    "review": {
+      "type": "object",
+      "description": "Filled by `ligature sign-acceptance-policy`, never by the authoring agent. The acceptance ledger's latest row for this path must name the same reviewer/date and the exact file SHA-256.",
+      "required": [
+        "reviewer",
+        "reviewed_at"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "reviewer": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The human who signed the policy. A declared verifier-agent or supervisor identity is refused by the signing command."
+        },
+        "reviewed_at": {
+          "type": "string",
+          "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+          "description": "ISO date of the human signing event."
+        }
+      }
+    }
+  }
+}

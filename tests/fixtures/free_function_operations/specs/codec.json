@@ -1,0 +1,50 @@
+{
+  "schema_version": "1.0",
+  "concept": "Codec",
+  "kind": "struct",
+  "cluster": "leveldb-kani",
+  "english_description": "A pure CRC wire mask and a caller-owned little-endian fixed-width encoder.",
+  "verifier": "kani",
+  "queries": [
+    {
+      "english": "Mask a CRC value into its little-endian wire representation.",
+      "rust_sig": "fn mask(crc: u32) -> u32",
+      "pure": true,
+      "witness_required": true
+    }
+  ],
+  "commands": [
+    {
+      "english": "Append a little-endian fixed32 to the caller-owned output buffer.",
+      "rust_sig": "fn put_fixed32(out: &mut Vec<u8>, value: u32)"
+    }
+  ],
+  "constraints": [
+    {
+      "id": "C001",
+      "english": "Unmasking a masked CRC restores the original scalar exactly.",
+      "logic": "unmask(mask(crc)) == crc",
+      "kind": "invariant",
+      "applies_to": ["mask"]
+    },
+    {
+      "id": "C002",
+      "english": "put_fixed32 appends exactly four bytes and preserves the existing prefix.",
+      "logic": "out.len() == old(out).len() + 4",
+      "kind": "postcondition",
+      "applies_to": ["put_fixed32"]
+    }
+  ],
+  "adversary_table": [
+    {
+      "scenario": "A consumer supplies a longer buffer than the provider's bounded Kani evidence covers.",
+      "violates": "C002's four-byte append frame",
+      "resolution": "keep the longer consumer input open rather than discharging it from the bounded provider evidence"
+    },
+    {
+      "scenario": "A same-basename mask in another module is called instead of this concept's helper.",
+      "violates": "C001's identity over this concept's mask",
+      "resolution": "do not bind the wrong target; leave the call unresolved until source identity is established"
+    }
+  ]
+}

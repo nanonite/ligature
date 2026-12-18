@@ -10,7 +10,8 @@ The tests pin the properties the issue asks for:
   `toolchain check` rechecks pair compatibility, lock ids and a committed
   flake.lock;
 * intake-only, synthetic and project-level results stay distinct, and the
-  unresolved 0.14 declared shell is an explicit non-selectable mismatch.
+  historical 0.14 declared shell remains an explicit non-selectable mismatch
+  superseded by the tested 0.16.0 release.
 """
 from __future__ import annotations
 
@@ -29,9 +30,9 @@ import adjudicator  # noqa: E402
 import pipeline  # noqa: E402
 import verifier_matrix  # noqa: E402
 
-CREUSOT_ENTRY = "creusot-0.12.0-dev-nightly-2026-04-21-x86_64-linux"
-VERUS_ENTRY = "verus-0.2026.05.24.ecee80a-rust-1.95.0-x86_64-linux"
-KANI_ENTRY = "kani-0.67.0-cbmc-6.8.0-rust-1.95.0-x86_64-linux"
+CREUSOT_ENTRY = "creusot-0.16.0-nightly-2026-10-26-x86_64-linux"
+VERUS_ENTRY = "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux"
+KANI_ENTRY = "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux"
 MISMATCH_ENTRY = "creusot-0.14.0-dev-declared-shell-x86_64-linux"
 
 
@@ -106,19 +107,33 @@ class MatrixDocumentTest(unittest.TestCase):
 
     def test_measured_versions_match_the_retained_narrative(self):
         creusot = self.by_id[CREUSOT_ENTRY]["toolchain"]
-        self.assertEqual(creusot["primary"]["version"], "0.12.0-dev")
+        self.assertEqual(creusot["primary"]["version"], "0.16.0")
         self.assertIn(
-            {"name": "creusot-std", "version": "0.12.0-dev", "role": "verifier-std"},
+            {"name": "creusot-std", "version": "0.16.0", "role": "verifier-std"},
             creusot["supporting_tools"],
         )
-        self.assertEqual(creusot["rust"]["toolchain"], "nightly-2026-04-21")
-        self.assertEqual(self.by_id[VERUS_ENTRY]["toolchain"]["primary"]["version"], "0.2026.05.24.ecee80a")
-        self.assertEqual(self.by_id[VERUS_ENTRY]["toolchain"]["rust"]["toolchain"], "1.95.0")
-        self.assertEqual(self.by_id[KANI_ENTRY]["toolchain"]["primary"]["version"], "0.67.0")
+        self.assertEqual(creusot["rust"]["toolchain"], "nightly-2026-10-26")
+        verus = self.by_id[VERUS_ENTRY]["toolchain"]
+        self.assertEqual(verus["primary"]["version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(verus["rust"]["toolchain"], "1.100.1")
+        self.assertEqual(verus["rust"]["rustc"], "1.100.1")
+        self.assertEqual(verus["rust"]["commit"], "20ddd0171")
+        # The Verus stable slot moved from 1.95.0 to 1.100.1; each entry owns
+        # its Rust toolchain instead of a shared matrix-wide channel.
+        self.assertNotEqual(verus["rust"]["toolchain"], creusot["rust"]["toolchain"])
+        kani = self.by_id[KANI_ENTRY]["toolchain"]
+        self.assertEqual(kani["primary"]["version"], "0.68.0")
         self.assertIn(
-            {"name": "CBMC", "version": "6.8.0", "role": "model-checker"},
-            self.by_id[KANI_ENTRY]["toolchain"]["supporting_tools"],
+            {"name": "CBMC", "version": "6.11.0", "role": "model-checker"},
+            kani["supporting_tools"],
         )
+        self.assertIn({"name": "Kissat", "version": "4.0.1"}, kani["solvers"])
+        self.assertEqual(kani["rust"]["toolchain"], "nightly-2026-08-21")
+        self.assertEqual(kani["rust"]["rustc"], "1.100.0-nightly")
+        self.assertEqual(kani["rust"]["commit"], "8925ea358")
+        # Kani and Creusot now use different nightlies; each entry carries its
+        # own rust.toolchain instead of a shared matrix-wide channel.
+        self.assertNotEqual(kani["rust"]["toolchain"], creusot["rust"]["toolchain"])
 
 
 class VersionAndDoctorMatrixTest(unittest.TestCase):
@@ -186,6 +201,50 @@ class ToolchainCommandTest(unittest.TestCase):
         self.assertIsNone(lock["lock"])
         self.assertIn("nix store wrapper:", plan_text)
 
+    def test_kani_plan_and_check_keep_their_own_nightly_and_solver_pins(self):
+        code, plan_json, stderr = run_cli("toolchain", "plan", "--entry", KANI_ENTRY, "--json")
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(plan_json)
+        toolchain = plan["entry"]["toolchain"]
+        self.assertEqual(plan["entry"]["id"], KANI_ENTRY)
+        self.assertEqual(plan["verifier"], "kani")
+        self.assertEqual(toolchain["primary"]["version"], "0.68.0")
+        self.assertEqual(toolchain["rust"]["toolchain"], "nightly-2026-08-21")
+        self.assertIn(
+            {"name": "CBMC", "version": "6.11.0", "role": "model-checker"},
+            toolchain["supporting_tools"],
+        )
+        self.assertIn({"name": "Kissat", "version": "4.0.1"}, toolchain["solvers"])
+        self.assertIsNone(plan["lock_id"])
+
+        code, stdout, stderr = run_cli("toolchain", "plan", "--entry", KANI_ENTRY)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("nightly-2026-08-21", stdout)
+        self.assertIn("CBMC 6.11.0", stdout)
+
+    def test_verus_plan_uses_the_stable_1_100_1_toolchain_and_release_hash(self):
+        code, plan_json, stderr = run_cli(
+            "toolchain", "plan", "--entry", VERUS_ENTRY, "--json"
+        )
+        self.assertEqual(code, 0, stderr)
+        plan = json.loads(plan_json)
+        self.assertEqual(plan["entry"]["id"], VERUS_ENTRY)
+        self.assertEqual(plan["verifier"], "verus")
+        toolchain = plan["entry"]["toolchain"]
+        self.assertEqual(toolchain["primary"]["version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(toolchain["rust"]["toolchain"], "1.100.1")
+        self.assertEqual(toolchain["rust"]["rustc"], "1.100.1")
+        self.assertEqual(toolchain["rust"]["commit"], "20ddd0171")
+        self.assertEqual(
+            plan["entry"]["source"]["sha256"],
+            "sha256-/0YdeHPX8zSj0FCkulcZcea0ZdRuMZmno0F6wUXgaxc=",
+        )
+
+        code, plan_text, stderr = run_cli("toolchain", "plan", "--entry", VERUS_ENTRY)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("rust: 1.100.1", plan_text)
+        self.assertIn("0.2026.12.06.d8ac11a", plan_text)
+
     def test_plan_refuses_the_unverified_declared_shell(self):
         code, _stdout, stderr = run_cli("toolchain", "plan", "--entry", MISMATCH_ENTRY)
         self.assertEqual(code, 2)
@@ -212,6 +271,7 @@ class DescriptorSelectionTest(unittest.TestCase):
         by_id = verifier_matrix.entries_by_id(self.matrix)
         self.creusot = by_id[CREUSOT_ENTRY]
         self.verus = by_id[VERUS_ENTRY]
+        self.kani = by_id[KANI_ENTRY]
         self.lock_path = self.workspace / "flake.lock"
 
     def tearDown(self):
@@ -242,6 +302,15 @@ class DescriptorSelectionTest(unittest.TestCase):
         selection.update(overrides)
         return selection
 
+    def kani_selection(self, **overrides):
+        selection = {
+            "project_root": ".",
+            "verifier": "kani",
+            "matrix_entry": KANI_ENTRY,
+        }
+        selection.update(overrides)
+        return selection
+
     def write_lock(self, lock=None):
         self.lock_path.write_text(json.dumps(lock or self.verus["nix"]["lock"], indent=2) + "\n")
 
@@ -252,6 +321,16 @@ class DescriptorSelectionTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, stdout + stderr)
         self.assertIn("toolchains: ok", stdout)
+
+    def test_valid_kani_selection_uses_its_own_nightly_and_no_nix_lock(self):
+        self.write_descriptor([self.kani_selection()])
+        code, stdout, stderr = run_cli(
+            "--workspace", str(self.workspace), "toolchain", "check", "--json"
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["state"], "ok")
+        self.assertEqual(payload["selection_count"], 1)
 
     def test_valid_flake_lock_selection_passes(self):
         self.write_descriptor([self.verus_selection()])

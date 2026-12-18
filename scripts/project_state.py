@@ -966,19 +966,26 @@ def _obligations(
             status = "achieved" if support.get("status") == "supported" else "missing"
             achieved.setdefault(obligation_id, {})[dim] = status
             # chainlink #248: a Verus input domain is a human declaration,
-            # never a verifier-derived fact. Report it with its explicit
-            # provenance label so status cannot present it as machine-checked
-            # coverage. A legacy record without the marker keeps the label
-            # and shows null provenance; G14 flags it for re-recording.
+            # never a verifier-derived fact. Report it with the provenance the
+            # record carries so status cannot present it as machine-checked
+            # coverage. A legacy record without the marker reports null
+            # provenance; G14 flags it for re-recording. A non-supported
+            # record has no achieved domain to report at all.
             scope = evidence.get("scope") or {}
             if (
-                evidence.get("verifier") == "verus"
+                support.get("status") == "supported"
+                and evidence.get("verifier") == "verus"
                 and isinstance(scope, dict)
                 and isinstance(scope.get("input_domain"), str)
             ):
+                recorded_provenance = scope.get("input_domain_provenance")
                 declared_domains[obligation_id] = {
                     "value": scope["input_domain"],
-                    "provenance": "declared",
+                    "provenance": (
+                        recorded_provenance
+                        if isinstance(recorded_provenance, str)
+                        else None
+                    ),
                     "declared_by": (
                         scope.get("input_domain_declared_by")
                         if isinstance(scope.get("input_domain_declared_by"), str)
@@ -2942,8 +2949,19 @@ def _verifier_version_findings(
     ]
 
 
-def build_consolidated_check(workspace: Path, descriptor_path: Path, *, issue: int | None = None) -> dict:
-    analysis = analyze(workspace, descriptor_path, issue=issue)
+def build_consolidated_check(
+    workspace: Path,
+    descriptor_path: Path,
+    *,
+    issue: int | None = None,
+    revalidate_kani: bool = True,
+) -> dict:
+    analysis = analyze(
+        workspace,
+        descriptor_path,
+        issue=issue,
+        revalidate_kani=revalidate_kani,
+    )
     findings = [f.as_dict() for f in analysis.findings]
     version_findings = _verifier_version_findings(workspace, analysis.descriptor)
     findings.extend(finding.as_dict() for finding in version_findings)

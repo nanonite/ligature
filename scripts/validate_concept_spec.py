@@ -78,14 +78,20 @@ from vendored_resources import vendored_resource_path  # noqa: E402
 
 CONCEPT_SPEC_SCHEMA_PATH = vendored_resource_path("concept_to_code_spec_schema")
 
-# The two decided upstream extensions (docs/concept-to-code-modifications.md
-# gaps #5 and #6), each read as its own proposed-patch artifact so the local
-# copy cannot drift from what is actually being proposed upstream.
+# The decided upstream extensions, each read as its own proposed-patch
+# artifact so the local copy cannot drift from what is actually being
+# proposed upstream. Gaps #5 and #6 are per-$def patches; gap #8 (chainlink
+# #259) patches the query signature, the nonempty-queries rule, and the
+# command-only concept conditional together, because a free-function-only
+# concept needs all three to be expressible.
 WITNESS_REQUIRED_PROPOSAL_PATH = resources.resource_path(
     "docs", "concept-to-code-witness-required-schema.json"
 )
 CONSTRAINT_ID_PROPOSAL_PATH = resources.resource_path(
     "docs", "concept-to-code-constraint-id-schema.json"
+)
+FREE_FUNCTION_OPERATIONS_PROPOSAL_PATH = resources.resource_path(
+    "docs", "concept-to-code-free-function-operations-schema.json"
 )
 
 # Where this pipeline's own `review` block is defined once (gap #7,
@@ -158,7 +164,24 @@ def load_extended_concept_spec_schema() -> dict:
     draft correctly has no review block yet -- `approve` attaches it) and
     the discovery-time validator (which must keep accepting a spec on disk
     however it got there). `load_approved_concept_spec_schema()` is the one
-    that requires it."""
+    that requires it.
+
+    Free-function operations (chainlink #259, gap #8) are the third
+    extension, read from its own proposal artifact. It changes exactly
+    three things, and only in ways that keep every document valid today
+    valid:
+      * `query.rust_sig` accepts a receiverless pure function
+        (`fn mask(crc: u32) -> u32`) beside the existing `&self` form.
+        `&mut self` stays rejected: a query is an observation, and a
+        mutable receiver would make it a command wearing a query's name;
+      * `queries` may be empty (`minItems: 0`) and may be omitted from the
+        struct/trait conditional, so a concept with no meaningful receiver
+        observation can be command-only;
+      * a struct/trait concept must still declare at least one query or
+        command, so "command-only" cannot silently become "operation-free".
+    The vendored submodule is untouched; see docs/concept-to-code-
+    modifications.md gap #8 for the upstream request and the exact gate
+    reproduction."""
     schema = load_concept_spec_schema()
     schema = json.loads(json.dumps(schema))  # deep copy; never mutate the cached vendored read
 
@@ -171,6 +194,17 @@ def load_extended_concept_spec_schema() -> dict:
     schema["$defs"]["constraint"]["properties"]["id"] = constraint_id_proposal["properties"]["id"]
     # Deliberately NOT added to $defs["constraint"]["required"] -- see the
     # docstring above.
+
+    free_function_proposal = json.loads(FREE_FUNCTION_OPERATIONS_PROPOSAL_PATH.read_text())
+    schema["$defs"]["query"]["properties"]["rust_sig"].update(
+        free_function_proposal["query_rust_sig"]
+    )
+    schema["properties"]["queries"]["minItems"] = free_function_proposal["queries"]["minItems"]
+    struct_or_trait = schema["allOf"][0]["then"]
+    struct_or_trait["required"] = list(free_function_proposal["struct_trait_required"])
+    struct_or_trait["anyOf"] = json.loads(
+        json.dumps(free_function_proposal["at_least_one_operation"])
+    )
 
     schema["$defs"]["review"] = review_definition()
     schema["properties"]["review"] = {"$ref": "#/$defs/review"}

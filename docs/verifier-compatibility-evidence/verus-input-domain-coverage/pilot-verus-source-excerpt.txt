@@ -1,0 +1,19 @@
+# Real pilot source: rust/snappy-verus/verif/incremental_copy_slow.rs
+# The target function is private (no `pub`) in its module and the requires
+# clause names the mutable buffer (`buf`) and `old(buf)`, not just the two
+# scalar bindings a generated lemma would have from the predicate.
+56: }
+57:
+58: /// Executable model of `IncrementalCopySlow`.
+59: ///
+60: /// Preconditions are the ones snappy.cc's callers establish before the call:
+61: /// a non-zero offset, no source before the output start, and room for `len`
+62: /// bytes. The postcondition is the scalar semantics the optimized path must
+63: /// reproduce within `[op, op + len)`.
+64: fn incremental_copy_slow(buf: &mut Vec<u8>, op: usize, offset: usize, len: usize) -> (res: bool)
+65:     requires
+66:         offset > 0,
+67:         offset <= op,
+68:         op + len <= old(buf).len(),
+69:     ensures
+70:         res == true,

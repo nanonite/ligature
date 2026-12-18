@@ -1,0 +1,11 @@
+{
+  "schema_version": "1.0",
+  "projects": [
+    {
+      "name": "alpha",
+      "root_env": "LIGATURE_RELEASE_DIFF_PILOT",
+      "commit": "HEAD",
+      "descriptor": "project-descriptor.json"
+    }
+  ]
+}

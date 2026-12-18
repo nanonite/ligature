@@ -1,0 +1,16 @@
+{
+  "schema_version": "1.0",
+  "cluster": "local-cg3",
+  "failed_conditions": ["generic_callees_type_universal_or_creusot_owned"],
+  "affected_edges": [
+    "obligation:LocalScanner.C001",
+    "obligation:LocalScanner.C002"
+  ],
+  "ceiling": "per-instantiation",
+  "capability_gap": "CG3",
+  "tracking_issue": "chainlink:253",
+  "review": {
+    "reviewer": "fixture-human",
+    "reviewed_at": "2026-11-27"
+  }
+}

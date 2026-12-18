@@ -1,0 +1,10 @@
+{
+  "work_package": "WP-LOCAL",
+  "definition_of_done": {
+    "provided_guarantees": [
+      {"obligation_id": "LocalScanner.C001"},
+      {"obligation_id": "LocalScanner.C002"}
+    ],
+    "required_guarantees": []
+  }
+}

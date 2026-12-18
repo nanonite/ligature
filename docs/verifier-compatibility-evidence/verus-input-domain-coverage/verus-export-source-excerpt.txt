@@ -1,0 +1,37 @@
+# Captured from verus-lang/verus at commit ecee80a2139923d503338e6989f79fb690ec7847,
+# file source/rust_verify/src/import_export.rs.
+59: pub(crate) fn export_crate(
+60:     args: &Args,
+61:     export_vir_path_via_cargo: &Option<std::path::PathBuf>,
+62:     vir_metadata: CrateMetadata,
+63:     vir_crate: Krate,
+64: ) -> Result<(), VirErr> {
+65:     let export = args.export.as_ref().map(|s| s.clone().into());
+66:     if let Some(file_path) = export.as_ref().or(export_vir_path_via_cargo.as_ref()) {
+67:         // for efficiency's sake, prune out elements of AST that won't be needed by importers:
+68:         let mut kratex = (*vir_crate).clone();
+69:         kratex.functions.retain(|f| f.x.visibility.restricted_to.is_none());
+70:         for func in kratex.functions.iter_mut() {
+71:             let mut functionx = func.x.clone();
+72:             functionx.decrease_by = None;
+73:             if (functionx.mode != Mode::Spec || !functionx.body_visibility.is_public())
+74:                 && !matches!(&functionx.kind, vir::ast::FunctionKind::TraitMethodDecl { .. })
+75:             {
+76:                 functionx.body = None;
+77:             }
+78:             *func = func.new_x(functionx);
+79:         }
+80:         let vir_crate = Arc::new(kratex);
+81:
+82:         let file = std::io::BufWriter::new(match std::fs::File::create(file_path) {
+83:             Ok(file) => file,
+84:             Err(err) => {
+85:                 return Err(io_vir_err(
+86:                     format!("could not create exported library file `{:?}`", file_path),
+87:                     err,
+88:                 ));
+89:             }
+90:         });
+91:         let krate_with_metadata = CrateWithMetadata { krate: vir_crate, metadata: vir_metadata };
+92:         bincode::serialize_into(file, &krate_with_metadata).expect("write crate to file");
+93:         //serde_json::to_writer(file, &vir_crate).expect("write crate to file");

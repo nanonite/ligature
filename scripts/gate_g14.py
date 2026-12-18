@@ -163,6 +163,13 @@ from bridge_harness import (
     EVIDENCE_KIND_BY_VERIFIER,  # noqa: E402
     verifier_for_manifest_harness,  # noqa: E402
 )
+from degradation_targets import (  # noqa: E402
+    CG3_CONDITION,
+    TargetIndex,
+    discover_boundary_identity_collisions,
+    discover_target_index,
+    resolve_affected_edges,
+)
 from external_evidence import declaration_for, is_external_evidence_kind  # noqa: E402
 from gate_r1_g16 import RISK_TIER_ORDER, callsite_at_or_above_medium  # noqa: E402
 from project_descriptor import boundary_dir_for, bridge_dir_for  # noqa: E402
@@ -214,10 +221,17 @@ def assurance_record_command(work_package: str, guarantee: dict) -> str:
             f"--kani-harness {obligation}={harness}"
         )
     if verifier == "verus":
-        return (
+        command = (
             f"ligature record-assurance {work_package} --verus-json <output.json> "
             f"--verus-function {obligation}=<func-details-key>"
         )
+        requirement = guarantee.get("required_assurance") or {}
+        if (requirement.get("minimum_scope") or {}).get("input_domain") is not None:
+            command += (
+                f" --verus-input-domain '{obligation}=<domain>' "
+                "--verus-input-domain-declared-by <identity>"
+            )
+        return command
     if is_external_evidence_kind(harness):
         return (
             f"ligature record-assurance {work_package} "
@@ -1132,7 +1146,7 @@ def check_record_certificates(
                             f"the recorded achievement names proof evidence {target!r}, which "
                             f"does not re-establish {obligation} when re-read: {e}. "
                             "record-assurance re-checks each Creusot proof certificate, Verus "
-                            "per-function JSON result, or Kani 0.67 exact-harness rerun before "
+                            "per-function JSON result, or Kani 0.68 exact-harness rerun before "
                             "recording; G14 applies the same reader and fails closed if that "
                             "evidence changed or no longer binds the named obligation "
                             "(chainlink #92/#129/#132/#140). " + remediation,
@@ -1255,7 +1269,17 @@ def check_record_derivation(
                             f"{required_domain!r}, but the record carries no declared "
                             "evidence.scope.input_domain"
                         )
+                elif not isinstance(observed_domain, str):
+                    mismatches.append(
+                        f"evidence.scope.input_domain is {observed_domain!r}, not text"
+                    )
                 else:
+                    if required_domain is not None and observed_domain != required_domain:
+                        mismatches.append(
+                            f"evidence.scope.input_domain is {observed_domain!r}, but the "
+                            f"manifest requires minimum_scope.input_domain {required_domain!r} "
+                            "-- record-assurance compares them exactly"
+                        )
                     if required_domain is None:
                         mismatches.append(
                             f"evidence.scope.input_domain is the declared human claim "
@@ -3099,6 +3123,7 @@ class ClusterOutcome:
     scope_reduced_functions: list[str] = field(default_factory=list)
     degradation_ceiling: str | None = None
     degraded_conditions: tuple[str, ...] = ()
+    degradation_targets: tuple[str, ...] = ()
     callsite_scope: dict = field(
         default_factory=lambda: {
             "state": "absent",
@@ -3261,6 +3286,7 @@ class ClusterOutcome:
             "degradation": {
                 "ceiling": self.degradation_ceiling,
                 "conditions": list(self.degraded_conditions),
+                "affected_edges": list(self.degradation_targets),
             },
             "findings": [
                 {
@@ -3380,6 +3406,333 @@ def check_degradation_provenance(
             "the record's exact bytes.",
         )
     ], None
+
+
+@dataclass
+class ScopedTargetEligibility:
+    """The targets a cluster's own cross-references actually reach.
+
+    ``workspace_index`` is the full set of real artifacts, kept only so a
+    diagnostic can distinguish "does not exist" from "exists, but belongs
+    to a sibling cluster". ``gaps`` names an in-scope reference that does
+    not resolve to a valid artifact, and ``ambiguous`` names an id that
+    cannot be tied to exactly one artifact. None of these invent a target
+    or an edge; a finding is the whole response to any of them."""
+
+    index: TargetIndex
+    workspace_index: TargetIndex
+    associations: dict[str, str] = field(default_factory=dict)
+    gaps: dict[str, str] = field(default_factory=dict)
+    ambiguous: dict[str, str] = field(default_factory=dict)
+
+
+def _declared_obligation_ids(
+    manifests: dict[str, dict], work_packages: set[str] | None = None
+) -> frozenset[str]:
+    """Obligation ids declared by the given (or every) validated
+    work-package manifest. Kept separate from the structural loader in
+    degradation_targets so the gate reuses the manifests it already
+    validated rather than re-reading ci/manifest."""
+    found: set[str] = set()
+    for work_package, manifest in manifests.items():
+        if work_packages is not None and work_package not in work_packages:
+            continue
+        done = manifest.get("definition_of_done")
+        if not isinstance(done, dict):
+            continue
+        for field_name in ("provided_guarantees", "required_guarantees"):
+            entries = done.get(field_name)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and isinstance(entry.get("obligation_id"), str):
+                    found.add(entry["obligation_id"])
+    return frozenset(found)
+
+
+def _scope_obligation_ids(scope: Closure, manifests: dict[str, dict]) -> frozenset[str]:
+    """The obligation ids declared by the manifests a cluster's scope
+    actually reaches -- the set a cluster-local degradation may locate
+    its shortfall on."""
+    return _declared_obligation_ids(manifests, set(scope.work_packages))
+
+
+def _boundary_identity_collisions(
+    workspace: Path, descriptor: dict | None
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Boundary ids that cannot identify exactly one contract.
+
+    ``load_boundaries_by_id`` already refuses duplicate candidates inside
+    one canonical _boundaries directory, but it is called once per crate;
+    the gate's own ``_boundary_contracts_for`` then merges crates with
+    first-wins. For a degradation target that is not good enough: the
+    record is a human's claim about one located artifact, so an id two
+    crates both declare cannot be associated with either. Reported, never
+    silently resolved from whichever crate happened to load first."""
+    duplicates: set[str] = set()
+    crates_by_id: dict[str, set[str]] = {}
+    if descriptor is None:
+        return duplicates, crates_by_id
+    for crate in descriptor.get("crates", []):
+        specs_search_root = workspace / crate.get("specs_search_root", "")
+        try:
+            lookup = load_boundaries_by_id(
+                boundary_dir_for(crate, workspace), specs_search_root, workspace
+            )
+        except (OSError, ValueError):
+            continue
+        duplicates.update(lookup.duplicate_ids)
+        crate_dir = crate.get("crate_dir")
+        label = crate_dir if isinstance(crate_dir, str) else "<unnamed crate>"
+        for boundary_id in lookup:
+            crates_by_id.setdefault(boundary_id, set()).add(label)
+    return duplicates, crates_by_id
+
+
+def _scoped_target_eligibility(
+    workspace: Path,
+    scope: Closure,
+    manifests: dict[str, dict],
+    bridges: dict[str, dict],
+    descriptor: dict | None,
+) -> ScopedTargetEligibility:
+    """Derive boundary and bridge targets from THIS cluster's own
+    cross-references, not from every artifact in the workspace.
+
+    The association rules are the ones the rest of the gate already uses:
+
+      * a **bridge** belongs to the scope when an in-scope work package's
+        ``required_preconditions_to_establish[].bridge_id`` names it --
+        the manifest's own dependency edge, the same one
+        ``check_bridges`` evaluates;
+      * a **boundary** belongs when such a bridge names it as its own
+        ``boundary_id`` (G2's cross-reference), or when an in-scope
+        manifest's ``trusted_assumptions[].assumption_ref.boundary_id``
+        names it (the same link ``declared_assumption_locations`` reads);
+      * an **obligation** belongs when an in-scope manifest declares it.
+
+    The scope already includes both dependency edges -- the transitive
+    required-guarantee closure and the manifests reached through
+    ``depends_on`` -- so a legitimate dependency's bridge/boundary stays
+    eligible while a sibling cluster's does not. A reference that points
+    at no valid artifact, or an id declared by more than one crate, is
+    recorded as a gap/ambiguity and fails closed at resolution time."""
+    ambiguous: dict[str, str] = {}
+    if descriptor is not None:
+        contracts = _boundary_contracts_for(workspace, descriptor)
+        valid_boundary_ids = frozenset(contracts)
+        duplicate_ids, crates_by_id = _boundary_identity_collisions(workspace, descriptor)
+        for boundary_id in sorted(duplicate_ids):
+            ambiguous[f"boundary:{boundary_id}"] = (
+                f"boundary {boundary_id!r} has more than one candidate contract in one "
+                "canonical _boundaries/ directory, so a degradation cannot identify which "
+                "artifact it means"
+            )
+        for boundary_id, crates in sorted(crates_by_id.items()):
+            if len(crates) > 1:
+                ambiguous[f"boundary:{boundary_id}"] = (
+                    f"boundary {boundary_id!r} is declared by valid contracts in more than one "
+                    f"crate ({', '.join(sorted(crates))}); boundary_id is not unique here, so a "
+                    "degradation cannot associate the target with exactly one artifact"
+                )
+    else:
+        # No descriptor means no per-crate validated lookup, but that is
+        # not a licence to fall back to every artifact in the workspace:
+        # the cluster-scoped association below is what stops a sibling
+        # target releasing this cluster. The structural index supplies
+        # existence, and duplicate canonical files still fail closed.
+        structural_index = discover_target_index(workspace)
+        valid_boundary_ids = structural_index.boundary_ids
+        duplicate_ids = set()
+        crates_by_id: dict[str, set[str]] = {}
+        for boundary_id, paths in discover_boundary_identity_collisions(workspace).items():
+            ambiguous[f"boundary:{boundary_id}"] = (
+                f"boundary {boundary_id!r} is declared by more than one canonical boundary "
+                f"contract ({', '.join(paths)}); boundary_id does not identify exactly one "
+                "artifact, so a degradation cannot associate the target"
+            )
+
+    eligible_boundaries: set[str] = set()
+    eligible_bridges: set[str] = set()
+    associations: dict[str, str] = {}
+    gaps: dict[str, str] = {}
+
+    for work_package in sorted(set(scope.work_packages)):
+        manifest = manifests.get(work_package)
+        if not isinstance(manifest, dict):
+            continue
+        done = manifest.get("definition_of_done")
+        if not isinstance(done, dict):
+            continue
+
+        for requirement in done.get("required_preconditions_to_establish") or []:
+            if not isinstance(requirement, dict):
+                continue
+            bridge_id = requirement.get("bridge_id")
+            if not isinstance(bridge_id, str) or not bridge_id:
+                continue
+            bridge_identity = f"bridge:{bridge_id}"
+            spec = bridges.get(bridge_id)
+            if not isinstance(spec, dict):
+                gaps.setdefault(
+                    bridge_identity,
+                    f"{work_package}.definition_of_done.required_preconditions_to_establish[] "
+                    f"names bridge {bridge_id!r}, but no valid bridge specification resolves it "
+                    "in this workspace",
+                )
+                continue
+            eligible_bridges.add(bridge_id)
+            associations.setdefault(
+                bridge_identity,
+                f"{work_package}.required_preconditions_to_establish[]",
+            )
+            boundary_id = spec.get("boundary_id")
+            if not isinstance(boundary_id, str) or not boundary_id:
+                continue
+            boundary_identity = f"boundary:{boundary_id}"
+            if boundary_identity in ambiguous:
+                continue
+            if boundary_id in valid_boundary_ids:
+                eligible_boundaries.add(boundary_id)
+                associations.setdefault(
+                    boundary_identity,
+                    f"{work_package}.required_preconditions_to_establish[] -> bridge:{bridge_id}",
+                )
+            else:
+                gaps.setdefault(
+                    boundary_identity,
+                    f"{work_package}.definition_of_done.required_preconditions_to_establish[] "
+                    f"-> bridge {bridge_id!r} names boundary {boundary_id!r}, but no valid "
+                    "boundary contract resolves it in this workspace",
+                )
+
+        for entry in done.get("trusted_assumptions") or []:
+            if not isinstance(entry, dict):
+                continue
+            ref = entry.get("assumption_ref")
+            if not isinstance(ref, dict):
+                continue
+            boundary_id = ref.get("boundary_id")
+            if not isinstance(boundary_id, str) or not boundary_id:
+                continue
+            boundary_identity = f"boundary:{boundary_id}"
+            if boundary_identity in ambiguous:
+                continue
+            if boundary_id in valid_boundary_ids:
+                eligible_boundaries.add(boundary_id)
+                associations.setdefault(
+                    boundary_identity,
+                    f"{work_package}.trusted_assumptions[]",
+                )
+            else:
+                gaps.setdefault(
+                    boundary_identity,
+                    f"{work_package}.definition_of_done.trusted_assumptions[] names boundary "
+                    f"{boundary_id!r}, but no valid boundary contract resolves it in this "
+                    "workspace",
+                )
+
+    if descriptor is not None:
+        workspace_boundary_ids = frozenset(
+            set(contracts) | duplicate_ids | set(crates_by_id)
+        )
+        workspace_bridge_ids = frozenset(bridges)
+    else:
+        structural_index = discover_target_index(workspace)
+        workspace_boundary_ids = frozenset(
+            set(structural_index.boundary_ids) | duplicate_ids
+        )
+        # The caller's validated bridge map is the resolvable set; the
+        # structural scan is only for diagnostics ("real but invalid"
+        # rather than "does not exist").
+        workspace_bridge_ids = frozenset(
+            set(structural_index.bridge_ids) | set(bridges)
+        )
+    workspace_index = TargetIndex(
+        boundary_ids=workspace_boundary_ids,
+        bridge_ids=workspace_bridge_ids,
+        obligation_ids=_declared_obligation_ids(manifests),
+    )
+    index = TargetIndex(
+        boundary_ids=frozenset(eligible_boundaries),
+        bridge_ids=frozenset(eligible_bridges),
+        obligation_ids=_scope_obligation_ids(scope, manifests),
+    )
+    return ScopedTargetEligibility(
+        index=index,
+        workspace_index=workspace_index,
+        associations=associations,
+        gaps=gaps,
+        ambiguous=ambiguous,
+    )
+
+
+def check_degradation_targets(
+    workspace: Path,
+    cluster: str,
+    record: dict | None,
+    scope: Closure,
+    manifests: dict[str, dict],
+    bridges: dict[str, dict],
+    descriptor: dict | None,
+) -> list[Finding]:
+    """chainlink #253/#254: every `affected_edges` entry must resolve to a
+    real, usable target that THIS cluster actually reaches.
+
+    The canonical loader already refuses an id that names no artifact at
+    all. This gate-side pass is stricter: boundaries and bridges come
+    from the same validated lookups the gate uses for every other
+    cross-reference, and -- chainlink #254 -- they must be tied to this
+    cluster's closure and dependency-reached scope by an established
+    cross-reference. A valid boundary or bridge that belongs only to a
+    sibling cluster is not a located target here, however real it is;
+    obligations are likewise limited to manifests in scope. Without a
+    descriptor the structural index only establishes that an artifact
+    exists: the same association rules still decide eligibility, so a
+    sibling target is refused on that path too (chainlink #255). That is
+    the representation a cluster-local CG3 gap with no boundary or bridge
+    uses instead of an invented edge.
+
+    The findings are untagged. A target defect is not a closure
+    condition, so no `failed_conditions` entry can excuse it; the caller
+    passes `None` to apply_degradation() when these fire, exactly as it
+    does for an unprovenanced record."""
+    if record is None:
+        return []
+
+    # The scoping rule is the same with or without a descriptor. A
+    # descriptor supplies the validated per-crate boundary/bridge lookup;
+    # without one, the structural index supplies existence and the same
+    # manifest/cluster cross-references still decide association, so a
+    # sibling-only target is refused either way.
+    eligibility = _scoped_target_eligibility(
+        workspace, scope, manifests, bridges, descriptor
+    )
+    index = eligibility.index
+    workspace_index = eligibility.workspace_index
+    gaps = eligibility.gaps
+    ambiguous = eligibility.ambiguous
+
+    _, problems = resolve_affected_edges(
+        record.get("affected_edges"),
+        index,
+        workspace_index=workspace_index,
+        scope_label=f"cluster {cluster!r}",
+        association_gaps=gaps,
+        ambiguous_targets=ambiguous,
+    )
+    return [
+        Finding(
+            "G14",
+            cluster,
+            "this cluster's degradation record does not locate its shortfall in a real target in "
+            f"this cluster's own scope, so it excuses nothing and the cluster stays blocked: "
+            f"{problem}. A cluster-local gap with no boundary or bridge uses an obligation "
+            "declared by a work package in its own closure scope (for example "
+            "'obligation:BoundedScanners.C001'); never invent an edge (chainlink #253/#254).",
+        )
+        for problem in problems
+    ]
 
 
 def apply_degradation(findings: list[Finding], degradation: dict | None) -> list[Finding]:
@@ -3612,6 +3965,21 @@ def gate_cluster(
     # missing one blocks here, exactly like any closure work package's).
     dependency_reached, _ = depends_on_scope(closure, manifests)
     scope = Closure(work_packages=[*closure.work_packages, *dependency_reached])
+
+    # chainlink #253: a record whose `affected_edges` does not resolve to
+    # a real target in THIS cluster's scope excuses nothing. The canonical
+    # loader already refuses an unknown id structurally; this is the
+    # gate's stricter, scope-aware pass (valid boundaries/bridges and the
+    # cluster's own manifest obligations). Untagged finding, and accepted
+    # degradation dropped, so no `failed_conditions` vocabulary can excuse
+    # an invented or wrong-kind edge.
+    target_findings = check_degradation_targets(
+        workspace, cluster, degradation_record, scope, manifests, bridges, descriptor
+    )
+    if target_findings:
+        findings.extend(target_findings)
+        accepted_degradation = None
+
     if scope_result is not None:
         scheduling_only = sorted(
             set(dependency_reached) - set(closure.work_packages)
@@ -4194,6 +4562,11 @@ def gate_cluster(
         ),
         degraded_conditions=tuple(
             sorted({finding.condition for finding in degraded if finding.condition is not None})
+        ),
+        degradation_targets=(
+            tuple(str(target) for target in (accepted_degradation.get("affected_edges") or ()))
+            if accepted_degradation is not None and degraded
+            else ()
         ),
         callsite_scope=scope_observation.as_dict(),
     )

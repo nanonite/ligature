@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/verifier-run-export-schema.json",
+  "title": "Ligature verifier-run version record - export v1.0",
+  "description": "A read-only export of one native verifier-run record (docs/verifier-run-schema.json, chainlink #219/#256). The export answers two separate questions: which artifact this is inside one selected workspace (artifact_id, run_root, work_package, verifier, run_id) and which producer build wrote it (producer_version from the run's own digest-matching producer-provenance.json output only). schema_version and revision are the native record format's values; v1.0 has no native revision, so revision is null. The record digest covers the exact run.json bytes, including whitespace and the final newline. Nothing in this document approves the run under current verifier or release policy.",
+  "type": "object",
+  "required": [
+    "format",
+    "kind",
+    "schema_version",
+    "revision",
+    "workspace",
+    "artifact_id",
+    "run_root",
+    "work_package",
+    "verifier",
+    "run_id",
+    "record",
+    "verifier_version",
+    "toolchain",
+    "producer_version",
+    "producer",
+    "configuration",
+    "inputs",
+    "cache"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "format": { "type": "string", "const": "ligature-verifier-run-export/1.0" },
+    "kind": { "type": "string", "const": "verifier-run-export" },
+    "schema_version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The native run record's schema_version, not an exporter version."
+    },
+    "revision": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }],
+      "description": "The native record format's revision when it defines one; v1.0 defines none, so this is null."
+    },
+    "workspace": { "type": "string", "minLength": 1 },
+    "artifact_id": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+    "run_root": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The recorded root spelling, verbatim. An absolute custom output root stays absolute and is part of artifact_id."
+    },
+    "work_package": { "type": "string", "minLength": 1 },
+    "verifier": { "type": "string", "enum": ["creusot", "verus", "kani"] },
+    "run_id": { "type": "string", "minLength": 1 },
+    "record": {
+      "type": "object",
+      "required": ["sha256"],
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 over the exact run.json file bytes."
+        }
+      }
+    },
+    "verifier_version": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }],
+      "description": "The verifier version recorded on the native run, kept separate from producer_version."
+    },
+    "toolchain": { "type": "string", "minLength": 1 },
+    "producer_version": {
+      "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }],
+      "description": "Product version from the run's own matching, readable producer-provenance.json output. Null when verified, run-linked identity is unavailable; the exporter's own build, a neighboring dist/PROVENANCE.json, and verifier/toolchain versions are not substitutes."
+    },
+    "producer": {
+      "type": "object",
+      "required": [
+        "status",
+        "output_path",
+        "recorded_sha256",
+        "actual_sha256",
+        "product_version",
+        "content_hash",
+        "source_commit",
+        "source_dirty",
+        "working_tree_diff_hash",
+        "reason"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "status": { "type": "string", "enum": ["match", "mismatch", "unavailable"] },
+        "output_path": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+        "recorded_sha256": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          ]
+        },
+        "actual_sha256": {
+          "oneOf": [
+            { "type": "null" },
+            { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" }
+          ]
+        },
+        "product_version": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+        "content_hash": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+        "source_commit": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] },
+        "source_dirty": { "oneOf": [{ "type": "null" }, { "type": "boolean" }] },
+        "working_tree_diff_hash": {
+          "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }]
+        },
+        "reason": { "oneOf": [{ "type": "null" }, { "type": "string", "minLength": 1 }] }
+      }
+    },
+    "configuration": {
+      "type": "object",
+      "required": ["digest", "lockfile"],
+      "additionalProperties": false,
+      "properties": {
+        "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+        "lockfile": {
+          "type": "object",
+          "required": ["path", "sha256", "base"],
+          "additionalProperties": false,
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "base": { "type": "string", "enum": ["workspace", "absolute"] }
+          }
+        }
+      }
+    },
+    "inputs": {
+      "type": "array",
+      "description": "The native input_hashes entries in recorded-path spelling. base says where a relative path resolves; the selected run directory is also allowed for generated inputs.",
+      "items": {
+        "type": "object",
+        "required": ["path", "sha256", "base"],
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+          "base": { "type": "string", "enum": ["workspace", "absolute"] }
+        }
+      }
+    },
+    "cache": {
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": [
+            "key",
+            "path",
+            "base",
+            "listing_sha256",
+            "file_count",
+            "fetch_shape"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "key": { "type": "string", "minLength": 1 },
+            "path": { "type": "string", "minLength": 1 },
+            "base": { "type": "string", "enum": ["workspace", "absolute"] },
+            "listing_sha256": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
+            "file_count": { "type": "integer", "minimum": 0 },
+            "fetch_shape": {
+              "oneOf": [
+                { "type": "null" },
+                { "type": "integer", "minimum": 1 }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

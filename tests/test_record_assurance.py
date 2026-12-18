@@ -218,7 +218,7 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
     OBLIGATION = "Scheduler.C001"
     # The matrix's tested, selectable Verus pin (chainlink #245): evidence
     # naming any other exact version is refused at record time.
-    VERUS_VERSION = "0.2026.05.24.ecee80a"
+    VERUS_VERSION = "0.2026.12.06.d8ac11a"
 
     def setUp(self):
         super().setUp()
@@ -273,25 +273,31 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         "any in-bounds copy whose offset is positive and at most the output position"
     )
 
-    def write_bounded_manifest(self):
+    def write_bounded_manifest(self, *, predicate=None):
         """A Verus guarantee carrying the exact pilot-shaped scope (#246)."""
-        self.provided = [
-            guarantee(
-                self.OBLIGATION,
-                harness="verus",
-                evidence=("verus-deductive-check",),
-                minimum_scope={"input_domain": self.INPUT_DOMAIN},
-            )
-        ]
+        entry = guarantee(
+            self.OBLIGATION,
+            harness="verus",
+            evidence=("verus-deductive-check",),
+            minimum_scope={"input_domain": self.INPUT_DOMAIN},
+        )
+        if predicate is not None:
+            # #249's machine representation beside the prose label. It is a
+            # reviewed predicate, not a coverage proof; record-assurance must
+            # not treat it as one.
+            entry["required_assurance"]["input_domain_predicate"] = predicate
+        self.provided = [entry]
         self.write_manifest(manifest(self.provided))
 
-    def record(self, *, input_domain_specs=None, declared_by=None):
+    def record(self, *, input_domain_specs=None, declared_by=None, function=None):
         return record_assurance(
             self.root,
             WORK_PACKAGE,
             [],
             verus_json="ci/results/verus-output.json",
-            verus_function_specs=[f"{self.OBLIGATION}={self.FUNCTION}"],
+            verus_function_specs=[
+                f"{self.OBLIGATION}={function or self.FUNCTION}"
+            ],
             verus_input_domain_specs=input_domain_specs,
             verus_input_domain_declared_by=declared_by,
         )
@@ -348,6 +354,57 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports),
             [],
         )
+
+    def test_a_coverage_lemma_note_does_not_supply_the_input_domain(self):
+        """#250: a proof note on a separate lemma is not domain coverage.
+
+        The pinned Verus can prove a note we attach to a generated spec fn,
+        but the note identifies only an expression we wrote, not a proof that
+        the target's own requires implies it. The human declaration remains
+        required; a note on a coverage-shaped function must not become
+        evidence.scope.input_domain by itself."""
+        self.write_bounded_manifest(
+            predicate={
+                "language": "verus",
+                "bindings": [
+                    {"name": "offset", "type": "usize"},
+                    {"name": "out_len", "type": "usize"},
+                ],
+                "expression": "0 < offset && offset <= out_len",
+            }
+        )
+        self.write_verus_json(function="coverage_lemma")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record(function="coverage_lemma")
+        message = str(caught.exception)
+        self.assertIn("minimum_scope['input_domain']", message)
+        self.assertIn("--verus-input-domain", message)
+        action = caught.exception.next_action
+        self.assertIsNotNone(action)
+        self.assertEqual(action["supplied_by"], "human")
+        self.assertFalse(self.report_exists())
+
+    def test_the_declared_domain_still_works_beside_the_reviewed_predicate(self):
+        """#250 keeps #246/#248 reachable when #249 supplied a predicate."""
+        self.write_bounded_manifest(
+            predicate={
+                "language": "verus",
+                "bindings": [
+                    {"name": "offset", "type": "usize"},
+                    {"name": "out_len", "type": "usize"},
+                ],
+                "expression": "0 < offset && offset <= out_len",
+            }
+        )
+        outcome = self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        self.assertEqual([entry.obligation_id for entry in outcome.recorded], [self.OBLIGATION])
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["input_domain"], self.INPUT_DOMAIN)
+        self.assertEqual(scope["input_domain_provenance"], "declared")
+        self.assertEqual(scope["input_domain_declared_by"], "reviewer@example.test")
 
     def test_a_verus_scope_without_a_declared_input_domain_is_refused_with_the_flag(self):
         self.write_bounded_manifest()
@@ -458,6 +515,47 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(derivation[0].severity, "error")
         self.assertIn("input_domain_sha256", derivation[0].reason)
 
+    def _rewrite_domain(self, value, *, rehash=True):
+        report = self.report()
+        scope = report["obligation_records"][0]["record"]["evidence"]["scope"]
+        scope["input_domain"] = value
+        if rehash and isinstance(value, str):
+            import hashlib
+
+            scope["input_domain_sha256"] = (
+                "sha256:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+            )
+        (self.root / EMIT).write_text(json.dumps(report, indent=2) + "\n")
+
+    def test_a_recorded_domain_that_contradicts_the_manifest_is_refused_by_g14(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        # A coherent forgery: new text, recomputed hash, same declared_by.
+        self._rewrite_domain("anything at all")
+
+        manifests, closure, reports, findings = self.gate_view()
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "error")
+        self.assertIn("requires minimum_scope.input_domain", derivation[0].reason)
+
+    def test_a_non_text_recorded_domain_is_a_finding_not_a_crash(self):
+        self.write_bounded_manifest()
+        self.record(
+            input_domain_specs=[f"{self.OBLIGATION}={self.INPUT_DOMAIN}"],
+            declared_by="reviewer@example.test",
+        )
+        self._rewrite_domain(5, rehash=False)
+
+        manifests, closure, reports, findings = self.gate_view()
+        derivation = gate_g14.check_record_derivation(closure, manifests, reports)
+        self.assertEqual(len(derivation), 1)
+        self.assertEqual(derivation[0].severity, "error")
+        self.assertIn("not text", derivation[0].reason)
+
     def test_the_reserved_universal_value_cannot_be_declared_for_a_verus_domain(self):
         from satisfies import UNIVERSAL_SCOPE_VALUE
 
@@ -558,6 +656,108 @@ class VerusRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.assertIn("records no verifier version", str(caught.exception))
         self.assertFalse(self.report_exists())
+
+    def test_official_top_level_verus_object_supplies_the_version(self):
+        # chainlink #252: `cargo verus verify -- --output-json` reports the
+        # release in a top-level `verus` object, not `verus-build`.
+        self.write_verus_json()
+        data = json.loads(self.verus_path.read_text())
+        data.pop("verus-build", None)
+        data["verus"] = {
+            "profile": "release",
+            "version": self.VERUS_VERSION,
+            "platform": "linux",
+            "toolchain": "1.100.1-x86_64-unknown-linux-gnu",
+            "commit": "d8ac11accc6e2977d3f2b528d81cca437b47f18f",
+        }
+        self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
+        self.record()
+        self.assertTrue(self.report_exists())
+
+    def test_a_missing_verus_version_message_names_the_fields_read(self):
+        self.write_verus_json()
+        data = json.loads(self.verus_path.read_text())
+        data.pop("verus-build", None)
+        self.verus_path.write_text(json.dumps(data, indent=2) + "\n")
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("`verus.version`", str(caught.exception))
+
+    # chainlink #252: official `cargo verus verify -- --output-json` output
+    # can be two concatenated JSON documents -- the toolchain/vstd pass
+    # first, the crate result last. The fixture carries the official
+    # top-level `verus` release object in both documents.
+    OFFICIAL_STREAM_FIXTURE = (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "verus"
+        / "official-output-stream.json"
+    )
+
+    @staticmethod
+    def read_json_stream(text):
+        decoder = json.JSONDecoder()
+        documents = []
+        index = 0
+        while True:
+            while index < len(text) and text[index] in " \t\r\n":
+                index += 1
+            if index >= len(text):
+                return documents
+            document, index = decoder.raw_decode(text, index)
+            documents.append(document)
+
+    def write_official_stream(self, documents=None):
+        text = (
+            self.OFFICIAL_STREAM_FIXTURE.read_text()
+            if documents is None
+            else "\n".join(json.dumps(document, indent=2) for document in documents) + "\n"
+        )
+        self.verus_path.parent.mkdir(parents=True, exist_ok=True)
+        self.verus_path.write_text(text)
+        return text
+
+    def test_official_concatenated_output_records_the_crate_document(self):
+        self.write_official_stream()
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
+        self.assertEqual(scope["verifier_version"], self.VERUS_VERSION)
+
+    def test_official_concatenated_output_with_a_wrong_version_is_refused(self):
+        text = self.write_official_stream()
+        self.verus_path.write_text(text.replace(self.VERUS_VERSION, "0.2026.10.01"))
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            self.record()
+        self.assertIn("supports exactly", str(caught.exception))
+        self.assertFalse(self.report_exists())
+
+    def test_a_stream_without_a_crate_document_is_refused(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[1].pop("func-details", None)
+        self.write_official_stream(documents)
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record()
+        message = str(caught.exception)
+        self.assertIn("verification-results", message)
+        self.assertIn("func-details", message)
+        self.assertFalse(self.report_exists())
+
+    def test_the_crate_document_supplies_the_version_not_an_earlier_pass(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[0]["verus"]["version"] = "0.2026.10.01"
+        self.write_official_stream(documents)
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
+
+    def test_a_crate_document_without_verus_falls_back_to_an_earlier_document(self):
+        documents = self.read_json_stream(self.OFFICIAL_STREAM_FIXTURE.read_text())
+        documents[1].pop("verus", None)
+        self.write_official_stream(documents)
+        self.record()
+        scope = self.report()["obligation_records"][0]["record"]["evidence"]["scope"]
+        self.assertEqual(scope["verus_version"], self.VERUS_VERSION)
 
     def test_g14_rejects_a_stale_generic_verifier_version(self):
         self.record()
@@ -759,13 +959,13 @@ fn check_dispatch() -> (res: bool)
 
 
 class KaniRecordAssuranceTest(RecordAssuranceTestCase):
-    """#132/#133: resolve and rerun one fresh Kani 0.67 exact harness."""
+    """#132/#133: resolve and rerun one fresh Kani 0.68 exact harness."""
 
     HARNESS = "kani_fixture_property"
     HARNESS_IDENTITY = "kani_fixture_mod::kani_fixture_property"
     FEATURE = "kani_fixture_proof"
     OBLIGATION = "Scheduler.C001"
-    TOOLCHAIN = "1.95.0-x86_64-unknown-linux-gnu"
+    TOOLCHAIN = "nightly-2026-08-21-x86_64-unknown-linux-gnu"
     TARGET = "x86_64-unknown-linux-gnu"
     INPUT_DOMAIN = f"the bounded model encoded by Kani harness {HARNESS}"
 
@@ -834,7 +1034,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             block = (
                 f"Check {number}: {name}\n"
                 f"\t - Status: {check_status}\n"
-                # Kani 0.67 wraps descriptions in quotes without escaping
+                # Kani 0.68 wraps descriptions in quotes without escaping
                 # quotes inside them (captured in
                 # docs/verifier-compatibility-evidence/kani-0.67-assertion-forms).
                 f'\t - Description: "{description}"\n'
@@ -873,11 +1073,11 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
 
         def run(command, **kwargs):
             if command[-1] == "--version":
-                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.67.0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.68.0\n", stderr="")
             if command[-1] == "-vV":
                 return SimpleNamespace(
                     returncode=0,
-                    stdout=f"rustc 1.95.0\nhost: {self.TARGET}\n",
+                    stdout=f"rustc 1.100.0-nightly\nhost: {self.TARGET}\n",
                     stderr="",
                 )
             if "metadata" in command:
@@ -994,7 +1194,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.prepare_status_workspace()
         with patch(
-            "record_assurance.run_kani_067",
+            "record_assurance.run_kani",
             side_effect=AssertionError("default status must not rerun Kani"),
         ), patch(
             "record_assurance.subprocess.run",
@@ -1015,11 +1215,11 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             self.record()
         self.prepare_status_workspace()
         proof = self.kani_output()
-        summary = record_assurance_module.parse_kani_067_result(
+        summary = record_assurance_module.parse_kani_result(
             proof.result_text, proof.stdout, proof.returncode, self.HARNESS_IDENTITY
         )
         with patch(
-            "record_assurance.run_kani_067", return_value=summary
+            "record_assurance.run_kani", return_value=summary
         ) as rerun:
             code, output, errors = self.run_status("--revalidate")
         self.assertEqual(code, 0, errors)
@@ -1250,8 +1450,12 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertIn("Found 0 check(s)", message)
         self.assertFalse(self.report_exists())
 
-    def test_real_kani_067_assertion_form_fixtures(self):
-        """The captured Kani 0.67 output is the ground truth for acceptance."""
+    def test_captured_kani_regular_output_fixtures(self):
+        """The captured regular output remains the ground truth for the parser.
+
+        These captures were made with Kani 0.67; the 0.68 probe below confirms
+        the same regular-output shape on the new pin.
+        """
         fixture_dir = (
             ROOT
             / "docs"
@@ -1272,7 +1476,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             with self.subTest(harness=harness):
                 result_text = (fixture_dir / f"{harness}.result.txt").read_text()
                 driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
-                summary = record_assurance_module.parse_kani_067_result(
+                summary = record_assurance_module.parse_kani_result(
                     result_text,
                     driver_output,
                     0,
@@ -1293,13 +1497,41 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
                 result_text = (fixture_dir / f"{harness}.result.txt").read_text()
                 driver_output = (fixture_dir / f"{harness}.stdout.txt").read_text()
                 with self.assertRaises(EvidenceNotEstablished) as caught:
-                    record_assurance_module.parse_kani_067_result(
+                    record_assurance_module.parse_kani_result(
                         result_text,
                         driver_output,
                         0,
                         f"proofs::{harness}",
                     )
                 self.assertIn(expected_message, str(caught.exception))
+
+    def test_captured_kani_068_positive_and_negative_probe(self):
+        fixture_dir = (
+            ROOT
+            / "docs"
+            / "verifier-compatibility-evidence"
+            / "kani-0.68-probe"
+        )
+        positive = record_assurance_module.parse_kani_result(
+            (fixture_dir / "positive.result.txt").read_text(),
+            (fixture_dir / "positive.stdout.txt").read_text(),
+            0,
+            "kani_increment_matches_postcondition_for_all_nonmax_inputs",
+        )
+        self.assertEqual(
+            positive.successful_claim_assertions,
+            (
+                "kani_increment_matches_postcondition_for_all_nonmax_inputs.assertion.2",
+            ),
+        )
+        with self.assertRaises(EvidenceNotEstablished) as caught:
+            record_assurance_module.parse_kani_result(
+                (fixture_dir / "negative.result.txt").read_text(),
+                (fixture_dir / "negative.stdout.txt").read_text(),
+                1,
+                "kani_increment_negative_control",
+            )
+        self.assertIn("does not establish the obligation", str(caught.exception))
 
     def test_successful_claim_with_unreachable_safety_checks_records_and_g14_rechecks(self):
         run = self.kani_output(
@@ -1624,7 +1856,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
     def test_only_the_pinned_kani_version_is_accepted(self):
         def run(command, **kwargs):
             if command[-1] == "--version":
-                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.68.0\n", stderr="")
+                return SimpleNamespace(returncode=0, stdout="cargo-kani 0.67.0\n", stderr="")
             return self.kani_output()
 
         with patch("record_assurance.shutil.which", side_effect=lambda exe: f"/usr/bin/{exe}"), patch(
@@ -1632,7 +1864,7 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         ):
             with self.assertRaises(InvalidRecordInput) as caught:
                 self.record()
-        self.assertIn("supports only cargo-kani 0.67.0", str(caught.exception))
+        self.assertIn("supports only cargo-kani 0.68.0", str(caught.exception))
         self.assertFalse(self.report_exists())
 
     def test_current_harness_change_makes_record_stale_in_g14(self):
@@ -1682,17 +1914,19 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             "record_assurance.subprocess.run", side_effect=self.fake_kani()
         ):
             outcome = self.record()
-        self.assertIn(self.OBLIGATION, outcome.scope_warnings)
-        record = self.report()["obligation_records"][0]["record"]
-        self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
-        manifests, closure, reports, findings = self.gate_view()
-        self.assertEqual(findings, [])
-        self.assertEqual(gate_g14.check_record_certificates(self.root, closure, reports, manifests), [])
-        blocked = gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports)
-        self.assertEqual(len(blocked), 1)
-        self.assertIn("minimum_scope['input_domain']", blocked[0].reason)
+            self.assertIn(self.OBLIGATION, outcome.scope_warnings)
+            record = self.report()["obligation_records"][0]["record"]
+            self.assertEqual(record["evidence"]["scope"]["input_domain"], self.INPUT_DOMAIN)
+            manifests, closure, reports, findings = self.gate_view()
+            self.assertEqual(findings, [])
+            self.assertEqual(
+                gate_g14.check_record_certificates(self.root, closure, reports, manifests), []
+            )
+            blocked = gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports)
+            self.assertEqual(len(blocked), 1)
+            self.assertIn("minimum_scope['input_domain']", blocked[0].reason)
 
-    def test_installed_kani_067_produces_a_g14_consumable_record(self):
+    def test_installed_kani_068_produces_a_g14_consumable_record(self):
         cargo = shutil.which("cargo")
         if cargo is None:
             self.skipTest("Cargo is not installed")
@@ -1703,8 +1937,14 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
             timeout=30,
             check=False,
         )
-        if version.returncode != 0 or version.stdout.strip() != "cargo-kani 0.67.0":
-            self.skipTest("cargo-kani 0.67.0 is not installed for the test toolchain")
+        if (
+            version.returncode != 0
+            or record_assurance_module.verifier_pins.normalize_version(
+                "kani", version.stdout + version.stderr
+            )
+            != "0.68.0"
+        ):
+            self.skipTest("cargo-kani 0.68.0 is not installed for the test toolchain")
         with patch(
             "record_assurance.shutil.which",
             side_effect=lambda exe: cargo if exe == "cargo" else RUSTC_EXECUTABLE,
@@ -1728,8 +1968,9 @@ class KaniRecordAssuranceTest(RecordAssuranceTestCase):
         self.assertEqual(caught.exception.code, 0)
         help_text = " ".join(output.getvalue().split())
         help_text = re.sub(r"(\w)-\s+(\w)", r"\1-\2", help_text)
-        self.assertIn("0.67.0 is supported", help_text)
-        self.assertIn("JSON verdict intake", help_text)
+        self.assertIn("0.68.0 is supported", help_text)
+        self.assertIn("regular output", help_text)
+        self.assertIn("--export-json", help_text)
         self.assertIn("--only-codegen", help_text)
         self.assertIn("fully qualified", help_text)
         self.assertIn("broader", help_text)

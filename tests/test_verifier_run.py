@@ -1,5 +1,7 @@
 """Isolated verifier runs (plan.md §8.6 step 3, chainlink #219)."""
+import contextlib
 import copy
+import dataclasses
 import hashlib
 import io
 import json
@@ -9,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,6 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import verifier_run  # noqa: E402
+import verifier_run_export  # noqa: E402
 import verus_binary  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 
@@ -81,6 +85,21 @@ def _manifest(harness="creusot", features=("default",), target="x86_64-unknown-l
             "per_obligation_assurance_record": True,
         },
     }
+
+
+def _verus_json_stream(crate_version="test-crate"):
+    """The two concatenated documents a real cargo-verus --output-json emits."""
+    toolchain = {
+        "verus": {"version": "test-toolchain"},
+        "verification-results": {"success": True},
+        "func-details": {"std": {}},
+    }
+    crate = {
+        "verus": {"version": crate_version},
+        "verification-results": {"success": True, "verified": 1, "errors": 0},
+        "func-details": {"demo::run": {}},
+    }
+    return json.dumps(toolchain) + "\n" + json.dumps(crate) + "\n"
 
 
 def _descriptor(toolchains=None):
@@ -192,7 +211,7 @@ class VerifierRunFixture(unittest.TestCase):
             '[lib]\nname = "demo"\n'
         )
         (self.root / "crates/demo/src/lib.rs").write_text("pub fn run() {}\n")
-        # cargo-creusot 0.12 only looks for a crate-root why3find.json (the
+        # cargo-creusot 0.16 only looks for a crate-root why3find.json (the
         # pilot's documented copy of verif/why3find.json). The verif/ file is
         # the stable pinned source; the root copy is staged for the run.
         (self.root / "crates/demo/verif").mkdir(parents=True)
@@ -259,7 +278,13 @@ class VerifierRunFixture(unittest.TestCase):
             "    path = pathlib.Path(proof)\n"
             "    path.mkdir(parents=True, exist_ok=True)\n"
             "    (path / 'proof.json').write_text(json.dumps({'proved': True}) + '\\n')\n"
-            "print('synthetic verifier completed')\n"
+            "if 'verus' in args:\n"
+            "    # The real cargo-verus -- --output-json stream has two concatenated\n"
+            "    # documents (toolchain pass, then the crate result).\n"
+            "    print(json.dumps({'verus': {'version': 'test-toolchain'}, 'verification-results': {'success': True}, 'func-details': {'std': {}}}))\n"
+            "    print(json.dumps({'verus': {'version': 'test-crate'}, 'verification-results': {'success': True, 'verified': 1, 'errors': 0}, 'func-details': {'demo::run': {}}}))\n"
+            "else:\n"
+            "    print('synthetic verifier completed')\n"
         )
         self.fake.chmod(0o755)
         self.seed_cache()
@@ -423,7 +448,7 @@ class ResolutionTest(VerifierRunFixture):
         self.assertNotIn("--features", command)
         self.assertIn("--target-dir", command)
         self.assertIn(str(run.build_dir), command)
-        # cargo-creusot 0.12 cannot redirect proof output and still run
+        # cargo-creusot 0.16 cannot redirect proof output and still run
         # why3find; proof output remains in the crate's verif/ directory.
         self.assertNotIn("--output-dir", command)
         self.assertIn("crates/demo/src/lib.rs", run.input_hashes)
@@ -445,7 +470,10 @@ class ResolutionTest(VerifierRunFixture):
         self.assertNotIn("--no-default-features", command)
         self.assertNotIn("--features", command)
         self.assertNotIn("--output-dir", command)
-        self.assertEqual(run.environment["OUTPUT_DIR"], str(run.proof_dir))
+        # Creusot's why3find step reads the crate-root verif/ tree; pointing
+        # OUTPUT_DIR at the run proof directory would hide the generated coma
+        # files from the prover, so the run relocates them after the fact.
+        self.assertNotIn("OUTPUT_DIR", run.environment)
 
     def test_kani_smoke_command_omits_unsupported_cargo_flags(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -495,12 +523,13 @@ class ResolutionTest(VerifierRunFixture):
 
         self.assertIn("verus", command)
         self.assertIn("verify", command)
-        # cargo-verus refuses --target and --output-json and rejects any
-        # Cargo-forwarded option after the target selector.
+        # cargo-verus refuses --target before the selector, rejects
+        # --output-json before `--`, and rejects any Cargo-forwarded option
+        # after the target selector. The machine-readable result is requested
+        # from the Verus binary after `--` (#222).
         self.assertNotIn("--target", command)
-        self.assertNotIn("--output-json", command)
+        self.assertEqual(command[-3:], ["--lib", "--", "--output-json"])
         self.assertIn('build.target="x86_64-unknown-linux-gnu"', command)
-        self.assertEqual(command[-1], "--lib")
         for flag in ("--manifest-path", "--package", "--target-dir", "--locked"):
             self.assertGreater(command.index("--lib"), command.index(flag))
 
@@ -547,6 +576,98 @@ class ResolutionTest(VerifierRunFixture):
             self.assertEqual(
                 verifier_run.validate_verifier_run(self.root, run.record_path), []
             )
+
+    def test_a_verified_build_publishes_run_linked_producer_provenance(self):
+        identity = {
+            "kind": "zipapp",
+            "product_name": "ligature",
+            "version": "1.6.7",
+            "verified": "true",
+            "interpreter_ok": True,
+            "content_hash": "sha256:" + "a" * 64,
+            "source_commit": "cafebabe",
+            "source_dirty": True,
+            "working_tree_diff_hash": "sha256:" + "b" * 64,
+            "verifier_matrix_error": None,
+            "matrix_evidence_errors": [],
+        }
+        with patch(
+            "verifier_run.adjudicator.current_identity", return_value=identity
+        ):
+            run = self.resolve("creusot", run_id="run-producer-provenance")
+            record = verifier_run.execute_verifier_run(self.fake_run(run))
+        path = run.run_root / verifier_run.PRODUCER_PROVENANCE_FILENAME
+        self.assertTrue(path.is_file())
+        payload = json.loads(path.read_text())
+        self.assertEqual(payload["product_version"], "1.6.7")
+        self.assertEqual(payload["content_hash"], identity["content_hash"])
+        self.assertEqual(payload["source_commit"], "cafebabe")
+        self.assertIs(payload["source_dirty"], True)
+        self.assertEqual(
+            payload["working_tree_diff_hash"], identity["working_tree_diff_hash"]
+        )
+        entries = {output["path"]: output["sha256"] for output in record["outputs"]}
+        self.assertEqual(
+            entries[verifier_run.PRODUCER_PROVENANCE_FILENAME],
+            verifier_run._sha256_file(path),
+        )
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+        exported = verifier_run_export.export_run(self.root, run.run_root)
+        self.assertEqual(exported["producer_version"], "1.6.7")
+        self.assertEqual(exported["producer"]["status"], "match")
+        report = verifier_run_export.check_run(self.root, run.run_root, exported)
+        self.assertEqual(report["overall"], "match")
+
+    def test_an_unattested_build_publishes_no_producer_provenance(self):
+        for identity in (
+            {
+                "kind": "source-checkout",
+                "product_name": "ligature",
+                "version": "1.6.7",
+                "verified": "unknown",
+                "interpreter_ok": True,
+                "content_hash": None,
+                "source_commit": None,
+                "source_dirty": None,
+                "working_tree_diff_hash": None,
+                "verifier_matrix_error": None,
+                "matrix_evidence_errors": [],
+            },
+            {
+                "kind": "zipapp",
+                "product_name": "ligature",
+                "version": "1.6.7",
+                "verified": "false",
+                "interpreter_ok": True,
+                "content_hash": "sha256:" + "c" * 64,
+                "source_commit": "cafebabe",
+                "source_dirty": False,
+                "working_tree_diff_hash": None,
+                "verifier_matrix_error": None,
+                "matrix_evidence_errors": [],
+            },
+        ):
+            with self.subTest(verified=identity["verified"]):
+                with patch(
+                    "verifier_run.adjudicator.current_identity",
+                    return_value=identity,
+                ):
+                    run = self.resolve(
+                        "creusot", run_id=f"run-unattested-{identity['verified']}"
+                    )
+                    record = verifier_run.execute_verifier_run(self.fake_run(run))
+                self.assertFalse(
+                    (run.run_root / verifier_run.PRODUCER_PROVENANCE_FILENAME).exists()
+                )
+                self.assertNotIn(
+                    verifier_run.PRODUCER_PROVENANCE_FILENAME,
+                    {output["path"] for output in record["outputs"]},
+                )
+                exported = verifier_run_export.export_run(self.root, run.run_root)
+                self.assertIsNone(exported["producer_version"])
+                self.assertEqual(exported["producer"]["status"], "unavailable")
 
     def test_kani_refuses_a_non_default_feature_set_it_cannot_pass(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -988,6 +1109,61 @@ class PathDependencyAndModuleTreeTest(VerifierRunFixture):
         self.assertIn("crates/demo/src/target.rs", run.input_hashes)
         self.assertNotIn("crates/demo/src/unused.rs", run.input_hashes)
 
+    def test_a_literal_path_attribute_is_followed_not_a_fallback(self):
+        # strip_noncode blanks a literal path's value; the non-literal guard
+        # used to match the closing `]` and fall back for every real #[path]
+        # module (chainlink #222).
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            source.read_text() + '\n#[path = "verif/spec.rs"]\nmod spec;\n'
+        )
+        spec = self.root / "crates/demo/src/verif/spec.rs"
+        spec.parent.mkdir(parents=True)
+        spec.write_text("pub fn nested() -> u32 { 1 }\n")
+        unreached = self.root / "crates/demo/src/unreached.rs"
+        unreached.write_text("pub fn unused() {}\n")
+
+        run = self.resolve(run_id="run-literal-path")
+
+        self.assertEqual(run.source_scan["mode"], "module-tree")
+        self.assertIn("crates/demo/src/verif/spec.rs", run.input_hashes)
+        self.assertNotIn("crates/demo/src/unreached.rs", run.input_hashes)
+
+    def test_mod_declarations_inside_a_verus_block_are_followed(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            "verus! {\n"
+            "mod target;\n"
+            "}\n"
+        )
+        target = self.root / "crates/demo/src/target.rs"
+        target.write_text("pub fn nested() -> u32 { 1 }\n")
+
+        run = self.resolve(run_id="run-verus-block-mod")
+
+        self.assertEqual(run.source_scan["mode"], "module-tree")
+        self.assertIn("crates/demo/src/target.rs", run.input_hashes)
+
+    def test_an_inline_module_inside_a_verus_block_uses_the_documented_fallback(self):
+        source = self.root / "crates/demo/src/lib.rs"
+        source.write_text(
+            "verus! {\n"
+            "mod inner {\n"
+            "    pub fn nested() -> u32 { 1 }\n"
+            "}\n"
+            "}\n"
+        )
+        extra = self.root / "crates/demo/src/unreached.rs"
+        extra.write_text("pub fn extra() {}\n")
+
+        run = self.resolve(run_id="run-verus-inline-mod")
+
+        self.assertIn(run.source_scan["mode"], ("directory-fallback", "mixed"))
+        self.assertIn(
+            "inline module", run.source_scan["fallbacks"][0]["reason"]
+        )
+        self.assertIn("crates/demo/src/unreached.rs", run.input_hashes)
+
     def test_registry_dependencies_are_not_walked_as_path_sources(self):
         package = {
             "name": "demo",
@@ -1093,6 +1269,348 @@ class ExecutionTest(VerifierRunFixture):
         # sees that directory's `.cargo/config.toml`.
         self.assertEqual(captured["workspace"], run.cwd)
         self.assertEqual(run.cwd, self.root / "crates/demo")
+
+    def test_creusot_relocates_generated_proof_artifacts_into_the_run_root(self):
+        run = self.resolve(run_id="run-creusot-relocate")
+
+        def fake_process(command, *, workspace, environment, timeout):
+            # cargo-creusot 0.16 writes to the crate-root verif/ tree that its
+            # why3find step reads, then the run moves the artifacts out.
+            generated = workspace / "verif" / "demo_rlib"
+            generated.mkdir(parents=True)
+            (generated / "increment.coma").write_text("coma\n")
+            proofs = workspace / "why3find.proofs"
+            proofs.mkdir()
+            (proofs / "verif.demo_rlib.increment.json").write_text("{}\n")
+            return 0, "Proved (verif/demo_rlib/increment.coma)\n", "", False
+
+        with patch("verifier_run._run_process", side_effect=fake_process):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "completed")
+        self.assertIn(
+            "proof/verif/demo_rlib/increment.coma",
+            [output["path"] for output in record["outputs"]],
+        )
+        self.assertIn(
+            "proof/why3find.proofs/verif.demo_rlib.increment.json",
+            [output["path"] for output in record["outputs"]],
+        )
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
+
+    def _creusot_ok_process(self, command, *, workspace, environment, timeout):
+        generated = workspace / "verif" / "demo_rlib"
+        generated.mkdir(parents=True)
+        (generated / "increment.coma").write_text("coma\n")
+        return 0, "Proved\n", "", False
+
+    def test_creusot_refuses_when_crate_local_output_already_exists(self):
+        run = self.resolve(run_id="run-creusot-preexisting")
+        stale = self.root / "crates/demo/verif/demo_rlib"
+        stale.mkdir(parents=True)
+        (stale / "old.coma").write_text("old\n")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(caught.exception.code, "creusot-output-exists")
+        self.assertTrue((stale / "old.coma").is_file())
+        # A refusal leaves nothing behind, so the same run id can be retried.
+        self.assertFalse(run.run_root.exists())
+        self.assertTrue(self._lock_is_free(run))
+
+    def test_creusot_refuses_an_unmapped_target_kind(self):
+        run = self.resolve(run_id="run-creusot-kind")
+        odd = dataclasses.replace(run, target_kind="proc-macro")
+
+        with self.assertRaises(verifier_run.VerifierRunError) as caught:
+            verifier_run._creusot_generated_paths(odd)
+
+        self.assertEqual(caught.exception.code, "creusot-target-kind-unsupported")
+
+    def test_concurrent_creusot_runs_on_one_crate_are_serialised(self):
+        first = self.fake_run(self.resolve(run_id="run-creusot-lock-a"))
+        second = self.fake_run(self.resolve(run_id="run-creusot-lock-b"))
+        guard = threading.Lock()
+        state = {"active": 0, "overlap": False}
+
+        def fake_process(command, *, workspace, environment, timeout):
+            with guard:
+                state["active"] += 1
+                state["overlap"] = state["overlap"] or state["active"] > 1
+            try:
+                time.sleep(0.2)
+                return self._creusot_ok_process(
+                    command, workspace=workspace, environment=environment, timeout=timeout
+                )
+            finally:
+                with guard:
+                    state["active"] -= 1
+
+        with patch("verifier_run._run_process", side_effect=fake_process):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                records = list(
+                    pool.map(verifier_run.execute_verifier_run, (first, second))
+                )
+
+        self.assertFalse(state["overlap"])
+        self.assertEqual([r["status"] for r in records], ["completed", "completed"])
+        for record in records:
+            self.assertIn(
+                "proof/verif/demo_rlib/increment.coma",
+                [output["path"] for output in record["outputs"]],
+            )
+
+    def test_a_failed_relocation_publishes_a_failed_record(self):
+        run = self.resolve(run_id="run-creusot-move-fails")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process), patch(
+            "verifier_run.shutil.move", side_effect=OSError("cross-device")
+        ):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertTrue(record["reason"].startswith("could not relocate Creusot outputs"))
+        self.assertNotIn("exited None", record["reason"])
+        # Leftovers are cleaned so the next run is not refused.
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertTrue(self._lock_is_free(run))
+
+    def _lock_is_free(self, run):
+        done = threading.Event()
+
+        def take():
+            with verifier_run._creusot_crate_lock(run):
+                done.set()
+
+        worker = threading.Thread(target=take, daemon=True)
+        worker.start()
+        return done.wait(5)
+
+    def test_a_waiting_creusot_run_revalidates_its_inputs_after_the_lock(self):
+        first = self.resolve(run_id="run-creusot-wait-a")
+        second = self.fake_run(self.resolve(run_id="run-creusot-wait-b"))
+        outcome = {}
+
+        def attempt():
+            try:
+                outcome["record"] = verifier_run.execute_verifier_run(second)
+            except verifier_run.VerifierRunError as exc:
+                outcome["error"] = exc
+
+        with verifier_run._creusot_crate_lock(first):
+            worker = threading.Thread(target=attempt)
+            worker.start()
+            time.sleep(0.3)
+            lockfile = self.root / "crates/demo/Cargo.lock"
+            lockfile.write_text(lockfile.read_text() + "# edited while queued\n")
+        worker.join(30)
+
+        self.assertIn("error", outcome)
+        self.assertEqual(outcome["error"].code, "input-changed")
+
+    def test_an_interrupted_creusot_run_cleans_its_crate_local_output(self):
+        run = self.resolve(run_id="run-creusot-interrupt")
+
+        def interrupted(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").mkdir()
+            raise KeyboardInterrupt
+
+        with patch("verifier_run._run_process", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                verifier_run.execute_verifier_run(run)
+
+        self.assertFalse((self.root / "crates/demo/verif/demo_rlib").exists())
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
+        self.assertTrue(self._lock_is_free(run))
+        # The aborted run keeps its .incomplete root as evidence; the crate
+        # itself is usable again under a new run id.
+        self.assertTrue((run.run_root / ".incomplete").is_file())
+        again = self.fake_run(self.resolve(run_id="run-creusot-after-interrupt"))
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            self.assertEqual(verifier_run.execute_verifier_run(again)["status"], "completed")
+
+    def test_a_dangling_symlink_at_the_output_path_is_refused(self):
+        run = self.resolve(run_id="run-creusot-symlink")
+        link = self.root / "crates/demo/verif/demo_rlib"
+        link.symlink_to(self.root / "does-not-exist")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(caught.exception.code, "creusot-output-exists")
+        self.assertTrue(link.is_symlink())
+
+    def test_a_real_flock_error_is_not_reported_as_contention(self):
+        run = self.resolve(run_id="run-creusot-enolck")
+        started = time.monotonic()
+        with patch("verifier_run.fcntl.flock", side_effect=OSError(37, "No locks available")):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                with verifier_run._creusot_crate_lock(run, wait=30):
+                    pass
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
+        self.assertIn("No locks available", str(caught.exception))
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_an_oserror_inside_the_lock_is_not_reported_as_a_lock_error(self):
+        run = self.resolve(run_id="run-creusot-body-error")
+        with self.assertRaises(OSError) as caught:
+            with verifier_run._creusot_crate_lock(run):
+                raise OSError(28, "No space left on device")
+        self.assertNotIsInstance(caught.exception, verifier_run.VerifierRunError)
+        self.assertIn("No space left", str(caught.exception))
+
+    def test_a_short_timeout_still_waits_at_least_the_default(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-wait-floor"))
+        seen = {}
+
+        @contextlib.contextmanager
+        def spy(spied_run, *, wait=None):
+            seen["wait"] = wait
+            yield
+
+        with patch("verifier_run._creusot_crate_lock", spy), patch(
+            "verifier_run._run_process", side_effect=self._creusot_ok_process
+        ):
+            verifier_run.execute_verifier_run(run, timeout=60)
+
+        self.assertEqual(seen["wait"], verifier_run.CREUSOT_LOCK_WAIT_SECONDS)
+
+    def test_an_unremovable_leftover_is_named_in_the_failed_record(self):
+        run = self.resolve(run_id="run-creusot-stuck")
+
+        with patch("verifier_run._run_process", side_effect=self._creusot_ok_process), patch(
+            "verifier_run.shutil.move", side_effect=OSError("cross-device")
+        ), patch("verifier_run.shutil.rmtree", side_effect=OSError("read-only")):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("could not be removed", record["reason"])
+        self.assertIn("demo_rlib", record["reason"])
+
+    def test_a_non_directory_output_that_cannot_be_removed_is_not_called_removed(self):
+        run = self.resolve(run_id="run-creusot-file-stuck")
+
+        def writes_a_file(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").write_text("not a directory\n")
+            return 0, "Proved\n", "", False
+
+        real_remove = verifier_run._remove_path
+
+        def stuck_remove(path):
+            # The non-directory output cannot be removed (read-only crate).
+            return False if path.name == "why3find.proofs" else real_remove(path)
+
+        with patch("verifier_run._run_process", side_effect=writes_a_file), patch(
+            "verifier_run._remove_path", side_effect=stuck_remove
+        ):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertNotIn("was removed", record["reason"])
+        self.assertIn("could not be removed", record["reason"])
+
+    def test_an_uninspectable_leftover_counts_as_not_removed(self):
+        target = self.root / "crates/demo/verif/demo_rlib"
+        target.mkdir(parents=True)
+        with patch("verifier_run.shutil.rmtree", side_effect=OSError("denied")):
+            self.assertFalse(verifier_run._remove_path(target))
+        with patch("verifier_run.os.lstat", side_effect=PermissionError("denied")), patch(
+            "verifier_run.shutil.rmtree"
+        ):
+            self.assertFalse(verifier_run._remove_path(target))
+
+    def test_an_interrupt_names_a_leftover_it_could_not_remove(self):
+        run = self.resolve(run_id="run-creusot-interrupt-stuck")
+
+        def interrupted(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            raise KeyboardInterrupt
+
+        stderr = io.StringIO()
+        with patch("verifier_run._run_process", side_effect=interrupted), patch(
+            "verifier_run.shutil.rmtree", side_effect=OSError("read-only")
+        ), patch("sys.stderr", stderr):
+            with self.assertRaises(KeyboardInterrupt):
+                verifier_run.execute_verifier_run(run)
+
+        self.assertIn("will block the next run", stderr.getvalue())
+
+    def test_the_lock_wait_follows_the_run_timeout(self):
+        run = self.fake_run(self.resolve(run_id="run-creusot-wait-timeout"))
+        seen = {}
+
+        @contextlib.contextmanager
+        def spy(spied_run, *, wait=None):
+            seen["wait"] = wait
+            yield
+
+        with patch("verifier_run._creusot_crate_lock", spy), patch(
+            "verifier_run._run_process", side_effect=self._creusot_ok_process
+        ):
+            verifier_run.execute_verifier_run(run, timeout=7200)
+
+        self.assertEqual(seen["wait"], 7500)
+
+    def test_a_non_directory_creusot_output_fails_the_run_and_is_removed(self):
+        run = self.resolve(run_id="run-creusot-file-output")
+
+        def writes_a_file(command, *, workspace, environment, timeout):
+            self._creusot_ok_process(
+                command, workspace=workspace, environment=environment, timeout=timeout
+            )
+            (workspace / "why3find.proofs").write_text("not a directory\n")
+            return 0, "Proved\n", "", False
+
+        with patch("verifier_run._run_process", side_effect=writes_a_file):
+            record = verifier_run.execute_verifier_run(run)
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("non-directory Creusot output", record["reason"])
+        self.assertFalse((self.root / "crates/demo/why3find.proofs").exists())
+
+    def test_the_lock_wait_is_bounded(self):
+        first = self.resolve(run_id="run-creusot-wait-bound-a")
+        second = self.resolve(run_id="run-creusot-wait-bound-b")
+
+        with verifier_run._creusot_crate_lock(first):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                with verifier_run._creusot_crate_lock(second, wait=0.3):
+                    pass
+
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
+
+    def test_a_loose_existing_lock_directory_is_tightened(self):
+        run = self.resolve(run_id="run-creusot-lock-mode")
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        lock_dir = base / f"ligature-locks-{os.getuid()}"
+        lock_dir.mkdir()
+        lock_dir.chmod(0o777)
+
+        with patch("verifier_run.tempfile.gettempdir", return_value=str(base)):
+            with verifier_run._creusot_crate_lock(run):
+                pass
+
+        self.assertEqual(lock_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_an_unusable_lock_directory_is_a_refusal_not_a_traceback(self):
+        run = self.resolve(run_id="run-creusot-lock-dir")
+        with patch("verifier_run.os.open", side_effect=PermissionError("denied")):
+            with self.assertRaises(verifier_run.VerifierRunError) as caught:
+                verifier_run.execute_verifier_run(run)
+        self.assertEqual(caught.exception.code, "creusot-lock-unavailable")
 
     def test_kani_runs_in_the_crate_dir_and_pins_its_cargo_config(self):
         (self.root / "ci/manifest/WP-DEMO.json").write_text(
@@ -2278,6 +2796,131 @@ class ExecutionTest(VerifierRunFixture):
         self.assertTrue(any("input crates/demo/src/lib.rs changed" in error for error in errors), errors)
 
 
+class VerusMachineReadableResultTest(VerifierRunFixture):
+    """A Verus run publishes the --output-json crate document (#222)."""
+
+    def prepare_verus(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+
+    def execute_verus(self, run_id, *, stdout=None):
+        self.prepare_verus()
+        run = self.fake_run(
+            verifier_run.resolve_verifier_run(
+                self.root, "WP-DEMO", "verus", run_id=run_id
+            )
+        )
+        if stdout is None:
+            return run, verifier_run.execute_verifier_run(run)
+        with patch(
+            "verifier_run._run_process", return_value=(0, stdout, "", False)
+        ):
+            return run, verifier_run.execute_verifier_run(run)
+
+    def test_the_run_captures_the_crate_document_as_a_hashed_output(self):
+        run, record = self.execute_verus("run-verus-result")
+
+        self.assertEqual(record["status"], "completed")
+        outputs = {output["path"]: output["sha256"] for output in record["outputs"]}
+        self.assertIn("proof/verus.json", outputs)
+        self.assertEqual(
+            outputs["proof/verus.json"],
+            verifier_run._sha256_file(run.proof_dir / "verus.json"),
+        )
+        document = json.loads((run.proof_dir / "verus.json").read_text())
+        # The fake emits the toolchain document first and the crate document
+        # last; only the crate document is retained.
+        self.assertEqual(document["verus"]["version"], "test-crate")
+        self.assertEqual(document["func-details"], {"demo::run": {}})
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_two_concatenated_documents_keep_the_last_crate_document(self):
+        run, record = self.execute_verus(
+            "run-verus-two-documents", stdout=_verus_json_stream("real-crate")
+        )
+
+        self.assertEqual(record["status"], "completed")
+        document = json.loads((run.proof_dir / "verus.json").read_text())
+        self.assertEqual(document["verus"]["version"], "real-crate")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_a_completed_run_without_a_json_document_fails(self):
+        run, record = self.execute_verus(
+            "run-verus-no-json",
+            stdout="verification results:: 3 verified, 0 errors\n",
+        )
+
+        self.assertEqual(record["status"], "failed")
+        self.assertIn("--output-json", record["reason"])
+        self.assertIn("proof/verus.json", record["reason"])
+        # A failed run is explained by its reason; --check must not pile a
+        # misleading missing-output error on top (review of #222).
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertFalse(
+            any("no hashed proof/verus.json output" in error for error in errors),
+            errors,
+        )
+
+    def test_check_rejects_a_verus_record_without_the_hashed_output(self):
+        run, record = self.execute_verus(
+            "run-verus-output-removed", stdout=_verus_json_stream()
+        )
+        record["outputs"] = [
+            output
+            for output in record["outputs"]
+            if output["path"] != "proof/verus.json"
+        ]
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+
+        self.assertTrue(
+            any("no hashed proof/verus.json output" in error for error in errors),
+            errors,
+        )
+
+    def test_check_rejects_a_dropped_offline_locked_selector_or_feature_flag(self):
+        run, record = self.execute_verus(
+            "run-verus-strict-flags", stdout=_verus_json_stream()
+        )
+        for flag in ("--offline", "--locked", "--lib", "--no-default-features"):
+            with self.subTest(flag=flag):
+                tampered = copy.deepcopy(record)
+                command = tampered["configuration"]["command"]
+                command.remove(flag)
+                run.record_path.write_text(
+                    json.dumps(tampered, indent=2, sort_keys=True) + "\n"
+                )
+                errors = verifier_run.validate_verifier_run(
+                    self.root, run.record_path
+                )
+                self.assertTrue(
+                    any(
+                        "does not pin the verus command builder's flags exactly"
+                        in error
+                        for error in errors
+                    ),
+                    errors,
+                )
+
+    def test_a_caller_supplied_output_json_is_reserved(self):
+        self.prepare_verus()
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.resolve_verifier_run(
+                self.root,
+                "WP-DEMO",
+                "verus",
+                run_id="run-verus-reserved",
+                extra_args=("--output-json",),
+            )
+        self.assertEqual(raised.exception.code, "output-json-reserved")
+
+
 class NoVerificationEvidenceTest(VerifierRunFixture):
     """A verifier run that checked nothing must not be completed evidence (#243)."""
 
@@ -2357,7 +3000,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
     def test_a_clean_verus_run_still_completes(self):
         run, record = self.execute_verus(
             "run-clean-verus",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
 
         self.assertEqual(record["status"], "completed")
@@ -2373,7 +3016,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
         # completed; the recorded tail alone must make --check fail it.
         run, record = self.execute_verus(
             "run-legacy-warning",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
         self.assertEqual(record["status"], "completed")
         record["process"]["stderr_tail"] = self.WARNING
@@ -2393,7 +3036,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
     def test_check_rejects_the_structured_flag_without_the_warning_text(self):
         run, record = self.execute_verus(
             "run-flag-no-warning",
-            stdout="verification results:: 3 verified, 0 errors\n",
+            stdout=_verus_json_stream(),
         )
         self.assertEqual(record["status"], "completed")
         record["process"]["stderr_tail"] = ""
@@ -2428,7 +3071,7 @@ class NoVerificationEvidenceTest(VerifierRunFixture):
 
         with patch(
             "verifier_run._run_process",
-            return_value=(0, "verification results:: 1 verified, 0 errors\n", "", False),
+            return_value=(0, _verus_json_stream(), "", False),
         ), redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
             code = verifier_run.main(
                 [
@@ -2729,17 +3372,72 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
         return code, json.loads(out.getvalue())
 
     def test_exact_supported_version_is_recorded_and_revalidates(self):
-        executable = self.install_version_probe("cargo-creusot 0.12.0-dev")
+        executable = self.install_version_probe("cargo-creusot 0.16.0")
         self.declare_backend("creusot", f"{executable} creusot version")
 
         run = self.fake_run(self.resolve(run_id="run-version-ok"))
         self.assertIsNone(run.verifier_version_problem)
-        self.assertEqual(run.verifier_version, "0.12.0-dev")
+        self.assertEqual(run.verifier_version, "0.16.0")
 
         record = verifier_run.execute_verifier_run(run)
-        self.assertEqual(record["verifier_version"], "0.12.0-dev")
+        self.assertEqual(record["verifier_version"], "0.16.0")
         self.assertEqual(
             verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+    def test_kani_068_release_banner_is_supported_and_067_is_refused(self):
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="kani_demo", features=()))
+        )
+        executable = self.install_version_probe(
+            "Kani Rust Verifier 0.68.0 (cargo plugin)\nCBMC 6.11.0",
+            name="cargo-kani",
+        )
+        self.declare_backend("kani", f"{executable} --version")
+
+        run = self.resolve("kani", run_id="run-kani-version-ok")
+        self.assertIsNone(run.verifier_version_problem)
+        self.assertEqual(run.verifier_version, "0.68.0")
+        record = verifier_run.execute_verifier_run(self.fake_run(run))
+        self.assertEqual(record["verifier_version"], "0.68.0")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        old = self.install_version_probe(
+            "Kani Rust Verifier 0.67.0 (cargo plugin)\nCBMC 6.8.0",
+            name="cargo-kani",
+        )
+        self.declare_backend("kani", f"{old} --version")
+        stale = self.resolve("kani", run_id="run-kani-version-stale")
+        self.assertEqual(
+            stale.verifier_version_problem["code"], "verifier-version-unsupported"
+        )
+        with self.assertRaises(verifier_run.VerifierRunError) as raised:
+            verifier_run.execute_verifier_run(
+                stale, runner=lambda *_args, **_kwargs: self.fail("must not execute")
+            )
+        self.assertEqual(raised.exception.code, "verifier-version-unsupported")
+        self.assertIn("0.67.0", raised.exception.message)
+        self.assertIn("0.68.0", raised.exception.message)
+
+
+    def test_old_version_record_is_rejected_as_stale(self):
+        executable = self.install_version_probe("cargo-creusot 0.16.0")
+        self.declare_backend("creusot", f"{executable} creusot version")
+
+        run = self.fake_run(self.resolve(run_id="run-version-old-record"))
+        record = verifier_run.execute_verifier_run(run)
+        record["verifier_version"] = "0.12.0-dev"
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "records verifier version '0.12.0-dev', which is not a supported pin" in error
+                for error in errors
+            ),
+            errors,
         )
 
     def test_unsupported_version_refuses_before_executing_and_dry_run_warns(self):
@@ -2797,6 +3495,54 @@ class VerifierVersionEnforcementTest(VerifierRunFixture):
             )
         )
 
+    def test_a_verus_record_with_the_previous_pin_is_rejected_as_stale(self):
+        # Moving the stable slot to 0.2026.12.06.d8ac11a must not leave an
+        # older 0.2026.05.24.ecee80a record silently accepted.
+        (self.root / "ci/manifest/WP-DEMO.json").write_text(
+            json.dumps(_manifest(harness="verus", features=()))
+        )
+        executable = self.install_version_probe(
+            "Verus\n"
+            "  Version: 0.2026.12.06.d8ac11a\n"
+            "  Profile: release\n"
+            "  Platform: linux_x86_64\n"
+            "  Toolchain: 1.100.1-x86_64-unknown-linux-gnu\n",
+            name="verus",
+        )
+        self.declare_backend("verus", f"{executable} --version")
+
+        run = self.fake_run(
+            self.resolve(verifier="verus", run_id="run-verus-stale-pin")
+        )
+        record = verifier_run.execute_verifier_run(run)
+        self.assertEqual(record["verifier_version"], "0.2026.12.06.d8ac11a")
+        self.assertEqual(
+            verifier_run.validate_verifier_run(self.root, run.record_path), []
+        )
+
+        record["verifier_version"] = "0.2026.05.24.ecee80a"
+        run.record_path.write_text(json.dumps(record, indent=2, sort_keys=True) + "\n")
+        errors = verifier_run.validate_verifier_run(self.root, run.record_path)
+        self.assertTrue(
+            any(
+                "not a supported pin" in error
+                and "0.2026.05.24.ecee80a" in error
+                for error in errors
+            ),
+            errors,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_crate_verus_document_requires_both_keys_and_keeps_the_release():
+    import verifier_run
+
+    release = {"version": "0.2026.12.06.d8ac11a"}
+    toolchain = {"verus": release, "func-details": {}}
+    crate = {"verification-results": {}, "func-details": {"f": {}}}
+    assert verifier_run._crate_verus_document([toolchain, {"note": 1}]) is None
+    merged = verifier_run._crate_verus_document([toolchain, crate])
+    assert merged["verus"] == release and merged["func-details"] == {"f": {}}

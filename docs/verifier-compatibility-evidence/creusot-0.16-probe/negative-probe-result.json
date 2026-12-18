@@ -1,0 +1,14 @@
+{
+  "probe": "creusot-0.16.0-negative",
+  "upstream_tag": "v0.16.0",
+  "upstream_commit": "bd2a1c60706e73bbf0ab720f2399467d5d22ec8c",
+  "workdir": "/tmp/opencode/creusot-probe-016/negative",
+  "wrapper": "/nix/store/3hc4m7904xyyljk1kzgxgciar7mcflv3-creusot-wrapped",
+  "rust": "nightly-2026-10-26",
+  "result": "failed-as-expected",
+  "expected_verdict": "proof failed for a deliberately false postcondition",
+  "observed_verdict": "Goal Coma.vc_wrong_increment: ✘ (1/2); Error: 1 unproved file; Error: 'why3find prove' failed",
+  "exit_code": 1,
+  "command": "cargo-creusot creusot -- --locked --offline",
+  "production_claim": false
+}

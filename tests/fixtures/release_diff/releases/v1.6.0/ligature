@@ -1,0 +1,5 @@
+#!/bin/sh
+# Test-only fake release binary (chainlink #227). Prints canned check JSON.
+set -eu
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 "$here/../../fake_ligature.py" "$here" "$@"

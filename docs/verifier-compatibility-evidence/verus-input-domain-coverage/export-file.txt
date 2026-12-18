@@ -1,0 +1,2 @@
+copied.export: data
+-rw-rw-r-- 1 goya goya 4442 Nov 25 07:10 copied.export

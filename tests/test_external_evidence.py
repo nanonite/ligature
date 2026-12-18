@@ -254,6 +254,20 @@ class ExternalEvidenceIntakeTest(ExternalEvidenceWorkspace):
         self.assertEqual(scope["statistical_confidence"], "0.99")
         self.assertRegex(scope["external_result_sha256"], r"^sha256:[a-f0-9]{64}$")
 
+    def test_descriptor_load_failure_carries_its_cause_into_the_refusal(self):
+        # chainlink #251: falling back to descriptor=None must not lose why
+        # the descriptor could not be loaded.
+        self.write_result()
+        broken = self.root / "project-descriptor.json"
+        broken.write_text("{ not json\n")
+        with self.assertRaises(ProjectDescriptorError) as expected:
+            load_project_descriptor(broken)
+
+        with self.assertRaises(InvalidRecordInput) as caught:
+            self.record()
+        self.assertIn("cannot read the project descriptor", str(caught.exception))
+        self.assertIn(str(expected.exception), str(caught.exception))
+
     def test_g14_re_reads_a_fresh_result_without_findings(self):
         self.write_result()
         self.record()

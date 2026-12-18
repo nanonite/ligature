@@ -262,6 +262,22 @@ def _did_you_mean(
     return f"; did you mean {', '.join(clauses)}?" if clauses else ""
 
 
+def _error_json_path(error) -> str:
+    """The violation's JSON path in one fixed format: ``$`` then ``.key`` for
+    an object key and ``[n]`` for an array index.
+
+    Built here from ``absolute_path`` rather than taken from jsonschema's
+    ``error.json_path``, whose rendering of keys that are not plain
+    identifiers (``clusters['crypto-mixed']`` against ``clusters.crypto-mixed``)
+    differs between 4.x releases, so the same descriptor error would read
+    differently depending on the installed library (chainlink #282). The
+    format matches `_schema_property_paths` and the `propertyNames` branch."""
+    return "$" + "".join(
+        f"[{part}]" if isinstance(part, int) else f".{part}"
+        for part in error.absolute_path
+    )
+
+
 def _diagnostic_line(error, property_paths: list[tuple[str, str]]) -> str:
     """One actionable line for a schema violation: the offending value's
     JSON path, what was wrong, the permitted alternatives, and -- when the
@@ -275,7 +291,7 @@ def _diagnostic_line(error, property_paths: list[tuple[str, str]]) -> str:
     unexpected key buried in prose, propertyNames reports the containing
     object with the offending key as its "instance", and the if/then/else
     guard prints the entire descriptor as the "instance"."""
-    path = error.json_path
+    path = _error_json_path(error)
     validator_name = error.validator
     schema = error.schema if isinstance(error.schema, dict) else {}
     if "propertyNames" in error.schema_path:
@@ -566,6 +582,73 @@ def bridge_dirs_for_descriptor(descriptor: dict, workspace: Path) -> list[Path]:
 
 def protocol_debt_dirs_for_descriptor(descriptor: dict, workspace: Path) -> list[Path]:
     return [protocol_debt_dir_for(crate, workspace) for crate in descriptor["crates"]]
+
+
+def crate_directories_by_identifier(descriptor: dict) -> dict[str, tuple[str, ...]]:
+    """Map each crate-directory basename (Cargo's ``-`` -> ``_``) to its dirs.
+
+    ``run-verifier`` resolves a work-package manifest's ``functions[]``
+    first path segment against this map; the same derivation is used by
+    ``validate-work-package`` and ``doctor`` so all three report the same
+    identifier (chainlink #222).
+    """
+    by_identifier: dict[str, list[str]] = {}
+    for crate in descriptor.get("crates") or []:
+        if not isinstance(crate, dict):
+            continue
+        crate_dir = crate.get("crate_dir")
+        if not isinstance(crate_dir, str) or not crate_dir.strip():
+            continue
+        canonical = PurePosixPath(crate_dir.strip()).as_posix()
+        identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
+        if identifier:
+            by_identifier.setdefault(identifier, []).append(canonical)
+    return {
+        identifier: tuple(sorted(directories))
+        for identifier, directories in by_identifier.items()
+    }
+
+
+def unresolved_manifest_crate_identifiers(
+    manifest: dict, descriptor: dict
+) -> list[tuple[str, str]]:
+    """Return ``(function, identifier)`` pairs no descriptor crate normalizes to.
+
+    ``run-verifier`` accepts the literal first path segment of a manifest
+    function only when it equals a descriptor ``crates[].crate_dir`` basename
+    (``rust/swisstable-verus-core`` -> ``swisstable_verus_core``). A manifest
+    whose functions are concept/type names (``ControlBytes::is_empty``) is a
+    Stage 7 input ``run-verifier`` cannot resolve, so this is a check/doctor
+    finding rather than a refusal discovered at run time (chainlink #222).
+    A single-crate workspace declared at the workspace root (``crate_dir``
+    ``"."``) is exempt: its function identifiers name the package/target, not
+    a directory basename.
+    """
+    # Only manifests that run through run-verifier (a Creusot, Verus or Kani
+    # guarantee) need crate-qualified functions; other manifests keep the
+    # documented module-path shape.
+    guarantees = (manifest.get("definition_of_done") or {}).get("provided_guarantees")
+    if not any(
+        isinstance(guarantee, dict)
+        and isinstance(guarantee.get("harness"), str)
+        and (
+            guarantee["harness"] in ("creusot", "verus", "kani")
+            or guarantee["harness"].startswith("kani_")
+        )
+        for guarantee in (guarantees if isinstance(guarantees, list) else [])
+    ):
+        return []
+    declared = crate_directories_by_identifier(descriptor)
+    all_directories = {directory for matches in declared.values() for directory in matches}
+    unresolved: list[tuple[str, str]] = []
+    for function in manifest.get("functions") or []:
+        if not isinstance(function, str):
+            continue
+        identifier = function.split("::", 1)[0]
+        if identifier in declared or all_directories == {"."}:
+            continue
+        unresolved.append((function, identifier))
+    return unresolved
 
 
 def evidence_dir_for(workspace: Path) -> Path:

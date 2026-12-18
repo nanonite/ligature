@@ -1,0 +1,106 @@
+# Ligature read-only surfaces re-checked against the new Verus pin, 2026-12-11
+# The matrix sha256 is elided: it changes whenever this evidence file's own
+# hash changes. The command prints the current value. The toolchain-show
+# excerpt lists the five evidence items present when it was captured; the
+# current matrix entry carries ten (the README and end-to-end items were
+# added after the capture).
+
+$ python3 scripts/pipeline.py version   (matrix line only)
+  verifier matrix: ligature.verifier-compatibility-matrix.v1 (matrix 1.0, 3/4 tested, sha256:<matrix>)
+
+$ python3 scripts/pipeline.py toolchain list --verbose   (Verus row)
+  verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux: verus 0.2026.12.06.d8ac11a; rust 1.100.1; linux/x86_64; status=tested; selectable=true; coverage=intake:true,synthetic:true,project-level:false
+    evidence: synthetic (verus-0.2026.12.06.d8ac11a-positive-json: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stdout.json), synthetic (verus-0.2026.12.06.d8ac11a-negative-json: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stdout.json), synthetic (verus-0.2026.12.06.d8ac11a-negative-stderr: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stderr.txt), intake-only (verus-0.2026.12.06.d8ac11a-versions: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/versions.txt), intake-only (verus-0.2026.12.06.d8ac11a-upstream-pins: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/upstream-pins.txt), intake-only (verus-0.2026.12.06.d8ac11a-readme: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/README.md), synthetic (verus-0.2026.12.06.d8ac11a-probe-source: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/probe.rs), synthetic (verus-0.2026.12.06.d8ac11a-positive-stderr: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stderr.txt), synthetic (verus-0.2026.12.06.d8ac11a-ligature-e2e: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-end-to-end.txt), intake-only (verus-0.2026.12.06.d8ac11a-ligature-surfaces: docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-surfaces.txt)
+    source identity: sha256:d683060a55aa490a1b008eebea73423f53be9c30e541e438e0c4647f23f2b1ca; nix lock: sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91
+    exclusion: Synthetic and intake-path evidence only; no production source proof.
+    exclusion: The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.
+    exclusion: The stable release has no prose release-notes body; CLI and output changes were reviewed from the tag comparison and source, not from publisher notes.
+    exclusion: The positive probe is a synthetic proof function; the negative control demonstrates failure detection, not coverage.
+$ python3 scripts/pipeline.py toolchain show verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux
+Ligature tested toolchain verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux
+  matrix: ligature.verifier-compatibility-matrix.v1 1.0 (sha256:<matrix>)
+  entry: verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux
+  verifier: verus 0.2026.12.06.d8ac11a
+  rust: 1.100.1 (rustc 1.100.1, 20ddd0171)
+  platform: linux/x86_64 (x86_64-unknown-linux-gnu)
+  pair: not-applicable
+  source identity: sha256:d683060a55aa490a1b008eebea73423f53be9c30e541e438e0c4647f23f2b1ca
+  nix lock: sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91
+  nix input nixpkgs: github:NixOS/nixpkgs?rev=b77b3de8775677f84492abe84635f87b0e153f0f -> b77b3de8775677f84492abe84635f87b0e153f0f (sha256-nOesoDCiXcUftqbRBMz9tt4blI5PvljMWbm3kuCA+0s=)
+  evidence: synthetic verus-0.2026.12.06.d8ac11a-positive-json (docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stdout.json sha256:3a98ebe0f620279e7efe1b14923c4fd25abe56dfc12bfb3148cf0e382ff27cab)
+  evidence: synthetic verus-0.2026.12.06.d8ac11a-negative-json (docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stdout.json sha256:eed1f6a902423f4f7731ce42a5208b886bba7a77f42d9a8cf27aee37758f6920)
+  evidence: synthetic verus-0.2026.12.06.d8ac11a-negative-stderr (docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stderr.txt sha256:0802702f75750a991cdbed30c7ea8b39158ddb55cd7b4cf63ef9852d9a695020)
+  evidence: intake-only verus-0.2026.12.06.d8ac11a-versions (docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/versions.txt sha256:3f2666124c222e41521d28166916a9ad6c708518f85fcaaf81e3f2d5a9513c0c)
+  evidence: intake-only verus-0.2026.12.06.d8ac11a-upstream-pins (docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/upstream-pins.txt sha256:fda548b59ff17aedd8efa09e649e9636f4ecf69f5cc13ab63469331265f919a3)
+  exclusion: Synthetic and intake-path evidence only; no production source proof.
+  exclusion: The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.
+  exclusion: The stable release has no prose release-notes body; CLI and output changes were reviewed from the tag comparison and source, not from publisher notes.
+  exclusion: The positive probe is a synthetic proof function; the negative control demonstrates failure detection, not coverage.
+
+
+$ python3 scripts/pipeline.py toolchain plan --entry verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux --json
+  "entry": "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux",
+  "lock_id": "sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91",
+  "toolchain": {
+    "primary": {
+      "name": "verus",
+      "version": "0.2026.12.06.d8ac11a"
+    },
+    "rust": {
+      "commit": "20ddd0171",
+      "rustc": "1.100.1",
+      "toolchain": "1.100.1"
+    },
+    "solvers": [],
+    "supporting_tools": []
+  },
+  "verifier": "verus"
+}
+
+$ python3 scripts/pipeline.py toolchain lock --entry verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux   (identity fields)
+  "lock_id": "sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91",
+  "entry_id": "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux",
+  "lock_id": "sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91",
+  "source_identity": "sha256:d683060a55aa490a1b008eebea73423f53be9c30e541e438e0c4647f23f2b1ca",
+  "store": null,
+
+$ python3 scripts/pipeline.py --workspace /tmp/ligature-verus-e2e toolchain check --json
+{"format": "ligature.toolchain-check.v1", "state": "ok", "errors": [], "selection_count": 1}
+
+$ python3 scripts/pipeline.py --workspace /tmp/ligature-verus-e2e doctor   (verifier lines)
+  verus: supported -- verus 0.2026.12.06.d8ac11a from /tmp/verus-new/verus-x86-linux/verus matches supported matrix entry verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux
+  verifier versions: ok
+
+$ python3 scripts/verifier_run_export.py export --workspace /tmp/ligature-verus-e2e --run ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive
+artifact_id: sha256:91aa2ecfff69ae90ae526f6689324d9da493280e85251ee5d221f13ea4d531e7
+verifier: verus
+verifier_version: 0.2026.12.06.d8ac11a
+toolchain: 1.100.1
+producer_version: None
+
+$ python3 scripts/verifier_run_export.py check --workspace /tmp/ligature-verus-e2e --run ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive --expected /tmp/e2e-export.json
+MATCH: sha256:91aa2ecfff69ae90ae526f6689324d9da493280e85251ee5d221f13ea4d531e7 (run.json sha256:45833a9a59c8d5b6a9bf93c133b723a104a7017a75dc7835a5ea700f5f5866ca)
+  record: match
+  artifact: match
+  configuration: match
+  lockfile: match crates/demo/Cargo.lock
+  input: match /home/goya/.cargo/bin/rustup
+  input: match ci/manifest/WP-DEMO.json
+  input: match ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-positive/config/cargo-config.toml
+  input: match crates/demo/Cargo.lock
+  input: match crates/demo/Cargo.toml
+  input: match crates/demo/src/lib.rs
+  input: match project-descriptor.json
+  output: match proof/verus.json
+  producer_provenance: unavailable -- the record has no run-linked producer-provenance.json output; no producer identity is available
+  cache: match ci/cache/cargo-home/8fefd3b34e2e5c930e6e1ddb5b6916f66c584331ca54a29e1aec4bb8b250031f
+
+$ python3 -c 'import verifier_matrix; print(verifier_matrix.evidence_errors())'
+[]
+
+# version --verify on a source checkout cannot attest a packaged bundle; it
+# still renders the new matrix and reports no matrix-evidence hash error. The
+# matrix evidence hashes are checked directly by tests/test_verifier_compatibility.py.
+
+$ verifier_run.validate_verifier_run on a copy of the positive record with verifier_version changed to the old pin
+/tmp/ligature-verus-e2e/ci/results/verifier-runs/WP-DEMO/verus/run-verus-e2e-old-version/run.json records verifier version '0.2026.05.24.ecee80a', which is not a supported pin: the verus evidence reports version '0.2026.05.24.ecee80a'; Ligature supports exactly 0.2026.12.06.d8ac11a (matrix entries verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux). Re-run the supported verifier and record assurance again

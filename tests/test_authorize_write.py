@@ -41,9 +41,11 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
+import acceptance_policy  # noqa: E402
 import pipeline  # noqa: E402
 import write_authorization  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
@@ -148,6 +150,11 @@ class GrantFixture(unittest.TestCase):
     def declare_supervisor(self, *names: str) -> None:
         self.edit_descriptor(
             lambda d: d["write_set"].__setitem__("authorized_supervisors", list(names))
+        )
+
+    def declare_verifier(self, *names: str) -> None:
+        self.edit_descriptor(
+            lambda d: d["write_set"].__setitem__("authorized_verifiers", list(names))
         )
 
     def protect_results(self) -> None:
@@ -1550,7 +1557,8 @@ class GrantAuditReportTest(GrantFixture):
         vocabulary is a contract rather than whatever string a given branch
         happened to return. One workspace is walked through every rung --
         active, expired, not-yet-issued, other-issue, no-issue-named,
-        duplicate, unverified-issuer, ledger-protected -- and the set it
+        duplicate, unverified-issuer, invalid-verifier-grant,
+        no-verification-record, revoked, ledger-protected -- and the set it
         produced is asserted equal to the declared one: a rung nobody can
         reach is a promise the vocabulary cannot keep, and a rung outside it
         is a value no consumer was told to expect."""
@@ -1584,6 +1592,46 @@ class GrantAuditReportTest(GrantFixture):
             )
         )
         seen |= statuses("--issue", "114")                      # unverified-issuer
+        # Chainlink #284 rungs: a declared verifier-agent whose hand-appended
+        # line is not the narrow one-shot exact stage-artifact shape, and one
+        # with the right shape but no backing passing verification record.
+        self.declare_verifier("declared-verifier")
+        self.append_ledger(
+            self._unexpired_record(
+                path="rust/specs/_boundaries/invalid.json",
+                one_shot=False,
+                issuer="declared-verifier",
+                issuer_kind="verifier-agent",
+                note=None,
+            )
+        )
+        seen |= statuses("--issue", "114")                      # invalid-verifier-grant
+        self.append_ledger(
+            self._unexpired_record(
+                path="rust/specs/_boundaries/unbacked.json",
+                one_shot=True,
+                issuer="declared-verifier",
+                issuer_kind="verifier-agent",
+                note="acceptance verification=VR-0000000000000000",
+            )
+        )
+        seen |= statuses("--issue", "114")                      # no-verification-record
+        # Chainlink #287: the deployment gap is its own status, not a silent
+        # "no record" (a policy cannot be verified without ssh-keygen).
+        with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
+            seen |= statuses("--issue", "114")                  # ssh-keygen-unavailable
+        revoked = self._unexpired_record(path="ci/manifest/WP-118.json")
+        self.append_ledger(revoked)
+        self.append_ledger(
+            {
+                "event": "grant-revoked",
+                "schema_version": "1.0",
+                "grant_id": revoked["grant_id"],
+                "revoked_at": AN_HOUR_AGO,
+                "reason": "test withdrawal",
+            }
+        )
+        seen |= statuses("--issue", "114")                      # revoked
         self.protect_results()
         seen |= statuses("--issue", "114")                      # ledger-protected
 

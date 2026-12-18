@@ -217,7 +217,17 @@
     {
       "name": "run-verifier",
       "func": "cmd_run_verifier",
-      "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; `--check` revalidates a published record without executing (plan.md \u00a78.6, chainlink #219)."
+      "stable_mapping": "generator; resolves one verifier run from a work-package manifest and selected verifier, executes it in per-run build/proof/temp/config roots, pins the package/target/features/toolchain/lockfile/runner/invocation and input hashes, and publishes an atomic run record; a Verus run forwards `-- --output-json` and captures the crate document to `proof/verus.json` as a hashed output, while `validate-work-package`/`doctor` report a manifest function that no descriptor crate directory resolves; `--check` revalidates a published record, including the Verus result, without executing (plan.md \u00a78.6, chainlink #219/#222)."
+    },
+    {
+      "name": "export-verifier-run",
+      "func": "cmd_export_verifier_run",
+      "stable_mapping": "generator; read-only export of one schema-valid native verifier-run record as a version record scoped to the selected workspace, written to stdout only. Preserves the native schema version/revision, run_root, raw run.json digest, configuration digest, lockfile, input references, cache metadata and run-linked producer provenance. --out is refused (#258); callers may redirect stdout and own destination safety."
+    },
+    {
+      "name": "check-verifier-run",
+      "func": "cmd_check_verifier_run",
+      "stable_mapping": "validator; read-only evidence check of one native verifier-run record against a retained export, recomputing the raw record digest, native configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and the cache names-and-sizes listing; mismatch and unavailable stay distinct, an incomplete check is never a match, and the command confers no verifier or release-policy approval (chainlink #256)."
     },
     {
       "name": "validate",
@@ -292,7 +302,7 @@
     {
       "name": "decide-callsites",
       "func": "cmd_decide_callsites",
-      "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry."
+      "stable_mapping": "chainlink #211: the sanctioned writer for Stage 8A human risk tiers. Reads a bulk decisions file, resolves every callsite_id against a currently valid C_static report (unknown/ambiguous/stale ids refuse the whole set before any write), writes risk_tier with risk_tier_source human, risk_review.rationale and reviewer/date, and appends one hash-bound entry to ci/results/callsite_decisions.jsonl. validate-callsites G1b rejects a human tier with no matching latest ledger entry. Chainlink #296: verifier-agent decisions require a stage-8a callsite-risk-decision verification carrying the batch manifest; a changed rationale/target/report or a replayed verification_id is refused."
     },
     {
       "name": "reduce-scope",
@@ -307,7 +317,7 @@
     {
       "name": "record-assurance",
       "func": "cmd_record_assurance",
-      "stable_mapping": "stable assurance-recording command -- assembles a work package's report.emit assurance report from why3find certificates, official Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves a bare manifest function through fresh feature-selected Kani 0.67 compiler metadata, reruns exactly one qualified identity, and G14 repeats the identity resolution and run with source/harness hashes checked, while broader minimum_scope stays unmet. `--bridges-only` generates a no-guarantee package report from its required passing G9 bridge records after clean G9 validation (#141; chainlink #87/#129/#132/#133, docs/cli-contract.md \u00a71/\u00a710)"
+      "stable_mapping": "stable assurance-recording command -- assembles a work package's report.emit assurance report from why3find certificates, official Verus JSON, or a fresh Kani 0.68 exact-harness rerun. Kani resolves a bare manifest function through fresh feature-selected Kani 0.68 compiler metadata, reruns exactly one qualified identity, and G14 repeats the identity resolution and run with source/harness hashes checked, while broader minimum_scope stays unmet. `--bridges-only` generates a no-guarantee package report from its required passing G9 bridge records after clean G9 validation (#141; chainlink #87/#129/#132/#133, docs/cli-contract.md \u00a71/\u00a710)"
     },
     {
       "name": "draft",
@@ -498,6 +508,51 @@
       "name": "toolchain",
       "func": "cmd_toolchain",
       "stable_mapping": "toolchain <action>"
+    },
+    {
+      "name": "sign-acceptance-policy",
+      "func": "cmd_sign_acceptance_policy",
+      "stable_mapping": "stable human checkpoint (chainlink #283/#285/#287); stamps one protected acceptance policy's review block, signs the canonical row with ssh-keygen (namespace ligature-policy), pins the allowed_signers bytes and anchors their hash in the descriptor's write_set.acceptance_allowed_signers_sha256, and appends the signed row to ci/results/acceptance_policy.jsonl. --print-signing-payload emits the exact bytes to sign; signing-input paths resolve against the invoking directory. Refuses an unprotected policy path, a rule that makes a reserved kind or high/critical tier agent-approvable, an automation-identity reviewer or signer, a signer list that is not the descriptor anchor, an unverifiable/wrong-namespace/unknown-signer signature, a missing ssh-keygen (except print mode), and a legacy hash-only row as authority. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "verify-stage",
+      "func": "cmd_verify_stage",
+      "stable_mapping": "stable deterministic acceptance check (chainlink #283/#284/#285/#287); reuses the approve validator dispatcher, write-set-check, G18/G20 or G9/R1-G16 gates, and writes replayable verification records under ci/results/verifications/ with author/verifier identity, run id and OS uid/username. The author uid is lstat'ed and a symlinked draft is refused; the id uses a portable separated/same-user marker rather than raw uids; pre-#285 records are skipped as needing a re-verify. No approval authority; deferred record writing is named. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "approve-stage",
+      "func": "cmd_approve_stage",
+      "stable_mapping": "stable policy engine (chainlink #283/#284/#285/#287); approves verifier-agent-allowed artifacts only with a passing verification record from a different identity/run and OS user, a one-shot verifier-agent grant, and the current signed policy; OS separation is filtered before newest-record selection with a reason-specific pending remedy, and the same rule is enforced by authorize-write and the grant reader. Appends the per-approval audit row and emits DRY=1 pending-human records for everything else. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "check-stage",
+      "func": "cmd_check_stage",
+      "stable_mapping": "stable read-only stage orchestration view (chainlink #294); replays the signed policy-pinned stage manifest, verification records, review log and acceptance approval ledger through the same validation logic as verify-stage/approve-stage and reports per artifact ready/blocked/pending-human/complete with machine-readable reason codes and next actions. An undeclared artifact is human-required; a manifest can only narrow policy authority, never widen it, and cannot delegate reserved human decisions. Writes nothing. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "revoke-acceptance-policy",
+      "func": "cmd_revoke_acceptance_policy",
+      "stable_mapping": "stable human checkpoint (chainlink #291); signs a revocation row with ssh-keygen in the fixed ligature-policy namespace over the policy path, exact bytes hash, id, version, reviewer, date and reason, using the descriptor-anchored allowed_signers list. The signed row becomes the latest event for that path, so load_policy returns no rules (everything human-required) and no verifier-agent grant is backed until a fresh signature re-activates it. A declared automation identity is refused. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "spot-check-approval",
+      "func": "cmd_spot_check_approval",
+      "stable_mapping": "stable human checkpoint (chainlink #291, signed by #293); records a signed confirm/reject row for a verification id selected by a closed commit-reveal sampling batch. The row binds the policy acceptance event hash, verification digest, artifact and batch commitment in the ligature-spot-check namespace; a reject is terminal. Legacy self-hashed rows are display-only. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "spot-check-batch",
+      "func": "cmd_spot_check_batch",
+      "stable_mapping": "stable human checkpoint (chainlink #293); open/seal/close a commit-reveal sampling batch. open publishes SHA256(secret), seal freezes the ordered candidate manifest, close reveals the secret and selects by HMAC-SHA256 below rate*2^256. Every event is signed and chained; no candidate has authority before closure. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "acceptance-audit",
+      "func": "cmd_acceptance_audit",
+      "stable_mapping": "stable read-only report (chainlink #291); lists every verifier-agent approval with artifact hash, verifier identity, verification record id, policy hash, grant id and spot-check/revoked/re-review status, plus verifier-agent grants and the re-review list. Writes nothing and approves nothing. docs/cli-contract.md \u00a71/\u00a710"
+    },
+    {
+      "name": "register-agent",
+      "func": "cmd_register_agent",
+      "stable_mapping": "chainlink #306: appends one self-hashed declared-role row (author|verifier) to ci/results/agent_registrations.jsonl before an agent acts; used by the signed policy's registered-agent separation mode (single-account), which is self-declared, not tamper-resistant. docs/cli-contract.md \u00a71/\u00a710"
     }
   ],
   "python_modules": [
@@ -512,6 +567,12 @@
       "role": "generator",
       "disposition": "runtime-required",
       "summary": "Bridge harness generation: compile a promoted bridge's typed logic to a verifier-dispatched check. Owns the compilable expression fragment; its verifier-independent front half (compile_bridge_logic) is also what validate_bridge.py enforces at draft/approve time (#112), so the fragment has one implementation."
+    },
+    {
+      "path": "scripts/degradation_targets.py",
+      "role": "shared-loader",
+      "disposition": "runtime-required",
+      "summary": "chainlink #253/#254: the one semantic vocabulary for a degradation record's affected_edges. Resolves boundary:/bridge:/obligation: targets (and unambiguous legacy bare ids) against real artifacts, refuses unknown/wrong-kind/ambiguous targets, distinguishes a real target that belongs only to a sibling scope from one that does not exist, and owns the CG3 ceiling rule (per-instantiation, not harness-tested). validate-closure and gate-g14 both use it; gate-g14 supplies the cluster-scoped eligibility set."
     },
     {
       "path": "scripts/degradation_review.py",
@@ -541,13 +602,13 @@
       "path": "scripts/extract_c_static.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor."
+      "summary": "Coarse C_static extraction: the minimum-viable realized-call extractor, including source-identity binding of module free-function calls to concept operations across #[path] owners (chainlink #260): explicit specs-search-root precedence with nearest-level selection, innermost-inline-module resolution, all glob imports and use-braces, generic signatures including closure return arrows (unparseable ones report a diagnostic and are skipped), inline-module child files, one shared #[path] helper for extraction and G1b that accepts pub/pub(crate) mod, ignores commented attributes and refuses out-of-workspace targets, and symlink-stable source binding. chainlink #262: nearest-first (concept, method) scoring before de-duplication, method-name shadowing across non-bindable declarations, bin/custom-root source discovery, workspace-bounded G1b shape recomputation, and mod-rs child resolution for #[path]-reached files."
     },
     {
       "path": "scripts/gate_g14.py",
       "role": "gate",
       "disposition": "runtime-required",
-      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed. chainlink #249: re-derives every manifest-bound Verus input_domain_spec from its reviewed predicate and requires the generated ci/harness source bytes and SHA-256 to match, so an edited or missing generated spec is a blocking finding."
+      "summary": "G14: release closure over the transitive assurance dependency graph; checks that each closure profile exactly names the work-package manifests tied to its valid promotion receipt, recomputes closure conditions, accepts degradation only after review provenance and a ratified ruling over exact bytes (#97/#100/#134), prints the accepted ceiling and affected conditions in degraded cluster summaries (#142), and counts provided/required/evaluated obligations from manifest and report scope rather than dependency edges (#158). Its versioned --json report exposes selected packages, manifest scope, evaluated records, rechecked proof references, bridge-only/empty scope, and the optional human-reviewed expected_obligations pin without inferring intended scope from files (#159). chainlink #240: active unverifiable regions are read from the scope-reduction ledger and reported as scope_reductions with reduction id, verifier, tool_version and capability_gap; a cluster carrying one never closes, is released only as degraded under its own accepted degradation record (else blocked), a downstream cluster requiring a reduced guarantee is blocked until it has its own record, reduced obligations are excluded from evaluated records/proof rechecks, and the expected_obligations pin compares post-reduction scope plus the recorded reduced set. C_static call-site conditions are evaluated over the cluster's own closure (chainlink #213): reports are selected by the crate directories its work packages name (never by a normalized basename, so crates/shared and other/shared cannot substitute for each other), then each unresolved site is attributed to the work package whose manifest functions[] path names its caller role, so an independent sibling cluster in the same crate neither contributes nor is silently dropped; a function identifier two declared directories spell, an ambiguous or unattributable site, or a missing own report fails closed. chainlink #249: re-derives every manifest-bound Verus input_domain_spec from its reviewed predicate and requires the generated ci/harness source bytes and SHA-256 to match, so an edited or missing generated spec is a blocking finding. chainlink #253: a degradation record's affected_edges is re-checked against the cluster-scoped valid boundary/bridge lookups and its own manifest obligations; an unknown, wrong-kind, ambiguous or out-of-cluster target drops the accepted record, and the versioned report's degradation object includes affected_edges. chainlink #254: boundary and bridge eligibility is derived from the cluster's actual cross-references over the required-guarantee closure and depends_on-reached scope (a bridge named by an in-scope required_preconditions_to_establish[], a boundary named by that bridge's boundary_id or an in-scope trusted_assumptions[] ref); a valid artifact owned only by a sibling cluster is refused with an actionable finding, an id declared by more than one crate is ambiguous and fails closed, and legitimate local/dependency targets still release."
     },
     {
       "path": "scripts/gate_g18.py",
@@ -679,7 +740,7 @@
       "path": "scripts/callsite_decisions.py",
       "role": "shared-loader",
       "disposition": "runtime-required",
-      "summary": "chainlink #211: validates bulk Stage 8A call-site risk decisions against a currently valid C_static report, writes human tiers with rationale/reviewer/date, and appends a hash-bound entry to ci/results/callsite_decisions.jsonl. Also owns decision_gaps(), the G1b provenance check that rejects a hand-set human tier with no matching decision."
+      "summary": "chainlink #211: validates bulk Stage 8A call-site risk decisions against a currently valid C_static report, writes human tiers with rationale/reviewer/date, and appends a hash-bound entry to ci/results/callsite_decisions.jsonl. Also owns decision_gaps(), the G1b provenance check that rejects a hand-set human tier with no matching decision. Chainlink #296: binds a verifier-agent verification to one exact decision batch (inputs.callsite_decisions: resolved tuples plus pre-write C_static report hashes), consumes it once through that ledger, fails closed on ledger corruption, and serializes replay checking, report revalidation, writes and the ledger append under one workspace lock."
     },
     {
       "path": "scripts/validate_callsites.py",
@@ -697,7 +758,7 @@
       "path": "scripts/validate_closure.py",
       "role": "validator",
       "disposition": "runtime-required",
-      "summary": "Closure-profile and degradation-record validation: G1a, G1b, G17; also the one validated degradation-record loader every command reads records through (chainlink #99); draft/approve-time discovery excludes staged *.json.draft files (chainlink #98)."
+      "summary": "Closure-profile and degradation-record validation: G1a, G1b, G17; also the one validated degradation-record loader every command reads records through (chainlink #99); draft/approve-time discovery excludes staged *.json.draft files (chainlink #98). chainlink #253: affected_edges is resolved against real boundary/bridge artifacts and manifest-declared obligations (a bare id only when unambiguous), and a CG3 record's ceiling must be per-instantiation. Its target resolution is structural and workspace-wide; the cluster-scoped association rule belongs to gate-g14, which alone computes the closure and dependency-reached scope (chainlink #254)."
     },
     {
       "path": "scripts/validate_conflict_resolution.py",
@@ -897,7 +958,7 @@
       "path": "scripts/input_domain_spec.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #249: renders a reviewed Verus input-domain predicate (language, ordered typed bindings, one boolean expression) into a deterministic Ligature-owned `ci/harness/input_domain_<Concept>_<ID>.rs` spec fn and returns its SHA-256 binding. generate-work-package records that binding on the provided guarantee; G14 re-derives the source from the manifest predicate and requires the file bytes to match, and write-set-check vouches only for the regenerated bytes. The prose `minimum_scope.input_domain` remains the human label, and manifests without a predicate are unchanged."
+      "summary": "chainlink #249: renders a reviewed Verus input-domain predicate (language, ordered typed bindings, one boolean expression) into a deterministic Ligature-owned `ci/harness/input_domain_<Concept>_<ID>.rs` spec fn and returns its SHA-256 binding. generate-work-package records that binding on the provided guarantee; G14 re-derives the source from the manifest predicate and requires the file bytes to match, and write-set-check vouches only for the regenerated bytes. The prose `minimum_scope.input_domain` remains the human label, and manifests without a predicate are unchanged. chainlink #250 confirmed against the pinned Verus that no supported coverage lemma can assume the target's own requires from verifier output, so the rendered spec fn remains a bound reviewed predicate rather than a proof and the declared `--verus-input-domain` path stays required."
     },
     {
       "path": "scripts/manifest_input.py",
@@ -915,7 +976,7 @@
       "path": "scripts/record_assurance.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "chainlink #87/#129/#132/#133/#141/#246: assembles a work package's assurance report from why3find proof certificates, official whole-crate Verus JSON, or a fresh Kani 0.67 exact-harness rerun. Kani resolves the manifest's bare kani_... function to one qualified identity using fresh feature-selected compiler metadata, records scoped Rust-source/harness hashes and bounded input_domain, and G14 repeats the resolution and proof; broader minimum_scope requirements remain unmet rather than being copied into the record. Verus records an explicit, reviewed `--verus-input-domain` declaration as evidence.scope.input_domain because the pinned JSON exposes no requires clause; chainlink #248 also records the declaring human (`--verus-input-domain-declared-by`), a SHA-256 of the text and `input_domain_provenance: declared`, G14/check flag a legacy marker-less record non-blockingly, and a declaration for an obligation with no input-domain requirement is refused. A missing or mismatching declaration is refused with the shared human next_action shape. For packages with no provided guarantees, `--bridges-only` requires clean G9 validation and copies only current records for the manifest's required bridges."
+      "summary": "chainlink #87/#129/#132/#133/#141/#246: assembles a work package's assurance report from why3find proof certificates, official whole-crate Verus JSON, or a fresh Kani 0.68 exact-harness rerun. Kani resolves the manifest's bare kani_... function to one qualified identity using fresh feature-selected compiler metadata, records scoped Rust-source/harness hashes and bounded input_domain, and G14 repeats the resolution and proof; broader minimum_scope requirements remain unmet rather than being copied into the record. Verus records an explicit, reviewed `--verus-input-domain` declaration as evidence.scope.input_domain because the pinned JSON exposes no requires clause; chainlink #248 also records the declaring human (`--verus-input-domain-declared-by`), a SHA-256 of the text and `input_domain_provenance: declared`, G14/check flag a legacy marker-less record non-blockingly, and a declaration for an obligation with no input-domain requirement is refused. A missing or mismatching declaration is refused with the shared human next_action shape. chainlink #250 confirmed against the pinned Verus that a generated coverage lemma cannot supply that scope mechanically (call_requires is one-way and --output-json has no requires expression), so the declaration remains the only supported Verus input-domain route. For packages with no provided guarantees, `--bridges-only` requires clean G9 validation and copies only current records for the manifest's required bridges."
     },
     {
       "path": "scripts/scope_analysis.py",
@@ -933,13 +994,37 @@
       "path": "scripts/verifier_run.py",
       "role": "generator",
       "disposition": "runtime-required",
-      "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219)."
+      "summary": "Isolated verifier runs: resolves one run from a work-package manifest and selected Creusot/Verus/Kani verifier, uses `cargo metadata --locked --no-deps` for the Cargo package/target, passes the manifest's toolchain, target triple and feature set explicitly, pins the lockfile and runner invocation, gives every run its own build/proof/temp/config roots, refuses relevant configure-crate build-file drift, detects a shared input that changes during the run, and publishes a schema-validated run record atomically; `--check` revalidates the record and its input/output hashes (plan.md \u00a78.6 step 3, chainlink #219). A verified packaged build also publishes `producer-provenance.json` and binds it in `outputs` (chainlink #256)."
+    },
+    {
+      "path": "scripts/verifier_run_export.py",
+      "role": "generator",
+      "disposition": "runtime-required",
+      "summary": "chainlink #256/#258: stdout-only version-record export and evidence check for one published verifier run. Export preserves the native schema version/revision, exact run.json digest, recorded run_root spelling, artifact identity scoped to the workspace, native configuration digest, input references, lockfile, cache metadata and run-linked producer metadata. The CLI refuses --out and never writes a destination; stdout redirection is controlled by the caller. Check recomputes the raw record digest, configuration digest, raw-byte input/lockfile/output/producer-provenance hashes and cache names-and-sizes listing, distinguishing match, mismatch and unavailable without approving current verifier or release policy."
     },
     {
       "path": "scripts/verus_binary.py",
       "role": "shared-loader",
       "disposition": "runtime-required",
       "summary": "Resolve the Verus executable selected by a descriptor command or PATH and hash it. The official Verus JSON carries version/profile/platform/toolchain/commit but no binary hash, and two builds can share a version string, so run records and assurance evidence record this optional hash and re-check it when present (chainlink #242)."
+    },
+    {
+      "path": "scripts/release_diff.py",
+      "role": "helper",
+      "disposition": "excluded",
+      "summary": "chainlink #227/#302: release-prep cross-release behavior gate. Exports pinned pilot commits with git archive, optionally reinstalls each bundle into its own fresh export (init or migrate --upgrade), runs check --json with two released bundles, records bundle hashes, and fails on any exit-code/condition/severity/finding difference not mapped by the allowlist, any run error, or any unused allowlist entry. Never bundled."
+    },
+    {
+      "path": "scripts/acceptance_policy.py",
+      "role": "helper",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283/#287: human-signed acceptance policy, verifier-agent identity, deterministic verification records, pending-human escalation, and the per-approval audit row. Anchors the signer list in the descriptor, enforces OS separation in approve/authorize-write/grant reads, skips legacy records as needing re-verify, and caches verified policies per process. Implements the slices docs/acceptance-policy.md names as implemented; refuses rather than silently downgrades the deferred ones."
+    },
+    {
+      "path": "scripts/release_diff_corpus.py",
+      "role": "helper",
+      "disposition": "excluded",
+      "summary": "chainlink #302: deterministic repo-hosted release-diff corpus and release gate. Materializes golden inputs into frozen temporary Git repos, verifies pinned input/commit/baseline observations, runs previous/candidate bundles through scripts/release_diff.py with per-binary reinstall and revalidation off, blocks on errors/unmapped/unused allowlist entries, and archives report plus bundle hashes. Never bundled."
     }
   ],
   "schemas": [
@@ -982,6 +1067,10 @@
     },
     {
       "path": "docs/verifier-run-schema.json",
+      "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/verifier-run-export-schema.json",
       "disposition": "runtime-required"
     },
     {
@@ -1125,6 +1214,40 @@
       "path": "docs/scope-reduction-schema.json",
       "disposition": "runtime-required",
       "summary": "chainlink #232/#238: strict schema for one ci/results/scope_reductions.jsonl entry -- reduce/restore action, region, reason, capability_gap, evidence path+sha256, verifier, tool_version, reviewer, timestamp, restore target, and the prev_entry_hash/entry_hash chain."
+    },
+    {
+      "path": "docs/concept-to-code-free-function-operations-schema.json",
+      "disposition": "runtime-required"
+    },
+    {
+      "path": "docs/acceptance-policy-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283/#291/#294: versioned shape of the human-signed acceptance policy -- policy id/version, per (artifact kind, risk tier) authority rules, optional spot_check_rate (0..1; legacy spot_check.percentage still read), optional stage_manifest path+SHA-256 pin, and the review block the signing command stamps. Reserved kinds and high/critical tiers cannot be agent-approvable; a spot-check quota or manifest digest only changes with a fresh human signature."
+    },
+    {
+      "path": "docs/verification-record-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: versioned deterministic verification record -- artifact/body/source/report/policy hashes, author and verifier identity/run, check statuses, deferred checks, self-hash and verification id. No wall-clock time and no absolute path, so a clean-archive replay reproduces it."
+    },
+    {
+      "path": "docs/acceptance-approval-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #283: versioned append-only approval audit row in ci/results/acceptance_approvals.jsonl -- artifact hash, verifier identity, verification record id, policy hash, one-shot grant id, review block, self-hash and approval id."
+    },
+    {
+      "path": "docs/agent-registration-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #306: versioned self-hashed registered-agent row in ci/results/agent_registrations.jsonl -- registration id/role/identity/run/model/registered_at plus uid/username/pid/ppid/process_start_time and registration_hash, recomputed on read. Self-declared evidence, not tamper-resistant proof."
+    },
+    {
+      "path": "docs/stage-manifest-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #294: versioned stage manifest shape -- per stage/artifact kind producer/verifier/approver roles, required checks, permitted paths, predecessor artifacts with optional SHA-256 pins, and hand-off evidence; pinned by digest in the signed acceptance policy."
+    },
+    {
+      "path": "docs/stage-check-schema.json",
+      "disposition": "runtime-required",
+      "summary": "chainlink #294: read-only check-stage JSON report shape -- per-artifact ready/blocked/pending-human/complete status, machine-readable reasons, next actions and summary counts."
     }
   ],
   "schema_examples": [
@@ -1606,6 +1729,31 @@
       "path": "tests/test_verifier_pins.py",
       "disposition": "test-only",
       "kind": "unit"
+    },
+    {
+      "path": "tests/test_verus_input_domain_coverage.py",
+      "kind": "regression",
+      "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_release_diff.py",
+      "kind": "regression",
+      "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_verifier_run_export.py",
+      "kind": "regression",
+      "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_free_function_operations.py",
+      "kind": "schema",
+      "disposition": "test-only"
+    },
+    {
+      "path": "tests/test_acceptance_policy.py",
+      "kind": "unit",
+      "disposition": "test-only"
     }
   ],
   "fixtures": [
@@ -1670,6 +1818,11 @@
       "note": "valid/, mislocated/, invalid_false_attestation/ protocol-debt fixtures."
     },
     {
+      "path": "tests/fixtures/verus",
+      "disposition": "test-only",
+      "note": "official-output-stream.json: the official `cargo verus verify -- --output-json` shape as two concatenated JSON documents (toolchain/vstd pass, then the crate result), each carrying the top-level `verus` release object (chainlink #252)."
+    },
+    {
       "path": "tests/fixtures/witnesses",
       "disposition": "test-only",
       "note": "Contains stand_in_producer.py -- a deliberate TEST-ONLY stand-in for a real witness producer, never a runtime witness generator despite living next to real ones in scripts/."
@@ -1678,6 +1831,16 @@
       "path": "tests/fixtures/work_packages",
       "disposition": "test-only",
       "note": "valid/ work-package manifest fixture."
+    },
+    {
+      "path": "tests/fixtures/release_diff",
+      "disposition": "test-only",
+      "note": "chainlink #227/#302 cross-release gate fixtures: fake release binaries, canned check --json responses, synthetic alpha pilot, corpus/allowlist examples, and the deterministic repo-hosted golden corpus (manifest, five case input trees, pinned expected baseline observations/hashes). No real pilot path is committed."
+    },
+    {
+      "path": "tests/fixtures/free_function_operations",
+      "disposition": "test-only",
+      "note": "Free-function concept-operation fixture (chainlink #259/#260): receiverless pure query, caller-buffer command, same-basename wrong-target control, direct and imported calls, and two crates sharing one source file through #[path] with their own owner bindings."
     }
   ],
   "vendored_runtime_assets": [
@@ -1760,16 +1923,16 @@
   ],
   "counts": {
     "by_disposition": {
-      "runtime-required": 125,
-      "excluded": 1,
-      "documentation": 15,
+      "runtime-required": 136,
+      "excluded": 3,
+      "documentation": 18,
       "installed-template": 4,
-      "test-only": 91,
+      "test-only": 99,
       "vendored-runtime": 1
     },
-    "total_entries": 237,
-    "test_count": 77,
-    "registered_cli_command_count": 58
+    "total_entries": 261,
+    "test_count": 82,
+    "registered_cli_command_count": 69
   },
   "documentation_and_templates": [
     {
@@ -1821,6 +1984,21 @@
       "path": "docs/verifier-compatibility.md",
       "disposition": "documentation",
       "summary": "Human-readable tested verifier/toolchain matrix, result-class distinctions, per-root selection and reproducible Creusot Nix identity (#174)."
+    },
+    {
+      "path": "docs/release-process.md",
+      "disposition": "documentation",
+      "summary": "chainlink #227: release checklist, cross-release behavior diff gate, corpus/allowlist format, and the breaking-change policy (exit-code and severity-escalation changes require a Changed (behavior) changelog heading, migration guidance, decision record, and cross-release diff)."
+    },
+    {
+      "path": "docs/verifier-run-export.md",
+      "disposition": "documentation",
+      "summary": "chainlink #256: the read-only verifier-run version-record pilot -- export shape and artifact identity, run-linked producer provenance and its match/mismatch/unavailable states, evidence-check rules (raw record bytes, native configuration digest, raw-byte inputs/outputs, cache names-and-sizes), and the explicit boundary that export and checking confer no verifier or release-policy approval."
+    },
+    {
+      "path": "docs/acceptance-policy.md",
+      "disposition": "documentation",
+      "summary": "chainlink #283 design record: author != verifier != policy owner, the policy and verification-record schemas, the verifier-agent identity/attestation scheme, what the human signs once, the two-key approval and escalation flow, and the explicit fixed/deferred slice list."
     }
   ]
 }

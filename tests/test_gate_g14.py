@@ -32,11 +32,13 @@ from gate_g14 import (  # noqa: E402
     build_provider_index,
     callsite_observation_for_closure,
     check_closure_kind,
+    check_degradation_targets,
     closure_context,
     compute_closure,
     cycles,
     gate_workspace,
     load_assurance_reports,
+    load_bridges,
     load_manifests,
     looks_like_work_package_manifest,
     main,
@@ -248,22 +250,28 @@ def manifest(
     }
 
 
-def bridge_spec(bridge_id="BR-SCHED-TQ-001", protocol_class="pairwise") -> dict:
+def bridge_spec(
+    bridge_id="BR-SCHED-TQ-001",
+    protocol_class="pairwise",
+    boundary_id="scheduler_dispatch__to__task_queue_pop_ready",
+    callee_requirement="TaskQueue.C001",
+    caller="Scheduler",
+) -> dict:
     return {
         "schema_version": "1.0",
         "bridge_id": bridge_id,
-        "boundary_id": "scheduler_dispatch__to__task_queue_pop_ready",
-        "callee_requirement": "TaskQueue.C001",
-        "available_contract_facts": [{"obligation_id": "Scheduler.C010", "role": "caller-precondition"}],
-        "target_expression": "TaskQueue.C001(args, callee_state)",
+        "boundary_id": boundary_id,
+        "callee_requirement": callee_requirement,
+        "available_contract_facts": [{"obligation_id": f"{caller}.C010", "role": "caller-precondition"}],
+        "target_expression": f"{callee_requirement}(args, callee_state)",
         "protocol_class": protocol_class,
         "bridge_logic": {
             # `args` is declared because the premise below uses it: #47's
             # compiler is total-or-rejecting, so an under-declared binding
             # set is a compile error, not a shrug.
-            "bindings": {"caller_self": "Scheduler", "args": {"now": "Time"}},
+            "bindings": {"caller_self": caller, "args": {"now": "Time"}},
             "premises": ["caller_self.ready(args.now)"],
-            "conclusion": {"obligation_id": "TaskQueue.C001"},
+            "conclusion": {"obligation_id": callee_requirement},
         },
         "review": dict(REVIEW),
     }
@@ -836,7 +844,7 @@ class Workspace:
             )
         if kani_harnesses:
             with patch(
-                "record_assurance.run_kani_067",
+                "record_assurance.run_kani",
                 side_effect=lambda _crate_root, _manifest, harness: kani_fixture_summary(harness),
             ):
                 return gate_workspace(self.root, self.descriptor)
@@ -914,6 +922,582 @@ class GateTestCase(unittest.TestCase):
 
     def degraded(self, outcome) -> list[str]:
         return [str(f) for f in outcome.findings if f.severity == "degraded"]
+
+
+class DegradationTargetTest(GateTestCase):
+    """chainlink #253: a degradation record must locate its shortfall on
+    a real target, and a cluster-local CG3 gap with no boundary or bridge
+    uses its own obligations rather than an invented edge."""
+
+    CG3 = "generic_callees_type_universal_or_creusot_owned"
+    BRIDGE = "crates/scheduler/specs/_bridges/BR-SCHED-TQ-001.json"
+    BOUNDARY = (
+        "crates/scheduler/specs/_boundaries/"
+        "scheduler_dispatch__to__task_queue_pop_ready.json"
+    )
+    LOCAL_BOUNDARY_ID = "scheduler_dispatch__to__task_queue_pop_ready"
+    LOCAL_BRIDGE_ID = "BR-SCHED-TQ-001"
+    SIBLING_CRATE = "crates/other"
+    SIBLING_BOUNDARY_ID = "other_run__to__sibling_pop"
+    SIBLING_BRIDGE_ID = "BR-OTHER-TQ-001"
+
+    def add_sibling_edge_artifacts(self, protocol_class="pairwise") -> None:
+        """A second, independent crate with a genuinely valid boundary and
+        bridge that a sibling work package requires. No sibling closure
+        profile is written, so this workspace's only gated cluster stays
+        scheduler-core and a CLI exit code can be read without a blocked
+        sibling outcome masking it."""
+        if not any(
+            crate["crate_dir"] == self.SIBLING_CRATE
+            for crate in self.ws.descriptor["crates"]
+        ):
+            self.ws.descriptor["crates"].append(
+                {
+                    "crate_dir": self.SIBLING_CRATE,
+                    "contracts_crate": "contracts",
+                    "specs_search_root": "crates",
+                }
+            )
+            self.ws.write("project-descriptor.json", self.ws.descriptor)
+        source = self.ws.root / self.SIBLING_CRATE / "src" / "lib.rs"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text(
+            "pub struct Other; pub struct Sibling; "
+            "impl Other { pub fn run(&self) {} }\n"
+        )
+        self.ws.write(
+            f"{self.SIBLING_CRATE}/specs/_boundaries/{self.SIBLING_BOUNDARY_ID}.json",
+            {
+                "schema_version": "1.0",
+                "boundary_id": self.SIBLING_BOUNDARY_ID,
+                "caller": {"concept": "Other", "method": "run"},
+                "callee": {"concept": "Sibling", "method": "pop"},
+                "callee_guarantees": ["Sibling.C001"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.write(
+            f"{self.SIBLING_CRATE}/specs/_bridges/{self.SIBLING_BRIDGE_ID}.json",
+            bridge_spec(
+                bridge_id=self.SIBLING_BRIDGE_ID,
+                protocol_class=protocol_class,
+                boundary_id=self.SIBLING_BOUNDARY_ID,
+                callee_requirement="Sibling.C001",
+                caller="Other",
+            ),
+        )
+        sibling = manifest(
+            "WP-OTHER",
+            provided=[("Other.C001", required_assurance())],
+            bridges=[self.SIBLING_BRIDGE_ID],
+            promotion_id="PROM-OTHER-CORE-001",
+            functions=["other::Other::run"],
+        )
+        sibling["write_policy"]["allowed_write_set"] = [f"{self.SIBLING_CRATE}/src/"]
+        self.ws.write("ci/manifest/WP-OTHER.json", sibling)
+
+    def add_dependency_edge_artifacts(
+        self, work_package="WP-C", bridge_id="BR-CLOCK-TQ-001",
+        boundary_id="clock_tick__to__clock_reset", protocol_class="non-pairwise",
+    ) -> None:
+        """Give an in-closure dependency (WP-C, reached through WP-A's
+        required guarantee to WP-B and WP-B's to WP-C) its own valid
+        bridge and boundary, so a target reached only through the
+        dependency closure can be exercised."""
+        self.ws.write(
+            f"crates/scheduler/specs/_boundaries/{boundary_id}.json",
+            {
+                "schema_version": "1.0",
+                "boundary_id": boundary_id,
+                "caller": {"concept": "Clock", "method": "tick"},
+                "callee": {"concept": "Clock", "method": "reset"},
+                "callee_guarantees": ["Clock.C002"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.write(
+            f"crates/scheduler/specs/_bridges/{bridge_id}.json",
+            bridge_spec(
+                bridge_id=bridge_id,
+                protocol_class=protocol_class,
+                boundary_id=boundary_id,
+                callee_requirement="Clock.C002",
+                caller="Clock",
+            ),
+        )
+        self.ws.patch(
+            f"ci/manifest/{work_package}.json",
+            lambda data: data["definition_of_done"][
+                "required_preconditions_to_establish"
+            ].append({
+                "bridge_id": bridge_id,
+                "required_assurance": required_assurance(
+                    ("callee-precondition-established",)
+                ),
+                "callsite_requirement": "all-discovered-resolved",
+            }),
+        )
+        self.ws.patch(
+            f"ci/results/{work_package}.json",
+            lambda data: data["bridge_records"].append({
+                "bridge_id": bridge_id,
+                "record": achieved(claim="callee-precondition-established"),
+            }),
+        )
+
+    def fail_pairwise_and_accept(self, affected_edges) -> dict:
+        condition = "protocol_class_all_pairwise"
+        self.ws.write(self.BRIDGE, bridge_spec(protocol_class="non-pairwise"))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda data: data["conditions"].update({condition: False}),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = [condition]
+        record["affected_edges"] = list(affected_edges)
+        self.ws.write_accepted_record(record)
+        return record
+
+    def no_edge_kani_cluster(self) -> None:
+        """The pilot's shape: a Kani-owned CG3 cluster with no boundary
+        or bridge artifact. Remove the fixture's edge artifacts and the
+        bridge requirement/record so nothing but the CG3 gap remains."""
+        make_closure_kani_only(self.ws)
+        shutil.rmtree(self.ws.root / "crates/scheduler/specs/_bridges", ignore_errors=True)
+        shutil.rmtree(self.ws.root / "crates/scheduler/specs/_boundaries", ignore_errors=True)
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: data["definition_of_done"].__setitem__(
+                "required_preconditions_to_establish", []
+            ),
+        )
+        self.ws.patch("ci/results/WP-A.json", lambda data: data["bridge_records"].clear())
+
+    def cg3_obligation_record(self, target="obligation:Scheduler.C001", ceiling="per-instantiation") -> dict:
+        record = valid_degradation()
+        record["failed_conditions"] = [self.CG3]
+        record["capability_gap"] = "CG3"
+        record["ceiling"] = ceiling
+        record["tracking_issue"] = "chainlink:253"
+        record["affected_edges"] = [target]
+        return record
+
+    def test_a_no_edge_local_cg3_cluster_releases_on_its_own_obligation(self):
+        """Obligations are supported targets precisely so this cluster
+        can release honestly without inventing an edge."""
+        self.no_edge_kani_cluster()
+        record = self.cg3_obligation_record()
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+        self.assertEqual(outcome.degraded_conditions, (self.CG3,))
+        self.assertEqual(
+            outcome.as_dict()["degradation"]["affected_edges"],
+            ["obligation:Scheduler.C001"],
+        )
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_OK, printed)
+        self.assertIn("released under an accepted degradation record", printed)
+        self.assertIn("obligation:Scheduler.C001", outcome.as_dict()["degradation"]["affected_edges"])
+
+    def test_an_obligation_outside_the_cluster_scope_blocks(self):
+        """The canonical loader only knows the obligation exists; the
+        gate requires it to be in THIS cluster's closure scope. A
+        sibling's obligation cannot locate this cluster's gap."""
+        condition = "protocol_class_all_pairwise"
+        self.ws.write(self.BRIDGE, bridge_spec(protocol_class="non-pairwise"))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["conditions"].update({condition: False}),
+        )
+        self.ws.write(
+            "ci/manifest/WP-OTHER.json",
+            manifest("WP-OTHER", provided=[("Other.C001", required_assurance())]),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = [condition]
+        record["affected_edges"] = ["obligation:Other.C001"]
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertTrue(
+            any(
+                "does not locate its shortfall in a real target" in error
+                and "Other.C001" in error
+                for error in self.errors(outcome)
+            ),
+            self.errors(outcome),
+        )
+        self.assertEqual(self.degraded(outcome), [], "the record must excuse nothing")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        self.assertIn("Other.C001", printed)
+
+    def test_cg3_harness_tested_is_schema_valid_but_refused_by_the_gate(self):
+        """Distinguish structural schema acceptance from the semantic
+        release outcome: the schema accepts the enum value, but a CG3
+        record must state CG3's ceiling."""
+        record = self.cg3_obligation_record(ceiling="harness-tested")
+        self.assertTrue(
+            validate_closure.load_degradation_validator().is_valid(
+                {**record, "review": REVIEW}
+            ),
+            "the JSON Schema is structural and accepts the enum value",
+        )
+        self.no_edge_kani_cluster()
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(self.degraded(outcome), [], "the record must excuse nothing")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        # The gate reaches the validator through the canonical loader and
+        # names the invalid record; the exact ceiling reason is the
+        # validate-closure CLI's to print, and this is the reproducible
+        # command an operator runs next.
+        self.assertIn("ignored as invalid", printed)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(validate_closure.main([str(self.ws.root)]), 1)
+        self.assertIn("CG3 record must use ceiling 'per-instantiation'", buffer.getvalue())
+
+    def test_an_invented_bare_target_blocks_through_the_cli(self):
+        condition = "protocol_class_all_pairwise"
+        self.ws.write(self.BRIDGE, bridge_spec(protocol_class="non-pairwise"))
+        self.ws.patch(
+            "specs/_closure/scheduler-core.json",
+            lambda d: d["conditions"].update({condition: False}),
+        )
+        record = valid_degradation()
+        record["failed_conditions"] = [condition]
+        record["affected_edges"] = ["invented-edge-that-does-not-exist"]
+        self.ws.write_accepted_record(record)
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            self.assertEqual(validate_closure.main([str(self.ws.root)]), 1)
+        self.assertIn("invented-edge-that-does-not-exist", buffer.getvalue())
+
+    def test_a_sibling_boundary_target_cannot_ratify_this_cluster_through_the_cli(self):
+        """chainlink #254 reproduction: the target is a REAL boundary in
+        the workspace, owned only by a sibling cluster. Before this fix
+        the gate's workspace-wide boundary lookup resolved it and the
+        ratified record released scheduler-core."""
+        self.add_sibling_edge_artifacts()
+        self.fail_pairwise_and_accept([f"boundary:{self.SIBLING_BOUNDARY_ID}"])
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(self.degraded(outcome), [], "the record must excuse nothing")
+        errors = self.errors(outcome)
+        self.assertTrue(
+            any(
+                self.SIBLING_BOUNDARY_ID in error
+                and "not part of the closure or dependency-reached scope" in error
+                for error in errors
+            ),
+            errors,
+        )
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        self.assertIn(self.SIBLING_BOUNDARY_ID, printed)
+
+    def test_a_sibling_bridge_target_cannot_ratify_this_cluster_through_the_cli(self):
+        self.add_sibling_edge_artifacts()
+        self.fail_pairwise_and_accept([f"bridge:{self.SIBLING_BRIDGE_ID}"])
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(self.degraded(outcome), [])
+        self.assertTrue(
+            any(
+                self.SIBLING_BRIDGE_ID in error
+                and "not part of the closure or dependency-reached scope" in error
+                for error in self.errors(outcome)
+            ),
+            self.errors(outcome),
+        )
+        code, printed = self.ws.run()
+        self.assertEqual(code, EXIT_BLOCKED)
+        self.assertNotIn("released under an accepted degradation record", printed)
+        self.assertIn(self.SIBLING_BRIDGE_ID, printed)
+
+    def test_a_sibling_target_cannot_ratify_this_cluster_without_a_descriptor(self):
+        """The descriptor-less fallback is still cluster-scoped.
+
+        Before #255 it fell back to a workspace-wide structural index, so
+        a real sibling boundary or bridge resolved and could release this
+        cluster whenever the gate was called without a descriptor. The
+        structural index may establish that an artifact exists; only the
+        cluster's own cross-references may make it eligible.
+        """
+        self.add_sibling_edge_artifacts()
+        manifests, _ = load_manifests(self.ws.root)
+        providers, _ = build_provider_index(manifests)
+        closure = compute_closure(["WP-A"], manifests, providers)
+        bridges, _ = load_bridges(self.ws.root, self.ws.descriptor)
+
+        for target in (
+            f"boundary:{self.SIBLING_BOUNDARY_ID}",
+            f"bridge:{self.SIBLING_BRIDGE_ID}",
+        ):
+            record = valid_degradation()
+            record["affected_edges"] = [target]
+            findings = check_degradation_targets(
+                self.ws.root, "scheduler-core", record, closure, manifests,
+                bridges, None,
+            )
+            self.assertTrue(
+                any(
+                    target in str(finding)
+                    and "not part of the closure or dependency-reached scope" in str(finding)
+                    for finding in findings
+                ),
+                [str(finding) for finding in findings],
+            )
+
+        local = valid_degradation()
+        local["affected_edges"] = [
+            f"boundary:{self.LOCAL_BOUNDARY_ID}",
+            f"bridge:{self.LOCAL_BRIDGE_ID}",
+        ]
+        self.assertEqual(
+            check_degradation_targets(
+                self.ws.root, "scheduler-core", local, closure, manifests,
+                bridges, None,
+            ),
+            [],
+        )
+
+    def test_a_same_crate_sibling_boundary_and_bridge_are_not_in_scope(self):
+        """A sibling is defined by the closure, not by the crate it lives in.
+
+        Two clusters can share a crate (chainlink #213 already established
+        that for C_static). A boundary and bridge required only by the
+        sibling work package are therefore still out of this cluster's
+        scope even though both artifacts live under the same crate.
+        """
+        self.ws.add_same_crate_sibling_cluster()
+        boundary_id = "other_run__to__sibling_pop"
+        bridge_id = "BR-SAME-CRATE-001"
+        self.ws.write(
+            f"crates/scheduler/specs/_boundaries/{boundary_id}.json",
+            {
+                "schema_version": "1.0",
+                "boundary_id": boundary_id,
+                "caller": {"concept": "Other", "method": "run"},
+                "callee": {"concept": "Sibling", "method": "pop"},
+                "callee_guarantees": ["Sibling.C001"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.write(
+            f"crates/scheduler/specs/_bridges/{bridge_id}.json",
+            bridge_spec(
+                bridge_id=bridge_id,
+                protocol_class="pairwise",
+                boundary_id=boundary_id,
+                callee_requirement="Sibling.C001",
+                caller="Other",
+            ),
+        )
+        self.ws.patch(
+            "ci/manifest/WP-OTHER-SAME.json",
+            lambda data: data["definition_of_done"][
+                "required_preconditions_to_establish"
+            ].append({
+                "bridge_id": bridge_id,
+                "required_assurance": required_assurance(
+                    ("callee-precondition-established",)
+                ),
+                "callsite_requirement": "all-discovered-resolved",
+            }),
+        )
+
+        manifests, _ = load_manifests(self.ws.root)
+        providers, _ = build_provider_index(manifests)
+        closure = compute_closure(["WP-A"], manifests, providers)
+        bridges, _ = load_bridges(self.ws.root, self.ws.descriptor)
+        for target in (f"boundary:{boundary_id}", f"bridge:{bridge_id}"):
+            record = valid_degradation()
+            record["affected_edges"] = [target]
+            findings = check_degradation_targets(
+                self.ws.root, "scheduler-core", record, closure, manifests,
+                bridges, self.ws.descriptor,
+            )
+            self.assertTrue(
+                any(
+                    target in str(finding)
+                    and "not part of the closure or dependency-reached scope" in str(finding)
+                    for finding in findings
+                ),
+                [str(finding) for finding in findings],
+            )
+
+    def test_local_boundary_and_bridge_targets_still_release(self):
+        """The scoping must not reject legitimate in-cluster targets:
+        the local bridge is required by WP-A, and its boundary is the
+        G2 reference that bridge proves."""
+        self.fail_pairwise_and_accept([
+            f"boundary:{self.LOCAL_BOUNDARY_ID}",
+            f"bridge:{self.LOCAL_BRIDGE_ID}",
+        ])
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+        self.assertEqual(outcome.degraded_conditions, ("protocol_class_all_pairwise",))
+
+    def test_a_legacy_bare_local_target_still_resolves(self):
+        """A record written before the typed spelling remains valid when
+        the bare id resolves to exactly one in-scope kind."""
+        self.fail_pairwise_and_accept([self.LOCAL_BOUNDARY_ID])
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+
+    def test_a_dependency_reached_boundary_target_releases(self):
+        """A bridge/boundary owned by a package reached through the
+        required-guarantee closure (WP-A -> WP-B -> WP-C) is part of this
+        cluster's scope, even though the profile names only WP-A."""
+        self.add_dependency_edge_artifacts(work_package="WP-C")
+        self.fail_pairwise_and_accept(["boundary:clock_tick__to__clock_reset"])
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+        self.assertEqual(outcome.degraded_conditions, ("protocol_class_all_pairwise",))
+
+    def test_a_depends_on_reached_bridge_target_releases(self):
+        """`depends_on` is the other manifest dependency edge the scope
+        walks. A bridge on a package reached only through it is a
+        legitimate target; a sibling with no such edge is not."""
+        self.ws.write("ci/manifest/WP-D.json", manifest(
+            "WP-D",
+            provided=[("Extra.C001", required_assurance())],
+            bridges=["BR-EXTRA-TQ-001"],
+            promotion_id="PROM-EXTRA-001",
+        ))
+        self.ws.write("ci/results/WP-D.json", {
+            "schema_version": "1.0",
+            "work_package": "WP-D",
+            "obligation_records": [{
+                "obligation_id": "Extra.C001",
+                "record": achieved(proof_targets=certificate_path("Extra.C001")),
+            }],
+            "bridge_records": [{
+                "bridge_id": "BR-EXTRA-TQ-001",
+                "record": achieved(claim="callee-precondition-established"),
+            }],
+        })
+        self.ws.write_certificate("Extra.C001")
+        self.ws.write(
+            "crates/scheduler/specs/_boundaries/extra_run__to__extra_check.json",
+            {
+                "schema_version": "1.0",
+                "boundary_id": "extra_run__to__extra_check",
+                "caller": {"concept": "Extra", "method": "run"},
+                "callee": {"concept": "Extra", "method": "check"},
+                "callee_guarantees": ["Extra.C002"],
+                "review": dict(REVIEW),
+            },
+        )
+        self.ws.write(
+            "crates/scheduler/specs/_bridges/BR-EXTRA-TQ-001.json",
+            bridge_spec(
+                bridge_id="BR-EXTRA-TQ-001",
+                boundary_id="extra_run__to__extra_check",
+                callee_requirement="Extra.C002",
+                caller="Extra",
+            ),
+        )
+        self.ws.patch(
+            "ci/manifest/WP-C.json",
+            lambda data: data.update({"depends_on": ["WP-D"]}),
+        )
+        self.fail_pairwise_and_accept(["boundary:extra_run__to__extra_check"])
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "degraded")
+
+    def test_an_in_scope_reference_to_an_unresolvable_bridge_blocks(self):
+        """An id the cluster requires but no valid artifact provides is
+        not a located target: the diagnostic names the in-scope
+        reference and the missing artifact, rather than inventing one.
+
+        Called directly on the gate function because the canonical
+        loader refuses an unknown id before a record reaches G14; this is
+        the semantic refusal G14 itself must still give if it is handed
+        such a record, and the reason its diagnostic is not just
+        'unknown id'."""
+        self.ws.patch(
+            "ci/manifest/WP-A.json",
+            lambda data: data["definition_of_done"][
+                "required_preconditions_to_establish"
+            ].append({
+                "bridge_id": "BR-MISSING-001",
+                "required_assurance": required_assurance(
+                    ("callee-precondition-established",)
+                ),
+                "callsite_requirement": "all-discovered-resolved",
+            }),
+        )
+        manifests, _ = load_manifests(self.ws.root)
+        providers, _ = build_provider_index(manifests)
+        closure = compute_closure(["WP-A"], manifests, providers)
+        bridges, _ = load_bridges(self.ws.root, self.ws.descriptor)
+        record = valid_degradation()
+        record["affected_edges"] = ["bridge:BR-MISSING-001"]
+
+        findings = check_degradation_targets(
+            self.ws.root, "scheduler-core", record, closure, manifests, bridges,
+            self.ws.descriptor,
+        )
+        self.assertTrue(
+            any(
+                "cannot locate a target" in str(finding)
+                and "BR-MISSING-001" in str(finding)
+                and "WP-A" in str(finding)
+                for finding in findings
+            ),
+            [str(finding) for finding in findings],
+        )
+
+    def test_a_boundary_id_shared_by_two_crates_is_ambiguous(self):
+        """The id is real and even locally required, but it identifies
+        no single artifact: the same boundary_id is declared in a sibling
+        crate. A record cannot locate one contract through an ambiguous
+        id, so it fails closed with the collision named."""
+        self.add_sibling_edge_artifacts()
+        self.ws.write(
+            f"{self.SIBLING_CRATE}/specs/_boundaries/{self.LOCAL_BOUNDARY_ID}.json",
+            {**boundary_contract(), "boundary_id": self.LOCAL_BOUNDARY_ID},
+        )
+        self.fail_pairwise_and_accept([f"boundary:{self.LOCAL_BOUNDARY_ID}"])
+
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(outcome.status, "blocked")
+        self.assertEqual(self.degraded(outcome), [])
+        self.assertTrue(
+            any(
+                self.LOCAL_BOUNDARY_ID in error
+                and "is ambiguous" in error
+                and "more than one crate" in error
+                for error in self.errors(outcome)
+            ),
+            self.errors(outcome),
+        )
 
 
 class CStaticFreshnessGateTest(GateTestCase):
@@ -3121,7 +3705,7 @@ class Cg3SoundnessTest(GateTestCase):
                 "errors": 0,
                 "is-verifying-entire-crate": True,
             },
-            "verus-build": {"version": "0.2026.05.24.ecee80a"},
+            "verus-build": {"version": "0.2026.12.06.d8ac11a"},
         }
         path = self.ws.root / "ci/results/verus-output.json"
         path.write_text(json.dumps(verus_json, indent=2) + "\n")
@@ -3196,7 +3780,7 @@ class Cg3SoundnessTest(GateTestCase):
                 "errors": 0,
                 "is-verifying-entire-crate": True,
             },
-            "verus-build": {"version": "0.2026.05.24.ecee80a"},
+            "verus-build": {"version": "0.2026.12.06.d8ac11a"},
         }
         self.ws.write("ci/results/verus-output.json", verus_json)
         recorded = record_assurance_module.record_assurance(
@@ -3900,6 +4484,11 @@ class ScopeReductionReportingTest(GateTestCase):
             "protocol_class_all_pairwise",
             "generic_callees_type_universal_or_creusot_owned",
         ]
+        # The record instantiates CG3 as well as the protocol failure;
+        # chainlink #253's ceiling contract is per-instantiation whenever
+        # the CG3 condition is named.
+        record["ceiling"] = "per-instantiation"
+        record["capability_gap"] = "CG3"
         self.ws.write_accepted_record(
             record, relative="specs/_closure/scheduler-consumer.degradation.json"
         )
@@ -4689,13 +5278,17 @@ class DegradationProvenanceTest(GateTestCase):
         anything, tracking issue names an issue nobody filed. The review
         block is schema-valid -- reviewer non-empty, reviewed_at a real
         date -- and nothing on disk distinguishes it from an approved
-        one, which is exactly why it cannot be trusted."""
+        one, which is exactly why it cannot be trusted.
+
+        chainlink #253 gives the record a real target so this test stays
+        about the provenance defect alone; an invented edge is its own
+        refusal, covered by DegradationTargetTest."""
         condition = self.make_pairwise_failure()
         self.ws.write(
             self.ws.DEGRADATION_RECORD,
             self.record_naming(
                 condition,
-                affected_edges=["invented-edge-that-does-not-exist"],
+                affected_edges=["scheduler_dispatch__to__task_queue_pop_ready"],
                 tracking_issue="chainlink:999999",
                 review={"reviewer": "nobody-reviewed-this", "reviewed_at": "1999-01-01"},
             ),

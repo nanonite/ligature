@@ -435,6 +435,26 @@ class SchemaDiagnosticsTest(unittest.TestCase):
         self.assertIn("$.port_source", lines[0])
         self.assertIn("$.verifier_policy.default", lines[1])
 
+    def test_the_diagnostic_path_does_not_depend_on_the_jsonschema_release(self):
+        """chainlink #282: the path is built from `absolute_path`, so keys
+        that are not plain identifiers read the same on every jsonschema 4.x."""
+        import project_descriptor
+
+        class FakeError:
+            absolute_path = ["verifier_policy", "clusters", "crypto-mixed", 0, "a b"]
+            json_path = "$.verifier_policy.clusters['crypto-mixed'][0]['a b']"
+
+        self.assertEqual(
+            project_descriptor._error_json_path(FakeError()),
+            "$.verifier_policy.clusters.crypto-mixed[0].a b",
+        )
+
+        class RootError:
+            absolute_path = []
+            json_path = "$"
+
+        self.assertEqual(project_descriptor._error_json_path(RootError()), "$")
+
     def test_unknown_key_and_invalid_value_are_distinguished(self):
         """chainlink #76 Defect 3: 'unknown key' and 'invalid value' were
         the same undifferentiated present-invalid / invalid_input. The

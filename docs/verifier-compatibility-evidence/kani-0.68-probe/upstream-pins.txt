@@ -1,0 +1,18 @@
+$ git ls-remote --tags https://github.com/model-checking/kani.git refs/tags/kani-0.67.0 refs/tags/kani-0.68.0
+4feaaad1d6a2378a6ff6caa3b4fc5d6999c7bb5d	refs/tags/kani-0.67.0
+0d2328a93f0e0ff66132d6bfa1a7d884877cf862	refs/tags/kani-0.68.0
+
+$ curl -fsSL https://raw.githubusercontent.com/model-checking/kani/kani-0.68.0/rust-toolchain.toml
+# Copyright Kani Contributors
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+
+[toolchain]
+channel = "nightly-2026-08-21"
+components = ["llvm-tools", "rustc-dev", "rust-src", "rustfmt"]
+
+$ curl -fsSL https://raw.githubusercontent.com/model-checking/kani/kani-0.68.0/kani-dependencies
+CBMC_MAJOR="6"
+CBMC_MINOR="11"
+CBMC_VERSION="6.11.0"
+
+KISSAT_VERSION="4.0.1"

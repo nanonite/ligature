@@ -1,0 +1,4 @@
+verification-results: {"encountered-error": true, "encountered-vir-error": false, "errors": 1, "is-verifying-entire-crate": true, "success": false, "verified": 1}
+coverage_internal_assert::domain_covered_Test_C001: {"failed_proof_notes": [], "obligation_proof_notes": ["ligature:Test.C001"]}
+coverage_internal_assert::target: {"failed_proof_notes": [], "obligation_proof_notes": []}
+coverage_internal_assert::input_domain_Test_C001: {"failed_proof_notes": [], "obligation_proof_notes": []}

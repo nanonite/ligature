@@ -74,6 +74,10 @@ from jsonschema import Draft202012Validator
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import resources  # noqa: E402
+from degradation_targets import check_ceiling_for_capability_gap  # noqa: E402
+from degradation_targets import discover_target_index  # noqa: E402
+from degradation_targets import parse_target  # noqa: E402
+from degradation_targets import resolve_affected_edges  # noqa: E402
 from review_checkpoint import is_staged_draft  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
@@ -275,6 +279,91 @@ def check_failed_conditions_shape(path: Path, data: dict) -> list[Finding]:
     return findings
 
 
+def check_affected_edges_shape(path: Path, data: dict) -> list[Finding]:
+    """`affected_edges` is a list of located targets, not free text.
+
+    Chainlink #253: the schema previously accepted any non-empty string,
+    so a record could put an invented id, or an id of the wrong kind, in
+    the one field that is supposed to locate the shortfall.  This check
+    reports the spelling in the record's own terms before (and alongside)
+    jsonschema: a known ``kind:id`` prefix, a bare legacy id, or a
+    refusal naming the supported kinds.  Cross-referencing against real
+    artifacts is ``check_affected_edges_resolve()`` -- this function is
+    deliberately workspace-free so draft-time feedback can run it."""
+    if "affected_edges" not in data:
+        return []
+    value = data["affected_edges"]
+    if not isinstance(value, list):
+        return [
+            Finding(
+                "G1a", path,
+                "affected_edges must be an array of located target ids (boundary:<id>, "
+                f"bridge:<id>, obligation:<id>, or a bare legacy id), found {type(value).__name__}",
+            )
+        ]
+    if not value:
+        return [
+            Finding(
+                "G1a", path,
+                "affected_edges is empty -- a degradation with no located target is an "
+                "unfalsifiable claim about the whole cluster; name the real boundary, bridge or "
+                "obligation the shortfall lands on",
+            )
+        ]
+
+    findings: list[Finding] = []
+    for entry in value:
+        parsed = parse_target(entry)
+        if parsed.problem is None:
+            continue
+        findings.append(
+            Finding(
+                "G1a", path,
+                f"affected_edges entry {entry!r} {parsed.problem} -- a target must be a real "
+                "boundary_id, bridge_id or manifest obligation_id, never an invented edge",
+            )
+        )
+    return findings
+
+
+def check_ceiling_declaration(path: Path, data: dict) -> list[Finding]:
+    """The CG3 ceiling mapping chainlink #253 settles: CG3 is
+    `per-instantiation`; `harness-tested` is CG1's ceiling and is not a
+    synonym.  Kept workspace-free so the same rule runs at draft time and
+    at release."""
+    findings = check_ceiling_for_capability_gap(
+        data.get("ceiling"), data.get("failed_conditions"), data.get("capability_gap")
+    )
+    return [Finding("G1b", path, finding) for finding in findings]
+
+
+def check_affected_edges_resolve(
+    workspace: Path,
+    path: Path,
+    data: dict,
+    index=None,
+) -> list[Finding]:
+    """Every entry must resolve to a real located target.
+
+    The index is structural here: real boundary/bridge artifacts under a
+    canonical ``_boundaries``/``_bridges`` directory, and obligations
+    declared by ``ci/manifest/*.json``.  gate-g14 re-runs the same rule
+    against its stricter, cluster-scoped index (the artifacts it actually
+    loaded and validated), so a target that exists but is unusable in
+    this cluster still fails closed at release.
+
+    A bare legacy id is accepted only when exactly one kind owns it; a
+    typed id must resolve as the kind it names.  Unknown ids and
+    wrong-kind ids are refusals with the correction named, never silently
+    treated as located edges."""
+    if "affected_edges" not in data:
+        return []
+    if index is None:
+        index = discover_target_index(workspace)
+    _, problems = resolve_affected_edges(data["affected_edges"], index)
+    return [Finding("G1b", path, problem) for problem in problems]
+
+
 def check_kind_against_owning_verifier(path: Path, data: dict) -> list[Finding]:
     """G17, first clause: 'closure profile asserts deductive while owning
     verifier is Kani'. Kani is a bounded model checker -- its result
@@ -401,10 +490,13 @@ def validate_data(path: Path, data: dict, validators: dict) -> list[Finding]:
     # Both findings are returned when both apply: the shape check
     # complements the schema, it never replaces it.
     shape = check_failed_conditions_shape(path, data) if degradation else []
-    g1a = shape + gate_g1a(path, data, validator)
+    edges = check_affected_edges_shape(path, data) if degradation else []
+    ceiling = check_ceiling_declaration(path, data) if degradation else []
+    g1a = shape + edges + gate_g1a(path, data, validator)
     if g1a:
         return g1a
     findings = check_naming(path, data)
+    findings.extend(ceiling)
     if not degradation:
         findings.extend(check_kind_against_owning_verifier(path, data))
     return findings
@@ -484,6 +576,7 @@ def validate_workspace(root: Path, canonical_dir: Path) -> list[Finding]:
     validators = load_validators()
     findings: list[Finding] = []
     by_cluster: dict[str, dict[str, tuple[Path, dict]]] = {}
+    target_index = None
 
     for path in sorted(find_closure_files(root)):
         if path.resolve().parent != canonical_resolved:
@@ -500,6 +593,15 @@ def validate_workspace(root: Path, canonical_dir: Path) -> list[Finding]:
         if any(f.severity == "error" for f in file_findings):
             continue
         data = json.loads(path.read_text())
+        if is_degradation_path(path):
+            if target_index is None:
+                target_index = discover_target_index(root)
+            resolved_findings = check_affected_edges_resolve(
+                root, path, data, target_index
+            )
+            findings.extend(resolved_findings)
+            if resolved_findings:
+                continue
         kind = "degradation" if is_degradation_path(path) else "profile"
         slot = by_cluster.setdefault(data["cluster"], {})
         if kind in slot:
@@ -580,12 +682,22 @@ def _scan_closure_dir(workspace: Path) -> _ClosureScan:
 
     if canonical.is_dir():
         validators = load_validators()
+        target_index = None
         for path in sorted(p for p in canonical.iterdir() if p.is_file() and not is_staged_draft(p)):
             file_findings = validate_file(path, validators)
             if any(f.severity == "error" for f in file_findings):
                 scan.rejected[path] = file_findings
                 continue
             data = json.loads(path.read_text())
+            if is_degradation_path(path):
+                if target_index is None:
+                    target_index = discover_target_index(workspace)
+                resolved_findings = check_affected_edges_resolve(
+                    workspace, path, data, target_index
+                )
+                if resolved_findings:
+                    scan.rejected[path] = resolved_findings
+                    continue
             kind = "degradation" if is_degradation_path(path) else "profile"
             scan.artifacts.setdefault(data["cluster"], {}).setdefault(kind, (path, data))
 

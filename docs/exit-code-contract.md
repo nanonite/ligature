@@ -125,10 +125,10 @@ generic envelope.
 
 | command(s) | current handler outcome | `--json` |
 |---|---|---|
-| `check` | Returns `result.exit_code`: 0 clean/non-blocking, 1 blocking finding, 2 invalid input, 3 pending human decision, 4 backend unavailable, or 5 gate-integrity failure, with the shared precedence above. | yes |
+| `check` | Returns `result.exit_code`: 0 clean/non-blocking, 1 blocking finding, 2 invalid input, 3 pending human decision, 4 backend unavailable, or 5 gate-integrity failure, with the shared precedence above. `--no-revalidate` reads recorded Kani evidence without rerunning it (chainlink #227); the default still revalidates. | yes |
 | `status` | 0 when the version 1.1 project-state report is produced. State findings are data, not an exit threshold. Default status checks recorded Kani source/harness freshness without rerunning Kani; `--revalidate` opts into G14 reruns. | yes |
 | `write-set-check` | 0 clean; 1 conformance violations; 2 when a valid write-set cannot be evaluated. | yes |
-| `doctor` | 0 current/healthy; 1 managed-file, descriptor, policy state, or a used verifier being absent/unsupported needs action; 2 installation metadata is unreadable/unavailable. | no |
+| `doctor` | 0 current/healthy; 1 managed-file, descriptor, policy state, a used verifier being absent/unsupported, or a Creusot/Verus/Kani work-package manifest whose `functions[]` name no descriptor crate needs action; 2 installation metadata is unreadable/unavailable. `doctor acceptance` is 0 with an informational report (any findings are data) and, with `--strict`, 1 when any separation finding (including registered-agent unregistered/role-mismatched/identity-conflicted records or registrations without activity) is reported; 2 for an unreadable descriptor. | yes |
 | `version` | 0 for a version report or a successful `--verify`; 1 when `--verify` rejects the executable attestation. | no |
 | `toolchain` | 0 when `list`/`show`/`plan`/`lock` produces its report or `check` finds no selection/evidence/lock problem; 1 when `check` reports a matrix, evidence or locked-identity problem; 2 for an unknown entry, invalid selection, unreadable descriptor or invalid lock. Read-only. | yes |
 | `schema` | 0 when the bundled catalog/schema is inspected or exported; 1 for an unknown bundled schema, unreadable resource, or refused export. Argparse usage errors exit 2. | yes |
@@ -148,12 +148,23 @@ generic envelope.
 | `extract-c-static`, `render-witness`, `check-bridges` | 0 operation succeeded; 1 dispatcher-caught refusal/error or failed bridge dispatch/check. | no |
 | `extract-scope` | 0 result written or `--check` reproduced the stored result exactly; 1 `--check` found stale/invalid evidence, an altered classification/site/count/binding, or a dispatcher-caught error; 2 declaration/selector/evidence refusal with nothing written. | no |
 | `run-verifier` | 0 verifier run completed (or `--dry-run`/`--check` succeeded); 1 verifier command failed/timed out, a shared input changed during the run, or `--check` found a stale/tampered record; 2 resolution/configuration refusal with nothing executed, including an absent/unsupported used verifier (`verifier-version-unsupported`) or a declared-hash mismatch (`verifier-binary-unsupported`). | yes |
+| `export-verifier-run` | 0 schema-valid export JSON written to stdout; 2 usage, unreadable/non-JSON, unsupported native schema version, a record failing the native schema, or `--out` supplied (stdout redirection is caller-controlled). The command never writes an export file. | no |
+| `check-verifier-run` | 0 every check matched and an expected export was supplied; 1 any mismatch, or an incomplete check (unavailable/unresolvable evidence, or no expected export so the raw digest is only a baseline); 2 usage or an unreadable/invalid record or expected export. | yes |
 | `accept-promotion`, `record-ruling`, `draft`, `approve`, `approve-pair`, `approve-exemption-pair`, `promote-evidence` | 0 operation completed; 1 refusal, failed review/checkpoint, unavailable draft backend, or dispatcher-caught error. | no |
 | `decide-callsites` | 0 decisions recorded; 2 invalid/refused decisions file, an unknown/ambiguous/stale callsite id, or a C_static report set that is not currently valid. Nothing is written on nonzero exit. | no |
 | `accept-policy`, `accept-fixture-value` | 0 decision recorded; 2 command-handled invalid input/refusal. | no |
 | `reduce-scope`, `restore-scope` | 0 scope-reduction record appended; 2 command-handled refusal (invalid cluster/work-package/region, missing or escaping evidence, unreadable/tampered ledger chain, unknown/already-restored reduction, or a tool version that is not strictly newer for a restore). Nothing is written on nonzero exit. | no |
 | `record-assurance` | 0 report written; 1 evidence does not establish the requested obligation, including evidence whose recorded verifier version is absent or not a supported/pinned entry (`verifier-version-unsupported`); 2 malformed, unsupported, or otherwise invalid input. No report is written on nonzero exit. | no |
 | `authorize-write` | 0 grant recorded; 2 invalid or refused grant request. | yes |
+| `sign-acceptance-policy` | 0 policy signed with a verified `ssh-keygen -Y` signature and pinned; 2 command-handled refusal (unprotected path, invalid rule set, automation-identity reviewer, already signed at identical bytes, unreadable policy, missing ssh-keygen, wrong namespace, unknown signer, or a signature that does not verify). Nothing is written on refusal. | no |
+| `revoke-acceptance-policy` | 0 signed revocation appended and the policy now fails closed to human-required; 2 command-handled refusal (automation-identity reviewer/signer, empty reason, unsigned/already-revoked policy, unprotected path, signer list not the descriptor anchor, missing ssh-keygen, wrong namespace, unknown signer, or a signature that does not verify). Nothing is written on refusal. | no |
+| `spot-check-approval` | 0 the signed human confirm/reject audit row is appended; 2 command-handled refusal (unknown verification id, a batch that is missing/not closed/does not select the candidate, a policy-acceptance mismatch, automation-identity reviewer/signer, unsigned or forged decision, invalid decision). Nothing is written on refusal. | yes |
+| `spot-check-batch` | 0 the signed sampling event (open/seal/close) is appended; 2 command-handled refusal (automation-identity reviewer/signer, missing/duplicate batch, malformed or duplicate candidate manifest, a candidate whose verification/policy does not match, an incorrect secret reveal, or a batch that is already sealed/closed). Nothing is written on refusal. | yes |
+| `acceptance-audit` | 0 report produced with no ledger/policy problems; 1 an unreadable or tampered approval/spot-check/policy/grant ledger, or a current policy that cannot be verified. The report is read-only and writes nothing. | yes |
+| `register-agent` | 0 the self-hashed author/verifier registration row is appended to `ci/results/agent_registrations.jsonl`; 2 command-handled invalid/refused input (invalid role, empty identity or run, missing workspace, unreadable/unwritable ledger). Nothing is written on refusal. | no |
+| `verify-stage` | 0 every artifact's verification record passed; 1 any validation/write-set/gate/record failure or refusal. Artifact bytes are never written. | yes |
+| `approve-stage` | 0 every artifact approved under policy; 3 at least one artifact is pending a human step (the rest of the batch was processed); 1 unexpected approval/audit failure. | yes |
+| `check-stage` | 0 no artifact is blocked or pending-human (all complete or ready); 3 at least one artifact is pending-human and none blocked; 1 at least one artifact is blocked, evidence/ledger is corrupt, or the pinned manifest/policy is invalid. Read-only; writes nothing. | yes |
 | `scaffold-crate` | 0 created/already scaffolded; 1 post-generation validation failed; 2 invalid or refused request. | yes |
 | `configure-cargo-profile`, `configure-crate`, `generate-work-package` | 0 completed/unchanged; 2 command-handled invalid input or authorization refusal. | yes |
 
@@ -212,3 +223,15 @@ whichever of #56/#57/#58 next changes `main()`'s dispatch, per #55's own
 scope boundary (inventory and contracts, not the state engine). The
 registered-command matrix above records the runtime result until a separate
 behavior change deliberately reconciles this mismatch.
+
+## Standalone release gate (`scripts/release_diff_corpus.py`)
+
+The repo-hosted release-diff corpus gate is a standalone script, not a
+`ligature` command, and uses the standalone `0`/`1`/`2` convention for its gate
+verdict: `0` pass, `1` blocked, `2` usage, fixture, corpus or bundle input
+error. When an explicitly requested `--archive` output (its `release-diff.json`
+and `bundle-hashes.json` audit trail) cannot be written, it keeps the verdict
+and the original error or warning but returns the distinct code **3** instead
+of `0`/`1`/`2`; an unwritable `--out` report path remains only a warning. For
+this script code `3` means "archive write failed", not "human decision
+required".

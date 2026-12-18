@@ -193,12 +193,24 @@ writes into `dist/`:
 | `SHA256SUMS` | sha256 of the archive bytes (distribution integrity) |
 | `PROVENANCE.json` | product version, artifact hash, content hash, source commit + dirty state (`source_dirty`, `working_tree_diff_hash`), bundle derivation and bundled schema set |
 | `NOTICE` | project notice |
+| `LICENSE`, `LICENSES/`, `COMMERCIAL-LICENSING.md` | project terms, full license texts and commercial licensing information |
 | `THIRD_PARTY_NOTICES.txt` | licenses of bundled vendored components |
 
 The archive-byte hash in `SHA256SUMS` is the artifact's distribution
 integrity check; the `content_hash` in the attestation is the executable's
 own identity, pinned by `gate_integrity`. They are different values because
 they answer different questions.
+
+A build is not a release until it passes the release-prep gate in
+[`docs/release-process.md`](release-process.md): the deterministic
+repo-hosted cross-release corpus gate (`scripts/release_diff_corpus.py`)
+plus the supplemental pilot diff (`scripts/release_diff.py`), with every
+exit-code or severity change mapped to a changelog entry or decision record
+and every execution error, unmapped difference or unused allowlist entry
+blocking publication. That gate runs at release-prep time, not in the default
+CI lane, because it runs real released binaries. Breaking `check` behavior is
+defined in that document and in
+[`docs/decisions/0001-breaking-change-policy.md`](decisions/0001-breaking-change-policy.md).
 
 ## 6. Out-of-checkout verification
 

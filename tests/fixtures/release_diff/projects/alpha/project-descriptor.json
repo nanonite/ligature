@@ -1,0 +1,8 @@
+{
+  "schema_version": "1.0",
+  "project": {"name": "alpha", "crate_naming_convention": "^alpha-[a-z]+$"},
+  "mode": "port",
+  "crates": [
+    {"crate_dir": "crates/alpha-core", "contracts_crate": "contracts", "specs_search_root": "crates"}
+  ]
+}

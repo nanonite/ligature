@@ -48,7 +48,7 @@ CARGO_VERUS_PROFILE_SCHEMA = json.loads((ROOT / "docs" / "cargo-verus-profile-au
 # worktree at this revision yields a genuinely different-hash artifact from
 # the current working tree, without depending on a dirty-tree difference (an
 # untracked file would not change content_hash at all).
-OLD_COMMIT = "3c44ef7"
+OLD_COMMIT = "89ec183c2201d6ac0340e3e66c27fe2738f7acfd"
 
 
 class ZipappOutOfCheckoutTest(unittest.TestCase):

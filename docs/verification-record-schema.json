@@ -1,0 +1,424 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://ligature-workspace/docs/verification-record-schema.json",
+  "title": "Stage verification record \u2014 v1.0",
+  "description": "One deterministic acceptance check of one staged artifact, written by `ligature verify-stage`. The deterministic body contains no wall-clock time and no absolute workspace path, so the same inputs in a clean archive reproduce the same verification_id and the same body; the file also carries a `logged_at` write timestamp outside that body (chainlink #284). It is an attestation in this repository's audit-trail model (a self-hash bound to a declared verifier identity), not a cryptographic signature. `approve-stage` treats it as one key of a two-key approval: the record must pass, name a different author identity and run id from the verifier, carry the current policy SHA-256, and (for records that carry it) prove OS separation by different author/verifier uids (chainlink #285/#287). Records written before that evidence existed remain readable but are skipped as needing a re-verify; they never fail the whole batch.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "kind",
+    "verification_id",
+    "stage",
+    "artifact",
+    "author",
+    "verifier",
+    "source",
+    "checks",
+    "deferred_checks",
+    "inputs",
+    "policy",
+    "result",
+    "record_sha256"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "kind": {
+      "type": "string",
+      "const": "ligature.verification-record"
+    },
+    "verification_id_scheme": {
+      "type": "string",
+      "const": "derived-v2",
+      "description": "Chainlink #288: marks a record written with the #287 derived id. Its presence means the legacy raw-uid id shape is refused on read; only a record that predates #287 (no marker) may carry the old id."
+    },
+    "verification_id": {
+      "type": "string",
+      "pattern": "^VR-[0-9a-f]{16}$",
+      "description": "`VR-` plus the first 16 hex digits of SHA-256 over the canonical JSON of the stage, artifact identity/hashes, author and verifier identity/run, a derived separated/same-user OS marker, source commit, inputs, checks, policy and result. Raw uid/username numbers are deliberately excluded (chainlink #287) so the same separated inputs reproduce the same id on another machine; the uid evidence still appears in the record and its self-hash. Recomputed on read; a record edited in place (artifact hash, verifier, policy, check status) is refused. The pre-#287 id that included raw uid values is still accepted on read."
+    },
+    "stage": {
+      "type": "string",
+      "minLength": 1,
+      "description": "The stage label, e.g. stage-3. A label, not a path."
+    },
+    "logged_at": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Write timestamp (ISO-8601) added by `write_verification_record` (chainlink #284) so `approve-stage` can pick the newest record. Deliberately excluded from `verification_id` and `record_sha256`: the deterministic body still reproduces the same id for the same inputs, and a re-run does not overwrite an existing attested record."
+    },
+    "artifact": {
+      "type": "object",
+      "required": [
+        "path",
+        "sha256",
+        "kind",
+        "risk_tier",
+        "body_sha256_modulo_review",
+        "canonical_sha256"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workspace-relative target path (never absolute), so the record is archive-portable."
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of the exact staged draft bytes (`<target>.draft`) the verification ran against."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "concept",
+            "boundary",
+            "interaction",
+            "bridge",
+            "witness",
+            "evidence",
+            "conflict-resolution",
+            "closure-profile",
+            "degradation-record",
+            "callsite-risk-decision",
+            "promotion",
+            "closure",
+            "policy",
+            "risk-tier-lowering"
+          ]
+        },
+        "risk_tier": {
+          "type": "string",
+          "enum": [
+            "low",
+            "medium",
+            "high",
+            "critical"
+          ]
+        },
+        "body_sha256_modulo_review": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "SHA-256 of the draft's canonical JSON with its `review` key removed. An `approve` that only adds/rewrites the review block leaves this unchanged."
+        },
+        "canonical_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "SHA-256 of the current canonical target's bytes, or null when the artifact is new. Used to prove the byte-compare check actually saw the same prior version the reviewer did."
+        }
+      }
+    },
+    "author": {
+      "type": "object",
+      "required": [
+        "identity",
+        "run_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The authoring worker's identity. A verifier record whose author equals its verifier is refused."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The authoring run id. A verification run id equal to this is refused."
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Optional model identifier recorded for audit."
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The staged draft's owner uid (chainlink #285). Optional only for a pre-#285 record, which is skipped as needing a re-verify. Approval refuses the record when this equals the verifier uid: identity strings alone cannot prove OS separation."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The account name for author.uid, or `uid:<n>` when the account has no passwd entry."
+        }
+      }
+    },
+    "verifier": {
+      "type": "object",
+      "required": [
+        "identity",
+        "run_id"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "identity": {
+          "type": "string",
+          "minLength": 1,
+          "description": "A verifier-agent identity declared in project-descriptor.json write_set.authorized_verifiers."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "uid": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The verifying process's effective uid (chainlink #285)."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The account name for verifier.uid."
+        }
+      }
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "commit",
+        "ligature_version",
+        "ligature_content_hash"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "commit": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Source commit the verification ran against, or `unknown` when the workspace is not a git checkout. `approve-stage` does not require a particular commit; the value is pinned so a replay can compare it."
+        },
+        "ligature_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ligature_content_hash": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The packaged build's content hash, or null/`source-checkout` from an unattested source tree."
+        }
+      }
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Every implemented check with its status. A `fail` makes the record result `fail` and no approval may consume it.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "status",
+          "detail",
+          "inputs"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pass",
+              "fail",
+              "not-applicable"
+            ]
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inputs": {
+            "type": "object",
+            "description": "Hashes of the exact inputs this check read, so a reviewer can see what the verdict was about.",
+            "additionalProperties": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "deferred_checks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "description": "Checks a full human review might perform that this slice does NOT run. Named here rather than silently passing: adversary-table/constraint coverage beyond G1a/G2+, and a cryptographic signature over this record itself. The acceptance policy is SSH-signed (chainlink #285); verification and approval rows remain hash-bound audit records, not key signatures (record signing is deferred)."
+    },
+    "inputs": {
+      "type": "object",
+      "required": [
+        "artifact_sha256",
+        "source_commit",
+        "reports",
+        "gate_reports",
+        "ligature_content_hash"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "artifact_sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "source_commit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reports": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "description": "Workspace-relative report path -> SHA-256 supplied with --report."
+        },
+        "gate_reports": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "description": "Gate id -> SHA-256 of the canonical finding list the gate produced."
+        },
+        "ligature_content_hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "callsite_decisions": {
+          "type": "object",
+          "description": "Chainlink #296: the one Stage 8A decision batch this record authorizes. `decisions` is the resolved, canonically sorted (report_id, callsite_id, risk_tier, rationale) set and `reports` pins every affected C_static report's workspace-relative path and pre-write SHA-256. A verifier-agent `decide-callsites` recomputes both and refuses a record that lacks this manifest or no longer matches.",
+          "required": [
+            "version",
+            "decisions",
+            "reports"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "type": "integer",
+              "const": 1
+            },
+            "decisions": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": [
+                  "report_id",
+                  "callsite_id",
+                  "risk_tier",
+                  "rationale"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "report_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "callsite_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "risk_tier": {
+                    "type": "string",
+                    "enum": [
+                      "low",
+                      "medium",
+                      "high",
+                      "critical"
+                    ]
+                  },
+                  "rationale": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                }
+              }
+            },
+            "reports": {
+              "type": "object",
+              "minProperties": 1,
+              "description": "Workspace-relative C_static report path -> pre-write SHA-256.",
+              "additionalProperties": {
+                "type": "string",
+                "pattern": "^sha256:[0-9a-f]{64}$"
+              }
+            }
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "required": [
+        "path",
+        "sha256",
+        "policy_id",
+        "version"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "event_sha256": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^sha256:[0-9a-f]{64}$",
+          "description": "Chainlink #293: the envelope hash of the acceptance event that backed the policy when the verification ran. Grants and approvals bind to this event, so re-accepting identical policy bytes (a new event) cannot revive a grant made under an earlier acceptance."
+        },
+        "policy_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "description": "The signed acceptance policy in force when the verification ran, or null when no policy file was loaded (human-required default). `approve-stage` requires this to be non-null and its sha256 to equal the current policy's hash."
+    },
+    "result": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "record_sha256": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$",
+      "description": "SHA-256 over the canonical JSON of every field except `logged_at` and this one (chainlink #284). Recomputed on read; a tampered record is refused rather than treated as a passing verification."
+    }
+  }
+}

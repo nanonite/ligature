@@ -17,10 +17,11 @@ Cargo happens to discover in the current directory:
   match it when execution starts, but is not itself pinned, so the pilot's
   documented cleanup after the proof does not invalidate the record. The run
   refuses with a clear error when the source or staged copy is absent or they
-  differ; the shared crate directory is never written;
-* cargo-kani 0.67 has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
-  (verified experimentally), so a Kani run whose provenance target is not the
-  Cargo host triple is refused instead of recording a pin that does nothing;
+  differ; run-verifier never writes the staged or source config;
+* the pinned cargo-kani has no ``--target`` and ignores ``CARGO_BUILD_TARGET``
+  (verified against the pinned release), so a Kani run whose provenance target
+  is not the Cargo host triple is refused instead of recording a pin that does
+  nothing;
 * the lockfile, runner executable, Cargo manifests/configuration and source
   files are pinned by SHA-256 in the run's evidence record;
 * every run gets its own build, proof/output, temporary and verifier-config
@@ -39,15 +40,19 @@ has configure-crate audit events.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import uuid
 from dataclasses import dataclass, replace
@@ -56,11 +61,13 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import adjudicator  # noqa: E402
 import next_action  # noqa: E402
 import resources  # noqa: E402
 from atomic_write import write_atomically  # noqa: E402
 from project_descriptor import (  # noqa: E402
     ProjectDescriptorError,
+    crate_directories_by_identifier,
     load_project_descriptor,
 )
 from extract_c_static import strip_noncode  # noqa: E402
@@ -78,7 +85,10 @@ RUN_KIND = "verifier-run"
 # Manifest feature "default" is resolved as Cargo's default set for Creusot
 # and Verus (#228). That does not bump the shape: only a record whose recorded
 # command forwards a literal `default` feature is stale, and --check names it.
-RUN_COMMAND_SHAPE = 2
+# Shape 3 adds Verus's `-- --output-json` forwarding and the captured
+# `proof/verus.json` output (chainlink #222), so a shape-2 record has no
+# machine-readable Verus result and must be re-run.
+RUN_COMMAND_SHAPE = 3
 # Bumped whenever the recorded Cargo fetch shape changes. A cache fetched by
 # an older shape cannot satisfy the current verifier's offline resolution, so
 # execution refuses it and --check asks for a refresh instead of accepting it.
@@ -345,10 +355,10 @@ def _host_target_triple(
 ) -> str:
     """The target triple of the Cargo executable's own host.
 
-    cargo-kani 0.67 has no ``--target`` and, as an experiment on a scratch
-    crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds for the
-    host triple of the selected Cargo/toolchain. A Kani run whose manifest
-    provenance names a different triple therefore cannot be honoured.
+    The pinned cargo-kani has no ``--target`` and, as an experiment on a
+    scratch crate confirmed, ignores ``CARGO_BUILD_TARGET``; it always builds
+    for the host triple of the selected Cargo/toolchain. A Kani run whose
+    manifest provenance names a different triple therefore cannot be honoured.
 
     The probe mirrors the real run exactly: it selects ``+toolchain``, starts
     in the crate directory and uses the isolated allowlisted environment, not
@@ -492,21 +502,7 @@ def _selected_verifier(manifest: dict, verifier: str | None) -> str:
 
 
 def _crate_directories(descriptor: dict) -> dict[str, tuple[str, ...]]:
-    by_identifier: dict[str, list[str]] = {}
-    for crate in descriptor.get("crates") or []:
-        if not isinstance(crate, dict):
-            continue
-        crate_dir = crate.get("crate_dir")
-        if not isinstance(crate_dir, str) or not crate_dir.strip():
-            continue
-        canonical = PurePosixPath(crate_dir.strip()).as_posix()
-        identifier = canonical.rsplit("/", 1)[-1].replace("-", "_")
-        if identifier:
-            by_identifier.setdefault(identifier, []).append(canonical)
-    return {
-        identifier: tuple(sorted(directories))
-        for identifier, directories in by_identifier.items()
-    }
+    return crate_directories_by_identifier(descriptor)
 
 
 def _manifest_crate_dir(
@@ -841,7 +837,7 @@ def _pinned_cargo_configs(
 def _creusot_why3find_paths(workspace: Path, crate_dir: str) -> tuple[Path, Path]:
     """The stable Creusot config source and the crate-root copy cargo-creusot reads.
 
-    cargo-creusot 0.12 checks the crate-root ``why3find.json`` before it invokes
+    cargo-creusot 0.16 checks the crate-root ``why3find.json`` before it invokes
     the prover, and why3find has no config-path flag. The pilot's documented
     procedure copies ``verif/why3find.json`` there for the proof and removes the
     copy afterwards. The source file is therefore the stable pinned input; the
@@ -867,6 +863,162 @@ def _creusot_why3find_state(workspace: Path, crate_dir: str) -> dict:
     }
 
 
+def _creusot_generated_paths(run: "VerifierRun") -> tuple[Path, Path]:
+    """The exact crate-local paths cargo-creusot 0.16 writes for this target.
+
+    Creusot always compiles to ``verif/<target>_<kind>/`` relative to the
+    crate root. ``why3find`` reads that same directory, so a run cannot point
+    Creusot's ``OUTPUT_DIR`` at the run's proof directory and still prove: the
+    prover would look in a missing ``verif/`` tree. The run therefore lets the
+    tool write where it expects, then relocates only the artifacts this run
+    produced into the per-run proof directory.
+    """
+    suffix = {
+        "lib": "rlib",
+        "rlib": "rlib",
+        "bin": "bin",
+        "staticlib": "staticlib",
+        "cdylib": "cdylib",
+        "dylib": "dylib",
+    }.get(run.target_kind)
+    if suffix is None:
+        raise VerifierRunError(
+            "creusot-target-kind-unsupported",
+            f"cannot locate cargo-creusot's output for target kind {run.target_kind!r}; "
+            "supported kinds: lib, rlib, bin, staticlib, cdylib, dylib.",
+        )
+    crate = run.workspace / run.crate_dir
+    directory = f"{run.target_name.replace('-', '_')}_{suffix}"
+    return crate / "verif" / directory, crate / "why3find.proofs"
+
+
+def _remove_path(path: Path) -> bool:
+    """Best-effort removal of a file, symlink or directory tree.
+
+    Returns False (after a stderr line) when the path could not be removed.
+    A path that cannot even be inspected counts as not removed.
+    """
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        elif os.path.lexists(path):
+            path.unlink()
+    except OSError as exc:
+        print(f"could not remove leftover Creusot output {path}: {exc}", file=sys.stderr)
+        return False
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+#: How long (seconds) a run waits for another Creusot run on the same crate.
+CREUSOT_LOCK_WAIT_SECONDS = 3600 + 120
+
+
+@contextlib.contextmanager
+def _creusot_crate_lock(run: "VerifierRun", *, wait: float | None = None):
+    """Serialise Creusot runs on one crate: they share crate-local output.
+
+    The lock file lives in a per-user, owner-only directory under the system
+    temp directory, keyed by the crate path, so it never writes into the
+    shared crate. A second run on the same crate waits for the first to finish
+    relocating its artifacts, so concurrent runs still all complete but never
+    see or move each other's output. Serialisation holds for one user and one
+    ``TMPDIR`` on one machine.
+    """
+    crate = (run.workspace / run.crate_dir).resolve()
+    key = hashlib.sha256(str(crate).encode()).hexdigest()[:24]
+    lock_dir = Path(tempfile.gettempdir()) / f"ligature-locks-{os.getuid()}"
+    try:
+        lock_dir.mkdir(mode=0o700, exist_ok=True)
+        if lock_dir.stat().st_uid != os.getuid() or lock_dir.is_symlink():
+            raise OSError(f"{lock_dir} is not an owner-only directory")
+        if stat.S_IMODE(lock_dir.stat().st_mode) & 0o077:
+            os.chmod(lock_dir, 0o700)
+        descriptor = os.open(
+            lock_dir / f"creusot-{key}.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW,
+            0o600,
+        )
+    except OSError as exc:
+        raise VerifierRunError(
+            "creusot-lock-unavailable",
+            f"cannot take the per-crate Creusot run lock: {exc}",
+        ) from exc
+    try:
+        deadline = time.monotonic() + (CREUSOT_LOCK_WAIT_SECONDS if wait is None else wait)
+        announced = False
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as exc:
+                if time.monotonic() >= deadline:
+                    raise VerifierRunError(
+                        "creusot-lock-unavailable",
+                        f"timed out waiting for another Creusot run on {run.crate_dir} "
+                        "to finish; retry once it has ended",
+                    ) from exc
+                if not announced:
+                    print(
+                        f"waiting for another Creusot run on {run.crate_dir} to finish",
+                        file=sys.stderr,
+                    )
+                    announced = True
+                time.sleep(0.2)
+            except OSError as exc:
+                raise VerifierRunError(
+                    "creusot-lock-unavailable",
+                    f"cannot take the per-crate Creusot run lock: {exc}",
+                ) from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _relocate_creusot_outputs(run: "VerifierRun") -> None:
+    """Move this run's Creusot proof artifacts into ``run.proof_dir``.
+
+    The run refuses to start when either crate-local path already exists and
+    holds the per-crate lock, so anything found here was produced by this run,
+    unless something outside Ligature (a manual ``cargo creusot``) wrote to the
+    same crate meanwhile; that cannot be detected. If a move fails, the
+    leftovers are removed so they cannot block the next run.
+    """
+    target, proofs = _creusot_generated_paths(run)
+    try:
+        if target.is_dir():
+            destination = run.proof_dir / "verif" / target.name
+            if destination.exists():
+                shutil.rmtree(destination)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(target), str(destination))
+        if proofs.is_dir():
+            destination = run.proof_dir / "why3find.proofs"
+            if destination.exists():
+                shutil.rmtree(destination)
+            shutil.move(str(proofs), str(destination))
+        for leftover in (target, proofs):
+            if os.path.lexists(leftover):
+                removed = _remove_path(leftover)
+                raise OSError(
+                    f"unexpected non-directory Creusot output {leftover.name}"
+                    + (" was removed" if removed else "")
+                )
+    except OSError as exc:
+        stuck = [p.name for p in (target, proofs) if not _remove_path(p)]
+        if stuck:
+            raise OSError(
+                f"{exc}; leftover {', '.join(stuck)} could not be removed and will "
+                "block the next run until it is deleted"
+            ) from exc
+        raise
+
+
 def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
     """Refuse unless the crate-root copy currently matches the stable source."""
     source, staged = _creusot_why3find_paths(workspace, crate_dir)
@@ -884,10 +1036,10 @@ def _require_creusot_why3find(workspace: Path, crate_dir: str) -> Path:
         raise VerifierRunError(
             "why3find-config-missing",
             f"Creusot requires the regular file {staged_rel} at the crate root: "
-            "cargo-creusot 0.12 checks for it before it runs why3find, and why3find "
+            "cargo-creusot 0.16 checks for it before it runs why3find, and why3find "
             f"has no config-path flag. Stage it with `cp {source_rel} {staged_rel}` "
             "before the run (the pilot's documented step); run-verifier never writes "
-            "into the shared crate directory.",
+            "the staged config itself.",
             [staged_rel, source_rel],
         )
     if _sha256_file(source) != _sha256_file(staged):
@@ -1033,6 +1185,14 @@ def _is_code_position(stripped: str, index: int) -> bool:
     return index < len(stripped) and stripped[index] not in (" ", "\n", "\t", "\r")
 
 
+def _first_code_match(pattern: re.Pattern[str], text: str, stripped: str):
+    """First match in `text` whose start is code in the blanked `stripped`."""
+    for match in pattern.finditer(text):
+        if _is_code_position(stripped, match.start()):
+            return match
+    return None
+
+
 def _module_base(file: Path) -> Path:
     if file.name in ("lib.rs", "main.rs", "mod.rs"):
         return file.parent
@@ -1077,10 +1237,15 @@ def _module_tree_files(start: Path, package_root: Path) -> tuple[set[Path], str 
             fallback = f"cannot read {file}: {exc}"
             break
         stripped = strip_noncode(text)
-        if _NONLITERAL_PATH_ATTR.search(stripped):
+        # Scan the original text for these guards and use `stripped` only to
+        # reject matches inside a comment or literal. `strip_noncode` blanks
+        # the value of a literal `#[path = "..."]`, which made the guard match
+        # the closing `]` and forced a directory fallback for every real
+        # `#[path]` module (chainlink #222).
+        if _first_code_match(_NONLITERAL_PATH_ATTR, text, stripped):
             fallback = f"{file} has a non-literal #[path] attribute"
             break
-        if _NONLITERAL_INCLUDE.search(stripped):
+        if _first_code_match(_NONLITERAL_INCLUDE, text, stripped):
             fallback = f"{file} has a non-literal include! target"
             break
         if re.search(r"\bmod\s+[A-Za-z_][A-Za-z0-9_]*\s*\{", stripped):
@@ -1590,10 +1755,10 @@ def _verifier_command(
     if target_kind != "lib":
         target_args.append(target_name)
     if verifier == "creusot":
-        # cargo-creusot 0.12 takes its own options before `--` and forwards
-        # Cargo flags after it. It does not accept --output-dir together with
-        # its why3find step, so proof output remains in the crate's verif/
-        # directory; that limitation is recorded in the run.
+        # cargo-creusot 0.16 takes its own options before `--` and forwards
+        # Cargo flags after it. It writes proof artifacts to the crate-local
+        # verif/ tree that its why3find step reads, so the run relocates them
+        # into the per-run proof directory after the verifier exits.
         cargo_flags = [
             "--package", package,
             *target_args,
@@ -1606,16 +1771,17 @@ def _verifier_command(
         argv.extend(["--", *cargo_flags, *extra_args])
         return argv
     if verifier == "kani":
-        # cargo-kani 0.67 does not accept --target, --locked or feature flags.
-        # A non-default feature set cannot be passed explicitly, so refuse it
-        # instead of silently running a different configuration.
+        # The pinned cargo-kani has no --target or --locked, and run-verifier
+        # deliberately does not forward Kani feature flags. A non-default
+        # feature set is refused instead of silently running a different
+        # configuration.
         unsupported = [feature for feature in features if feature != "default"]
         if unsupported:
             raise VerifierRunError(
                 "features-unsupported",
-                "cargo-kani 0.67 cannot select feature(s) "
+                "run-verifier cannot select Kani feature(s) "
                 f"{', '.join(unsupported)} explicitly; run the package with its "
-                "default feature set or use a Kani version that accepts --features",
+                "default feature set",
             )
         argv.extend([
             "--manifest-path", cargo_manifest,
@@ -1632,7 +1798,16 @@ def _verifier_command(
     # target-dir/locked/offline/features/config) therefore come first, and
     # the `--lib`/`--bin` selector last. `--target` is not one of its
     # recognised options, so the target triple is pinned through
-    # `--config build.target=...`; `--output-json` is not accepted at all.
+    # `--config build.target=...`. The machine-readable result is requested
+    # from the Verus binary (not cargo-verus) after the selector with
+    # `-- --output-json`; cargo-verus rejects it before the `--`
+    # (chainlink #222, measured on swisstable-verus/icl-creusot-verus).
+    if "--output-json" in extra_args:
+        raise VerifierRunError(
+            "output-json-reserved",
+            "--output-json is reserved by run-verifier for the Verus result it "
+            "captures to proof/verus.json; remove it from --extra-arg",
+        )
     argv.extend([
         "--manifest-path", cargo_manifest,
         "--package", package,
@@ -1644,6 +1819,7 @@ def _verifier_command(
     argv.extend(["--config", f'build.target="{target}"'])
     argv.extend(target_args)
     argv.extend(extra_args)
+    argv.extend(["--", "--output-json"])
     return argv
 
 def resolve_verifier_run(
@@ -1840,15 +2016,14 @@ def resolve_verifier_run(
         LIGATURE_VERIFIER=selected,
         LIGATURE_WORK_PACKAGE=work_package,
         CARGO_NET_OFFLINE="true",
-        **({"OUTPUT_DIR": str(proof_dir)} if selected == "creusot" else {}),
     )
     passthrough_hashes = _passthrough_binary_hashes(workspace, environment, passthrough)
     if selected == "kani":
         # Probe exactly as the real Kani run will run: the pinned toolchain,
-        # the crate directory and the isolated environment. cargo-kani 0.67 has
-        # no --target flag and does not honour CARGO_BUILD_TARGET (verified
-        # experimentally); the environment pin would silently do nothing, so
-        # refuse instead of recording it.
+        # the crate directory and the isolated environment. The pinned
+        # cargo-kani has no --target flag and does not honour
+        # CARGO_BUILD_TARGET (verified experimentally); the environment pin
+        # would silently do nothing, so refuse instead of recording it.
         host_target = _host_target_triple(
             cargo_argv,
             toolchain,
@@ -1858,7 +2033,7 @@ def resolve_verifier_run(
         if target_triple != host_target:
             raise VerifierRunError(
                 "target-unsupported",
-                "cargo-kani 0.67 cannot build the manifest's provenance target "
+                "cargo-kani cannot build the manifest's provenance target "
                 f"{target_triple!r}: it has no --target option and ignores "
                 f"CARGO_BUILD_TARGET, so it always builds for its host target "
                 f"{host_target!r}. Run Kani on a host-target manifest or use a "
@@ -1945,6 +2120,42 @@ def _run_schema() -> dict:
     return json.loads(resources.resource_path("docs", "verifier-run-schema.json").read_text())
 
 
+PRODUCER_PROVENANCE_FILENAME = "producer-provenance.json"
+
+
+def _producer_provenance() -> dict | None:
+    """Run-linked identity of the build producing this record, or None.
+
+    Only a packaged build that verifies its own archive says which build
+    actually ran (scripts/adjudicator.py). A source checkout is unattested by
+    construction (`verified: "unknown"`), and a packaged build whose running
+    bytes do not match its embedded manifest must not donate its identity to
+    the record either: both publish no provenance output.
+
+    The record binds this document as an ordinary v1.0 ``outputs`` entry, so
+    no schema change is needed and no caller supplies a provenance file.
+    """
+    try:
+        info = adjudicator.current_identity()
+    except Exception:  # noqa: BLE001 -- identity is optional run metadata
+        return None
+    if not adjudicator.identity_ok(info):
+        return None
+    provenance = {
+        "schema": "ligature-producer-provenance/1.0",
+        "product_name": info.get("product_name"),
+        "product_version": info.get("version"),
+        "content_hash": info.get("content_hash"),
+    }
+    if info.get("source_commit") is not None:
+        provenance["source_commit"] = info["source_commit"]
+    if info.get("source_dirty") is not None:
+        provenance["source_dirty"] = info["source_dirty"]
+        if info["source_dirty"] is True and info.get("working_tree_diff_hash") is not None:
+            provenance["working_tree_diff_hash"] = info["working_tree_diff_hash"]
+    return provenance
+
+
 def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
     files: list[dict] = []
     if not proof_dir.is_dir():
@@ -1963,6 +2174,50 @@ def _output_files(run_root: Path, proof_dir: Path) -> list[dict]:
 
 def _tail(text: str, limit: int = 4000) -> str:
     return text[-limit:] if len(text) > limit else text
+
+
+def _verus_json_documents(text: str) -> tuple[list[dict], str | None]:
+    """Decode the JSON document stream ``cargo verus ... -- --output-json`` prints.
+
+    A real workspace emits more than one concatenated document: the
+    toolchain/vstd pass first, the crate result last (#252). Each document is
+    decoded separately so the second is not rejected as ``Extra data``.
+    """
+    decoder = json.JSONDecoder()
+    documents: list[dict] = []
+    index = 0
+    while True:
+        while index < len(text) and text[index] in " \t\r\n":
+            index += 1
+        if index >= len(text):
+            return documents, None
+        try:
+            document, index = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as exc:
+            return documents, str(exc)
+        if not isinstance(document, dict):
+            return documents, "printed a JSON value that is not a Verus JSON object"
+        documents.append(document)
+
+
+def _crate_verus_document(documents: list[dict]) -> dict | None:
+    """The crate result from a Verus document stream (last qualifying one).
+
+    A document qualifies only with both ``verification-results`` and
+    ``func-details``. The release object (``verus``) is copied from an earlier
+    document when the crate document lacks it, so the captured file keeps the
+    version record-assurance needs.
+    """
+    for index in range(len(documents) - 1, -1, -1):
+        document = documents[index]
+        if "verification-results" in document and "func-details" in document:
+            if not isinstance(document.get("verus"), dict):
+                for earlier in reversed(documents[:index]):
+                    if isinstance(earlier.get("verus"), dict):
+                        document = {**document, "verus": earlier["verus"]}
+                        break
+            return document
+    return None
 
 
 def _verification_evidence(verifier: str, stdout: str, stderr: str) -> dict | None:
@@ -2190,7 +2445,26 @@ def execute_verifier_run(
     runner=subprocess.run,
     timeout: int = 3600,
 ) -> dict:
-    """Execute a resolved run, publish its record atomically and return it."""
+    """Execute a resolved run, publish its record atomically and return it.
+
+    Creusot runs on one crate are serialised: the lock is taken before any
+    pre-flight check, so a run that waited re-validates its pinned inputs
+    against what the earlier run left behind, and is always released.
+    """
+    if run.verifier == "creusot":
+        with _creusot_crate_lock(
+            run, wait=max(timeout + 300, CREUSOT_LOCK_WAIT_SECONDS)
+        ):
+            return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
+    return _execute_verifier_run_locked(run, runner=runner, timeout=timeout)
+
+
+def _execute_verifier_run_locked(
+    run: VerifierRun,
+    *,
+    runner=subprocess.run,
+    timeout: int = 3600,
+) -> dict:
     # chainlink #245: refuse an absent/unsupported verifier before creating
     # anything or invoking Cargo. --dry-run reports the same condition as a
     # pending warning, and with_command_executable() clears it for a
@@ -2207,6 +2481,17 @@ def execute_verifier_run(
             "run-root-exists",
             f"refusing to reuse the existing verifier run root {run.run_root}",
         )
+    if run.verifier == "creusot":
+        # Checked before anything is created, so a refusal leaves no run root.
+        for existing in _creusot_generated_paths(run):
+            if os.path.lexists(existing):
+                raise VerifierRunError(
+                    "creusot-output-exists",
+                    f"{_display_path(run.workspace, existing)} already exists; "
+                    "cargo-creusot would write into it and the run could not "
+                    "tell its artifacts from the old ones. Move or remove it first.",
+                    [_display_path(run.workspace, existing)],
+                )
     # B4: enforce the pins taken at resolve time BEFORE creating anything or
     # invoking the verifier. A changed lockfile/configuration is a refusal,
     # not a run that later reports "input changed".
@@ -2292,60 +2577,114 @@ def execute_verifier_run(
     )
     before = dict(current)
     before[run.config_file] = _sha256_file(config_path)
-    started_at = _now()
-    environment = dict(run.environment)
-    if runner is subprocess.run:
-        timed_out = False
-        try:
-            # All verifiers run from the crate directory, so Cargo discovers
-            # that crate's `.cargo/config.toml` (a `[patch.crates-io]` entry,
-            # for example) and the pinned configuration is actually applied.
-            exit_code, stdout, stderr, timed_out = _run_process(
-                list(run.command),
-                workspace=run.cwd,
-                environment=environment,
-                timeout=timeout,
+    try:
+        started_at = _now()
+        environment = dict(run.environment)
+        if runner is subprocess.run:
+            timed_out = False
+            try:
+                # All verifiers run from the crate directory, so Cargo discovers
+                # that crate's `.cargo/config.toml` (a `[patch.crates-io]` entry,
+                # for example) and the pinned configuration is actually applied.
+                exit_code, stdout, stderr, timed_out = _run_process(
+                    list(run.command),
+                    workspace=run.cwd,
+                    environment=environment,
+                    timeout=timeout,
+                )
+            except OSError as exc:
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run could not be executed: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run failed before completion: {exc}"
+        else:
+            timed_out = False
+            try:
+                completed = runner(
+                    list(run.command),
+                    cwd=run.cwd,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=environment,
+                    start_new_session=True,
+                )
+                exit_code = completed.returncode
+                stdout = _as_text(completed.stdout)
+                stderr = _as_text(completed.stderr)
+            except subprocess.TimeoutExpired as exc:
+                timed_out = True
+                exit_code = None
+                stdout = _as_text(
+                    exc.stdout if getattr(exc, "stdout", None) is not None else getattr(exc, "output", None)
+                )
+                stderr = _as_text(exc.stderr)
+                stderr += f"\nverifier run timed out after {timeout}s"
+            except OSError as exc:
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run could not be executed: {exc}"
+            except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
+                exit_code = None
+                stdout = ""
+                stderr = f"verifier run failed before completion: {exc}"
+        ended_at = _now()
+
+        relocation_error: str | None = None
+        if run.verifier == "creusot":
+            try:
+                _relocate_creusot_outputs(run)
+            except OSError as exc:
+                relocation_error = f"could not relocate Creusot outputs into the run root: {exc}"
+                stderr += f"\n{relocation_error}"
+    except BaseException:
+        # An interrupt (Ctrl-C, SIGTERM) or an unexpected error after cargo-creusot
+        # may have started writing: remove its crate-local output so the next
+        # run is not refused by creusot-output-exists, then re-raise.
+        if run.verifier == "creusot":
+            for leftover in _creusot_generated_paths(run):
+                if not _remove_path(leftover):
+                    print(
+                        f"leftover Creusot output {leftover} could not be removed and "
+                        "will block the next run until it is deleted",
+                        file=sys.stderr,
+                    )
+            # The run root and its `.incomplete` marker stay as evidence of the
+            # aborted run (every verifier); a retry uses a new run id.
+        raise
+
+    # chainlink #222: cargo-verus's --output-json is forwarded to the Verus
+    # binary, which prints a JSON document stream on stdout. Capture the crate
+    # result under the run's own proof directory so record-assurance can read
+    # it from a path bound to run.json (outputs carries its SHA-256).
+    verus_json_path = run.proof_dir / "verus.json"
+    verus_json_error: str | None = None
+    if run.verifier == "verus":
+        documents, parse_error = _verus_json_documents(stdout)
+        crate_document = _crate_verus_document(documents)
+        if crate_document is not None:
+            write_atomically(
+                verus_json_path,
+                json.dumps(crate_document, indent=2, sort_keys=True) + "\n",
             )
-        except OSError as exc:
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run could not be executed: {exc}"
-        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run failed before completion: {exc}"
-    else:
-        timed_out = False
-        try:
-            completed = runner(
-                list(run.command),
-                cwd=run.cwd,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=environment,
-                start_new_session=True,
+        elif parse_error is not None:
+            verus_json_error = (
+                "cargo-verus's -- --output-json output is not readable JSON: "
+                + parse_error
             )
-            exit_code = completed.returncode
-            stdout = _as_text(completed.stdout)
-            stderr = _as_text(completed.stderr)
-        except subprocess.TimeoutExpired as exc:
-            timed_out = True
-            exit_code = None
-            stdout = _as_text(
-                exc.stdout if getattr(exc, "stdout", None) is not None else getattr(exc, "output", None)
+        elif documents:
+            verus_json_error = (
+                "cargo-verus printed JSON but no crate result (a document with "
+                "`verification-results` and `func-details`)"
             )
-            stderr = _as_text(exc.stderr)
-            stderr += f"\nverifier run timed out after {timeout}s"
-        except OSError as exc:
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run could not be executed: {exc}"
-        except Exception as exc:  # noqa: BLE001 -- publish a failed record, never a traceback-only root
-            exit_code = None
-            stdout = ""
-            stderr = f"verifier run failed before completion: {exc}"
-    ended_at = _now()
+        else:
+            verus_json_error = (
+                "cargo-verus printed no JSON document on stdout despite "
+                "-- --output-json"
+            )
 
     after = _current_input_hashes(run)
     after[run.config_file] = _sha256_file(config_path)
@@ -2364,6 +2703,9 @@ def execute_verifier_run(
             + (f"; removed {', '.join(removed)}" if removed else "")
         )
         status = "failed"
+    elif relocation_error is not None:
+        status = "failed"
+        reason = relocation_error
     elif timed_out:
         status = "failed"
         reason = f"verifier run timed out after {timeout}s"
@@ -2376,9 +2718,32 @@ def execute_verifier_run(
     elif exit_code != 0:
         status = "failed"
         reason = f"verifier command exited {exit_code}"
+    elif verus_json_error is not None:
+        # A completed Verus run must carry the machine-readable result the
+        # command requested; otherwise record-assurance has nothing to
+        # consume and --check has no hashed output (chainlink #222).
+        status = "failed"
+        reason = (
+            verus_json_error
+            + "; the run is not verification evidence until it publishes "
+            "proof/verus.json"
+        )
     else:
         status = "completed"
     outputs = _output_files(run.run_root, run.proof_dir)
+    provenance = _producer_provenance()
+    if provenance is not None:
+        provenance_path = run.run_root / PRODUCER_PROVENANCE_FILENAME
+        write_atomically(
+            provenance_path,
+            json.dumps(provenance, indent=2, sort_keys=True) + "\n",
+        )
+        outputs.append(
+            {
+                "path": PRODUCER_PROVENANCE_FILENAME,
+                "sha256": _sha256_file(provenance_path),
+            }
+        )
     process = {
         "exit_code": exit_code,
         "timed_out": timed_out,
@@ -2807,6 +3172,36 @@ def validate_verifier_run(workspace: Path, record_path: Path) -> list[str]:
             errors.append(f"output {relative} is missing or a symlink")
         elif _sha256_file(output_path) != expected:
             errors.append(f"output {relative} changed after the run")
+    if record.get("verifier") == "verus" and record.get("status") == "completed":
+        # chainlink #222: a Verus record is only consumable by
+        # record-assurance --verus-json when the captured crate document is
+        # listed and therefore hash-checked. The output entry was just
+        # validated by the loop above; this only requires its presence.
+        verus_outputs = [
+            output
+            for output in record.get("outputs") or []
+            if isinstance(output, dict) and output.get("path") == "proof/verus.json"
+        ]
+        if not verus_outputs:
+            errors.append(
+                "the Verus record has no hashed proof/verus.json output; the "
+                "machine-readable result is not bound to run.json, so "
+                "record-assurance cannot use it -- re-run the verifier "
+                "with the current command shape"
+            )
+        else:
+            verus_path = run_root / "proof" / "verus.json"
+            try:
+                document = json.loads(verus_path.read_text())
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+                errors.append(
+                    f"the Verus result proof/verus.json is not readable JSON: {exc}"
+                )
+            else:
+                if not isinstance(document, dict):
+                    errors.append(
+                        "the Verus result proof/verus.json is not a JSON object"
+                    )
     if record.get("status") == "completed" and not (run_root / "run.json").is_file():
         errors.append("the published run record is not present in its run root")
     return errors

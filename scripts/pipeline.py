@@ -392,9 +392,13 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
+import shlex
 import re
 import subprocess
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -442,7 +446,9 @@ from project_descriptor import ProjectDescriptorError  # noqa: E402
 from project_descriptor import boundary_dir_for as _boundary_dir_for  # noqa: E402
 from project_descriptor import boundary_dirs_for_descriptor  # noqa: E402
 from project_descriptor import bridge_dir_for as _bridge_dir_for  # noqa: E402
+from project_descriptor import crate_directories_by_identifier  # noqa: E402
 from project_descriptor import crate_root_scope_diagnostics  # noqa: E402
+from project_descriptor import unresolved_manifest_crate_identifiers  # noqa: E402
 from project_descriptor import conflict_dir_for as _conflict_dir_for  # noqa: E402
 from project_descriptor import evidence_dir_for as _evidence_dir_for  # noqa: E402
 from project_descriptor import exemption_dir_for as _exemption_dir_for  # noqa: E402
@@ -483,6 +489,7 @@ from validate_callsites import callsite_report_dir_for as _callsite_report_dir_f
 from validate_callsites import load_reports as load_callsite_reports  # noqa: E402
 from validate_callsites import validate_workspace as validate_callsites_workspace  # noqa: E402
 from validate_callsites import count_discovered as _count_callsite_reports  # noqa: E402
+from validate_callsites import Finding as CallsiteFinding  # noqa: E402
 from validate_closure import closure_dir_for as _closure_dir_for  # noqa: E402
 from validate_closure import count_discovered as _count_closure_artifacts  # noqa: E402
 from validate_closure import load_validators as load_closure_validators  # noqa: E402
@@ -501,6 +508,9 @@ from validate_witness import validate_draft_data as validate_witness_draft_data 
 from validate_witness import validate_results as validate_witness_results  # noqa: E402
 from validate_witness import witness_dir_for as _witness_dir_for  # noqa: E402
 import write_authorization  # noqa: E402
+import acceptance_policy  # noqa: E402
+from acceptance_policy import AcceptanceError  # noqa: E402
+from atomic_write import write_atomically  # noqa: E402
 import generate_work_package  # noqa: E402
 from write_authorization import WriteAuthorizationError  # noqa: E402
 from scaffold_crate import ScaffoldError  # noqa: E402
@@ -549,6 +559,7 @@ from validate_work_package import load_validator as load_work_package_validator 
 from validate_work_package import validate_file as validate_work_package_file  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
 import verifier_run  # noqa: E402
+import verifier_run_export  # noqa: E402
 from select_pilot_cluster import exit_code_for as _pilot_exit_code_for  # noqa: E402
 from select_pilot_cluster import render_report as _render_pilot_report  # noqa: E402
 from select_pilot_cluster import select_pilot  # noqa: E402
@@ -910,6 +921,7 @@ def cmd_record_ruling(args: argparse.Namespace) -> int:
             verdict=args.verdict,
             descriptor_path=args.descriptor,
             ruled_at=args.ruled_at,
+            issuer_kind=args.issuer_kind,
         )
     except (PromotionReceiptError, ValueError, ProjectDescriptorError) as e:
         raise PipelineError(str(e))
@@ -1100,7 +1112,9 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
     `write_set.authorized_supervisors` -- a named machine-checkable list,
     re-verified by the consumer every time it honors a record, never an
     unbounded LLM prose permission. `--note` is recorded and never read back
-    as authority.
+    as authority, with one narrow exception: a verifier-agent grant's note
+    must cite the `--verification` record it relies on (chainlink #286),
+    because the reader honors the grant only for the record it names.
 
     Exit codes per docs/exit-code-contract.md: 0 recorded; 2 refused --
     every refusal is about the request (no valid descriptor, an unbound or
@@ -1109,6 +1123,12 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
     its bounds, `--one-shot` on a pattern, a replayed grant, or a ledger
     inside a protected root), and a refusal writes nothing."""
     try:
+        verification_record = None
+        if getattr(args, "verification", None) is not None:
+            verification_path = Path(args.verification)
+            if not verification_path.is_absolute():
+                verification_path = args.workspace / verification_path
+            verification_record = acceptance_policy.read_verification_record(verification_path)
         grant = write_authorization.authorize_write(
             args.workspace,
             issue=args.issue,
@@ -1121,8 +1141,9 @@ def cmd_authorize_write(args: argparse.Namespace) -> int:
             note=args.note,
             issued_at=args.issued_at,
             descriptor_path=args.descriptor,
+            verification_record=verification_record,
         )
-    except (WriteAuthorizationError, ProjectDescriptorError) as e:
+    except (WriteAuthorizationError, ProjectDescriptorError, AcceptanceError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if args.json:
@@ -1599,7 +1620,8 @@ def cmd_extract_c_static(args: argparse.Namespace) -> int:
                 previous = None
         try:
             report = extract_c_static_crate(
-                crate_root, workspace, report_id, crate["crate_dir"], config_scope, previous
+                crate_root, workspace, report_id, crate["crate_dir"], config_scope, previous,
+                specs_search_root=workspace / crate["specs_search_root"],
             )
         except ExtractionError as e:
             raise PipelineError(str(e))
@@ -1676,10 +1698,45 @@ def cmd_validate_callsites(args: argparse.Namespace) -> int:
     return 1
 
 
+def _write_callsite_spot_check_remedy(workspace: Path, error) -> None:
+    """Write the pending-human step for a sampled call-site decision (#297).
+
+    The remedy is only ever produced for :class:`SpotCheckRequired`, i.e.
+    after the lane and consumption checks passed, so confirming it does let
+    the unchanged decision proceed. A failure to write the remedy is reported
+    as a warning rather than masking the refusal itself.
+    """
+    artifact = getattr(error, "artifact", None) or {}
+    try:
+        acceptance_policy.write_pending_step(
+            workspace,
+            stage="stage-8a",
+            artifact_path=artifact["path"],
+            artifact_sha256=artifact["sha256"],
+            reason=str(error),
+            command=(
+                "ligature spot-check-approval "
+                f"--verification-id {shlex.quote(error.verification_id)} "
+                f"--batch-id {shlex.quote(getattr(error, 'batch_id', None) or '<batch>')} "
+                '--decision confirm --reviewer "$REVIEWER" '
+                '--signing-key "$POLICY_SIGNING_KEY" '
+                '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
+            ),
+            policy=error.policy,
+            verification_id=error.verification_id,
+        )
+    except (KeyError, OSError, AcceptanceError) as exc:
+        print(
+            f"warning: could not record the pending spot-check step: {exc}",
+            file=sys.stderr,
+        )
+
+
 def cmd_decide_callsites(args: argparse.Namespace) -> int:
     """`ligature decide-callsites --decisions <file> --reviewer <name>
-    [--issuer-kind human] [--decided-at YYYY-MM-DD]` (chainlink #211): the
-    sanctioned writer for Stage 8A's human risk tiers.
+    [--issuer-kind human|verifier-agent] [--verification-id VR-...]
+    [--policy PATH] [--decided-at YYYY-MM-DD]` (chainlink #211, #292): the
+    sanctioned writer for Stage 8A's risk tiers.
 
     Every decision's `callsite_id` is resolved against a currently valid
     C_static report before anything is written -- an unknown id, a stale
@@ -1687,6 +1744,15 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
     set. Reports are written atomically and the decision ledger entry is
     appended last, so a failure leaves the workspace either unchanged or in
     the fail-closed state `validate-callsites` names explicitly.
+
+    `--issuer-kind verifier-agent` is bounded to low-tier decisions under a
+    signed policy rule, with a passing separated verification record under
+    that same policy; the entry and review block carry its id and the policy
+    hash, and the signed `spot_check_rate` can route the decision to a human
+    spot-check before it is recorded. Chainlink #297: the lane, the one-shot
+    consumption check and target resolution run before that deterministic
+    sample, a missing spot-check writes the pending remedy, and a rejected
+    spot-check is terminal (no confirmation remedy) for its exact binding.
 
     Exit codes: 0 recorded; 2 invalid/refused input or a report set that is
     not currently valid (the author must fix or refresh it first)."""
@@ -1737,7 +1803,65 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
         return 2
 
     try:
-        decisions = callsite_decisions.load_decisions_file(args.decisions)
+        raw_decisions = Path(args.decisions)
+        decisions_path = (
+            raw_decisions if raw_decisions.is_absolute() else workspace / raw_decisions
+        )
+        try:
+            decisions_path.resolve().relative_to(workspace.resolve())
+        except ValueError:
+            raise CallsiteDecisionError(
+                f"decisions file {decisions_path} is outside the workspace {workspace} -- "
+                "refusing"
+            )
+        if args.issuer_kind == callsite_decisions.ISSUER_KIND_HUMAN and (
+            args.verification_id is not None or args.policy is not None
+        ):
+            raise CallsiteDecisionError(
+                "--verification-id/--policy are only meaningful with --issuer-kind "
+                "verifier-agent; a human call-site decision does not claim an agent verification"
+            )
+        decisions = callsite_decisions.load_decisions_file(decisions_path)
+        verification_record = None
+        policy = None
+        descriptor = None
+        if args.issuer_kind == callsite_decisions.ISSUER_KIND_VERIFIER_AGENT:
+            if not args.verification_id:
+                print(
+                    "error: --issuer-kind verifier-agent requires --verification-id naming a "
+                    "passing verification record under the signed policy (chainlink #292)",
+                    file=sys.stderr,
+                )
+                return 2
+            descriptor = load_project_descriptor(
+                args.descriptor or (workspace / "project-descriptor.json"), workspace
+            )
+            policy_path = Path(args.policy) if args.policy else None
+            if policy_path is not None and not policy_path.is_absolute():
+                policy_path = workspace / policy_path
+            policy = acceptance_policy.load_policy(
+                workspace, descriptor, policy_path=policy_path
+            )
+            records, problems = acceptance_policy.read_verification_records(workspace)
+            if problems:
+                raise CallsiteDecisionError(
+                    "the verification directory contains unusable records, so no call-site "
+                    "decision can rely on it:\n"
+                    + "\n".join(f"  - {problem}" for problem in problems)
+                )
+            verification_record = next(
+                (
+                    item
+                    for item in records
+                    if item.get("verification_id") == args.verification_id
+                ),
+                None,
+            )
+            if verification_record is None:
+                raise CallsiteDecisionError(
+                    f"no verification record with id {args.verification_id!r} exists in "
+                    f"{acceptance_policy.VERIFICATION_DIR_REL}"
+                )
         entry, report_count = callsite_decisions.apply_decisions(
             workspace_root=workspace,
             reports=reports,
@@ -1745,8 +1869,23 @@ def cmd_decide_callsites(args: argparse.Namespace) -> int:
             reviewer=args.reviewer,
             issuer_kind=args.issuer_kind,
             decided_at=args.decided_at,
+            verification_record=verification_record,
+            policy=policy,
+            descriptor=descriptor,
         )
-    except (CallsiteDecisionError, OSError) as e:
+    except callsite_decisions.SpotCheckRequired as e:
+        # Chainlink #297: the shared preflight refused for a missing human
+        # spot-check *after* validating the whole lane, so this remedy is the
+        # only remaining step and not a promise the command will break.
+        _write_callsite_spot_check_remedy(workspace, e)
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except callsite_decisions.SpotCheckRejected as e:
+        # Terminal: no confirmation remedy, because no human confirm can
+        # legitimately override a rejection of this exact binding.
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except (CallsiteDecisionError, OSError, AcceptanceError, PipelineError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -3195,6 +3334,3197 @@ def cmd_approve_exemption_pair(args: argparse.Namespace) -> int:
     return 0
 
 
+def _acceptance_artifact_targets(args: argparse.Namespace, workspace: Path) -> list[Path]:
+    """The target paths one verify-stage/approve-stage run covers.
+
+    Repeated `--artifact` is the explicit form. With none, every staged
+    `*.draft` under `--stage-dir` (default: the workspace) is discovered,
+    which is what makes a 42-artifact stage one auditable operation. Hidden
+    directories (`.git`, `.chainlink`, `.ligature`) are never scanned.
+    """
+    targets: list[Path] = []
+    for raw in args.artifact:
+        candidate = Path(raw)
+        candidate = candidate if candidate.is_absolute() else workspace / candidate
+        if candidate.name.endswith(".draft"):
+            candidate = candidate.with_name(candidate.name[: -len(".draft")])
+        targets.append(candidate)
+    if targets:
+        return targets
+
+    root = Path(args.stage_dir) if args.stage_dir else workspace
+    root = root if root.is_absolute() else workspace / root
+    discovered: list[Path] = []
+    for draft in sorted(root.rglob("*.draft")):
+        relative = draft.relative_to(root)
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        discovered.append(draft.with_name(draft.name[: -len(".draft")]))
+    if not discovered:
+        raise PipelineError(
+            f"no staged drafts under {root} and no --artifact given: verify-stage/approve-stage "
+            "have nothing to check (stage a draft with `ligature draft` or name --artifact)"
+        )
+    return discovered
+
+
+def _acceptance_gate_runner(workspace: Path, descriptor: dict):
+    """A gate_runner for `acceptance_policy.verify_artifact`, reusing the
+    existing gate implementations. A missing prerequisite is reported
+    `not-applicable`, not turned into a pass or a crash."""
+
+    def run(name: str) -> acceptance_policy.GateResult:
+        if name == "g18":
+            findings, discovered = gate_g18_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "g20":
+            findings, discovered = gate_g20_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "g9":
+            findings, discovered = gate_g9_workspace(workspace, descriptor)
+            return acceptance_policy.GateResult(tuple(findings), discovered)
+        if name == "r1-g16":
+            report_dir = _callsite_report_dir_for(workspace)
+            if not report_dir.is_dir():
+                return acceptance_policy.GateResult(
+                    not_applicable_reason=(
+                        f"no C_static reports at {report_dir}; R1/G16 has no observation to "
+                        "reconcile (run `ligature extract-c-static` first)"
+                    )
+                )
+            interaction_dirs = {
+                crate["crate_dir"]: _interaction_dir_for(crate, workspace)
+                for crate in descriptor["crates"]
+            }
+            findings, _counts = gate_r1_g16_workspace(
+                workspace,
+                interaction_dirs,
+                require_complete_reconciliation=(
+                    (descriptor.get("interaction_policy") or {}).get(
+                        "require_complete_reconciliation", False
+                    )
+                ),
+            )
+            return acceptance_policy.GateResult(tuple(findings), len(findings))
+        raise PipelineError(
+            f"unknown acceptance gate {name!r}: choose from g18, g20, g9, r1-g16"
+        )
+
+    return run
+
+
+def _acceptance_policy_for(args: argparse.Namespace, workspace: Path, descriptor: dict):
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    return acceptance_policy.load_policy(workspace, descriptor, policy_path=policy_path)
+
+
+def _acceptance_record_summary(record: dict, path: Path) -> dict:
+    return {
+        "artifact": record["artifact"]["path"],
+        "kind": record["artifact"]["kind"],
+        "risk_tier": record["artifact"]["risk_tier"],
+        "verification_id": record["verification_id"],
+        "result": record["result"],
+        "record_path": str(path),
+        "checks": [
+            {"name": check["name"], "status": check["status"], "detail": check["detail"]}
+            for check in record["checks"]
+        ],
+        "deferred_checks": list(record["deferred_checks"]),
+    }
+
+
+def _finding_target_tokens(finding) -> tuple[str, ...]:
+    tokens: list[str] = []
+    for attribute in ("path", "subject"):
+        value = getattr(finding, attribute, None)
+        if isinstance(value, str) and value:
+            tokens.append(value)
+    return tuple(tokens)
+
+
+def _normalize_target_token(raw: str) -> str:
+    """One path spelling for finding/target comparison (chainlink #286).
+
+    A finding's `path`/`subject` may be workspace-relative, absolute, carry a
+    `./` prefix, repeat separators, use Windows separators, or name a
+    directory with a trailing slash. Normalising both sides before comparing
+    is what makes "does this finding name that artifact" a path question
+    rather than a substring accident; symlinks are deliberately not resolved
+    (the gate sees the spelling it sees, and resolving would need the
+    workspace this helper does not have).
+    """
+    text = raw.strip().replace("\\", "/")
+    parts = [part for part in text.split("/") if part and part != "."]
+    return "/".join(parts)
+
+
+def _token_names_target(token: str, target_norm: str) -> bool:
+    """Whether one normalised finding token names one normalised target.
+
+    A path-shaped token must equal the target or end with it (an absolute
+    path naming the same file); a bare token is an id/stem (`one` or
+    `one.json`) and matches the target's stem. A different directory with
+    the same file name does NOT match, which is the substring/stem defect
+    chainlink #286 closes.
+    """
+    if token == target_norm or token.endswith("/" + target_norm):
+        return True
+    return "/" not in token and Path(token).stem == Path(target_norm).stem
+
+
+def _finding_matches_target(finding, target_rel: str, known_targets: tuple[str, ...]) -> bool:
+    """Whether a gate finding belongs to this artifact, not another one.
+
+    Chainlink #284: a batch used to fail every artifact for a finding about
+    one of them. A finding that names this target (by normalised path, or by
+    a bare stem such as a concept/boundary id) stays; one that names another
+    artifact in the same invocation is scoped away; one that names nothing
+    recognisable is treated as a workspace-wide finding and kept, which is
+    the conservative choice. Chainlink #286: comparison is on normalised
+    paths, so `one.json` is not a substring match for `xone.json` and a
+    differently-rooted `crates/b/one.json` does not match `crates/a/one.json`.
+    """
+    tokens = tuple(
+        normalized
+        for token in _finding_target_tokens(finding)
+        if (normalized := _normalize_target_token(token))
+    )
+    if not tokens:
+        return True
+    target = _normalize_target_token(target_rel)
+    if any(_token_names_target(token, target) for token in tokens):
+        return True
+    for other in known_targets:
+        other_norm = _normalize_target_token(other)
+        if other_norm == target:
+            continue
+        if any(_token_names_target(token, other_norm) for token in tokens):
+            return False
+    return True
+
+
+def _scoped_gate_runner(raw_runner, cache: dict, target_rel: str, known_targets: tuple[str, ...]):
+    """A per-target view over one cached gate result.
+
+    The workspace gates are expensive and their verdict does not depend on
+    which artifact asked, so they run once per invocation; only the finding
+    list is scoped to the target (chainlink #284).
+    """
+
+    def run(name: str):
+        if name not in cache:
+            cache[name] = raw_runner(name)
+        outcome = cache[name]
+        findings = tuple(
+            finding
+            for finding in (getattr(outcome, "findings", ()) or ())
+            if _finding_matches_target(finding, target_rel, known_targets)
+        )
+        return acceptance_policy.GateResult(
+            findings,
+            getattr(outcome, "discovered", 0),
+            getattr(outcome, "not_applicable_reason", None),
+        )
+
+    return run
+
+
+def _verify_callsite_decisions_batch(
+    args: argparse.Namespace,
+    workspace: Path,
+    descriptor: dict,
+    policy,
+    commit: str,
+    ligature_hash: str | None,
+) -> int:
+    """`verify-stage stage-8a --decisions <file>` (chainlink #296).
+
+    The proposed decisions file is the verified artifact: its resolved batch
+    and the pre-write hashes of every affected C_static report go into the
+    record's ``inputs.callsite_decisions`` manifest, so ``decide-callsites
+    --issuer-kind verifier-agent`` can require exactly this batch and consume
+    the record once. The optional ``--artifact`` is only an anchor (the
+    decisions file itself is used when omitted); it does not change what the
+    manifest authorizes.
+    """
+    if args.stage != callsite_decisions.CALLSITE_DECISION_STAGE:
+        raise PipelineError(
+            f"--decisions is only valid with stage {callsite_decisions.CALLSITE_DECISION_STAGE}; "
+            f"got {args.stage!r} (chainlink #296)"
+        )
+    if args.risk_tier is not None and args.risk_tier != callsite_decisions.VERIFIER_AGENT_MAX_TIER:
+        raise PipelineError(
+            "a call-site decision batch is low-tier only; "
+            f"--risk-tier {args.risk_tier!r} would widen the verifier lane (chainlink #296)"
+        )
+    raw_decisions = Path(args.decisions)
+    decisions_path = raw_decisions if raw_decisions.is_absolute() else workspace / raw_decisions
+    try:
+        decisions_path.resolve().relative_to(workspace.resolve())
+    except ValueError:
+        raise PipelineError(
+            f"decisions file {decisions_path} is outside the workspace {workspace} -- refusing"
+        )
+
+    try:
+        proposals = callsite_decisions.load_decisions_file(decisions_path)
+        current_reports = load_callsite_reports(workspace, require_decision_provenance=False)
+        _resolved, batch = callsite_decisions.resolve_decision_batch(
+            workspace, current_reports, proposals
+        )
+    except CallsiteDecisionError as exc:
+        raise PipelineError(str(exc)) from exc
+
+    if args.artifact:
+        if len(args.artifact) != 1:
+            raise PipelineError(
+                "--decisions verifies one decision batch against one optional anchor artifact; "
+                f"got {len(args.artifact)} --artifact values"
+            )
+        raw_target = Path(args.artifact[0])
+        target = raw_target if raw_target.is_absolute() else workspace / raw_target
+        try:
+            anchor_data = json.loads(target.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PipelineError(
+                f"--artifact {target} is not a readable C_static report: {exc}"
+            ) from exc
+        if (
+            acceptance_policy.artifact_kind_for(target, anchor_data, workspace, descriptor)
+            != callsite_decisions.CALLSITE_POLICY_KIND
+        ):
+            raise PipelineError(
+                f"--artifact {target} is not a C_static report; a call-site decision batch can "
+                f"only anchor on {callsite_decisions.CALLSITE_POLICY_KIND!r} (chainlink #296)"
+            )
+    else:
+        target = decisions_path
+    try:
+        target.resolve().relative_to(workspace.resolve())
+    except ValueError:
+        raise PipelineError(f"target {target} is outside the workspace {workspace} -- refusing")
+
+    def validator(_target: Path, _data: object) -> list:
+        # The decisions file is the proposed artifact; re-read and resolve it
+        # here so a file that changed between the manifest and the checks is a
+        # failed check, not a silent pass.
+        try:
+            documents = callsite_decisions.load_decisions_file(decisions_path)
+            reports_now = load_callsite_reports(workspace, require_decision_provenance=False)
+            callsite_decisions.resolve_decision_batch(workspace, reports_now, documents)
+            return []
+        except (CallsiteDecisionError, OSError) as exc:
+            return [CallsiteFinding("G-callsite", decisions_path, str(exc))]
+
+    record = acceptance_policy.verify_artifact(
+        workspace,
+        stage=args.stage,
+        target=target,
+        draft=target,
+        artifact_kind=callsite_decisions.CALLSITE_POLICY_KIND,
+        risk_tier=callsite_decisions.VERIFIER_AGENT_MAX_TIER,
+        validator=validator,
+        descriptor=descriptor,
+        descriptor_path=args.descriptor,
+        author_identity=args.author,
+        author_run_id=args.author_run,
+        author_model=args.author_model,
+        verifier_identity=args.verifier,
+        verifier_run_id=args.verifier_run,
+        verifier_model=args.verifier_model,
+        source_commit_value=commit,
+        ligature_version=adjudicator.PRODUCT_VERSION,
+        ligature_content_hash=ligature_hash,
+        policy=policy,
+        gates=(),
+        callsite_batch=batch,
+    )
+    path = acceptance_policy.write_verification_record(workspace, record)
+    summary = _acceptance_record_summary(record, path)
+    failures = (
+        []
+        if record["result"] == "pass"
+        else [f"{target}: verification result is {record['result']}"]
+    )
+    if args.json:
+        print(json.dumps(
+            {"stage": args.stage, "records": [summary], "failures": failures},
+            indent=2,
+            sort_keys=True,
+        ))
+    else:
+        print(
+            f"verified: {summary['artifact']} ({summary['kind']}, {summary['risk_tier']}) "
+            f"{summary['verification_id']} -> {summary['result']}"
+        )
+        for check in summary["checks"]:
+            print(f"  - {check['name']}: {check['status']}")
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+    return 0 if not failures else 1
+
+
+def cmd_verify_stage(args: argparse.Namespace) -> int:
+    """`ligature verify-stage <stage> [--artifact PATH...]` (chainlink #283).
+
+    Run the implemented acceptance checks over one staged artifact, or a
+    whole stage of drafts, and write one deterministic verification record
+    per artifact. The record is reusable evidence for `approve-stage`; it is
+    not an approval, and it never names the author as the verifier.
+
+    Chainlink #284: each artifact's risk tier comes from the signed policy
+    (highest matching `artifact_risk_tiers` entry, else `default_risk_tier`);
+    `--risk-tier` may restate or raise that tier but never lower it. Workspace
+    gates run once per invocation and their findings are scoped to the target.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    declared_verifiers = write_authorization.verifier_agents(descriptor)
+    if args.verifier not in declared_verifiers:
+        raise PipelineError(
+            f"--verifier {args.verifier!r} is not declared in write_set.authorized_verifiers: "
+            "verification records are made by a declared verifier-agent, not by an arbitrary "
+            "identity (chainlink #283)"
+        )
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+    except AcceptanceError as exc:
+        raise PipelineError(str(exc)) from exc
+
+    if getattr(args, "decisions", None):
+        return _verify_callsite_decisions_batch(
+            args,
+            workspace,
+            descriptor,
+            policy,
+            acceptance_policy.source_commit(workspace, args.source_commit),
+            adjudicator.identity_hash(),
+        )
+
+    targets = _acceptance_artifact_targets(args, workspace)
+    raw_gate_runner = _acceptance_gate_runner(workspace, descriptor)
+    gate_cache: dict = {}
+    gates = tuple(args.gate) if args.gate else acceptance_policy.default_gates_for_stage(args.stage)
+    reports = [
+        (Path(raw) if Path(raw).is_absolute() else workspace / raw) for raw in args.report
+    ]
+    ligature_hash = adjudicator.identity_hash()
+    commit = acceptance_policy.source_commit(workspace, args.source_commit)
+    known_targets = tuple(
+        acceptance_policy.workspace_rel(target, workspace) for target in targets
+    )
+
+    summaries: list[dict] = []
+    failures: list[str] = []
+    for target in targets:
+        try:
+            _require_target_in_workspace(target, workspace, descriptor)
+        except PipelineError as exc:
+            failures.append(str(exc))
+            continue
+        target_rel = acceptance_policy.workspace_rel(target, workspace)
+        draft = draft_path_for(target)
+        try:
+            draft_data = json.loads(draft.read_text())
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            failures.append(f"{target}: cannot read staged draft {draft}: {exc}")
+            continue
+        try:
+            kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
+            risk_tier = acceptance_policy.resolve_risk_tier(policy, target_rel, args.risk_tier)
+            validator = _select_validate_fn(target, workspace, descriptor)
+            target_gates = list(gates)
+            target_reports = list(reports)
+            manifest_declaration = None
+            if policy.stage_manifest is not None:
+                manifest_declaration = acceptance_policy.stage_declaration_for(
+                    policy.stage_manifest, args.stage, kind, target_rel
+                )
+                if manifest_declaration is None:
+                    if not acceptance_policy.manifest_stage_declared(
+                        policy.stage_manifest, args.stage
+                    ):
+                        raise AcceptanceError(
+                            f"stage {args.stage!r} is not declared in the signed stage manifest "
+                            f"({policy.stage_manifest_path}); an undeclared artifact is "
+                            "human-required and cannot be agent-verified"
+                        )
+                    raise AcceptanceError(
+                        f"{kind} at {target_rel!r} is not declared in stage {args.stage!r} of "
+                        f"the signed stage manifest ({policy.stage_manifest_path}); an "
+                        "undeclared artifact is human-required and cannot be agent-verified"
+                    )
+                role_problems = acceptance_policy.manifest_role_problems(
+                    manifest_declaration,
+                    descriptor,
+                    author_identity=args.author,
+                    author_run_id=args.author_run,
+                    verifier_identity=args.verifier,
+                    verifier_run_id=args.verifier_run,
+                )
+                if role_problems:
+                    raise AcceptanceError("; ".join(item["message"] for item in role_problems))
+                prerequisite_problems = acceptance_policy.manifest_prerequisite_problems(
+                    workspace, manifest_declaration
+                )
+                if prerequisite_problems:
+                    raise AcceptanceError("; ".join(item["message"] for item in prerequisite_problems))
+                for check_name in manifest_declaration.get("required_checks") or []:
+                    if check_name.startswith("gate:"):
+                        gate_id = check_name[5:]
+                        if gate_id not in target_gates:
+                            target_gates.append(gate_id)
+                for evidence in manifest_declaration.get("handoff_evidence") or []:
+                    evidence_rel = evidence if isinstance(evidence, str) else str(evidence["path"])
+                    evidence_path = workspace / evidence_rel
+                    if evidence_path not in target_reports:
+                        target_reports.append(evidence_path)
+            record = acceptance_policy.verify_artifact(
+                workspace,
+                stage=args.stage,
+                target=target,
+                draft=draft,
+                artifact_kind=kind,
+                risk_tier=risk_tier,
+                validator=validator,
+                descriptor=descriptor,
+                descriptor_path=args.descriptor,
+                author_identity=args.author,
+                author_run_id=args.author_run,
+                author_model=args.author_model,
+                verifier_identity=args.verifier,
+                verifier_run_id=args.verifier_run,
+                verifier_model=args.verifier_model,
+                source_commit_value=commit,
+                ligature_version=adjudicator.PRODUCT_VERSION,
+                ligature_content_hash=ligature_hash,
+                policy=policy,
+                gates=tuple(target_gates),
+                gate_runner=_scoped_gate_runner(
+                    raw_gate_runner, gate_cache, target_rel, known_targets
+                ),
+                report_paths=target_reports,
+            )
+            manifest_check_problems: list[dict] = []
+            if manifest_declaration is not None:
+                manifest_check_problems = (
+                    acceptance_policy.manifest_required_check_problems(
+                        manifest_declaration, record
+                    )
+                )
+            # Chainlink #298: write the verification record even when it does
+            # not satisfy a manifest-required check. Dropping it left no
+            # evidence on disk and lost the check result; the manifest
+            # problems are reported alongside the record, and approve-stage
+            # / check-stage still refuse the record.
+            if manifest_check_problems and record["result"] == "pass":
+                # Chainlink #299: a record that misses a manifest-required
+                # check must not read `pass` to the consumers that trust the
+                # result alone (grant reader, call-site lane, sampling).
+                record["result"] = "fail"
+                acceptance_policy.reseal_verification_record(record)
+            path = acceptance_policy.write_verification_record(workspace, record)
+        except (AcceptanceError, PipelineError) as exc:
+            failures.append(f"{target}: {exc}")
+            continue
+        summaries.append(_acceptance_record_summary(record, path))
+        if manifest_check_problems:
+            failures.append(
+                f"{target}: verification record {record.get('verification_id')} does not "
+                "satisfy the signed stage manifest: "
+                + "; ".join(item["message"] for item in manifest_check_problems)
+            )
+        if record["result"] != "pass":
+            failures.append(f"{target}: verification result is {record['result']}")
+
+    if args.json:
+        print(json.dumps({"stage": args.stage, "records": summaries, "failures": failures}, indent=2, sort_keys=True))
+    else:
+        for summary in summaries:
+            print(
+                f"verified: {summary['artifact']} ({summary['kind']}, {summary['risk_tier']}) "
+                f"{summary['verification_id']} -> {summary['result']}"
+            )
+            for check in summary["checks"]:
+                print(f"  - {check['name']}: {check['status']}")
+            if summary["deferred_checks"]:
+                print(f"  deferred: {', '.join(summary['deferred_checks'])}")
+        for failure in failures:
+            print(f"FAIL: {failure}", file=sys.stderr)
+    return 0 if not failures else 1
+
+
+def _matching_verifications(
+    records: list[dict],
+    *,
+    target_rel: str,
+    artifact_sha256: str,
+    artifact_kind: str,
+    risk_tier: str,
+    approver: str,
+    approver_run: str | None,
+    policy,
+) -> list[dict]:
+    """Records that match one approval on every non-OS dimension."""
+    matches: list[dict] = []
+    for record in records:
+        artifact = record.get("artifact") or {}
+        verifier = record.get("verifier") or {}
+        author = record.get("author") or {}
+        if artifact.get("path") != target_rel:
+            continue
+        if artifact.get("sha256") != artifact_sha256:
+            continue
+        if artifact.get("kind") != artifact_kind or artifact.get("risk_tier") != risk_tier:
+            continue
+        if record.get("result") != "pass":
+            continue
+        if verifier.get("identity") != approver:
+            continue
+        if approver_run is not None and verifier.get("run_id") != approver_run:
+            continue
+        if author.get("identity") == verifier.get("identity") or author.get("run_id") == verifier.get("run_id"):
+            continue
+        recorded_policy = record.get("policy") or {}
+        if policy is None or recorded_policy.get("sha256") != policy.sha256:
+            continue
+        # Chainlink #293: the record must name the acceptance event it was
+        # made under. Re-accepting identical bytes is a new event, so an old
+        # record is stale even though its policy hash still matches.
+        expected_event = getattr(policy, "event_hash", None)
+        if expected_event is not None and recorded_policy.get("event_sha256") != expected_event:
+            continue
+        matches.append(record)
+    return matches
+
+
+def _find_verification(
+    records: list[dict],
+    *,
+    target_rel: str,
+    artifact_sha256: str,
+    artifact_kind: str,
+    risk_tier: str,
+    approver: str,
+    approver_run: str | None,
+    policy,
+    approver_os: dict | None = None,
+    descriptor: dict | None = None,
+    workspace: Path | None = None,
+    registrations: list[dict] | None = None,
+    registration_problems: list[str] | None = None,
+) -> tuple[dict | None, acceptance_policy.SeparationFailure | None]:
+    """The newest usable verification record, or the reason none is usable.
+
+    The match is deliberately strict: current draft hash, current policy
+    hash, same artifact kind/tier, same verifier identity/run, passing
+    result, and an author that is not the verifier. Chainlink #287 filters
+    the OS-separation rule *before* choosing the newest record, so a newer
+    same-user record cannot shadow an older separated one; when nothing
+    survives, the returned reason names that specific remedy. Chainlink #306:
+    in the signed policy's registered-agent mode the declared-role
+    registrations replace the OS-uid split and are filtered the same way.
+    """
+    candidates = _matching_verifications(
+        records,
+        target_rel=target_rel,
+        artifact_sha256=artifact_sha256,
+        artifact_kind=artifact_kind,
+        risk_tier=risk_tier,
+        approver=approver,
+        approver_run=approver_run,
+        policy=policy,
+    )
+    if not candidates:
+        return None, None
+    ordered = sorted(
+        candidates,
+        key=lambda item: (item.get("logged_at") or "", item.get("verification_id") or ""),
+        reverse=True,
+    )
+    separated: list[dict] = []
+    refusal: str | None = None
+    registered_mode = (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    )
+    for record in ordered:
+        if registered_mode:
+            separation_error = acceptance_policy.registered_agent_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                policy=policy,
+                descriptor=descriptor,
+                record_logged_at=record.get("logged_at"),
+                workspace=workspace,
+                registrations=registrations,
+                registration_problems=registration_problems,
+            )
+        elif approver_os is not None:
+            separation_error = acceptance_policy.os_separation_error(
+                record.get("author") or {},
+                record.get("verifier") or {},
+                approver_os,
+            )
+        else:
+            separation_error = None
+        if separation_error is None:
+            separated.append(record)
+        elif refusal is None:
+            # Newest-first order means the first refusal we retain is the one
+            # a human most likely needs to act on.
+            refusal = separation_error
+    if not separated:
+        return None, refusal
+    # Chainlink #284: newest by the real recorded write timestamp, not by a
+    # random verification id. `logged_at` is outside the deterministic body;
+    # records written before the field existed get the file's mtime at read
+    # time. The id is only a deterministic tie-break.
+    return separated[0], None
+
+
+def _sha256_matches(path: Path, expected_sha: str | None) -> bool:
+    """Whether `path` exists and hashes to `expected_sha` (False otherwise)."""
+    if expected_sha is None:
+        return False
+    try:
+        return acceptance_policy.sha256_file(path) == expected_sha
+    except OSError:
+        return False
+
+
+def _target_bytes_changed(target: Path, previous: bytes | None) -> bool:
+    """Whether the target now differs from the bytes snapshotted before
+    promotion. A target that still does not exist has not changed (a refusal
+    before the write); one that cannot be read counts as changed, because the
+    caller must report a partial state rather than claim nothing happened."""
+    try:
+        current = target.read_bytes()
+    except FileNotFoundError:
+        return previous is not None
+    except OSError:
+        return True
+    return current != previous
+
+
+def _restore_promoted_target(target: Path, previous: bytes | None) -> str | None:
+    """Put the pre-promotion target back after a promotion wrote other bytes.
+
+    Returns None on success, or a diagnostic when the restore itself failed
+    (the caller must report that, not silently leave unvalidated content in
+    place). A target that did not exist before is removed.
+    """
+    try:
+        if previous is None:
+            target.unlink(missing_ok=True)
+        else:
+            write_atomically(target, previous.decode("utf-8"))
+    except (OSError, UnicodeDecodeError) as exc:
+        return f"the target could not be restored to its pre-promotion bytes ({exc})"
+    return None
+
+
+def _revoke_failed_approval_grant(workspace: Path, grant, reason: str) -> str | None:
+    """Withdraw a grant issued for an approval that will not be recorded.
+
+    Chainlink #286: the old code swallowed a `WriteAuthorizationError` and
+    let an `OSError` escape, so a failed withdrawal was either invisible or
+    aborted the whole batch. Both are caught here; the returned diagnostic
+    names the grant that is still active so the caller can report it (and a
+    human can append the `grant-revoked` event by hand).
+    """
+    try:
+        write_authorization.revoke_grant(workspace, grant, reason=reason)
+    except (WriteAuthorizationError, OSError) as exc:
+        return (
+            f"grant {grant.grant_id} is still active: revoking it failed ({exc}); "
+            "append a grant-revoked event for it or let it expire"
+        )
+    return None
+
+
+def _verify_stage_command(
+    *,
+    stage: str,
+    target_rel: str,
+    approver: str,
+    approver_run: str,
+    policy_rel: str,
+    risk_tier: str | None = None,
+    author_placeholder: str = "<author-id>",
+    author_run_placeholder: str = "<author-run>",
+) -> str:
+    command = (
+        f"ligature verify-stage {shlex.quote(stage)} "
+        f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(approver)} "
+        f"--verifier-run {shlex.quote(approver_run)} "
+        f"--author {shlex.quote(author_placeholder)} "
+        f"--author-run {shlex.quote(author_run_placeholder)} "
+        "--policy " + shlex.quote(policy_rel)
+    )
+    if risk_tier:
+        command += " --risk-tier " + shlex.quote(risk_tier)
+    return command
+
+
+def _registered_agent_pending_remedy(
+    separation_error: acceptance_policy.SeparationFailure,
+    *,
+    stage: str,
+    target_rel: str,
+    approver: str,
+    approver_run: str,
+    policy_rel: str,
+    risk_tier: str | None = None,
+) -> tuple[str, str]:
+    """The (reason, command) a pending step names for one registered-agent code.
+
+    Each code gets its actual remedy instead of a generic register-agent or
+    verify-stage command. Branch on the structured code/actor only, never on
+    the prose.
+    """
+    code = separation_error.code
+    actor = getattr(separation_error, "actor", None)
+    if actor not in ("author", "verifier"):
+        actor = None
+    verify_command = _verify_stage_command(
+        stage=stage,
+        target_rel=target_rel,
+        approver=approver,
+        approver_run=approver_run,
+        policy_rel=policy_rel,
+        risk_tier=risk_tier,
+    )
+    if actor is not None:
+        register_command = (
+            f"ligature register-agent --role {actor} --identity <{actor}-id> "
+            f"--run <{actor}-run>"
+        )
+    else:
+        register_command = (
+            "ligature register-agent --role <role> --identity <id> --run <run>"
+        )
+    human_command = (
+        f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+    )
+    reason = str(separation_error)
+    if code in (
+        acceptance_policy.REG_AUTHOR_UNREGISTERED,
+        acceptance_policy.REG_VERIFIER_UNREGISTERED,
+        acceptance_policy.REG_AUTHOR_ROLE_MISMATCH,
+        acceptance_policy.REG_VERIFIER_ROLE_MISMATCH,
+        acceptance_policy.REG_AFTER_RECORD,
+        acceptance_policy.REG_INVALID_TIMESTAMP,
+    ):
+        command = f"{register_command} && {verify_command}"
+    elif code in (
+        acceptance_policy.REG_IDENTITY_CONFLICT,
+        acceptance_policy.REG_IDENTITIES_EQUAL,
+        acceptance_policy.REG_RUNS_EQUAL,
+    ):
+        if code == acceptance_policy.REG_RUNS_EQUAL:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_run_placeholder="<distinct-author-run>",
+            )
+        elif code == acceptance_policy.REG_IDENTITIES_EQUAL:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_placeholder="<distinct-author-id>",
+            )
+        else:
+            distinct_verify = _verify_stage_command(
+                stage=stage,
+                target_rel=target_rel,
+                approver=approver,
+                approver_run=approver_run,
+                policy_rel=policy_rel,
+                risk_tier=risk_tier,
+                author_placeholder="<distinct-author-id>",
+                author_run_placeholder="<distinct-author-run>",
+            )
+        command = distinct_verify
+    elif code == acceptance_policy.REG_AUTHOR_HUMAN:
+        command = human_command
+        reason += (
+            "; choose a different author identity (not the human reviewer) "
+            "or use the human lane"
+        )
+    elif code in (
+        acceptance_policy.REG_VERIFIER_HUMAN,
+        acceptance_policy.REG_VERIFIER_UNDECLARED,
+    ):
+        command = human_command
+        reason += (
+            "; edit the descriptor/policy to declare a distinct verifier or "
+            "use the human lane"
+        )
+    elif code == acceptance_policy.REG_RECORD_MALFORMED:
+        command = verify_command
+    elif code == acceptance_policy.REG_LEDGER_PROBLEM:
+        reason += (
+            f"; inspect and repair {acceptance_policy.AGENT_REGISTRATIONS_REL} "
+            "using `ligature doctor acceptance`, then re-run `ligature verify-stage`"
+        )
+        command = "ligature doctor acceptance"
+    else:
+        # A future registered-agent-* code must never abort the whole
+        # approve-stage batch, but the generic re-verify fallback must still
+        # name the raw code so an unmapped refusal is diagnosable instead of
+        # silently looping on a verify-stage command. Tests assert the explicit
+        # code list above covers every registered-agent refusal code.
+        reason = (
+            f"{reason} (unmapped registered-agent refusal code {code!r}; "
+            "no specific remedy is known, so re-verify and inspect the refusal)"
+        )
+        command = verify_command
+    return reason, command
+
+
+def cmd_approve_stage(args: argparse.Namespace) -> int:
+    """`ligature approve-stage <stage> --issue N ...` (chainlink #283).
+
+    The policy engine. It approves a verifier-agent-eligible artifact only
+    when a passing verification record from a different identity/run and the
+    current signed policy exist, then promotes it through the ordinary
+    `review_checkpoint.approve()` validator path and records the approval.
+    Chainlink #292: `auto-on-mechanical-pass` artifacts additionally require
+    every implemented check to have passed (no deferred check claimed as
+    passed). Human-required artifacts become pending-human records with a
+    DRY=1 script; the batch continues, so one exception never stalls
+    independent work.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    if args.issue < 1:
+        raise PipelineError("--issue must be a positive integer")
+    if args.approver not in write_authorization.verifier_agents(descriptor):
+        raise PipelineError(
+            f"--approver {args.approver!r} is not declared in write_set.authorized_verifiers: "
+            "only a declared verifier-agent may approve under policy (chainlink #283)"
+        )
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+        records, problems = acceptance_policy.read_verification_records(workspace)
+    except AcceptanceError as exc:
+        raise PipelineError(str(exc)) from exc
+    if problems:
+        raise PipelineError(
+            "the verification directory contains unusable records, so no approval can rely on it:\n"
+            + "\n".join(f"  - {problem}" for problem in problems)
+        )
+    approver_os = acceptance_policy.current_os_identity()
+    registrations = None
+    registration_problems = None
+    if (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    ):
+        registrations, registration_problems = acceptance_policy.read_agent_registrations(
+            workspace
+        )
+        if registration_problems:
+            raise PipelineError(
+                "the agent registration ledger contains unusable rows, so no registered-agent "
+                "approval can rely on it:\n"
+                + "\n".join(f"  - {problem}" for problem in registration_problems)
+            )
+    targets = _acceptance_artifact_targets(args, workspace)
+
+    results: list[dict] = []
+    failures = 0
+    pending = 0
+    sampling_ledger = None
+    spot_check_ledger = None
+    for target in targets:
+        try:
+            _require_target_in_workspace(target, workspace, descriptor)
+            target_rel = acceptance_policy.workspace_rel(target, workspace)
+            draft = draft_path_for(target)
+            draft_data = json.loads(draft.read_text())
+            kind = acceptance_policy.artifact_kind_for(target, draft_data, workspace, descriptor)
+            risk_tier = acceptance_policy.resolve_risk_tier(policy, target_rel, args.risk_tier)
+        except (
+            PipelineError,
+            OSError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            AcceptanceError,
+        ) as exc:
+            failures += 1
+            results.append({"artifact": str(target), "stage": args.stage, "status": "failed", "reason": str(exc)})
+            continue
+        common = {"artifact": target_rel, "stage": args.stage}
+
+        authority, manifest_reasons = acceptance_policy.effective_policy_authority(
+            policy,
+            args.stage,
+            kind,
+            risk_tier,
+            target_rel,
+            lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            descriptor=descriptor,
+        )
+        draft_sha = acceptance_policy.sha256_file(draft)
+        manifest_declaration = None
+        manifest_blocking: list[dict] = []
+        if authority in (
+            acceptance_policy.AUTHORITY_VERIFIER,
+            acceptance_policy.AUTHORITY_AUTO,
+        ) and policy.stage_manifest is not None:
+            manifest_declaration = acceptance_policy.stage_declaration_for(
+                policy.stage_manifest, args.stage, kind, target_rel
+            )
+            if manifest_declaration is None:
+                authority = acceptance_policy.AUTHORITY_HUMAN
+                manifest_reasons = [
+                    {
+                        "code": "manifest-undeclared",
+                        "message": (
+                            f"{kind} at {target_rel!r} is not declared in stage {args.stage!r} "
+                            "of the signed stage manifest; an undeclared artifact is "
+                            "human-required"
+                        ),
+                    }
+                ]
+            else:
+                manifest_blocking.extend(
+                    acceptance_policy.manifest_role_problems(
+                        manifest_declaration,
+                        descriptor,
+                        approver_identity=args.approver,
+                        approver_run_id=args.approver_run,
+                    )
+                )
+                manifest_blocking.extend(
+                    acceptance_policy.manifest_prerequisite_problems(
+                        workspace, manifest_declaration
+                    )
+                )
+        if authority not in (
+            acceptance_policy.AUTHORITY_VERIFIER,
+            acceptance_policy.AUTHORITY_AUTO,
+        ) or manifest_blocking:
+            pending += 1
+            if manifest_blocking:
+                reason = (
+                    "approval blocked by the signed stage manifest: "
+                    + "; ".join(item["message"] for item in manifest_blocking)
+                )
+                reason_code = manifest_blocking[0]["code"]
+            else:
+                reason = (
+                    manifest_reasons[0]["message"]
+                    if manifest_reasons
+                    else f"{kind} at {risk_tier} risk is human-required under "
+                    f"{policy.rel_path or 'the default policy'}: {authority}"
+                )
+                reason_code = manifest_reasons[0]["code"] if manifest_reasons else None
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+            )
+            pending_result = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if reason_code:
+                pending_result["reason_code"] = reason_code
+            results.append(pending_result)
+            continue
+
+        record, separation_error = _find_verification(
+            records,
+            target_rel=target_rel,
+            artifact_sha256=draft_sha,
+            artifact_kind=kind,
+            risk_tier=risk_tier,
+            approver=args.approver,
+            approver_run=args.approver_run,
+            policy=policy,
+            approver_os=approver_os,
+            descriptor=descriptor,
+            workspace=workspace,
+            registrations=registrations,
+            registration_problems=registration_problems,
+        )
+        if record is None and separation_error is not None:
+            # Chainlink #287/#288: the rejected candidates are otherwise
+            # valid; the specific reason (legacy record, same OS user, wrong
+            # approving user) is the remedy the human needs. Branch on the
+            # structured code, never on the prose: `doctor --strict` only
+            # reports a same-user deployment, it does not fix it.
+            pending += 1
+            code = separation_error.code
+            reason = str(separation_error)
+            if code.startswith("registered-agent-"):
+                reason, command = _registered_agent_pending_remedy(
+                    separation_error,
+                    stage=args.stage,
+                    target_rel=target_rel,
+                    approver=args.approver,
+                    approver_run=args.approver_run,
+                    policy_rel=policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL,
+                    risk_tier=args.risk_tier,
+                )
+            elif code == acceptance_policy.SEPARATION_WRONG_APPROVER:
+                command = (
+                    f"ligature approve-stage {shlex.quote(args.stage)} "
+                    f"--issue {args.issue} --artifact {shlex.quote(target_rel)} "
+                    f"--approver {shlex.quote(args.approver)} "
+                    f"--approver-run {shlex.quote(args.approver_run)} "
+                    "--policy "
+                    + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
+                # Re-running this exact command as the current user refuses
+                # again. Say so up front: the human must become the verifier's
+                # OS user, which no flag can do from here.
+                reason = (
+                    "switch to the verification record's verifier OS user before running "
+                    f"this step: {separation_error}"
+                )
+            else:
+                # legacy/same-user: re-verify as the intended verifier OS
+                # user. For same-user the human must run verify-stage under a
+                # different account from the author; doctor only reports it.
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "reason_code": code,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+        if record is None:
+            pending += 1
+            reason = (
+                "no valid verification record for this artifact and approver: the draft hash, "
+                "verifier identity/run, passing result and current policy hash must all match, "
+                "and the author must be a different identity/run"
+            )
+            command = (
+                f"ligature verify-stage {shlex.quote(args.stage)} "
+                f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                f"--verifier-run {shlex.quote(args.approver_run)} "
+                "--author <author-id> --author-run <author-run> "
+                "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+
+        if manifest_declaration is not None:
+            record_problems = acceptance_policy.manifest_record_problems(
+                manifest_declaration, descriptor, record
+            )
+            if record_problems:
+                pending += 1
+                reason = (
+                    "verification record does not satisfy the signed stage manifest: "
+                    + "; ".join(item["message"] for item in record_problems)
+                )
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "reason_code": record_problems[0]["code"],
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
+
+        # Chainlink #292: `auto-on-mechanical-pass` is stricter than a
+        # verifier approval. The record must show every implemented check
+        # passed (a not-applicable gate is not a pass) and no deferred check
+        # recorded as passed. The one-shot grant and the identity/run/OS
+        # separation above still apply.
+        if authority == acceptance_policy.AUTHORITY_AUTO:
+            mechanical_problem = acceptance_policy.mechanical_pass_problem(record)
+            if mechanical_problem is not None:
+                pending += 1
+                reason = (
+                    f"{kind} at {risk_tier} risk is auto-on-mechanical-pass, but verification "
+                    f"{record['verification_id']} is not a clean mechanical pass: "
+                    f"{mechanical_problem}"
+                )
+                command = (
+                    f"ligature verify-stage {shlex.quote(args.stage)} "
+                    f"--artifact {shlex.quote(target_rel)} --verifier {shlex.quote(args.approver)} "
+                    f"--verifier-run {shlex.quote(args.approver_run)} "
+                    "--author <author-id> --author-run <author-run> "
+                    "--policy " + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                )
+                if args.risk_tier:
+                    command += " --risk-tier " + shlex.quote(args.risk_tier)
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
+
+        # Chainlink #293: commit-reveal sampling replaces the old
+        # `sha256(verification_id, policy_sha256)` selector. A candidate has
+        # no sampling authority until a human-sealed batch is closed, and the
+        # selection is HMAC-SHA256 over the revealed batch secret, so an agent
+        # cannot grind a draft or a verifier-run id to avoid the sample.
+        sampling_status = "not-covered"
+        sampling_batch = None
+        sampling_active = bool(
+            policy.signed and not policy.revoked and policy.spot_check_rate > 0
+        )
+        if sampling_active:
+            try:
+                if sampling_ledger is None:
+                    sampling_ledger = acceptance_policy.read_sampling_events(
+                        workspace, descriptor
+                    )
+                sampling_status, sampling_batch = acceptance_policy.sampling_decision_for(
+                    workspace,
+                    descriptor,
+                    verification_id=record["verification_id"],
+                    verification_sha256=record["record_sha256"],
+                    artifact_path=record["artifact"]["path"],
+                    artifact_sha256=draft_sha,
+                    policy_path=policy.rel_path or "",
+                    policy_sha256=policy.sha256 or "",
+                    policy_event_sha256=policy.event_hash or "",
+                    _loaded=sampling_ledger,
+                )
+            except AcceptanceError as exc:
+                failures += 1
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "failed",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+        if sampling_active and sampling_status in ("not-covered", "pending"):
+            pending += 1
+            if sampling_status == "pending":
+                reason = (
+                    f"approval {record['verification_id']} is a candidate in sampling batch "
+                    f"{sampling_batch['batch_id']} but the batch is not closed yet; "
+                    "no candidate has sampling authority before the signed secret reveal"
+                )
+            else:
+                reason = (
+                    f"approval {record['verification_id']} is not covered by any closed "
+                    "commit-reveal sampling batch under "
+                    f"{policy.rel_path} (spot_check_rate {policy.spot_check_rate:g}); a human "
+                    "must open, seal and close a batch with `ligature spot-check-batch` before "
+                    "this approval can proceed"
+                )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command="ligature spot-check-batch --help",
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            results.append(
+                {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reason": reason,
+                    "spot_check": "pending",
+                    "pending_record": str(record_path),
+                    "script": str(script_path),
+                }
+            )
+            continue
+        if sampling_status == "selected":
+            try:
+                if spot_check_ledger is None:
+                    spot_check_ledger = acceptance_policy.read_spot_checks(
+                        workspace, descriptor
+                    )
+                spot = acceptance_policy.spot_check_decision_for(
+                    workspace,
+                    descriptor,
+                    verification_id=record["verification_id"],
+                    verification_sha256=record["record_sha256"],
+                    policy_sha256=policy.sha256 or "",
+                    policy_event_sha256=policy.event_hash or "",
+                    artifact_sha256=draft_sha,
+                    sampling_batch_id=sampling_batch["batch_id"],
+                    sampling_commitment=sampling_batch["commitment"],
+                    _loaded=spot_check_ledger,
+                )
+            except AcceptanceError as exc:
+                # A corrupt spot-check ledger fails closed; it never reads as
+                # "not sampled" and approves the artifact.
+                failures += 1
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "failed",
+                        "reason": str(exc),
+                    }
+                )
+                continue
+            spot_decision = spot.get("decision") if spot else None
+            if spot_decision != "confirm":
+                pending += 1
+                if spot_decision == "reject":
+                    reason = (
+                        f"a signed human spot-check rejected approval "
+                        f"{record['verification_id']} under {policy.rel_path}; the rejection is "
+                        "terminal, the policy's approvals and grants are listed for re-review, "
+                        "and this artifact is not approved -- a fresh verification and sampling "
+                        "batch (or human adjudication) is required"
+                    )
+                    # Chainlink #297/#293: a rejection is terminal, so never
+                    # emit the `--decision confirm` remedy record_spot_check
+                    # would refuse. Point at fresh evidence instead.
+                    command = (
+                        f"ligature verify-stage {shlex.quote(args.stage)} "
+                        f"--artifact {shlex.quote(target_rel)} --verifier "
+                        f"{shlex.quote(args.approver)} --verifier-run "
+                        f"{shlex.quote(args.approver_run)} --author <author-id> "
+                        "--author-run <author-run> --policy "
+                        + shlex.quote(policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL)
+                    )
+                else:
+                    reason = (
+                        f"approval {record['verification_id']} was selected by sampling batch "
+                        f"{sampling_batch['batch_id']} under {policy.rel_path} "
+                        f"(spot_check_rate {policy.spot_check_rate:g}); a signed human confirm or "
+                        "reject is required before approval"
+                    )
+                    command = (
+                        "ligature spot-check-approval "
+                        f"--verification-id {shlex.quote(record['verification_id'])} "
+                        f"--batch-id {shlex.quote(sampling_batch['batch_id'])} "
+                        '--decision confirm --reviewer "$REVIEWER" '
+                        '--signing-key "$POLICY_SIGNING_KEY" '
+                        '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
+                    )
+                record_path, script_path = acceptance_policy.write_pending_step(
+                    workspace,
+                    stage=args.stage,
+                    artifact_path=target_rel,
+                    artifact_sha256=draft_sha,
+                    reason=reason,
+                    command=command,
+                    policy=policy,
+                    verification_id=record["verification_id"],
+                )
+                results.append(
+                    {
+                        **common,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "status": "pending-human",
+                        "reason": reason,
+                        "spot_check": spot_decision or "pending",
+                        "pending_record": str(record_path),
+                        "script": str(script_path),
+                    }
+                )
+                continue
+
+        # Chainlink #284, F2: validate the draft and re-check both hashes
+        # BEFORE a grant is issued. A refusal must leave no active grant, so
+        # the capability is only minted once the approval will proceed.
+        # Chainlink #286: this try covers ONLY the pre-promotion work. The
+        # promotion has its own try below, because `review_checkpoint.approve()`
+        # writes the target and deletes the draft BEFORE appending the review
+        # log -- an OSError after that write is a partial state, not a refusal.
+        reviewed_at = args.reviewed_at or datetime.now(timezone.utc).date().isoformat()
+        reviewer = f"verifier-agent:{args.approver}"
+        grant: write_authorization.Grant | None = None
+        approval_row: dict | None = None
+        expected_sha: str | None = None
+        try:
+            validator = _select_validate_fn(target, workspace, descriptor)
+            candidate = json.loads(draft.read_text())
+            candidate["review"] = {"reviewer": reviewer, "reviewed_at": reviewed_at}
+            pre_findings = validator(target, candidate)
+            pre_errors = [
+                finding
+                for finding in pre_findings
+                if getattr(finding, "severity", "error") == "error"
+            ]
+            if pre_errors:
+                raise AcceptanceError(
+                    f"{draft} fails validation, refusing to promote to {target}:\n"
+                    + "\n".join(f"  - {finding}" for finding in pre_errors)
+                )
+            # Re-check the exact draft and policy the verification record
+            # pinned. `_find_verification` matched the hash it was given; this
+            # closes the window between that read and the grant, and the
+            # approval row below is built from the same bytes.
+            if (
+                acceptance_policy.sha256_file(draft) != draft_sha
+                or draft_sha != record["artifact"]["sha256"]
+            ):
+                raise AcceptanceError(
+                    "the staged draft changed after the verification record was made; re-run "
+                    "verify-stage before approving"
+                )
+            if (
+                policy.path is not None
+                and acceptance_policy.sha256_file(policy.path) != policy.sha256
+            ):
+                raise AcceptanceError(
+                    "the acceptance policy changed after the verification record was made; "
+                    "re-run verify-stage under the current signed policy"
+                )
+            target_bytes = (json.dumps(candidate, indent=2) + "\n").encode("utf-8")
+            expected_sha = acceptance_policy.sha256_bytes(target_bytes)
+
+            grant = write_authorization.authorize_write(
+                workspace,
+                issue=args.issue,
+                path=target_rel,
+                op=write_authorization.OP_WRITE,
+                issuer=args.approver,
+                issuer_kind=write_authorization.ISSUER_KIND_VERIFIER_AGENT,
+                ttl_seconds=900,
+                one_shot=True,
+                note=(
+                    f"acceptance verification={record['verification_id']} "
+                    f"draft={draft_sha} policy={policy.sha256} event={policy.event_hash}"
+                ),
+                descriptor=descriptor,
+                verification_record=record,
+            )
+
+            # Build and validate the audit row before promotion, so a row that
+            # cannot be recorded cannot promote the artifact. It is appended
+            # last, after the canonical write succeeds.
+            # Chainlink #289: the chosen record may live in a uid-suffixed
+            # file (a same-id collision under #288), so cite the file the
+            # reader actually loaded, not a path rebuilt from the id.
+            verification_file = acceptance_policy.stored_verification_path(
+                workspace, record
+            )
+            approval_registrations = None
+            if (
+                getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+                == acceptance_policy.SEPARATION_REGISTERED_AGENT
+            ):
+                approval_registrations = acceptance_policy.registered_agent_registration_ids(
+                    record,
+                    workspace=workspace,
+                    policy=policy,
+                    descriptor=descriptor,
+                    registrations=registrations,
+                )
+            approval_row = acceptance_policy.build_approval_record(
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=expected_sha,
+                artifact_kind=kind,
+                risk_tier=risk_tier,
+                author_identity=record["author"]["identity"],
+                author_run_id=record["author"]["run_id"],
+                author_uid=record["author"]["uid"],
+                author_username=record["author"]["username"],
+                verifier_identity=args.approver,
+                verifier_run_id=args.approver_run,
+                verifier_uid=approver_os["uid"],
+                verifier_username=approver_os["username"],
+                verification_id=record["verification_id"],
+                verification_path_rel=acceptance_policy.workspace_rel(verification_file, workspace),
+                verification_sha256=acceptance_policy.sha256_file(verification_file),
+                policy=policy,
+                authority=authority,
+                grant_id=grant.grant_id,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                agent_registrations=approval_registrations,
+            )
+            acceptance_policy.validate_approval_record(approval_row)
+        except (
+            WriteAuthorizationError,
+            ApprovalRefused,
+            DraftNotStaged,
+            PipelineError,
+            AcceptanceError,
+            OSError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            # Nothing was promoted: the grant was issued but the approval
+            # refused. No supported way exists to remove an append-only line,
+            # so record the withdrawal the reader honors; a withdrawal that
+            # itself fails is reported with the still-active grant id.
+            stale_grant = None
+            if grant is not None:
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason=f"approval refused after grant issuance: {exc}",
+                )
+            pending += 1
+            reason = f"approval under policy was refused: {exc}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
+            continue
+
+        # Chainlink #286: snapshot the target before promotion. `approve()`
+        # re-reads the draft itself, so a concurrent edit is validated against
+        # the OLD in-memory candidate and promoted; the snapshot lets this
+        # command restore the pre-promotion target instead of leaving bytes
+        # no validator saw.
+        try:
+            previous_target = target.read_bytes() if target.exists() else None
+        except OSError as exc:
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"approval refused before the target could be snapshotted: {exc}",
+            )
+            pending += 1
+            reason = (
+                "approval under policy was refused: cannot snapshot the target before "
+                f"promotion ({exc})"
+            )
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
+            continue
+
+        # Chainlink #286: a separate try. `approve()` may fail after writing
+        # the target and deleting the draft (the review-log append is last),
+        # which is a promoted-but-unaudited partial state, not a refusal.
+        try:
+            # Last-moment re-read: the grant and approval row took time to
+            # build, and `approve()` re-reads the draft itself. Refuse a draft
+            # that changed in that window instead of promoting it; the target
+            # snapshot below is the backstop for anything narrower.
+            if acceptance_policy.sha256_file(draft) != draft_sha:
+                raise AcceptanceError(
+                    "the staged draft changed after the grant was issued; re-run verify-stage "
+                    "before approving"
+                )
+            checkpoint_approve(
+                draft,
+                target,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                review_log=_workspace_review_log(workspace),
+                validate_fn=validator,
+            )
+        except (
+            WriteAuthorizationError,
+            ApprovalRefused,
+            DraftNotStaged,
+            PipelineError,
+            AcceptanceError,
+            OSError,
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+        ) as exc:
+            promotion_error: Exception | None = exc
+        else:
+            promotion_error = None
+
+        target_matches = _sha256_matches(target, expected_sha)
+        draft_consumed = not draft.exists()
+        target_changed = _target_bytes_changed(target, previous_target)
+
+        if promotion_error is not None:
+            if target_matches and (target_changed or draft_consumed):
+                # The validated bytes are at the target but the approval could
+                # not be recorded. Leave the validated artifact in place (it is
+                # not unvalidated content) and report the partial state.
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason=(
+                        "the artifact was promoted but the approval could not be recorded: "
+                        f"{promotion_error}"
+                    ),
+                )
+                failures += 1
+                reason = (
+                    "the artifact was promoted but the approval could not be recorded "
+                    f"(partial state): {promotion_error}"
+                )
+                if stale_grant:
+                    reason += f"; {stale_grant}"
+                failed = {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "failed",
+                    "reason": reason,
+                }
+                if stale_grant:
+                    failed["active_grant_id"] = grant.grant_id
+                results.append(failed)
+                continue
+            if target_changed:
+                # The target changed but does not hold the validated bytes: a
+                # concurrent draft edit was promoted, or the write itself was
+                # partial. Restore, never leave it in place.
+                restore_problem = _restore_promoted_target(target, previous_target)
+                stale_grant = _revoke_failed_approval_grant(
+                    workspace,
+                    grant,
+                    reason="the promotion wrote bytes other than the validated draft",
+                )
+                failures += 1
+                reason = (
+                    "the promotion wrote bytes other than the validated draft and then failed "
+                    f"({promotion_error}); the target was restored and no approval row was "
+                    "appended (partial state)"
+                )
+                if restore_problem:
+                    reason += f"; {restore_problem}"
+                if stale_grant:
+                    reason += f"; {stale_grant}"
+                failed = {
+                    **common,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "failed",
+                    "reason": reason,
+                }
+                if stale_grant:
+                    failed["active_grant_id"] = grant.grant_id
+                results.append(failed)
+                continue
+            # Nothing was written: an ordinary refusal.
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"approval refused after grant issuance: {promotion_error}",
+            )
+            pending += 1
+            reason = f"approval under policy was refused: {promotion_error}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            command = (
+                f"ligature approve {shlex.quote(target_rel)} --reviewer \"$REVIEWER\""
+            )
+            record_path, script_path = acceptance_policy.write_pending_step(
+                workspace,
+                stage=args.stage,
+                artifact_path=target_rel,
+                artifact_sha256=draft_sha,
+                reason=reason,
+                command=command,
+                policy=policy,
+                verification_id=record["verification_id"],
+            )
+            refused = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "pending-human",
+                "reason": reason,
+                "pending_record": str(record_path),
+                "script": str(script_path),
+            }
+            if stale_grant:
+                refused["active_grant_id"] = grant.grant_id
+            results.append(refused)
+            continue
+
+        if not target_matches:
+            # The promotion succeeded but wrote bytes other than the ones
+            # validated and recorded (a concurrent draft edit). Restore the
+            # pre-promotion target and report the partial state rather than
+            # claiming an approval whose audit row would be untrue.
+            restore_problem = _restore_promoted_target(target, previous_target)
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason="promoted artifact hash differs from the validated draft",
+            )
+            failures += 1
+            reason = (
+                "the promoted artifact hash differs from the validated draft; the target was "
+                "restored to its pre-promotion bytes and no approval row was appended "
+                "(partial state)"
+            )
+            if restore_problem:
+                reason += f"; {restore_problem}"
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            failed = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "failed",
+                "reason": reason,
+            }
+            if stale_grant:
+                failed["active_grant_id"] = grant.grant_id
+            results.append(failed)
+            continue
+
+        try:
+            acceptance_policy.append_approval(workspace, approval_row)
+        except (AcceptanceError, OSError) as exc:
+            # Chainlink #286: the grant must not stay live for an approval that
+            # was never recorded; a failed withdrawal is reported, not raised.
+            stale_grant = _revoke_failed_approval_grant(
+                workspace,
+                grant,
+                reason=f"the approval row was not appended: {exc}",
+            )
+            failures += 1
+            reason = (
+                f"artifact was promoted but the approval row was not appended "
+                f"(partial state): {exc}"
+            )
+            if stale_grant:
+                reason += f"; {stale_grant}"
+            failed = {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "failed",
+                "reason": reason,
+            }
+            if stale_grant:
+                failed["active_grant_id"] = grant.grant_id
+            results.append(failed)
+            continue
+
+        results.append(
+            {
+                **common,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "approved",
+                "verification_id": record["verification_id"],
+                "grant_id": grant.grant_id,
+                "approval_id": approval_row["approval_id"],
+                "artifact_sha256": approval_row["artifact"]["sha256"],
+                "policy_sha256": policy.sha256,
+            }
+        )
+
+    if args.json:
+        print(json.dumps({"stage": args.stage, "results": results, "pending": pending, "failed": failures}, indent=2, sort_keys=True))
+    else:
+        for result in results:
+            status = result["status"]
+            print(f"{status}: {result['artifact']}")
+            if status == "approved":
+                print(
+                    f"  verification {result['verification_id']}, grant {result['grant_id']}, "
+                    f"approval {result['approval_id']}"
+                )
+            else:
+                print(f"  reason: {result.get('reason')}")
+                if result.get("script"):
+                    print(f"  script: {result['script']} (DRY=1 by default)")
+    if failures:
+        return 1
+    return 3 if pending else 0
+
+
+def _stage_check_empty_report(
+    stage: str,
+    *,
+    policy=None,
+    errors: list[dict] | None = None,
+) -> dict:
+    summary = {"ready": 0, "blocked": 0, "pending-human": 0, "complete": 0}
+    return {
+        "schema_version": "1.0",
+        "kind": acceptance_policy.STAGE_CHECK_KIND,
+        "stage": stage,
+        "read_only": True,
+        "manifest": (
+            {
+                "path": policy.stage_manifest_path,
+                "sha256": policy.stage_manifest_sha256,
+            }
+            if policy is not None and policy.stage_manifest is not None
+            else None
+        ),
+        "policy": (
+            {
+                "path": policy.rel_path,
+                "sha256": policy.sha256,
+                "event_sha256": policy.event_hash,
+                "policy_id": policy.policy_id,
+                "version": policy.version,
+            }
+            if policy is not None and policy.signed
+            else None
+        ),
+        "artifacts": [],
+        "summary": summary,
+        "errors": list(errors or []),
+    }
+
+
+def cmd_check_stage(args: argparse.Namespace) -> int:
+    """`ligature check-stage --stage <id> [--json]` (chainlink #294).
+
+    Read-only orchestration view over a signed stage manifest and the
+existing verification/approval evidence. For each discovered stage artifact
+    it replays the same validation and separation rules `verify-stage` and
+    `approve-stage` use and reports ``ready``, ``blocked``, ``pending-human``
+    or ``complete`` with machine-readable reason codes and a next action.
+    Nothing is written: no verification record, grant, approval row or
+    pending-human step.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    try:
+        policy = _acceptance_policy_for(args, workspace, descriptor)
+    except AcceptanceError as exc:
+        if args.json:
+            report = _stage_check_empty_report(
+                args.stage,
+                errors=[{"code": "manifest-invalid", "message": str(exc)}],
+            )
+            print(json.dumps(report, indent=2, sort_keys=True))
+            return 1
+        raise PipelineError(str(exc)) from exc
+
+    records, record_problems = acceptance_policy.read_verification_records(workspace)
+    approvals, approval_problems = acceptance_policy.read_approvals(workspace)
+    global_errors: list[dict] = []
+    for problem in record_problems:
+        global_errors.append({"code": "corrupt-verification-record", "message": problem})
+    for problem in approval_problems:
+        global_errors.append({"code": "corrupt-approval-ledger", "message": problem})
+    stage_registrations = None
+    stage_registration_problems = None
+    if (
+        getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+        == acceptance_policy.SEPARATION_REGISTERED_AGENT
+    ):
+        stage_registrations, stage_registration_problems = (
+            acceptance_policy.read_agent_registrations(workspace)
+        )
+        for problem in stage_registration_problems:
+            global_errors.append(
+                {"code": "corrupt-agent-registration-ledger", "message": problem}
+            )
+
+    manifest = policy.stage_manifest
+    stage_declarations: list[dict] = []
+    if manifest is not None:
+        want_stage = args.stage.strip().lower().replace("_", "-")
+        for stage_entry in manifest.get("stages") or []:
+            if str(stage_entry.get("stage", "")).strip().lower().replace("_", "-") == want_stage:
+                stage_declarations = list(stage_entry.get("artifacts") or [])
+                break
+
+    def declaration_for(rel: str) -> dict | None:
+        for declaration in stage_declarations:
+            if write_authorization.protecting_pattern(
+                list(declaration.get("permitted_paths") or []), rel
+            ) is not None:
+                return declaration
+        return None
+
+    permitted_patterns = [
+        pattern
+        for declaration in stage_declarations
+        for pattern in (declaration.get("permitted_paths") or [])
+        if isinstance(pattern, str)
+    ]
+    skipped_dirs = {"vendor", "vendored", "target", "node_modules", "__pycache__"}
+    # Chainlink #299: prune a vendored/target directory only when no manifest
+    # pattern targets it, and name (as blocked) any symlink a pattern or draft
+    # would otherwise have matched instead of dropping it silently.
+    pattern_segments = {
+        segment
+        for pattern in permitted_patterns
+        for segment in str(pattern).replace("\\", "/").split("/")
+    }
+    skipped_symlinks: list[str] = []
+
+    def workspace_files() -> list[str]:
+        """Files relevant to the manifest, never a symlink or vendored tree.
+
+        Chainlink #298: walking the whole workspace on every check-stage made
+        a large checkout expensive and let a symlinked file or vendored copy
+        masquerade as a stage artifact. Descend only regular, non-hidden
+        directories, prune vendored/target trees, and keep only files that
+        match a manifest permitted_paths pattern or are staged drafts.
+        """
+        found: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(workspace, followlinks=False):
+            current = Path(dirpath)
+            kept_dirs: list[str] = []
+            for name in sorted(dirnames):
+                candidate = current / name
+                try:
+                    if candidate.is_symlink():
+                        try:
+                            link_rel = candidate.relative_to(workspace).as_posix()
+                        except ValueError:
+                            continue
+                        if any(
+                            str(pattern).replace("\\", "/").startswith(link_rel + "/")
+                            or write_authorization.protecting_pattern(
+                                [pattern], link_rel + "/x.json"
+                            )
+                            is not None
+                            for pattern in permitted_patterns
+                        ):
+                            skipped_symlinks.append(link_rel)
+                        continue
+                    if not candidate.is_dir():
+                        continue
+                except OSError:
+                    continue
+                if name.startswith(".") or (
+                    name in skipped_dirs and name not in pattern_segments
+                ):
+                    continue
+                try:
+                    rel_dir = candidate.relative_to(workspace).as_posix()
+                except ValueError:
+                    continue
+                if rel_dir == "ci/results" or rel_dir.startswith("ci/results/"):
+                    continue
+                kept_dirs.append(name)
+            dirnames[:] = kept_dirs
+            for name in sorted(filenames):
+                candidate = current / name
+                try:
+                    link = candidate.is_symlink()
+                    if not link and not candidate.is_file():
+                        continue
+                except OSError:
+                    continue
+                try:
+                    rel = candidate.relative_to(workspace).as_posix()
+                except ValueError:
+                    continue
+                parts = rel.split("/")
+                if any(part.startswith(".") for part in parts[:-1]):
+                    continue
+                if rel.startswith("ci/results/") or "/__pycache__/" in f"/{rel}":
+                    continue
+                allowed = rel.endswith(".draft")
+                if not allowed:
+                    if permitted_patterns:
+                        allowed = any(
+                            write_authorization.protecting_pattern([pattern], rel)
+                            is not None
+                            for pattern in permitted_patterns
+                        )
+                    else:
+                        allowed = not stage_declarations
+                if allowed:
+                    # Only a stage-artifact-shaped symlink is worth naming: a
+                    # symlinked source file under a write-allowance glob is
+                    # not a stage artifact and must not block the stage.
+                    if link and not (rel.endswith(".draft") or rel.endswith(".json")):
+                        continue
+                    if link:
+                        skipped_symlinks.append(rel)
+                    else:
+                        found.append(rel)
+        return found
+
+    target_rels: set[str] = set()
+    for raw in getattr(args, "artifact", []) or []:
+        rel = str(raw).replace("\\", "/")
+        rel = rel.removesuffix(".draft")
+        target_rels.add(rel.strip("/"))
+    files = workspace_files()
+    for rel in files:
+        if rel.endswith(".draft"):
+            target_rels.add(rel[: -len(".draft")])
+        if stage_declarations and any(
+            write_authorization.protecting_pattern(
+                list(declaration.get("permitted_paths") or []), rel
+            )
+            is not None
+            for declaration in stage_declarations
+        ):
+            target_rels.add(rel)
+
+    def infer_kind(target: Path, data: object, declaration: dict | None) -> str | None:
+        if declaration is not None:
+            return declaration.get("artifact_kind")
+        try:
+            return acceptance_policy.artifact_kind_for(target, data, workspace, descriptor)
+        except AcceptanceError:
+            return None
+
+    artifact_reports: list[dict] = []
+    stage_sampling_ledger = None
+    stage_spot_check_ledger = None
+    for rel in sorted(target_rels):
+        target = workspace / rel
+        draft = draft_path_for(target)
+        if not target.exists() and not draft.exists():
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": None,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "missing-artifact",
+                            "message": f"neither {rel} nor its staged draft exists",
+                        }
+                    ],
+                    "next_action": None,
+                }
+            )
+            continue
+        declaration = declaration_for(rel)
+        draft_data = None
+        if draft.exists():
+            try:
+                draft_data = json.loads(draft.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": declaration.get("artifact_kind") if declaration else None,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "invalid-artifact",
+                                "message": f"staged draft {draft} cannot be read as JSON: {exc}",
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+        target_data = None
+        if target.exists():
+            try:
+                target_data = json.loads(target.read_text())
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                target_data = None
+        kind = infer_kind(target, draft_data if draft_data is not None else target_data, declaration)
+        if kind is None:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": None,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "unknown-artifact-kind",
+                            "message": f"cannot classify {rel!r} as a stage artifact kind",
+                        }
+                    ],
+                    "next_action": None,
+                }
+            )
+            continue
+        risk_tier = acceptance_policy.derived_risk_tier(policy, rel)
+
+        # Replay manifest prerequisites (predecessor hashes and hand-off
+        # evidence) before looking at draft/approval state.
+        prerequisite_reasons: list[dict] = []
+        if declaration is not None:
+            prerequisite_reasons.extend(
+                acceptance_policy.manifest_prerequisite_problems(workspace, declaration)
+            )
+
+        if not draft.exists() and target.exists():
+            if prerequisite_reasons:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": prerequisite_reasons,
+                        "next_action": None,
+                    }
+                )
+                continue
+            if kind == "evidence":
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "complete",
+                        "reasons": [
+                            {
+                                "code": "artifact-present",
+                                "message": "evidence artifact is present at its canonical path",
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            review = target_data.get("review") if isinstance(target_data, dict) else None
+            if not isinstance(review, dict) or not review.get("reviewer") or not review.get("reviewed_at"):
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "unprovenanced-review",
+                                "message": (
+                                    f"canonical artifact {rel} has no review block; it cannot be "
+                                    "complete without the sanctioned approval path"
+                                ),
+                            }
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            gaps = review_checkpoint.review_provenance_gaps(
+                workspace,
+                {rel: review},
+                review_checkpoint.review_log_path(workspace),
+            )
+            if gaps:
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "status": "blocked",
+                        "reasons": [
+                            {
+                                "code": "unprovenanced-review",
+                                "message": gap,
+                            }
+                            for gap in gaps
+                        ],
+                        "next_action": None,
+                    }
+                )
+                continue
+            reviewer = str(review.get("reviewer") or "")
+            reason_code = "human-approved"
+            reason_message = (
+                f"approved by {reviewer} at {review.get('reviewed_at')} and recorded in "
+                "the review log"
+            )
+            if reviewer.startswith("verifier-agent:"):
+                target_sha = acceptance_policy.sha256_file(target)
+                matching_rows = [
+                    row
+                    for row in approvals
+                    if (row.get("artifact") or {}).get("path") == rel
+                    and (row.get("artifact") or {}).get("sha256") == target_sha
+                ]
+                if not matching_rows:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "missing-approval-evidence",
+                                    "message": (
+                                        f"{rel} was approved by {reviewer} but no acceptance "
+                                        "approval row matches its current bytes"
+                                    ),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                row = matching_rows[-1]
+                recorded_policy = row.get("policy") or {}
+                policy_stale = (
+                    policy.signed
+                    and (
+                        recorded_policy.get("sha256") != policy.sha256
+                        or (
+                            policy.event_hash is not None
+                            and recorded_policy.get("event_sha256") != policy.event_hash
+                        )
+                    )
+                )
+                if policy_stale:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "stale-approval-evidence",
+                                    "message": (
+                                        f"approval {row.get('approval_id')} for {rel} was made "
+                                        "under a different policy acceptance event"
+                                    ),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                reason_code = "verifier-approved"
+                reason_message = (
+                    f"approved by {reviewer} at {review.get('reviewed_at')} with acceptance "
+                    f"approval {row.get('approval_id')}"
+                )
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "status": "complete",
+                    "reasons": [{"code": reason_code, "message": reason_message}],
+                    "next_action": None,
+                }
+            )
+            continue
+
+        # A staged draft exists: it is ready, blocked, or waiting on a human.
+        if prerequisite_reasons:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "status": "blocked",
+                    "reasons": prerequisite_reasons,
+                    "next_action": None,
+                }
+            )
+            continue
+
+        authority, authority_reasons = acceptance_policy.effective_policy_authority(
+            policy,
+            args.stage,
+            kind,
+            risk_tier,
+            rel,
+            lane=acceptance_policy.Lane.ARTIFACT_APPROVAL,
+            descriptor=descriptor,
+        )
+        if authority == acceptance_policy.AUTHORITY_HUMAN:
+            reasons = authority_reasons or [
+                {
+                    "code": "policy-human-required",
+                    "message": f"{kind} at {risk_tier} risk is human-required",
+                }
+            ]
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reasons": reasons,
+                    "next_action": {
+                        "kind": "human-required",
+                        "command": (
+                            f"ligature approve {shlex.quote(rel)} --reviewer \"$REVIEWER\""
+                        ),
+                    },
+                }
+            )
+            continue
+        if declaration is None:
+            # No manifest declaration: opt-in stage orchestration treats the
+            # artifact as human-required rather than guessing an agent role.
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "pending-human",
+                    "reasons": [
+                        {
+                            "code": "manifest-undeclared",
+                            "message": (
+                                f"{kind} at {rel!r} has no stage manifest declaration; "
+                                "missing declaration means human-required"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "human-required",
+                        "command": (
+                            f"ligature approve {shlex.quote(rel)} --reviewer \"$REVIEWER\""
+                        ),
+                    },
+                }
+            )
+            continue
+
+        roles = acceptance_policy.declaration_roles(declaration, descriptor)
+        verifier_identity = roles["verifier"]["identity"]
+        verifier_run_hint = roles["verifier"]["run_id"]
+        draft_sha = acceptance_policy.sha256_file(draft)
+        try:
+            candidates = _matching_verifications(
+                records,
+                target_rel=rel,
+                artifact_sha256=draft_sha,
+                artifact_kind=kind,
+                risk_tier=risk_tier,
+                approver=verifier_identity,
+                approver_run=verifier_run_hint,
+                policy=policy,
+            )
+        except (AcceptanceError, TypeError):
+            candidates = []
+        ordered = sorted(
+            candidates,
+            key=lambda item: (item.get("logged_at") or "", item.get("verification_id") or ""),
+            reverse=True,
+        )
+        chosen = None
+        rejected_reasons: list[dict] = []
+        for record in ordered:
+            record_issues: list[dict] = []
+            if (
+                getattr(policy, "separation", acceptance_policy.SEPARATION_OS_USER)
+                == acceptance_policy.SEPARATION_REGISTERED_AGENT
+            ):
+                separation = acceptance_policy.registered_agent_separation_error(
+                    record.get("author") or {},
+                    record.get("verifier") or {},
+                    policy=policy,
+                    descriptor=descriptor,
+                    record_logged_at=record.get("logged_at"),
+                    workspace=workspace,
+                    registrations=stage_registrations,
+                    registration_problems=stage_registration_problems,
+                )
+            else:
+                separation = acceptance_policy.os_separation_error(
+                    record.get("author") or {},
+                    record.get("verifier") or {},
+                    record.get("verifier") or {},
+                )
+            if separation is not None:
+                record_issues.append(
+                    {
+                        "code": separation.code,
+                        "verification_id": record.get("verification_id"),
+                        "message": str(separation),
+                    }
+                )
+            for problem in acceptance_policy.manifest_record_problems(
+                declaration, descriptor, record
+            ):
+                item = dict(problem)
+                item.setdefault("verification_id", record.get("verification_id"))
+                record_issues.append(item)
+            if authority == acceptance_policy.AUTHORITY_AUTO:
+                mechanical = acceptance_policy.mechanical_pass_problem(record)
+                if mechanical is not None:
+                    record_issues.append(
+                        {
+                            "code": "not-mechanical-pass",
+                            "verification_id": record.get("verification_id"),
+                            "message": mechanical,
+                        }
+                    )
+            if record_issues:
+                rejected_reasons.extend(record_issues)
+                continue
+            chosen = record
+            break
+        if chosen is not None:
+            # Chainlink #298: replay the same commit-reveal sampling and
+            # spot-check gate approve-stage applies. Reporting ready while a
+            # sampled approval still awaits a batch or a human confirm would
+            # advertise a next action that can never approve the artifact.
+            sampling_active = bool(
+                policy.signed and not policy.revoked and policy.spot_check_rate > 0
+            )
+            sampling_status = "not-covered"
+            sampling_batch = None
+            if sampling_active:
+                try:
+                    if stage_sampling_ledger is None:
+                        stage_sampling_ledger = acceptance_policy.read_sampling_events(
+                            workspace, descriptor
+                        )
+                    sampling_status, sampling_batch = acceptance_policy.sampling_decision_for(
+                        workspace,
+                        descriptor,
+                        verification_id=chosen["verification_id"],
+                        verification_sha256=chosen["record_sha256"],
+                        artifact_path=chosen["artifact"]["path"],
+                        artifact_sha256=draft_sha,
+                        policy_path=policy.rel_path or "",
+                        policy_sha256=policy.sha256 or "",
+                        policy_event_sha256=policy.event_hash or "",
+                        _loaded=stage_sampling_ledger,
+                    )
+                except AcceptanceError as exc:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "sampling-ledger-invalid",
+                                    "message": str(exc),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+            if sampling_active and sampling_status in ("not-covered", "pending"):
+                if sampling_status == "pending":
+                    sampling_reason = (
+                        f"approval {chosen['verification_id']} is a candidate in sampling batch "
+                        f"{sampling_batch['batch_id']} but the batch is not closed yet; "
+                        "no candidate has sampling authority before the signed secret reveal"
+                    )
+                else:
+                    sampling_reason = (
+                        f"approval {chosen['verification_id']} is not covered by any closed "
+                        "commit-reveal sampling batch under "
+                        f"{policy.rel_path} (spot_check_rate {policy.spot_check_rate:g}); a human "
+                        "must open, seal and close a batch with `ligature spot-check-batch` before "
+                        "this approval can proceed"
+                    )
+                artifact_reports.append(
+                    {
+                        "artifact": rel,
+                        "kind": kind,
+                        "risk_tier": risk_tier,
+                        "verification_id": chosen.get("verification_id"),
+                        "status": "pending-human",
+                        "reasons": [
+                            {
+                                "code": f"sampling-{sampling_status}",
+                                "message": sampling_reason,
+                            }
+                        ],
+                        "next_action": {
+                            "kind": "spot-check-batch",
+                            "command": "ligature spot-check-batch --help",
+                        },
+                    }
+                )
+                continue
+            if sampling_active and sampling_status == "selected":
+                try:
+                    if stage_spot_check_ledger is None:
+                        stage_spot_check_ledger = acceptance_policy.read_spot_checks(
+                            workspace, descriptor
+                        )
+                    spot = acceptance_policy.spot_check_decision_for(
+                        workspace,
+                        descriptor,
+                        verification_id=chosen["verification_id"],
+                        verification_sha256=chosen["record_sha256"],
+                        policy_sha256=policy.sha256 or "",
+                        policy_event_sha256=policy.event_hash or "",
+                        artifact_sha256=draft_sha,
+                        sampling_batch_id=sampling_batch["batch_id"],
+                        sampling_commitment=sampling_batch["commitment"],
+                        _loaded=stage_spot_check_ledger,
+                    )
+                except AcceptanceError as exc:
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "blocked",
+                            "reasons": [
+                                {
+                                    "code": "spot-check-ledger-invalid",
+                                    "message": str(exc),
+                                }
+                            ],
+                            "next_action": None,
+                        }
+                    )
+                    continue
+                spot_decision = spot.get("decision") if spot else None
+                if spot_decision != "confirm":
+                    if spot_decision == "reject":
+                        spot_reason = (
+                            f"a signed human spot-check rejected approval "
+                            f"{chosen['verification_id']} under {policy.rel_path}; the rejection "
+                            "is terminal, and this artifact is not approved -- a fresh "
+                            "verification and sampling batch (or human adjudication) is required"
+                        )
+                        spot_action = {
+                            "kind": "verify-stage",
+                            "command": (
+                                f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                                f"{shlex.quote(rel)} --verifier "
+                                f"{shlex.quote(verifier_identity)} --verifier-run "
+                                f"{shlex.quote(verifier_run_hint or '<verifier-run>')} "
+                                f"--author {shlex.quote(roles['producer']['identity'])} --author-run "
+                                f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --policy "
+                                + shlex.quote(
+                                    policy.rel_path or acceptance_policy.DEFAULT_POLICY_REL
+                                )
+                            ),
+                        }
+                        spot_code = "spot-check-rejected"
+                    else:
+                        spot_reason = (
+                            f"approval {chosen['verification_id']} was selected by sampling batch "
+                            f"{sampling_batch['batch_id']} under {policy.rel_path} "
+                            f"(spot_check_rate {policy.spot_check_rate:g}); a signed human "
+                            "confirm or reject is required before approval"
+                        )
+                        spot_action = {
+                            "kind": "spot-check-approval",
+                            "command": (
+                                "ligature spot-check-approval "
+                                f"--verification-id {shlex.quote(chosen['verification_id'])} "
+                                f"--batch-id {shlex.quote(sampling_batch['batch_id'])} "
+                                '--decision confirm --reviewer "$REVIEWER" '
+                                '--signing-key "$POLICY_SIGNING_KEY" '
+                                '--allowed-signers "$POLICY_ALLOWED_SIGNERS"'
+                            ),
+                        }
+                        spot_code = "spot-check-pending"
+                    artifact_reports.append(
+                        {
+                            "artifact": rel,
+                            "kind": kind,
+                            "risk_tier": risk_tier,
+                            "verification_id": chosen.get("verification_id"),
+                            "status": "pending-human",
+                            "reasons": [{"code": spot_code, "message": spot_reason}],
+                            "next_action": spot_action,
+                        }
+                    )
+                    continue
+            approver_identity = verifier_identity
+            approver_run = roles["approver"]["run_id"] or roles["verifier"]["run_id"] or "<run-id>"
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "ready",
+                    "verification_id": chosen.get("verification_id"),
+                    "reasons": [
+                        {
+                            "code": "verification-passed",
+                            "message": (
+                                f"verification {chosen.get('verification_id')} passed for the "
+                                "current draft under the current policy and manifest"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "approve-stage",
+                        "command": (
+                            f"ligature approve-stage {shlex.quote(args.stage)} --artifact "
+                            f"{shlex.quote(rel)} --issue <N> --approver "
+                            f"{shlex.quote(approver_identity)} --approver-run "
+                            f"{shlex.quote(approver_run)}"
+                        ),
+                    },
+                }
+            )
+            continue
+        if rejected_reasons:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": rejected_reasons,
+                    "next_action": None,
+                }
+            )
+            continue
+        same_artifact_records = [
+            record
+            for record in records
+            if (record.get("artifact") or {}).get("path") == rel
+            and (record.get("verifier") or {}).get("identity") == verifier_identity
+        ]
+        # Chainlink #299: a record stored as `fail` because a manifest-required
+        # check was missing never reaches the matching step above. Name the
+        # missing check; re-running verify-stage cannot fix it by itself.
+        failed_manifest = []
+        for record in same_artifact_records:
+            if (
+                record.get("result") == "fail"
+                and (record.get("artifact") or {}).get("sha256") == draft_sha
+            ):
+                for problem in acceptance_policy.manifest_required_check_problems(
+                    declaration, record
+                ):
+                    item = dict(problem)
+                    item.setdefault("verification_id", record.get("verification_id"))
+                    failed_manifest.append(item)
+        if failed_manifest:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": failed_manifest,
+                    "next_action": None,
+                }
+            )
+            continue
+        if same_artifact_records:
+            artifact_reports.append(
+                {
+                    "artifact": rel,
+                    "kind": kind,
+                    "risk_tier": risk_tier,
+                    "status": "blocked",
+                    "reasons": [
+                        {
+                            "code": "stale-verification-record",
+                            "verification_id": same_artifact_records[-1].get("verification_id"),
+                            "message": (
+                                "existing verification record no longer matches the current "
+                                "draft hash, policy acceptance event, kind/tier or run"
+                            ),
+                        }
+                    ],
+                    "next_action": {
+                        "kind": "verify-stage",
+                        "command": (
+                            f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                            f"{shlex.quote(rel)} --author "
+                            f"{shlex.quote(roles['producer']['identity'])} --author-run "
+                            f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --verifier "
+                            f"{shlex.quote(verifier_identity)} --verifier-run "
+                            f"{shlex.quote(verifier_run_hint or '<verifier-run>')}"
+                        ),
+                    },
+                }
+            )
+            continue
+        artifact_reports.append(
+            {
+                "artifact": rel,
+                "kind": kind,
+                "risk_tier": risk_tier,
+                "status": "ready",
+                "reasons": [
+                    {
+                        "code": "needs-verification",
+                        "message": (
+                            "no verification record exists for the current draft; the declared "
+                            "verifier may run verify-stage next"
+                        ),
+                    }
+                ],
+                "next_action": {
+                    "kind": "verify-stage",
+                    "command": (
+                        f"ligature verify-stage {shlex.quote(args.stage)} --artifact "
+                        f"{shlex.quote(rel)} --author "
+                        f"{shlex.quote(roles['producer']['identity'])} --author-run "
+                        f"{shlex.quote(roles['producer']['run_id'] or '<author-run>')} --verifier "
+                        f"{shlex.quote(verifier_identity)} --verifier-run "
+                        f"{shlex.quote(verifier_run_hint or '<verifier-run>')}"
+                    ),
+                },
+            }
+        )
+
+    for link_rel in sorted(set(skipped_symlinks)):
+        artifact_reports.append(
+            {
+                "artifact": link_rel,
+                "kind": None,
+                "risk_tier": None,
+                "verification_id": None,
+                "status": "blocked",
+                "reasons": [
+                    {
+                        "code": "symlink-not-followed",
+                        "message": (
+                            f"{link_rel} is a symlink; check-stage never follows symlinks, so it "
+                            "cannot be treated as a stage artifact -- replace it with a regular file"
+                        ),
+                    }
+                ],
+                "next_action": None,
+            }
+        )
+
+    summary = {"ready": 0, "blocked": 0, "pending-human": 0, "complete": 0}
+    for item in artifact_reports:
+        summary[item["status"]] = summary.get(item["status"], 0) + 1
+    report = _stage_check_empty_report(args.stage, policy=policy, errors=global_errors)
+    report["artifacts"] = artifact_reports
+    report["summary"] = summary
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(f"stage {args.stage}: {summary['complete']} complete, {summary['ready']} ready, "
+              f"{summary['blocked']} blocked, {summary['pending-human']} pending-human")
+        for item in artifact_reports:
+            print(f"{item['status']}: {item['artifact']} ({item.get('kind')})")
+            for reason in item.get("reasons") or []:
+                print(f"  - [{reason['code']}] {reason['message']}")
+        for error in global_errors:
+            print(f"ERROR [{error['code']}]: {error['message']}", file=sys.stderr)
+    if global_errors or summary["blocked"]:
+        return 1
+    if summary["pending-human"]:
+        return 3
+    return 0
+
+
+def cmd_register_agent(args: argparse.Namespace) -> int:
+    """`ligature register-agent --role author|verifier --identity ID --run RUN`
+    (chainlink #306).
+
+    Append one self-hashed declaration of an agent's declared role before it
+    makes ligature-related changes, in ci/results/agent_registrations.jsonl.
+    This is evidence of a declared role, not tamper-resistant proof.
+    Exit codes: 0 recorded; 2 refused (invalid role/identity/run or
+    unreadable/unwritable registration ledger)."""
+    workspace = Path(args.workspace).resolve()
+    if not workspace.is_dir():
+        print(f"error: workspace {workspace} does not exist", file=sys.stderr)
+        return 2
+    policy_path = Path(args.policy) if getattr(args, "policy", None) else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    warnings: list[str] = []
+    try:
+        record = acceptance_policy.register_agent(
+            workspace,
+            role=args.role,
+            identity=args.identity,
+            run_id=args.run,
+            model=args.model,
+            descriptor_path=getattr(args, "descriptor", None),
+            policy_path=policy_path,
+            warnings=warnings,
+        )
+    except (acceptance_policy.AcceptanceError, OSError) as exc:
+        for warning in warnings:
+            print(f"warning: {warning}", file=sys.stderr)
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+    print(
+        f"registered agent: role={record['role']} identity={record['identity']} "
+        f"run={record['run_id']} registration_id={record['registration_id']}"
+    )
+    print(f"ledger: {acceptance_policy.AGENT_REGISTRATIONS_REL}")
+    return 0
+
+
+def cmd_sign_acceptance_policy(args: argparse.Namespace) -> int:
+    """`ligature sign-acceptance-policy --reviewer <human>` (chainlink #283).
+
+    The one human act per project/stage: stamp the policy's review block and
+    pin its exact bytes in ci/results/acceptance_policy.jsonl with a real
+    `ssh-keygen -Y` signature (chainlink #285). Refuses a non-protected
+    policy path, an undeclared/automation identity, an invalid rule set, a
+    re-signature at identical bytes, an unverifiable signature, a signer
+    list that is not the descriptor's anchor, and a missing ssh-keygen
+    (except `--print-signing-payload`, which signs nothing locally).
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    try:
+        policy, entry = acceptance_policy.sign_policy(
+            workspace,
+            descriptor,
+            reviewer=args.reviewer,
+            policy_path=policy_path,
+            reviewed_at=args.reviewed_at,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
+            print_payload=args.print_signing_payload,
+        )
+    except AcceptanceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.print_signing_payload:
+        # Exactly the bytes `ssh-keygen -Y sign -n ligature-policy` must sign.
+        # No trailing newline is added here: the payload already ends with one.
+        # Chainlink #288: the row pins `reviewed_at`, so name the stamp the
+        # payload contains. Signing with a different (or defaulted) date on
+        # the submission run produces a row that cannot verify.
+        print(
+            f"reviewed-at: {entry['reviewed_at']}",
+            file=sys.stderr,
+        )
+        print(
+            "pass the same --reviewed-at "
+            f"{entry['reviewed_at']} when you submit the signature with --signature",
+            file=sys.stderr,
+        )
+        payload = acceptance_policy.policy_signature_payload(entry)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:  # redirected text stream (tests)
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
+    print(f"signed: {policy.rel_path} {policy.sha256} by {args.reviewer}")
+    print(
+        f"signature: {entry['signer']} ({acceptance_policy.POLICY_SIGNATURE_NAMESPACE})"
+    )
+    print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
+    return 0
+
+
+def cmd_revoke_acceptance_policy(args: argparse.Namespace) -> int:
+    """`ligature revoke-acceptance-policy --reviewer <human> --reason ...` (#291).
+
+    The human-only withdrawal of one signed policy pin. It uses the same
+    `ssh-keygen -Y` signature, fixed namespace and descriptor-anchored
+    `allowed_signers` rules as `sign-acceptance-policy`; a declared
+    automation identity is refused. The signed revocation becomes the latest
+    ledger event for the path, so `load_policy` returns a policy with no rules
+    (everything human-required) until a fresh human signature re-activates it.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    try:
+        policy, entry = acceptance_policy.revoke_policy(
+            workspace,
+            descriptor,
+            reviewer=args.reviewer,
+            reason=args.reason,
+            policy_path=policy_path,
+            revoked_at=args.revoked_at,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
+            print_payload=args.print_signing_payload,
+        )
+    except AcceptanceError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.print_signing_payload:
+        print(f"revoked-at: {entry['revoked_at']}", file=sys.stderr)
+        print(
+            "pass the same --revoked-at "
+            f"{entry['revoked_at']} when you submit the signature with --signature",
+            file=sys.stderr,
+        )
+        payload = acceptance_policy.policy_revocation_signature_payload(entry)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:  # redirected text stream (tests)
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
+    print(f"revoked: {policy.rel_path} {policy.sha256} by {args.reviewer}")
+    print(f"reason: {entry['reason']}")
+    print(f"ledger: {acceptance_policy.POLICY_LEDGER_REL}")
+    print("effective policy: human-required for every artifact until a fresh signature")
+    print("re-review list: run `ligature acceptance-audit`")
+    return 0
+
+
+def cmd_spot_check_approval(args: argparse.Namespace) -> int:
+    """`ligature spot-check-approval --verification-id VR-... --batch-id B
+    --decision ... --signing-key ...` (chainlink #291, signed by #293).
+
+    A human-only, `ssh-keygen`-signed decision over a sampled agent approval.
+    The row is bound to the sampling batch commitment, the policy acceptance
+    event, the verification id and complete digest, and the artifact. A
+    `confirm` lets a re-run of `approve-stage` proceed; a `reject` is terminal
+    and puts every approval/grant under that policy hash on the
+    `acceptance-audit` re-review list.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    try:
+        row = acceptance_policy.record_spot_check(
+            workspace,
+            descriptor,
+            verification_id=args.verification_id,
+            decision=args.decision,
+            reviewer=args.reviewer,
+            reviewed_at=args.reviewed_at,
+            sampling_batch_id=args.batch_id,
+            signing_key=Path(args.signing_key) if args.signing_key else None,
+            signature_path=Path(args.signature) if args.signature else None,
+            allowed_signers_path=Path(args.allowed_signers) if args.allowed_signers else None,
+            signer=args.signer,
+            print_payload=args.print_signing_payload,
+        )
+    except (AcceptanceError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.print_signing_payload:
+        print(f"reviewed-at: {row['review']['reviewed_at']}", file=sys.stderr)
+        print(
+            "sign these bytes with `ssh-keygen -Y sign -n "
+            f"{acceptance_policy.SPOT_CHECK_SIGNATURE_NAMESPACE}` and submit them with "
+            "--signature (plus the same --reviewed-at)",
+            file=sys.stderr,
+        )
+        payload = acceptance_policy.spot_check_signature_payload(row)
+        stream = getattr(sys.stdout, "buffer", None)
+        if stream is not None:
+            stream.write(payload)
+            stream.flush()
+        else:
+            sys.stdout.write(payload.decode("utf-8"))
+            sys.stdout.flush()
+        return 0
+    if args.json:
+        print(json.dumps(row, indent=2, sort_keys=True))
+    else:
+        print(
+            f"spot-check: {row['decision']} {row['verification_id']} "
+            f"by {args.reviewer} under {row['policy']['sha256']} "
+            f"batch={row['sampling']['batch_id']}"
+        )
+        if row["decision"] == "reject":
+            print(
+                "re-review required: every approval and grant under this policy hash is listed "
+                "by `ligature acceptance-audit`"
+            )
+    return 0
+
+
+def cmd_spot_check_batch(args: argparse.Namespace) -> int:
+    """`ligature spot-check-batch --stage open|seal|close` (chainlink #293).
+
+    The human-controlled commit-reveal lifecycle shared by every sampled
+    approval and low-tier call-site decision:
+
+    * `open --secret-file F`: publish a signed commitment to a fresh 256-bit
+      batch secret (the file holds 64 hex characters).
+    * `seal --candidates FILE`: sign the frozen, ordered candidate manifest
+      (a JSON array of verification ids, or `{"verification_ids": [...]}`).
+    * `close --secret-file F`: reveal the secret in a signed event; the
+      printed selection is `HMAC-SHA256(secret, candidate) < rate·2²⁵⁶`.
+
+    No candidate has authority before closure, and an agent that can draft
+    verifications cannot see or steer the selection.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    signing = {
+        "signing_key": Path(args.signing_key) if args.signing_key else None,
+        "signature_path": Path(args.signature) if args.signature else None,
+        "allowed_signers_path": Path(args.allowed_signers) if args.allowed_signers else None,
+        "signer": args.signer,
+        "reviewed_at": args.reviewed_at,
+        "reviewer": args.reviewer,
+    }
+    try:
+        if args.stage == "open":
+            if not args.secret_file:
+                raise AcceptanceError("spot-check-batch --stage open requires --secret-file")
+            row = acceptance_policy.open_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                secret_path=Path(args.secret_file),
+                policy_path=policy_path,
+                **signing,
+            )
+            selected: list[dict] = []
+        elif args.stage == "seal":
+            if not args.candidates:
+                raise AcceptanceError("spot-check-batch --stage seal requires --candidates")
+            row = acceptance_policy.seal_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                candidates_path=Path(args.candidates),
+                **signing,
+            )
+            selected = []
+        else:
+            if not args.secret_file:
+                raise AcceptanceError("spot-check-batch --stage close requires --secret-file")
+            row, selected = acceptance_policy.close_sampling_batch(
+                workspace,
+                descriptor,
+                batch_id=args.batch_id,
+                secret_path=Path(args.secret_file),
+                **signing,
+            )
+    except (AcceptanceError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "event": row,
+                    "selected": [
+                        {
+                            "verification_id": candidate["verification_id"],
+                            "artifact_path": candidate["artifact_path"],
+                        }
+                        for candidate in selected
+                    ],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(
+            f"sampling batch {row['batch_id']} {row['event']}: sequence {row['sequence']} "
+            f"by {row['reviewer']} ({row['signature_namespace']})"
+        )
+        if row["event"] == "open":
+            print(
+                f"commitment: {row['commitment']} rate={row['rate']:g}; keep the secret file "
+                "private until close"
+            )
+        elif row["event"] == "seal":
+            print(f"candidates sealed: {len(row['candidates'] or [])}")
+        else:
+            print(f"selected: {len(selected)} of {args.batch_id}")
+            for candidate in selected:
+                print(f"  {candidate['verification_id']} {candidate['artifact_path']}")
+    return 0
+
+
+def cmd_acceptance_audit(args: argparse.Namespace) -> int:
+    """`ligature acceptance-audit [--policy PATH] [--json]` (chainlink #291).
+
+    Read-only: lists every verifier-agent approval with its artifact hash,
+    verifier identity, verification record id, policy hash, grant id and
+    spot-check/revoked status, plus the verifier-agent grants and the
+    re-review list. It writes nothing and approves nothing.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor = load_project_descriptor(args.descriptor, workspace)
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    report = acceptance_policy.acceptance_audit(
+        workspace, descriptor, policy_path=policy_path
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print(
+            f"acceptance audit: {len(report['approvals'])} approval(s), "
+            f"{len(report['grants'])} verifier-agent grant(s)"
+        )
+        for row in report["approvals"]:
+            artifact = row["artifact"]
+            registration_text = ""
+            if row.get("agent_registrations"):
+                registrations = row["agent_registrations"]
+                registration_text = (
+                    f" registrations=author:{registrations.get('author')},"
+                    f"verifier:{registrations.get('verifier')}"
+                )
+            print(
+                f"  {row['approval_id']} {artifact['path']} "
+                f"artifact={artifact['sha256']} verifier={row['verifier']} "
+                f"verification={row['verification_id']} policy={row['policy_sha256']} "
+                f"grant={row['grant_id']} spot-check={row['spot_check']} "
+                f"revoked={'yes' if row['policy_revoked'] else 'no'}"
+                f"{registration_text}"
+            )
+        for rev in report["revocations"]:
+            print(
+                f"  revoked policy {rev['policy_path']} {rev['policy_sha256']} by "
+                f"{rev['reviewer']} at {rev['revoked_at']}: {rev['reason']}"
+            )
+        if report["re_review_required"]:
+            print("re-review required:")
+            for item in report["re_review_required"]:
+                print(f"  {item['kind']} {item['id']} under {item['policy_sha256']}")
+        for problem in report["problems"]:
+            print(f"  problem: {problem}", file=sys.stderr)
+    return 0 if report["ok"] else 1
+
+
 def cmd_promote_evidence(args: argparse.Namespace) -> int:
     """`ligature promote-evidence <target>` (docs/cli-contract.md §1, §10):
     the mechanical promotion path for a staged evidence draft (chainlink
@@ -3355,6 +6685,51 @@ def cmd_run_verifier(args: argparse.Namespace) -> int:
     return 0 if record["status"] == "completed" else 1
 
 
+def cmd_export_verifier_run(args: argparse.Namespace) -> int:
+    """Export one published verifier run as a read-only version record (#256)."""
+    if args.out is not None:
+        print(verifier_run_export.OUT_UNSUPPORTED_MESSAGE, file=sys.stderr)
+        return 2
+    workspace = _require_workspace_root_exists(args.workspace)
+    try:
+        document = verifier_run_export.export_run(workspace, args.run)
+    except verifier_run_export.ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(document, indent=2, sort_keys=True))
+    return 0
+
+
+def cmd_check_verifier_run(args: argparse.Namespace) -> int:
+    """Recompute one verifier run's evidence against a retained export (#256)."""
+    workspace = _require_workspace_root_exists(args.workspace)
+    expected = None
+    try:
+        if args.expected is not None:
+            expected_path = (
+                args.expected if args.expected.is_absolute() else workspace / args.expected
+            )
+            try:
+                expected = json.loads(expected_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise verifier_run_export.ExportError(
+                    f"{expected_path} is not readable JSON: {exc}"
+                ) from exc
+            if not isinstance(expected, dict):
+                raise verifier_run_export.ExportError(
+                    f"{expected_path} is not a JSON object"
+                )
+        report = verifier_run_export.check_run(workspace, args.run, expected)
+    except verifier_run_export.ExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        sys.stdout.write(verifier_run_export.render_check(report))
+    return 0 if report["overall"] == verifier_run_export.MATCH else 1
+
+
 def cmd_record_assurance(args: argparse.Namespace) -> int:
     """`ligature record-assurance <work-package> --proof ...` or
     `--verus-json ... --verus-function ...` / `--kani-crate ... --kani-harness ...`
@@ -3369,7 +6744,7 @@ def cmd_record_assurance(args: argparse.Namespace) -> int:
     The report is machine-assembled (see scripts/record_assurance.py's
     docstring for what is derived from where): Creusot reads each proof
     certificate; Verus reads official `--output-json` with a named function
-    and exact Ligature proof note for each obligation; Kani 0.67 resolves the
+    and exact Ligature proof note for each obligation; Kani 0.68 resolves the
     bare manifest function to one fully qualified identity, reruns that exact
     harness, and G14 repeats the resolution and run against current Rust inputs.
     A package with no provided guarantees can use `--bridges-only`, which
@@ -3622,12 +6997,141 @@ def cmd_contract(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
+    """`ligature doctor acceptance [--strict]` (chainlink #285).
+
+    Report the deployment preconditions the verifier-agent lane assumes:
+    writable policy/descriptor/ledger paths, same-user verification records,
+    and SSH_AUTH_SOCK exposure. `--strict` turns any finding into exit 1;
+    without it the report is informational and exits 0.
+    """
+    workspace = Path(args.workspace).resolve()
+    descriptor_path = Path(args.descriptor) if args.descriptor else workspace / "project-descriptor.json"
+    try:
+        descriptor = load_project_descriptor(args.descriptor, workspace)
+    except PipelineError as exc:
+        # Chainlink #288: doctor is the place that explains a broken trust
+        # anchor. The descriptor schema rejects a malformed
+        # acceptance_allowed_signers_sha256 before we get here. Chainlink #289:
+        # do not fall back to the raw document (which would hide every other
+        # descriptor error) and do not branch on the exception prose. Re-validate
+        # a copy with the anchor neutralised; only the anchor may be broken,
+        # and any other error is surfaced instead of masked.
+        anchor_field = acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        try:
+            raw = json.loads(descriptor_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(raw, dict) or not isinstance(raw.get("write_set"), dict):
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        neutral = json.loads(json.dumps(raw))
+        neutral["write_set"][anchor_field] = "sha256:" + "0" * 64
+        with tempfile.TemporaryDirectory() as raw_dir:
+            neutral_path = Path(raw_dir) / descriptor_path.name
+            neutral_path.write_text(json.dumps(neutral))
+            try:
+                load_project_descriptor(neutral_path, workspace)
+            except PipelineError as rest_error:
+                # The anchor was not the (only) problem: report the error with
+                # the real descriptor path, not the deleted temp copy.
+                print(f"error: {str(rest_error).replace(str(neutral_path), str(descriptor_path))}", file=sys.stderr)
+                return 2
+        descriptor = raw
+    policy_path = Path(args.policy) if args.policy else None
+    if policy_path is not None and not policy_path.is_absolute():
+        policy_path = workspace / policy_path
+    report = acceptance_policy.acceptance_doctor(
+        workspace,
+        descriptor,
+        descriptor_path,
+        policy_path=policy_path,
+        strict=args.strict,
+    )
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 1 if args.strict and report["findings"] else 0
+
+    print("Acceptance separation:")
+    identity = report["effective_identity"]
+    print(f"  effective identity: uid {identity['uid']} ({identity['username']})")
+    print(f"  separation-mode: {report['separation_mode']} {report['separation_mode_note']}")
+    print(
+        "  ssh-keygen: "
+        + (report["ssh_keygen"] or "MISSING -- signing/verification fail closed")
+        + f" (namespace {report['signature_namespace']})"
+    )
+    print(
+        "  SSH_AUTH_SOCK: "
+        + (f"VISIBLE ({report['ssh_auth_sock']})" if report["ssh_auth_sock"] else "not visible")
+        + " (signing-key exposure: "
+        + ("EXPOSED" if report["signing_key_exposure"]["exposed"] else "not exposed")
+        + ")"
+    )
+    print("  files:")
+    for item in report["files"]:
+        print(f"    - {item['role']}: {item['path']} ({item['state']})")
+    verification = report["verification"]
+    print(f"  verification records: {verification['checked']} readable")
+    for run in verification["same_user"]:
+        print(
+            f"    - same-user: {run['verification_id']} ({run['artifact']}, uid {run['uid']})"
+        )
+    for run in verification.get("legacy", []):
+        print(
+            f"    - legacy (needs re-verify): {run['verification_id']} ({run['artifact']})"
+        )
+    for problem in verification["problems"]:
+        print(f"    - unusable: {problem}")
+    registrations = report.get("registrations") or {}
+    print(
+        f"  agent registrations: {registrations.get('checked', 0)} readable"
+    )
+    for row in registrations.get("unregistered") or []:
+        print(
+            f"    - unregistered: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("role_mismatched") or []:
+        print(
+            f"    - role-mismatched: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("identity_conflicts") or []:
+        print(
+            f"    - identity conflict: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("record_failures") or []:
+        print(
+            f"    - record failure: {row['verification_id']} ({row['artifact']}, {row['code']})"
+        )
+    for row in registrations.get("without_activity") or []:
+        print(
+            f"    - without activity: {row['registration_id']} "
+            f"({row['role']} {row['identity']} run {row['run_id']})"
+        )
+    for problem in registrations.get("problems") or []:
+        print(f"    - unusable registration: {problem}")
+    if report["findings"]:
+        print(f"  findings: {len(report['findings'])}")
+        for finding in report["findings"]:
+            print(f"    - {finding['message']}")
+    else:
+        print("  findings: none")
+    if args.strict and report["findings"]:
+        print("acceptance separation: FAIL")
+        return 1
+    print("acceptance separation: ok" if not report["findings"] else "acceptance separation: review")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """The capability manifest (docs/cli-contract.md §8). This used to be
     `status`'s body; it moved here when #56 rewired `status` to the real
     project-state query, per §8's own resolution that the capability text
     becomes `doctor`'s content rather than disappearing or being reused
     under the bare `status` name."""
+    if getattr(args, "section", None) == "acceptance":
+        return cmd_doctor_acceptance(args)
     print(
         "Implemented: draft (Stage 0/3), approve (checkpoint), "
         "approve-pair (transactional interaction + protocol-debt checkpoint), "
@@ -3762,9 +7266,11 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # report exactly a supported matrix version. Only declared uses are
     # required -- a project that does not use Verus is never blocked for
     # lacking cargo-verus. An absent or unsupported verifier is a blocking
-    # doctor state, so this returns 1 (the exit-code contract's blocking
-    # finding code) after printing the exact remedy.
+    # doctor state; #251 keeps printing the later sections and returns 1 at
+    # the end, and the summary never says "ok" for a non-ok observation (a
+    # manifest-only absence is reported, just not required).
     print("Verifier versions:")
+    verifier_blocking = False
     if descriptor is None:
         print("  not checked -- no valid project descriptor")
     else:
@@ -3774,22 +7280,81 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             )
         except verifier_matrix.MatrixError as exc:
             print(f"  error: {exc}")
-            return 1
-        if not verifier_observations:
-            print("  none in use")
+            verifier_blocking = True
         else:
-            for observation in verifier_observations:
-                suffix = "" if observation.enforced else " (not required: no local verifier declared)"
-                print(
-                    f"  {observation.verifier}: {observation.state} "
-                    f"-- {observation.message}{suffix}"
-                )
-            if any(
-                not observation.ok and observation.enforced
-                for observation in verifier_observations
-            ):
-                return 1
-            print("  verifier versions: ok")
+            if not verifier_observations:
+                print("  none in use")
+            else:
+                for observation in verifier_observations:
+                    suffix = "" if observation.enforced else " (not required: no local verifier declared)"
+                    print(
+                        f"  {observation.verifier}: {observation.state} "
+                        f"-- {observation.message}{suffix}"
+                    )
+                not_ok = [
+                    observation for observation in verifier_observations if not observation.ok
+                ]
+                blocking = [observation for observation in not_ok if observation.enforced]
+                if not_ok:
+                    required = f"{len(blocking)} blocking" if blocking else "none blocking"
+                    print(
+                        f"  verifier versions: {len(not_ok)} not ok ({required})"
+                    )
+                    verifier_blocking = bool(blocking)
+                else:
+                    print("  verifier versions: ok")
+    # chainlink #222: a work-package manifest whose functions[] first segment
+    # names no descriptor crate directory cannot be resolved by run-verifier at
+    # all. Report it here, with the fix, instead of letting Stage 8 discover it
+    # (the swisstable-verus ControlBytes::is_empty case).
+    print("Work-package manifests:")
+    manifest_blocking = False
+    if descriptor is None:
+        print("  not checked -- no valid project descriptor")
+    else:
+        declared = ", ".join(sorted(crate_directories_by_identifier(descriptor))) or "none"
+        manifest_dir = args.workspace / "ci" / "manifest"
+        checked = 0
+        unresolved_rows: list[str] = []
+        if manifest_dir.is_dir():
+            for manifest_path in sorted(manifest_dir.glob("*.json")):
+                if manifest_path.name == "installation.json":
+                    continue
+                try:
+                    manifest_data = json.loads(manifest_path.read_text())
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(manifest_data, dict) or not isinstance(
+                    manifest_data.get("functions"), list
+                ):
+                    continue
+                checked += 1
+                for function, identifier in unresolved_manifest_crate_identifiers(
+                    manifest_data, descriptor
+                ):
+                    unresolved_rows.append(
+                        f"{manifest_path.name}: functions[] entry {function!r} names "
+                        f"crate identifier {identifier!r}, but no project-descriptor "
+                        f"crates[].crate_dir normalizes to it (declared identifiers: "
+                        f"{declared}); prefix the function with the crate/package "
+                        "identifier (for example "
+                        "'swisstable_verus_core::ControlBytes::is_empty' for crate_dir "
+                        "'rust/swisstable-verus-core') or declare the crate in "
+                        "project-descriptor.json and regenerate the manifest with "
+                        "generate-work-package"
+                    )
+        if unresolved_rows:
+            for row in unresolved_rows:
+                print(f"  error: {row}")
+            print(
+                f"  functions: {len(unresolved_rows)} unresolved crate identifier(s) "
+                f"in {checked} manifest(s)"
+            )
+            manifest_blocking = True
+        elif checked:
+            print(f"  {checked} checked; functions: ok")
+        else:
+            print("  none")
     print("Crate build profiles:")
     if descriptor is None:
         print("  not checked -- no valid project descriptor")
@@ -3832,6 +7397,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     # remedy named on the document's own inventory line rather than listing
     # the file as merely user-owned.
     if report.policy_markers:
+        return 1
+    if verifier_blocking or manifest_blocking:
         return 1
     return 0
 
@@ -3949,7 +7516,12 @@ def cmd_check(args: argparse.Namespace) -> int:
     `--issue N` (chainlink #114) scopes the write-set finding's write grants
     to that issue, exactly as `write-set-check --issue N` and
     `status --issue N` do."""
-    document = build_consolidated_check(args.workspace, args.descriptor, issue=args.issue)
+    document = build_consolidated_check(
+        args.workspace,
+        args.descriptor,
+        issue=args.issue,
+        revalidate_kani=not getattr(args, "no_revalidate", False),
+    )
     if args.json:
         sys.stdout.write(canonical_json(document))
     elif args.next:
@@ -4293,6 +7865,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--ruled-at", default=None,
         help="YYYY-MM-DD date of the ruling (defaults to today)",
     )
+    record_ruling_p.add_argument(
+        "--issuer-kind", choices=["human"], default="human",
+        help=(
+            "human (the only lane): a ruling over promotion/closure artifacts is the human gate "
+            "accept-promotion and gate g14 enforce. Low-tier call-site decisions are recorded by "
+            "`decide-callsites --issuer-kind verifier-agent` under policy instead (#292)"
+        ),
+    )
     record_ruling_p.set_defaults(func=cmd_record_ruling)
 
     accept_policy_p = sub.add_parser(
@@ -4319,6 +7899,371 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     accept_policy_p.set_defaults(func=cmd_accept_policy)
+
+    sign_acceptance_policy_p = sub.add_parser(
+        "sign-acceptance-policy",
+        help=(
+            "Human checkpoint: sign one stage acceptance policy with ssh-keygen and hash-pin "
+            "its exact bytes (chainlink #283/#285). A policy edit without this fresh signature "
+            "is refused"
+        ),
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human signing the policy -- no default, no LLM-supplied value; a declared verifier-agent/supervisor identity is refused",
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--policy", default=None,
+        help=f"workspace-relative policy path (default: {acceptance_policy.DEFAULT_POLICY_REL})",
+    )
+    sign_acceptance_policy_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    sign_acceptance_policy_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory. "
+            "Its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+            + ", and are pinned in the signed ledger row"
+        ),
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--signer", default=None,
+        help=(
+            "the allowed_signers principal/identity to verify (default: --reviewer); a declared "
+            "verifier-agent/supervisor identity is refused. The namespace is fixed to ligature-policy"
+        ),
+    )
+    signature_source = sign_acceptance_policy_p.add_mutually_exclusive_group(required=False)
+    signature_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical policy row with ssh-keygen -Y sign (unattended key; use --signature for an agent-held key)",
+    )
+    signature_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made ssh-keygen -Y signature (armored) over the canonical policy row; pair with --print-signing-payload",
+    )
+    sign_acceptance_policy_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical policy-row bytes to stdout for an external `ssh-keygen -Y "
+            "sign -n ligature-policy`, then exit without writing anything"
+        ),
+    )
+    sign_acceptance_policy_p.set_defaults(func=cmd_sign_acceptance_policy)
+
+    revoke_acceptance_policy_p = sub.add_parser(
+        "revoke-acceptance-policy",
+        help=(
+            "Human checkpoint: revoke one signed stage acceptance policy with ssh-keygen; "
+            "the policy then fails closed to human-required until re-signed (chainlink #291)"
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--reviewer", required=True,
+        help=(
+            "the named human revoking the policy -- no default, no LLM-supplied value; a "
+            "declared verifier-agent/supervisor identity is refused"
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--reason", required=True,
+        help="why the policy pin is withdrawn -- required audit context, never inferred",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--policy", default=None,
+        help=f"workspace-relative policy path (default: {acceptance_policy.DEFAULT_POLICY_REL})",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--revoked-at", default=None, help="YYYY-MM-DD date (defaults to today)"
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory. "
+            "Its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--signer", default=None,
+        help=(
+            "the allowed_signers principal/identity to verify (default: --reviewer); a declared "
+            "verifier-agent/supervisor identity is refused"
+        ),
+    )
+    revoke_signature_source = revoke_acceptance_policy_p.add_mutually_exclusive_group(required=False)
+    revoke_signature_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical revocation row with ssh-keygen -Y sign",
+    )
+    revoke_signature_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the canonical revocation row",
+    )
+    revoke_acceptance_policy_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical revocation-row bytes to stdout for an external "
+            "`ssh-keygen -Y sign -n ligature-policy`, then exit without writing anything"
+        ),
+    )
+    revoke_acceptance_policy_p.set_defaults(func=cmd_revoke_acceptance_policy)
+
+    spot_check_p = sub.add_parser(
+        "spot-check-approval",
+        help=(
+            "Human checkpoint: record confirm/reject over a deterministically sampled "
+            "verifier-agent approval (chainlink #291)"
+        ),
+    )
+    spot_check_p.add_argument(
+        "--verification-id", required=True, metavar="VR-ID",
+        help="the verification record id whose approval was sampled",
+    )
+    spot_check_p.add_argument(
+        "--batch-id", required=True, metavar="BATCH",
+        help=(
+            "the commit-reveal sampling batch that selected this verification; the decision is "
+            "signed against its commitment (chainlink #293)"
+        ),
+    )
+    spot_check_p.add_argument(
+        "--decision", required=True, choices=["confirm", "reject"],
+        help=(
+            "`confirm` lets a re-run of approve-stage proceed; `reject` is terminal and lists the "
+            "policy's approvals/grants for re-review"
+        ),
+    )
+    spot_check_p.add_argument(
+        "--reviewer", required=True,
+        help=(
+            "the named human making the decision -- no default, no LLM-supplied value; a declared "
+            "verifier-agent/supervisor identity is refused"
+        ),
+    )
+    spot_check_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    spot_check_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory; "
+            "its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    spot_check_p.add_argument(
+        "--signer", default=None,
+        help="the allowed_signers principal to verify (default: --reviewer); automation identities are refused",
+    )
+    spot_check_source = spot_check_p.add_mutually_exclusive_group(required=False)
+    spot_check_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the canonical decision with ssh-keygen -Y sign",
+    )
+    spot_check_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the canonical decision",
+    )
+    spot_check_p.add_argument(
+        "--print-signing-payload", action="store_true",
+        help=(
+            "print the exact canonical decision bytes for an external `ssh-keygen -Y sign -n "
+            f"{acceptance_policy.SPOT_CHECK_SIGNATURE_NAMESPACE}`, then exit without writing"
+        ),
+    )
+    spot_check_p.add_argument("--json", action="store_true", help="emit the audit row as JSON")
+    spot_check_p.set_defaults(func=cmd_spot_check_approval)
+
+    spot_check_batch_p = sub.add_parser(
+        "spot-check-batch",
+        help=(
+            "Human checkpoint: open, seal or close a commit-reveal sampling batch for verifier-"
+            "agent approvals and call-site decisions (chainlink #293)"
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--stage", required=True, choices=["open", "seal", "close"],
+        help=(
+            "open publishes the signed secret commitment; seal signs the frozen candidate "
+            "manifest; close reveals the secret and prints the selected candidates"
+        ),
+    )
+    spot_check_batch_p.add_argument("--batch-id", required=True, metavar="BATCH", help="the batch token")
+    spot_check_batch_p.add_argument(
+        "--secret-file", default=None,
+        help="a file containing the 256-bit batch secret as 64 hex characters (open and close)",
+    )
+    spot_check_batch_p.add_argument(
+        "--candidates", default=None,
+        help=(
+            "a JSON array of verification ids (or {\"verification_ids\": [...]}) to seal; every id "
+            "must name a passing record under the batch's policy acceptance (seal)"
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--policy", default=None,
+        help="workspace-relative signed acceptance policy (default: docs/acceptance-policy.json)",
+    )
+    spot_check_batch_p.add_argument(
+        "--reviewer", required=True,
+        help="the named human performing the batch act; a declared automation identity is refused",
+    )
+    spot_check_batch_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD date (defaults to today)")
+    spot_check_batch_p.add_argument(
+        "--allowed-signers", required=True,
+        help=(
+            "allowed_signers file (ssh-keygen's format), resolved against the current directory; "
+            "its bytes must hash to project-descriptor.json write_set."
+            + acceptance_policy.POLICY_SIGNERS_ANCHOR_FIELD
+        ),
+    )
+    spot_check_batch_p.add_argument(
+        "--signer", default=None,
+        help="the allowed_signers principal to verify (default: --reviewer); automation identities are refused",
+    )
+    spot_check_batch_source = spot_check_batch_p.add_mutually_exclusive_group(required=False)
+    spot_check_batch_source.add_argument(
+        "--signing-key", default=None,
+        help="private key to sign the batch event with ssh-keygen -Y sign",
+    )
+    spot_check_batch_source.add_argument(
+        "--signature", default=None,
+        help="a pre-made armored ssh-keygen -Y signature over the batch event",
+    )
+    spot_check_batch_p.add_argument("--json", action="store_true", help="emit the event as JSON")
+    spot_check_batch_p.set_defaults(func=cmd_spot_check_batch)
+
+    acceptance_audit_p = sub.add_parser(
+        "acceptance-audit",
+        help=(
+            "Read-only report of every verifier-agent approval and grant with spot-check and "
+            "revocation status (chainlink #291)"
+        ),
+    )
+    acceptance_audit_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy used to report whether a current "
+            "approval falls in the spot-check sample"
+        ),
+    )
+    acceptance_audit_p.add_argument("--json", action="store_true", help="emit the report as JSON")
+    acceptance_audit_p.set_defaults(func=cmd_acceptance_audit)
+
+    register_agent_p = sub.add_parser(
+        "register-agent",
+        help=(
+            "Declare an agent's author/verifier role before it acts; appends a self-hashed row "
+            "to ci/results/agent_registrations.jsonl (chainlink #306)"
+        ),
+    )
+    register_agent_p.add_argument(
+        "--role", required=True, choices=list(acceptance_policy.AGENT_ROLES),
+        help="the declared role: author or verifier",
+    )
+    register_agent_p.add_argument("--identity", required=True, help="agent identity being registered")
+    register_agent_p.add_argument("--run", required=True, help="the agent run id being registered")
+    register_agent_p.add_argument("--model", default=None, help="optional model identifier for audit")
+    register_agent_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy path whose reviewer identity "
+            f"is also refused (default: {acceptance_policy.DEFAULT_POLICY_REL})"
+        ),
+    )
+    register_agent_p.set_defaults(func=cmd_register_agent)
+
+    verify_stage_p = sub.add_parser(
+        "verify-stage",
+        help=(
+            "Run the deterministic acceptance checks over a stage (or named artifacts) and write "
+            "replayable verification records; no approval authority (chainlink #283)"
+        ),
+    )
+    verify_stage_p.add_argument("stage", help="stage label, e.g. stage-3 or stage-8a")
+    verify_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="target path to verify (repeatable); with none, every *.draft under --stage-dir is discovered",
+    )
+    verify_stage_p.add_argument("--stage-dir", default=None, help="directory to discover staged drafts under")
+    verify_stage_p.add_argument(
+        "--decisions", default=None,
+        help=(
+            "proposed Stage 8A decisions file to verify as one batch; valid only with stage-8a, "
+            "requires a signed policy that allows low-tier call-site decisions, and stores the "
+            "resolved batch manifest in the verification record (chainlink #296)"
+        ),
+    )
+    verify_stage_p.add_argument(
+        "--risk-tier", default=None, choices=list(acceptance_policy.RISK_TIERS),
+        help=(
+            "optional assertion of the risk tier; the signed policy derives it from "
+            "artifact_risk_tiers/default_risk_tier, and this may only restate or raise it "
+            "(chainlink #284)"
+        ),
+    )
+    verify_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    verify_stage_p.add_argument("--author", required=True, help="authoring identity (must differ from --verifier)")
+    verify_stage_p.add_argument("--author-run", required=True, help="authoring run id (must differ from --verifier-run)")
+    verify_stage_p.add_argument("--author-model", default=None)
+    verify_stage_p.add_argument("--verifier", required=True, help="verifier-agent identity")
+    verify_stage_p.add_argument("--verifier-run", required=True, help="verifier run id")
+    verify_stage_p.add_argument("--verifier-model", default=None)
+    verify_stage_p.add_argument("--source-commit", default=None, help="source commit to pin (defaults to workspace HEAD)")
+    verify_stage_p.add_argument(
+        "--report", action="append", default=[],
+        help="workspace-relative report/evidence file to hash into the record (repeatable)",
+    )
+    verify_stage_p.add_argument(
+        "--gate", action="append", default=[],
+        help="gate id to run (repeatable: g18, g20, g9, r1-g16); default is stage-shaped",
+    )
+    verify_stage_p.add_argument("--json", action="store_true", help="emit the verification records as JSON")
+    verify_stage_p.set_defaults(func=cmd_verify_stage)
+
+    check_stage_p = sub.add_parser(
+        "check-stage",
+        help=(
+            "Read-only stage orchestration check: replay signed stage-manifest evidence and "
+            "report per artifact ready/blocked/pending-human/complete with reason codes "
+            "(chainlink #294)"
+        ),
+    )
+    check_stage_p.add_argument("--stage", required=True, help="stage id declared in the signed stage manifest")
+    check_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="optional explicit artifact path to report (repeatable); by default the manifest permitted paths and staged drafts are discovered",
+    )
+    check_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    check_stage_p.add_argument("--json", action="store_true", help="emit the stage check report as JSON")
+    check_stage_p.set_defaults(func=cmd_check_stage)
+
+    approve_stage_p = sub.add_parser(
+        "approve-stage",
+        help=(
+            "Policy engine: approve verifier-agent-eligible artifacts with a passing verification "
+            "record and a one-shot grant; emit pending-human steps for the rest (chainlink #283)"
+        ),
+    )
+    approve_stage_p.add_argument("stage", help="stage label, e.g. stage-3 or stage-8a")
+    approve_stage_p.add_argument("--issue", type=int, required=True, metavar="N", help="issue the one-shot grant is scoped to")
+    approve_stage_p.add_argument(
+        "--artifact", action="append", default=[],
+        help="target path to approve (repeatable); with none, every *.draft under --stage-dir is discovered",
+    )
+    approve_stage_p.add_argument("--stage-dir", default=None)
+    approve_stage_p.add_argument(
+        "--risk-tier", default=None, choices=list(acceptance_policy.RISK_TIERS),
+        help=(
+            "optional assertion of the risk tier; the signed policy derives it, and this may "
+            "only restate or raise it (chainlink #284)"
+        ),
+    )
+    approve_stage_p.add_argument("--policy", default=None, help="workspace-relative signed acceptance policy path")
+    approve_stage_p.add_argument("--approver", required=True, help="verifier-agent identity performing the approval")
+    approve_stage_p.add_argument("--approver-run", required=True, help="verifier run id that produced the verification")
+    approve_stage_p.add_argument("--reviewed-at", default=None, help="YYYY-MM-DD approval date (defaults to today)")
+    approve_stage_p.add_argument("--json", action="store_true", help="emit per-artifact results as JSON")
+    approve_stage_p.set_defaults(func=cmd_approve_stage)
 
     reduce_scope_p = sub.add_parser(
         "reduce-scope",
@@ -4557,7 +8502,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="OBLIGATION=HARNESS",
         help=(
             "bind one obligation to its bare manifest-declared kani_... Rust function; repeatable. "
-            "Only cargo-kani 0.67.0 is supported; it has no JSON verdict intake. Ligature resolves "
+            "Only the pinned cargo-kani 0.68.0 is supported; the supported intake uses regular output, not --export-json. Ligature resolves "
             "the name with --only-codegen and manifest features using Kani's "
             "`*.kani-metadata.json` `proof_harnesses[].pretty_name`. Exactly one fully qualified "
             "identity must match; missing and ambiguous "
@@ -4709,6 +8654,46 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_verifier_p.set_defaults(func=cmd_run_verifier)
 
+    export_verifier_run_p = sub.add_parser(
+        "export-verifier-run",
+        help=(
+            "Export one published verifier run as a read-only version record "
+            "scoped to this workspace (chainlink #256)"
+        ),
+    )
+    export_verifier_run_p.add_argument(
+        "--run", type=Path, required=True,
+        help="a published run.json or its run directory",
+    )
+    export_verifier_run_p.add_argument(
+        "--out", type=Path, default=None,
+        help="unsupported; export JSON to stdout and redirect it yourself if needed",
+    )
+    export_verifier_run_p.set_defaults(func=cmd_export_verifier_run)
+
+    check_verifier_run_p = sub.add_parser(
+        "check-verifier-run",
+        help=(
+            "Recompute a verifier run's recorded evidence and compare it with "
+            "a retained export; executes no verifier (chainlink #256)"
+        ),
+    )
+    check_verifier_run_p.add_argument(
+        "--run", type=Path, required=True,
+        help="a published run.json or its run directory",
+    )
+    check_verifier_run_p.add_argument(
+        "--expected", type=Path, default=None,
+        help=(
+            "a previously retained export; without it the raw run.json digest "
+            "is only a baseline for a later comparison"
+        ),
+    )
+    check_verifier_run_p.add_argument(
+        "--json", action="store_true", help="machine-readable evidence report",
+    )
+    check_verifier_run_p.set_defaults(func=cmd_check_verifier_run)
+
     validate_callsites_p = sub.add_parser(
         "validate-callsites",
         help="Stage 8A: G1a/G1b over C_static reports, incl. recomputed coverage (workspace-level)",
@@ -4738,8 +8723,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--issuer-kind", choices=list(callsite_decisions.ISSUER_KINDS),
         default=callsite_decisions.ISSUER_KIND_HUMAN,
         help=(
-            "human (the only lane): G16's medium tier is explicitly a human decision, so no "
-            "supervisor identity can claim it"
+            "human (default) or, under a signed policy that allows low-tier call-site "
+            "decisions, verifier-agent with --verification-id/--policy. Medium/high/critical "
+            "decisions stay human-required (chainlink #292)"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--verification-id", default=None,
+        help=(
+            "passing verification record id that authorizes a verifier-agent low-tier decision; "
+            "required with --issuer-kind verifier-agent"
+        ),
+    )
+    decide_callsites_p.add_argument(
+        "--policy", default=None,
+        help=(
+            "workspace-relative signed acceptance policy governing a verifier-agent decision; "
+            "the default policy path is used when omitted"
         ),
     )
     decide_callsites_p.add_argument(
@@ -4868,7 +8868,26 @@ def build_parser() -> argparse.ArgumentParser:
     migrate_p.add_argument("--json", action="store_true", help="emit the machine-readable migration audit result (chainlink #117)")
     migrate_p.set_defaults(func=cmd_migrate)
 
-    doctor_p = sub.add_parser("doctor", help="Capability manifest + installed-file/version diagnostics")
+    doctor_p = sub.add_parser(
+        "doctor",
+        help="Capability manifest + installed-file/version diagnostics; `doctor acceptance` checks OS separation (chainlink #285)",
+    )
+    doctor_p.add_argument(
+        "section", nargs="?", choices=["acceptance"], default=None,
+        help="`acceptance`: report writable policy/descriptor/ledger files, same-user verifier runs and SSH_AUTH_SOCK exposure",
+    )
+    doctor_p.add_argument(
+        "--strict", action="store_true",
+        help="with `doctor acceptance`, exit 1 when any separation finding is reported",
+    )
+    doctor_p.add_argument(
+        "--policy", default=None,
+        help="with `doctor acceptance`, the workspace-relative acceptance policy to inspect",
+    )
+    doctor_p.add_argument(
+        "--json", action="store_true",
+        help="with `doctor acceptance`, emit the report as JSON",
+    )
     doctor_p.set_defaults(func=cmd_doctor)
 
     version_p = sub.add_parser(
@@ -5050,6 +9069,14 @@ def build_parser() -> argparse.ArgumentParser:
     check_p.add_argument("--json", action="store_true", help="emit schemas/consolidated-check.schema.json JSON")
     check_p.add_argument("next", nargs="?", help="print only the recommended next action")
     check_p.add_argument(
+        "--no-revalidate",
+        action="store_true",
+        help=(
+            "read recorded Kani evidence without rerunning it (chainlink #227). Release-prep "
+            "cross-release diffs use this so the comparison isolates policy from verifier availability"
+        ),
+    )
+    check_p.add_argument(
         "--issue",
         type=int,
         default=None,
@@ -5138,7 +9165,21 @@ def build_parser() -> argparse.ArgumentParser:
             "which an agent must never run on a human's behalf. supervisor: the automation lane, "
             "reachable only for an identity the descriptor declares in "
             "write_set.authorized_supervisors, and re-verified by write-set-check every time it "
-            "honors the record"
+            "honors the record. verifier-agent: the stage-acceptance lane (chainlink #283), "
+            "reachable only for an identity in write_set.authorized_verifiers, one-shot only, "
+            "inside specs/ or evidence/, and only with --verification pointing at a passing "
+            "verification record under the current signed acceptance policy"
+        ),
+    )
+    authorize_write_p.add_argument(
+        "--verification",
+        type=Path,
+        default=None,
+        metavar="PATH",
+        help=(
+            "the verification record (ci/results/verifications/<VR-id>.json) that authorizes a "
+            "verifier-agent grant: it must pass, name the same artifact path and issuer, and carry "
+            "the current signed policy hash. Required for --issuer-kind verifier-agent"
         ),
     )
     authorize_write_p.add_argument(
@@ -5169,7 +9210,9 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "free-text audit metadata, recorded and never read back as authority: no prose field "
             "is consulted when deciding whether a grant authorizes a write, and it is excluded from "
-            "the grant id so it cannot invalidate a real record either"
+            "the grant id so it cannot invalidate a real record either. A verifier-agent grant is "
+            "the one exception: its note must cite the --verification record id the grant relies "
+            "on, which is how the reader knows which passing record backs it (chainlink #286)"
         ),
     )
     authorize_write_p.add_argument(

@@ -82,6 +82,16 @@ class BuildAttestationTest(unittest.TestCase):
         for name in ("ligature.pyz", "SHA256SUMS", "PROVENANCE.json", "NOTICE", "THIRD_PARTY_NOTICES.txt"):
             self.assertTrue((self.out / name).is_file(), name)
 
+    def test_distribution_includes_project_licenses(self):
+        for name in (
+            "LICENSE",
+            "COMMERCIAL-LICENSING.md",
+            "LICENSES/PolyForm-Noncommercial-1.0.0.txt",
+            "LICENSES/CC-BY-NC-4.0.txt",
+        ):
+            self.assertEqual((self.out / name).read_bytes(), (ROOT / name).read_bytes())
+        self.assertIn("See LICENSE", (self.out / "NOTICE").read_text())
+
     def test_artifact_self_verifies(self):
         proc = _run_artifact(self.artifact, self.out, "version", "--verify")
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

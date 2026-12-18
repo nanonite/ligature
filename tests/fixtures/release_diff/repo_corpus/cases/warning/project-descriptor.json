@@ -1,0 +1,67 @@
+{
+  "schema_version": "1.0",
+  "project": {
+    "name": "alpha",
+    "crate_naming_convention": "^alpha-[a-z]+$"
+  },
+  "mode": "port",
+  "port_source": {
+    "repository": "https://example.invalid/alpha.git",
+    "language": "cxx",
+    "oracle_build_command": "make oracle"
+  },
+  "crates": [
+    {
+      "crate_dir": "crates/alpha-core",
+      "contracts_crate": "contracts",
+      "specs_search_root": "crates"
+    }
+  ],
+  "verifier_policy": {
+    "default": "creusot"
+  },
+  "compatibility_policy": {
+    "reliance_policy_path": "docs/reliance-policy.md"
+  },
+  "write_set": {
+    "allowed_roots": [
+      "crates/*/src/",
+      "crates/*/tests/"
+    ],
+    "protected_roots": [
+      "crates/*/specs/**",
+      "specs/_closure/**",
+      "ci/manifest/**",
+      "scripts/**",
+      "docs/*-schema.json",
+      "docs/reliance-policy.md",
+      "Cargo.toml",
+      "crates/*/Cargo.toml",
+      "crates/*/build.rs",
+      "tests/harnesses/**",
+      ".github/**",
+      "rust-toolchain.toml"
+    ]
+  },
+  "gate_integrity": [
+    {
+      "path": ".codex/skills/ligature/SKILL.md"
+    },
+    {
+      "path": ".ligature/schemas/project-state.schema.json"
+    },
+    {
+      "path": ".ligature/schemas/consolidated-check.schema.json"
+    },
+    {
+      "path": "@adjudicator"
+    }
+  ],
+  "llm_backend": {
+    "kind": "manual"
+  },
+  "review": {
+    "reviewer": "fixture-reviewer",
+    "reviewed_at": "2026-12-01"
+  }
+}

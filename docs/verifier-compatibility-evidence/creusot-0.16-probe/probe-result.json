@@ -1,0 +1,20 @@
+{
+  "probe": "creusot-0.16.0",
+  "upstream_tag": "v0.16.0",
+  "upstream_tag_object": "1d9d8691d285b91d7f2782ef4fe999f99c71a210",
+  "upstream_commit": "bd2a1c60706e73bbf0ab720f2399467d5d22ec8c",
+  "release_date": "2026-12-02",
+  "workdir": "/tmp/opencode/creusot-probe-016/crate",
+  "wrapper": "/nix/store/3hc4m7904xyyljk1kzgxgciar7mcflv3-creusot-wrapped",
+  "creusot_source": "/nix/store/4xs01z9hjc4kxgbn74sxpvgcjzyjvs4v-creusot-source",
+  "creusot_std_source": "/nix/store/mjsfs411x472j7rwb4pvn6r1pihz29kr-cargo-creusot-0.16.0/share/creusot-std",
+  "rust": "nightly-2026-10-26",
+  "rustc": "1.101.0-nightly (76456a688 2026-10-25)",
+  "result": "proved",
+  "local_coma": "/tmp/opencode/creusot-probe-016/crate/verif/ligature_creusot_probe_rlib/increment.coma",
+  "proof_record": "/tmp/opencode/creusot-probe-016/crate/why3find.proofs/verif.ligature_creusot_probe_rlib.increment.json",
+  "why3find_cache_placement": "crate-local:/tmp/opencode/creusot-probe-016/crate/.why3find",
+  "solver": "Alt-Ergo 2.6.4",
+  "command": "cargo-creusot creusot -- --locked --offline",
+  "production_claim": false
+}

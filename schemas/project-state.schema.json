@@ -235,15 +235,14 @@
         },
         "declared_input_domain": {
           "type": "object",
-          "description": "chainlink #248: a Verus proof's input domain is the one fact the pinned verifier cannot derive, so a human declares it with record-assurance --verus-input-domain. Reported here with provenance 'declared' and its declaring human/hash so status never presents the claim as machine-verified. null provenance fields identify a legacy record that predates the marker; G14 flags it for re-recording rather than treating the record as invalid.",
+          "description": "chainlink #248: a Verus proof's input domain is the one fact the pinned verifier cannot derive, so a human declares it with record-assurance --verus-input-domain. Reported only for a supported record, with the provenance the record carries ('declared' for #248 records, null for a legacy record that predates the marker) and its declaring human/hash so status never presents the claim as machine-verified. G14 flags a missing marker for re-recording rather than treating the record as invalid. chainlink #251: a non-supported record has no achieved domain and is omitted.",
           "required": ["value", "provenance"],
           "additionalProperties": false,
           "properties": {
             "value": { "type": "string", "minLength": 1 },
             "provenance": {
-              "type": "string",
-              "const": "declared",
-              "description": "Always 'declared': this value is a human claim, never verifier-derived."
+              "enum": ["declared", null],
+              "description": "The provenance marker the record carries; 'declared' is a human claim, never verifier-derived. Null identifies a legacy record that predates the marker."
             },
             "declared_by": { "type": ["string", "null"] },
             "sha256": {

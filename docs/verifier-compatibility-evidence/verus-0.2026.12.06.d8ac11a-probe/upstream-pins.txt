@@ -1,0 +1,47 @@
+# Upstream pin re-verification, 2026-12-11
+# Commands were run live; output is verbatim except for the API asset filter.
+
+$ git ls-remote https://github.com/verus-lang/verus.git refs/tags/release/0.2026.05.24.ecee80a refs/tags/release/0.2026.12.06.d8ac11a
+ecee80a2139923d503338e6989f79fb690ec7847	refs/tags/release/0.2026.05.24.ecee80a
+d8ac11accc6e2977d3f2b528d81cca437b47f18f	refs/tags/release/0.2026.12.06.d8ac11a
+
+$ curl -sSL https://raw.githubusercontent.com/verus-lang/verus/release/0.2026.12.06.d8ac11a/rust-toolchain.toml
+[toolchain]
+channel = "1.100.1"
+components = [ "rustc", "rust-std", "cargo", "rustfmt", "rustc-dev", "llvm-tools" ]
+
+$ curl -sSL https://api.github.com/repos/verus-lang/verus/releases/tags/release%2F0.2026.12.06.d8ac11a | jq ...
+tag_name: release/0.2026.12.06.d8ac11a
+prerelease: False
+published_at: 2026-12-07T06:31:41Z
+body: None
+asset: verus-0.2026.12.06.d8ac11a-x86-linux.zip
+asset size: 40271168
+asset digest: sha256:48b15010f46aa5a8f9bf3452dd8729643db2b99bd536dc74367310e15a156d0e
+asset url: https://github.com/verus-lang/verus/releases/download/release/0.2026.12.06.d8ac11a/verus-0.2026.12.06.d8ac11a-x86-linux.zip
+
+$ nix-prefetch-url --unpack <x86-linux zip>
+05vbw12w2yj1lfkrjcbfsijv9rki35bvm92hs2ik9wypfdw1sipz
+$ nix hash convert --hash-algo sha256 --to sri <base32>
+sha256-/0YdeHPX8zSj0FCkulcZcea0ZdRuMZmno0F6wUXgaxc=
+
+# The stable release has no prose release-notes body (body is null), and the
+# tag itself has no RELEASES.md/CHANGELOG.md. The syntax/CLI/output review used
+# the tag comparison API and the source at both tags instead. Selected commits
+# from the 671-commit range between the old and new pin:
+a7853a4bf581f7ef9f7dcb0148ae66984db1e840 [vargo] feat: deprecate Vargo (#3105)
+f7412d3fb11dfedb9e5d139f5574dfed8e11a2f4 [cargo-verus] feat: add Verus version to Cargo metadata hash (#3281)
+27101a4f0f2d8832d80d30e188cffddd56a85fa1 fix --help message for --export (#3297)
+920ee002ddf3510d096c97deea4c1691c5af6fe2 [rust_verify] fix: add Verus version to `rust_verify -vV` output (#3289)
+8bf68ee741df833ea5d0fe6a2255126fdea87e47 Update no-cheating to disallow various command-line flags that violate the spirit of not cheating (#3392)
+439c01c78eb6e6f0a85b43d43fdcd29d2af49f47 Upgrade Verus to use Rust 1.100 (#3470)
+31a5c0b2e855794c8ca57e33fa8086f55efc540b Move `air` crate from getopts to clap (#3558)
+a95764f23c6876b47500beda6118e2d142a87cc3 Move `rust_verify` crate from getopts to clap (#3560)
+2518fd9cd8410dfee5115e6b5dbf30c75898cfc5 Verita: Add verus symlink next to project (#3484)
+cc615f27c3d3dec80a83324ed333e48f32d8686c Add support for nuanced no-cheating policies (#2568)
+f8ab7e92ea373f6869288df224fd614875650cc4 Adjust proof note handling for ensures. (#3590)
+f350519e67e772babfd290e17668b156650dee49 --output-json: report each function's rustc path in the function breakdown (#3493)
+a67ca89f7d0a13a76a039e84e5263746fb48df9d Update to Rust 1.100.1 (#3644)
+45065dee9d14b921e22cb56b3b43cdc84f49bfd3 Build without rustup or git when versions are provided (#3651)
+d8ac11accc6e2977d3f2b528d81cca437b47f18f Update crate version numbers (#3678)
+range commits: 671

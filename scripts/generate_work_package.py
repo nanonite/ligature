@@ -695,6 +695,7 @@ def _grant_for_generation(
     target_rel: str,
     expected_grant_id: str | None,
     rows: list[dict[str, Any]],
+    workspace: Path,
 ) -> write_authorization.Grant:
     write_set = descriptor.get("write_set") or {}
     protected_roots = (
@@ -737,7 +738,9 @@ def _grant_for_generation(
     statuses = ledger.statuses(
         issue=issue,
         supervisors=write_authorization.supervisor_authorities(descriptor),
+        verifiers=write_authorization.verifier_agents(descriptor),
         ledger_protected=None,
+        verification_ids=write_authorization.passing_verification_ids(workspace, descriptor),
     )
     duplicate_ids = {
         grant.grant_id
@@ -1097,7 +1100,7 @@ def generate(
             )
         rows, ledger = _read_ledger(ledger_fd, ledger_path)
         grant = _grant_for_generation(
-            ledger, state.descriptor, issue, rel, grant_id, rows
+            ledger, state.descriptor, issue, rel, grant_id, rows, workspace
         )
         try:
             existing = destination.read_bytes()
@@ -1210,7 +1213,11 @@ def generate(
                 ) from exc
         prior_specs: list[tuple[Path, bytes | None]] = []
         try:
-            prior_specs = input_domain_spec.ensure_spec_files(workspace, manifest)
+            prior_specs = input_domain_spec.ensure_spec_files(
+                workspace,
+                manifest,
+                overwrite=existing is None or changes_existing or regenerate,
+            )
         except input_domain_spec.InputDomainSpecError as exc:
             if existing is None or changes_existing:
                 _restore_manifest(destination, existing)

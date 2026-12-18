@@ -1,0 +1,28 @@
+(Function
+ :name (Fun :path coverage_copied_requires::target) :proxy None :kind (FunctionKind Static) :visibility (Visibility :restricted_to
+  None
+ ) :body_visibility (BodyVisibility Visibility (Visibility :restricted_to coverage_copied_requires::)) :opaqueness (Opaqueness
+  Opaque
+ ) :owning_module coverage_copied_requires:: :mode Exec :typ_params () :typ_bounds () :params (
+  (Param :name (VarIdent "offset" (VarIdentDisambiguate VirParam)) :typ (Typ Int (IntRange USize)) :mode Exec :user_mut false
+   :unwrapped_info None)
+  (Param :name (VarIdent "out_len" (VarIdentDisambiguate VirParam)) :typ (Typ Int (IntRange USize)) :mode Exec :user_mut false
+   :unwrapped_info None)
+ ) :ret (Param :name (VarIdent "%return" (VarIdentDisambiguate VirParam)) :typ (Typ Int (IntRange USize)) :mode Exec :user_mut
+  false :unwrapped_info None
+ ) :ens_has_return true :require (
+  (@@ (> Binary (BinaryOp Inequality (InequalityOp Lt)) (@@ (> Const (Constant Int 0)) (Typ Int (IntRange Nat))) (@@ (> ReadPlace
+      (@@ (Place Local (VarIdent "offset" (VarIdentDisambiguate VirParam))) (Typ Int (IntRange USize))) (UnfinalizedReadKind :preliminary_kind
+       (ReadKind Copy) :id 0)
+     ) (Typ Int (IntRange USize)))
+   ) (Typ Bool))
+  (@@ (> Binary (BinaryOp Inequality (InequalityOp Le)) (@@ (> ReadPlace (@@ (Place Local (VarIdent "offset" (VarIdentDisambiguate
+          VirParam))
+       ) (Typ Int (IntRange USize))
+      ) (UnfinalizedReadKind :preliminary_kind (ReadKind Copy) :id 1)
+     ) (Typ Int (IntRange USize))
+    ) (@@ (> ReadPlace (@@ (Place Local (VarIdent "out_len" (VarIdentDisambiguate VirParam))) (Typ Int (IntRange USize))) (UnfinalizedReadKind
+       :preliminary_kind (ReadKind Copy) :id 2)
+     ) (Typ Int (IntRange USize)))
+   ) (Typ Bool))
+ ))

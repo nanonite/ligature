@@ -1,0 +1,15 @@
+ligature
+=======
+
+This distribution is a self-contained zipapp built from the ligature
+workspace. It embeds an attestation of its own contents
+(ligature_data/BUILD_ATTESTATION.json); `ligature version --verify` and
+`ligature doctor` recompute and check that attestation, and a target
+repository's gate_integrity pins the content hash of the executable that
+initialized it.
+
+Third-party components bundled with, or invoked by, this distribution are
+listed in THIRD_PARTY_NOTICES.txt and retain their own terms.
+
+See LICENSE for the project terms and required notices. Keep the license
+files with this distribution.

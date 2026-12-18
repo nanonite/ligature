@@ -65,10 +65,17 @@ block.  Ligature checks the lexical envelope here -- ASCII only, no
 newlines, no ``;``/``{``/``}``, no comments, no backticks or backslashes,
 balanced ``()`` and ``[]`` -- and rejects anything outside it before it is
 rendered.  This is deliberately an envelope, not a Verus parser: the
-expression is still a reviewed human statement, and the owning Verus
-proof (step 3's coverage lemma, chainlink #250) is what must show that the
-proof's own ``requires`` clause implies it.  Nothing in this module claims
-the predicate is proved, and no existing refusal is weakened.
+expression is still a reviewed human statement.  chainlink #250 tested the
+generated coverage-lemma route against the pinned Verus
+(0.2026.05.24.ecee80a) and found no supported mechanical way to state the
+target's own ``requires`` as the lemma's hypothesis: ``call_requires`` only
+carries the one-way axiom ``user requires ==> call_requires`` and
+``--output-json`` exposes no expression.  The 0.2026.12.06.d8ac11a re-check
+kept the same conclusion: ``func-details`` still carries only the proof-note
+sets and no ``requires`` expression.  Nothing in this module claims the
+predicate is proved, and no existing refusal is weakened.  The captured
+probes and the gap in what Verus would have to expose are recorded under
+``docs/verifier-compatibility-evidence/verus-input-domain-coverage/``.
 
 Additive by construction
 ------------------------
@@ -94,7 +101,81 @@ HASH_PREFIX = "sha256:"
 
 _OBLIGATION_RE = re.compile(r"^(?P<concept>[A-Z][A-Za-z0-9]*)\.(?P<code>[A-Z][0-9]+)$")
 _BINDING_NAME_RE = re.compile(r"^[a-z][a-z0-9_]*$")
-_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]<>, :0-9]+$")
+_SAFE_TYPE_RE = re.compile(r"^[A-Za-z_&'\[\]()<>:, 0-9]+$")
+# A path separator `::` is part of a type (`crate::Width`, `vstd::seq::Seq<int>`);
+# a lone `:` would read as the next binding.
+_LONE_COLON_RE = re.compile(r"(?<!:):(?!:)|:::")
+# Binding names are rendered as Rust/Verus parameter names, so a keyword
+# would produce a spec fn that does not parse. The list is the strict and
+# reserved Rust keyword set (the lowercase ones can match _BINDING_NAME_RE).
+_RUST_RESERVED_WORDS = frozenset(
+    (
+        # Verus mode and clause words that also break a parameter list.
+        "tracked",
+        "ghost",
+        "proof",
+        "spec",
+        "exec",
+        "requires",
+        "ensures",
+        "decreases",
+        "invariant",
+        "forall",
+        "exists",
+        "via",
+        "as",
+        "break",
+        "const",
+        "continue",
+        "crate",
+        "else",
+        "enum",
+        "extern",
+        "false",
+        "fn",
+        "for",
+        "if",
+        "impl",
+        "in",
+        "let",
+        "loop",
+        "match",
+        "mod",
+        "move",
+        "mut",
+        "pub",
+        "ref",
+        "return",
+        "self",
+        "static",
+        "struct",
+        "super",
+        "trait",
+        "true",
+        "type",
+        "unsafe",
+        "use",
+        "where",
+        "while",
+        "async",
+        "await",
+        "dyn",
+        "abstract",
+        "become",
+        "box",
+        "do",
+        "final",
+        "macro",
+        "override",
+        "priv",
+        "typeof",
+        "unsized",
+        "virtual",
+        "yield",
+        "try",
+        "gen",
+    )
+)
 _ALLOWED_EXPRESSION_CHARS = set(
     "abcdefghijklmnopqrstuvwxyz"
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -103,7 +184,7 @@ _ALLOWED_EXPRESSION_CHARS = set(
     "_.:,()[]<>=!&|+-*/%@^'~"
 )
 
-FORBIDDEN_TYPE_CHARS = set(';{}()=!|"`\\')
+FORBIDDEN_TYPE_CHARS = set(';{}=!|"`\\')
 
 
 class InputDomainSpecError(Exception):
@@ -206,6 +287,47 @@ def _validate_delimiters(text: str) -> None:
         )
 
 
+def _validate_type_shape(type_name: str, index: int) -> None:
+    """Reject shapes that would split the rendered parameter list.
+
+    A top-level comma would read as the next parameter and a ``:`` would
+    read as another binding, so neither is a type. Commas, parentheses and
+    brackets are allowed where they are balanced -- ``(usize, usize)`` is
+    one tuple type and renders as one parameter."""
+
+    if _LONE_COLON_RE.search(type_name):
+        raise InputDomainSpecError(
+            "invalid-bindings",
+            f"input_domain_predicate.bindings[{index}].type {type_name!r} has a ':' that "
+            "is not part of a '::' path; it would read as another binding",
+        )
+    pairs = {")": "(", "]": "[", ">": "<"}
+    stack: list[str] = []
+    for char in type_name:
+        if char in "([<":
+            stack.append(char)
+        elif char in pairs:
+            if not stack or stack.pop() != pairs[char]:
+                raise InputDomainSpecError(
+                    "invalid-bindings",
+                    f"input_domain_predicate.bindings[{index}].type {type_name!r} has "
+                    "unbalanced delimiters",
+                )
+        elif char == "," and not stack:
+            raise InputDomainSpecError(
+                "invalid-bindings",
+                f"input_domain_predicate.bindings[{index}].type {type_name!r} has a "
+                "top-level comma; a type is one Rust/Verus type (tuple components "
+                "belong inside parentheses)",
+            )
+    if stack:
+        raise InputDomainSpecError(
+            "invalid-bindings",
+            f"input_domain_predicate.bindings[{index}].type {type_name!r} has "
+            "unbalanced delimiters",
+        )
+
+
 def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
     if isinstance(bindings, (str, bytes, Mapping)) or not isinstance(bindings, Sequence):
         raise InputDomainSpecError(
@@ -228,6 +350,12 @@ def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
                 f"input_domain_predicate.bindings[{index}].name {name!r} must be a "
                 "snake_case Rust/Verus parameter name",
             )
+        if name in _RUST_RESERVED_WORDS:
+            raise InputDomainSpecError(
+                "invalid-bindings",
+                f"input_domain_predicate.bindings[{index}].name {name!r} is a Rust "
+                "reserved word and cannot be a parameter name",
+            )
         if name in seen:
             raise InputDomainSpecError(
                 "invalid-bindings",
@@ -245,6 +373,7 @@ def _validate_bindings(bindings: object) -> tuple[tuple[str, str], ...]:
                 f"input_domain_predicate.bindings[{index}].type {type_name!r} is not a "
                 "plain Rust/Verus type name",
             )
+        _validate_type_shape(type_name.strip(), index)
         validated.append((name, type_name.strip()))
     return tuple(validated)
 
@@ -479,7 +608,7 @@ def manifest_binding_errors(
 
 
 def ensure_spec_files(
-    workspace: Path, manifest: Mapping[str, Any]
+    workspace: Path, manifest: Mapping[str, Any], *, overwrite: bool = True
 ) -> list[tuple[Path, bytes | None]]:
     """Write every bound spec file atomically; return prior bytes for rollback.
 
@@ -487,7 +616,13 @@ def ensure_spec_files(
     state if a later step of the same command refuses.  Every path is
     checked to be exactly the Ligature-owned ``ci/harness`` file the
     manifest binds; a symlinked component or an escaping path is refused
-    instead of followed."""
+    instead of followed.
+
+    The ``ci/harness`` directory is created only when a spec file is actually
+    written, so a manifest with no predicate leaves the workspace untouched.
+    With ``overwrite=False`` an existing file that differs from the regenerated
+    source is refused (``spec-edited``) rather than silently replaced; only a
+    missing file is written."""
 
     root = workspace.resolve()
     spec_root = workspace.joinpath(*SPEC_DIR).resolve()
@@ -498,7 +633,6 @@ def ensure_spec_files(
             "unsafe-spec-path",
             f"{'/'.join(SPEC_DIR)} resolves outside the workspace",
         ) from None
-    spec_root.mkdir(parents=True, exist_ok=True)
     prior: list[tuple[Path, bytes | None]] = []
     try:
         for entry in _provided_guarantees(manifest):
@@ -545,6 +679,15 @@ def ensure_spec_files(
                 ) from exc
             prior.append((path, existing))
             if existing != generated.source.encode("utf-8"):
+                if existing is not None and not overwrite:
+                    raise InputDomainSpecError(
+                        "spec-edited",
+                        f"{obligation}: generated input-domain spec {generated.path!r} "
+                        "differs from the source regenerated from the reviewed predicate "
+                        "(it was edited); restore it or run `generate-work-package "
+                        "--regenerate` under a fresh grant to replace it",
+                    )
+                spec_root.mkdir(parents=True, exist_ok=True)
                 atomic_write.write_atomically(path, generated.source)
     except Exception:
         restore_spec_files(prior)

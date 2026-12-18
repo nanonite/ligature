@@ -1480,11 +1480,12 @@ def _external_record_for(
     """Derive the achieved record for one external-evidence guarantee.
 
     The record says exactly what the result establishes and nothing more:
-    the external kind, the tool identity, the non-functional claim, the
+    the external kind, the tool identity, the observational claim, the
     statistical/observational closure ceiling, and hashes for the result,
     tool and source.  It is still an achieved record -- schema-valid and
     checked by satisfies() -- but its claim vocabulary keeps it disjoint from
-    deductive obligations.
+    deductive obligations.  Behavioural-parity replay evidence is the
+    observational claim a verifier-free partial/tested cluster uses.
     """
     obligation_id = guarantee["obligation_id"]
     harness = guarantee["harness"]
@@ -1501,8 +1502,8 @@ def _external_record_for(
     if result.claim_kind not in required_claims:
         raise InvalidRecordInput(
             f"{obligation_id}: required_assurance.required_claims {required_claims!r} does not "
-            f"include the external result's claim {result.claim_kind!r} -- a timing or "
-            "side-channel observation can never satisfy a deductive claim"
+            f"include the external result's claim {result.claim_kind!r} -- a timing, "
+            "side-channel or replay-parity observation can never satisfy a deductive claim"
         )
     scope = dict(result.scope)
     scope.update(

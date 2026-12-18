@@ -124,7 +124,11 @@ from jsonschema import Draft202012Validator
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import next_action  # noqa: E402
 import resources  # noqa: E402
-from external_evidence import external_kinds, is_external_evidence_kind  # noqa: E402
+from external_evidence import (
+    external_kinds,
+    external_kinds_for_claim,
+    is_external_evidence_kind,
+)
 from manifest_input import (
     ManifestInputError,  # noqa: E402
     ensure_manifest_path,  # noqa: E402
@@ -138,6 +142,11 @@ from project_descriptor import (
     load_project_descriptor,  # noqa: E402
 )
 from schema_utils import make_validator  # noqa: E402
+from verifier_policy import (  # noqa: E402
+    VERIFIER_FREE_CLAIM,
+    VERIFIER_FREE_OWNER,
+    policy_for_cluster,
+)
 from validate_boundary_contracts import (
     load_validator as load_boundary_validator,  # noqa: E402
 )
@@ -814,7 +823,10 @@ def check_function_crate_identifiers(
 
 
 def check_external_evidence_declarations(
-    path: Path, data: dict, descriptor: dict | None
+    path: Path,
+    data: dict,
+    descriptor: dict | None,
+    workspace_root: Path | None = None,
 ) -> list[Finding]:
     """Resolve every external-<name> kind against the project descriptor.
 
@@ -831,8 +843,11 @@ def check_external_evidence_declarations(
         return []
     declared = external_kinds(descriptor)
     findings: list[Finding] = []
+    none_owned = _manifest_is_none_owned(path, data, descriptor, workspace_root)
 
-    def check_assurance(subject: str, assurance: dict) -> None:
+    def check_assurance(
+        subject: str, assurance: dict, *, verifier_free: bool = False
+    ) -> None:
         for kind in assurance.get("accepted_evidence_kinds") or []:
             if is_external_evidence_kind(kind) and kind not in declared:
                 findings.append(
@@ -843,6 +858,51 @@ def check_external_evidence_declarations(
                         f"descriptor declares no external_evidence entry for it "
                         f"(declared: {sorted(declared) or 'none'}); declare the tool identity, "
                         "pinned version/hash, command, result format, claims and closure ceiling first",
+                    )
+                )
+            if verifier_free and not is_external_evidence_kind(kind):
+                findings.append(
+                    Finding(
+                        "10.1",
+                        path,
+                        f"{subject} accepts evidence kind {kind!r}, but a verifier-free cluster "
+                        f"(owning_verifier={VERIFIER_FREE_OWNER!r}) may accept only declared "
+                        "external-* replay evidence",
+                    )
+                )
+            if (
+                verifier_free
+                and is_external_evidence_kind(kind)
+                and kind not in external_kinds_for_claim(descriptor, VERIFIER_FREE_CLAIM)
+            ):
+                findings.append(
+                    Finding(
+                        "10.1",
+                        path,
+                        f"{subject} accepts external evidence kind {kind!r}, but its descriptor "
+                        f"declaration does not permit {VERIFIER_FREE_CLAIM!r}",
+                    )
+                )
+        if verifier_free:
+            claims = list(assurance.get("required_claims") or ())
+            if VERIFIER_FREE_CLAIM not in claims:
+                findings.append(
+                    Finding(
+                        "10.1",
+                        path,
+                        f"{subject} lacks required claim {VERIFIER_FREE_CLAIM!r}; a "
+                        "verifier-free partial/tested guarantee requires behavioural-parity "
+                        "replay evidence",
+                    )
+                )
+            unsupported = sorted({claim for claim in claims if claim != VERIFIER_FREE_CLAIM})
+            if unsupported:
+                findings.append(
+                    Finding(
+                        "10.1",
+                        path,
+                        f"{subject} requires unsupported claim(s) {unsupported} for a "
+                        f"verifier-free cluster; only {VERIFIER_FREE_CLAIM!r} is permitted",
                     )
                 )
 
@@ -860,8 +920,32 @@ def check_external_evidence_declarations(
                     f"for it (declared: {sorted(declared) or 'none'})",
                 )
             )
+        if none_owned and not is_external_evidence_kind(harness):
+            findings.append(
+                Finding(
+                    "10.1",
+                    path,
+                    f"provided guarantee {obligation!r} uses harness {harness!r}, but a "
+                    f"verifier-free cluster (owning_verifier={VERIFIER_FREE_OWNER!r}) requires "
+                    "a descriptor-declared external-* replay harness; built-in verifier harnesses "
+                    "are refused",
+                )
+            )
+        if none_owned and is_external_evidence_kind(harness) and harness not in (
+            external_kinds_for_claim(descriptor, VERIFIER_FREE_CLAIM)
+        ):
+            findings.append(
+                Finding(
+                    "10.1",
+                    path,
+                    f"provided guarantee {obligation!r} uses external harness {harness!r}, but "
+                    f"its descriptor declaration does not permit {VERIFIER_FREE_CLAIM!r}",
+                )
+            )
         assurance = entry.get("required_assurance") or {}
-        check_assurance(f"provided guarantee {obligation!r}", assurance)
+        check_assurance(
+            f"provided guarantee {obligation!r}", assurance, verifier_free=none_owned
+        )
         if is_external_evidence_kind(harness) and harness not in (
             assurance.get("accepted_evidence_kinds") or ()
         ):
@@ -883,8 +967,53 @@ def check_external_evidence_declarations(
         check_assurance(
             f"required guarantee {entry.get('obligation_id', '(unknown obligation)')!r}",
             entry.get("required_assurance") or {},
+            verifier_free=none_owned,
         )
     return findings
+
+
+def _manifest_is_none_owned(
+    path: Path,
+    data: dict,
+    descriptor: dict,
+    workspace_root: Path | None,
+) -> bool:
+    """Whether the manifest belongs to a descriptor cluster owned by 'none'.
+
+    A manifest has no cluster field of its own; when a workspace closure
+    profile maps its work package to a cluster, that profile's cluster is
+    resolved through the descriptor policy. Without one, only an unambiguous
+    all-none descriptor policy is treated as verifier-free (fail closed,
+    never guess a real cluster's policy).
+    """
+    policy = descriptor.get("verifier_policy") or {}
+    work_package = data.get("work_package")
+    roots: list[Path] = []
+    if workspace_root is not None:
+        roots.append(workspace_root)
+    roots.append(path.resolve().parent.parent.parent)
+    for root in roots:
+        closure_dir = root / "specs" / "_closure"
+        if not closure_dir.is_dir():
+            continue
+        for profile_path in sorted(closure_dir.glob("*.json")):
+            if profile_path.name.endswith(".degradation.json"):
+                continue
+            try:
+                profile = json.loads(profile_path.read_text())
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if not isinstance(profile, dict):
+                continue
+            if work_package not in (profile.get("work_packages") or []):
+                continue
+            cluster = profile.get("cluster") or profile_path.stem
+            return (
+                policy_for_cluster(descriptor, cluster).get("owning")
+                == VERIFIER_FREE_OWNER
+            )
+    owners = {policy.get("default"), *(policy.get("clusters") or {}).values()}
+    return bool(owners) and owners == {VERIFIER_FREE_OWNER}
 
 
 def validate_data(
@@ -913,7 +1042,7 @@ def validate_data(
     findings.extend(check_promotion_reference(path, data))
     findings.extend(check_write_set_coverage_of_functions(path, data))
     findings.extend(check_function_crate_identifiers(path, data, descriptor))
-    findings.extend(check_external_evidence_declarations(path, data, descriptor))
+    findings.extend(check_external_evidence_declarations(path, data, descriptor, workspace_root))
     return findings
 
 

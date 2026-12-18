@@ -82,6 +82,10 @@ from review_checkpoint import is_staged_draft  # noqa: E402
 from scan_summary import pass_line  # noqa: E402
 from schema_utils import make_validator  # noqa: E402
 from schema_utils import make_validator_without_required  # noqa: E402
+from verifier_policy import (  # noqa: E402
+    VERIFIER_FREE_CEILINGS,
+    VERIFIER_FREE_OWNER,
+)
 
 DOCS = resources.resource_path("docs")
 PROFILE_SCHEMA_PATH = DOCS / "closure-profile-schema.json"
@@ -365,19 +369,23 @@ def check_affected_edges_resolve(
 
 
 def check_kind_against_owning_verifier(path: Path, data: dict) -> list[Finding]:
-    """G17, first clause: 'closure profile asserts deductive while owning
-    verifier is Kani'. Kani is a bounded model checker -- its result
-    holds within unwind and harness bounds and for the monomorphizations
-    actually enumerated (plan.md §4's table, and CG3). A profile that
-    declares kani and claims `deductive` is not rounding up, it is
-    claiming a different guarantee than the one it has.
+    """G17 owner/closure-kind consistency.
+
+    The original Kani/deductive clause is kept. A verifier-free profile
+    (owning_verifier == 'none') can only declare partial closure; deductive
+    and bounded are uniform claims and are refused. Its CG3 bit must be
+    false (no verifier makes the type-universal claim); the verifier-free
+    degradation record accounts for the absent owner, not a CG3 ceiling.
 
     Self-contained (profile-internal), so it runs here rather than in
     G14 -- but G14 also recomputes owning_verifier from the closure's own
     achieved records, which is what stops a profile from simply declaring
     `creusot` over a Kani-verified closure."""
-    if data["closure_kind"] == "deductive" and data["conditions"]["owning_verifier"] == "kani":
-        return [
+    findings: list[Finding] = []
+    owner = data["conditions"]["owning_verifier"]
+    kind = data["closure_kind"]
+    if kind == "deductive" and owner == "kani":
+        findings.append(
             Finding(
                 "G17", path,
                 "closure_kind is 'deductive' while conditions.owning_verifier is 'kani' -- "
@@ -385,8 +393,27 @@ def check_kind_against_owning_verifier(path: Path, data: dict) -> list[Finding]:
                 "and enumerated monomorphizations, so a Kani-owned cluster closes 'bounded' "
                 "(plan.md §4) or carries a degradation record",
             )
-        ]
-    return []
+        )
+    if owner == VERIFIER_FREE_OWNER:
+        if kind != "partial":
+            findings.append(
+                Finding(
+                    "G17", path,
+                    f"conditions.owning_verifier is 'none' but closure_kind is {kind!r} -- "
+                    "a verifier-free closure has no verifier guarantee and may only declare "
+                    "'partial' (deductive/bounded require a verifier owner)",
+                )
+            )
+        if data["conditions"].get("generic_callees_type_universal_or_creusot_owned") is not False:
+            findings.append(
+                Finding(
+                    "G17", path,
+                    "conditions.owning_verifier is 'none' but "
+                    "generic_callees_type_universal_or_creusot_owned is not false -- a "
+                    "verifier-free closure makes no type-universal or Creusot-owned claim",
+                )
+            )
+    return findings
 
 
 def check_profile_record_consistency(
@@ -432,11 +459,28 @@ def check_profile_record_consistency(
         return findings
 
     profile_path, profile_data = profile
+    owner = profile_data["conditions"].get("owning_verifier")
     failing = {key for key in CONDITION_KEYS if not _condition_holds(key, profile_data["conditions"])}
+    if owner == VERIFIER_FREE_OWNER:
+        # Verifier-free partial closure makes no CG3 claim: the absent owner
+        # is the degraded condition and is recorded once, under the approved
+        # tested/documented/assumed ceiling, not as a CG3 per-instantiation gap.
+        failing.discard("generic_callees_type_universal_or_creusot_owned")
+        if degradation is not None:
+            ceiling = degradation[1].get("ceiling")
+            if ceiling not in VERIFIER_FREE_CEILINGS:
+                findings.append(
+                    Finding(
+                        "G17", degradation[0],
+                        f"verifier-free degradation record ceiling is {ceiling!r}; a "
+                        f"verifier-free closure may claim only {sorted(VERIFIER_FREE_CEILINGS)!r} "
+                        "-- never harness-tested, per-instantiation or human-risk-acceptance",
+                    )
+                )
     excused = set(degradation[1]["failed_conditions"]) if degradation is not None else set()
 
     for key in sorted(excused - failing):
-        if key == "generic_callees_type_universal_or_creusot_owned":
+        if key == "generic_callees_type_universal_or_creusot_owned" and owner != VERIFIER_FREE_OWNER:
             # chainlink #86: for this ONE condition the profile bit is a
             # human declaration that nothing at profile/record level can
             # ever show closed -- no artifact here carries the type
@@ -450,6 +494,8 @@ def check_profile_record_consistency(
             # dependencies, project-wide manifests and ledgers
             # (chainlink #93) -- and where an unverifiable declaration
             # with no record beside it stays blocked (#86's false `true`).
+            # A verifier-free profile is not a CG3 claim at all, so it is
+            # not exempt: a record naming CG3 beside it is stale above.
             continue
         findings.append(
             Finding(
@@ -475,7 +521,7 @@ def _condition_holds(key: str, conditions: dict) -> bool:
     if key == "unresolved_indirect_calls_at_or_above_medium":
         return value == 0
     if key == "owning_verifier":
-        return True  # a name, not a claim that can fail on its own
+        return value != VERIFIER_FREE_OWNER
     if key == "scc_wellfoundedness_discharged":
         return value is True or value == "not-applicable"
     return value is True

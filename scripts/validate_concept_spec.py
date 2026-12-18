@@ -206,6 +206,10 @@ def load_extended_concept_spec_schema() -> dict:
         json.dumps(free_function_proposal["at_least_one_operation"])
     )
 
+    verifier_enum = schema.get("properties", {}).get("verifier", {}).get("enum")
+    if isinstance(verifier_enum, list) and "none" not in verifier_enum:
+        verifier_enum.append("none")
+
     schema["$defs"]["review"] = review_definition()
     schema["properties"]["review"] = {"$ref": "#/$defs/review"}
 

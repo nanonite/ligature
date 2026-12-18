@@ -110,11 +110,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import input_domain_spec
 import validate_work_package
-from external_evidence import external_kinds, is_external_evidence_kind
+from external_evidence import (
+    external_kinds,
+    external_kinds_for_claim,
+    is_external_evidence_kind,
+)
 from verifier_policy import (
     VERIFIER_EVIDENCE_KIND,
+    VERIFIER_FREE_CLAIM,
+    VERIFIER_FREE_OWNER,
     assurance_policy_mismatches,
     policy_for_cluster,
+    unsupported_assurance_claims,
     verifier_is_declared,
 )
 
@@ -1013,6 +1020,20 @@ def _standalone_obligation_assurance(
             "provided or required guarantee -- declare the bridge, or select a postcondition/"
             "invariant constraint",
         )
+    if policy.get("owning") == VERIFIER_FREE_OWNER:
+        external = list(external_kinds_for_claim(state.descriptor, VERIFIER_FREE_CLAIM))
+        if not external:
+            raise ManifestDerivationError(
+                "missing-source",
+                f"descriptor declares no external_evidence kind permitting "
+                f"{VERIFIER_FREE_CLAIM!r} for verifier-free cluster {request.cluster!r}; "
+                "declare an external replay tool before deriving standalone assurance",
+            )
+        return {
+            "required_claims": [VERIFIER_FREE_CLAIM],
+            "accepted_evidence_kinds": external,
+            "trust_policy": {"assumptions_allowed": []},
+        }
     evidence_kind = VERIFIER_EVIDENCE_KIND.get(str(policy.get("owning")))
     if evidence_kind is None:
         raise ManifestDerivationError(
@@ -1279,8 +1300,22 @@ def _check_assurance_against_policy(
             f"{sorted(policy['supporting'])!r}, or the descriptor's external_evidence list "
             "can produce",
         )
+    if policy.get("owning") == VERIFIER_FREE_OWNER:
+        unsupported_claims = unsupported_assurance_claims(assurance, policy)
+        if unsupported_claims:
+            raise ManifestDerivationError(
+                "contradictory-source",
+                f"{subject} requires claim(s) {unsupported_claims}, but verifier-free cluster "
+                f"{policy['owning']!r} can establish only {VERIFIER_FREE_CLAIM!r} replay evidence",
+            )
+        if VERIFIER_FREE_CLAIM not in (assurance.get("required_claims") or ()):
+            raise ManifestDerivationError(
+                "contradictory-source",
+                f"{subject} must require {VERIFIER_FREE_CLAIM!r} for verifier-free cluster "
+                f"{policy['owning']!r}",
+            )
     owning_kind = VERIFIER_EVIDENCE_KIND.get(str(policy["owning"]))
-    if owner_missing and require_owner:
+    if owner_missing and require_owner and policy.get("owning") != VERIFIER_FREE_OWNER:
         raise ManifestDerivationError(
             "contradictory-source",
             f"{subject} does not accept the evidence kind of the cluster's declared owning "
@@ -1847,6 +1882,14 @@ def _derive_provided_guarantees(
                 "missing-source",
                 f"provided obligation {obligation_id!r} has no verifier/harness declaration in the plan",
             )
+        verifier_free = policy.get("owning") == VERIFIER_FREE_OWNER
+        if verifier_free and not is_external_evidence_kind(harness):
+            raise ManifestDerivationError(
+                "contradictory-source",
+                f"provided guarantee {obligation_id!r} declares harness {harness!r}, but "
+                "verifier-free cluster owner 'none' requires a descriptor-declared external-* "
+                "evidence harness -- built-in verifier harnesses are refused",
+            )
         if not is_external_evidence_kind(harness):
             _require_match(
                 _HARNESS_RE,
@@ -1862,6 +1905,15 @@ def _derive_provided_guarantees(
                     "evidence kind the project descriptor does not declare in external_evidence; "
                     "declare the tool, pinned version/hash, command, result format, claims and "
                     "closure ceiling there first",
+                )
+            if verifier_free and harness not in external_kinds_for_claim(
+                state.descriptor, VERIFIER_FREE_CLAIM
+            ):
+                raise ManifestDerivationError(
+                    "contradictory-source",
+                    f"external evidence harness {harness!r} for verifier-free guarantee "
+                    f"{obligation_id!r} does not permit {VERIFIER_FREE_CLAIM!r} in its descriptor "
+                    "declaration",
                 )
         elif harness not in ("creusot", "verus") and not _KANI_HARNESS_RE.fullmatch(harness):
             raise ManifestDerivationError(

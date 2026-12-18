@@ -38,7 +38,7 @@
       "properties": {
         "kind": {
           "type": "string",
-          "enum": ["timing-independence", "side-channel-resistance"],
+          "enum": ["timing-independence", "side-channel-resistance", "behavioural-parity"],
           "description": "Non-functional claim vocabulary. Deliberately disjoint from postcondition-holds and callee-precondition-established, so an external observation can never satisfy a deductive requirement by accident."
         },
         "result": {

@@ -60,10 +60,10 @@
           "required": ["default"],
           "additionalProperties": false,
           "properties": {
-            "default": { "type": "string", "enum": ["kani", "creusot", "verus"] },
+            "default": { "type": "string", "enum": ["kani", "creusot", "verus", "none"] },
             "clusters": {
               "type": "object",
-              "additionalProperties": { "type": "string", "enum": ["kani", "creusot", "verus"] }
+              "additionalProperties": { "type": "string", "enum": ["kani", "creusot", "verus", "none"] }
             },
             "supporting": {
               "type": "array",

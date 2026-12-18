@@ -29,7 +29,7 @@ as a declaration about a cluster.
   "work_packages": {{work_packages}},
   "conditions": {
     "single_verifier_system": true,
-    "owning_verifier": "creusot | kani | verus",
+    "owning_verifier": "creusot | kani | verus | none",
     "protocol_class_all_pairwise": true,
     "unresolved_indirect_calls_at_or_above_medium": 0,
     "generic_callees_type_universal_or_creusot_owned": true,
@@ -38,6 +38,13 @@ as a declaration about a cluster.
   }
 }
 ```
+
+`owning_verifier: "none"` is legal only for a verifier-free
+`closure_kind: "partial"` cluster with
+`generic_callees_type_universal_or_creusot_owned: false`; it requires
+external replay evidence in the `behavioural-parity` claim category and an
+accepted degradation record naming `owning_verifier`. Deductive and bounded
+closures always require a real verifier owner.
 
 All seven `conditions` keys are required and `additionalProperties` is
 false inside the block — no aliases, no omissions. Do **not** emit a
@@ -109,8 +116,12 @@ G14 pass until that final check succeeds.
 
 - `single_verifier_system` — one verifier system across the whole closure
   (false is plan.md §3's CG1 case).
-- `owning_verifier` — the cluster's own verifier: `creusot`, `kani` or
-  `verus`, matching the manifests' declared harnesses.
+- `owning_verifier` — the cluster's own verifier: `creusot`, `kani`,
+  `verus`, or `none` for a verifier-free partial/tested cluster backed by
+  external replay evidence and an accepted degradation record naming
+  `owning_verifier` (with `generic_callees_type_universal_or_creusot_owned`
+  false). `none` is never legal for deductive or bounded closure; real
+  verifiers must match the manifests' declared harnesses.
 - `protocol_class_all_pairwise` — every bridge in the closure pairwise.
 - `unresolved_indirect_calls_at_or_above_medium` — the count
   `scripts/gate_r1_g16.py` reports, an integer ≥ 0 (this one is read from

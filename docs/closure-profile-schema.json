@@ -5,6 +5,31 @@
   "description": "plan.md §4's worked example, chainlink #25. One per cluster at specs/_closure/<cluster>.json (workspace-level, like specs/_conflicts/ -- a cluster spans crates by construction). A closure profile is a PER-CLUSTER declared property with a kind; there is deliberately no artifact in this pipeline that asserts closure globally (plan.md §4: 'Never a global pipeline guarantee'), and scripts/gate_g14.py prints per-cluster outcomes only. Two clusters with identical condition bits carry different guarantees, which is what closure_kind exists to keep visible: a Kani-owned cluster is `bounded` and must never read as full closure. Every condition scripts/gate_g14.py can recompute is recomputed and rejected on disagreement in BOTH directions (the same discipline G1b applies to computed eligibility in I) -- a declared condition bit is a claim to check, never an input to trust. The one exception is generic_callees_type_universal_or_creusot_owned (CG3), which needs type information no artifact in this pipeline carries: scripts/gate_g14.py computes it from the cluster's own complete closure/dependency records plus positive Creusot or Verus verifier declarations and evidence in that scope (chainlink #86/#172; per-cluster scope restored in chainlink #213), and when they do not it refuses to take the declaration as verified -- the condition is reported as a capability gap that blocks unless a degradation record (docs/degradation-record-schema.json) names it with a tracking issue, so a false `true` can never pass silently. closure_kind has exactly three values (chainlink #85): the two uniform claims over the whole closure -- `deductive` and `bounded` -- plus `partial`, the declaration of a partially-verified cluster that cannot achieve full deductive closure and must not be forced to round its claim up to `deductive` or down to `bounded`. A cluster that cannot meet its conditions carries a degradation record instead (docs/degradation-record-schema.json), which is a declared state, not a failure. Optional expected_obligations is a human-reviewed exact pin for completeness of the transitive obligation ID set: G14 compares it with manifest-declared provided/required IDs and blocks on either omissions or additions. When absent, G14 reports the scope as unpinned; it never infers intended obligations from verifier files on disk.",
   "type": "object",
   "required": ["schema_version", "cluster", "closure_kind", "work_packages", "conditions", "review"],
+  "allOf": [
+    {
+      "if": {
+        "required": ["conditions"],
+        "properties": {
+          "conditions": {
+            "required": ["owning_verifier"],
+            "properties": { "owning_verifier": { "const": "none" } }
+          }
+        }
+      },
+      "then": {
+        "required": ["closure_kind"],
+        "properties": {
+          "closure_kind": { "const": "partial" },
+          "conditions": {
+            "required": ["generic_callees_type_universal_or_creusot_owned"],
+            "properties": {
+              "generic_callees_type_universal_or_creusot_owned": { "const": false }
+            }
+          }
+        }
+      }
+    }
+  ],
   "additionalProperties": false,
   "properties": {
     "schema_version": { "type": "string", "const": "1.0" },
@@ -132,8 +157,8 @@
         },
         "owning_verifier": {
           "type": "string",
-          "enum": ["creusot", "kani", "verus"],
-          "description": "The verifier system this cluster's closure is owned by. Recomputed from the closure's achieved records; disagreement is rejected."
+          "enum": ["creusot", "kani", "verus", "none"],
+          "description": "The verifier system this cluster's closure is owned by, or 'none' for a verifier-free partial closure backed by replay/external evidence and an accepted degradation record. Recomputed from the closure's achieved records; disagreement is rejected. 'none' is legal only with closure_kind 'partial' and generic_callees_type_universal_or_creusot_owned false; deductive and bounded remain uniform verifier claims."
         },
         "protocol_class_all_pairwise": {
           "type": "boolean",

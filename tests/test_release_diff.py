@@ -3264,6 +3264,12 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             observation["exit_code"] = 1
             observation["reported_exit_code"] = 1
 
+        def contradict_candidate_exit(mutation):
+            mutation["projects"][0]["candidate"]["reported_exit_code"] = 1
+
+        def contradict_baseline_exit(mutation):
+            mutation["projects"][0]["baseline"]["reported_exit_code"] = 1
+
         def change_candidate_conditions(mutation):
             mutation["projects"][0]["candidate"]["conditions"] = ["blocking_findings"]
 
@@ -3283,6 +3289,8 @@ class RepoReleaseCorpusTest(unittest.TestCase):
             mutation["projects"][0]["candidate"]["findings"] = [{"severity": "high"}]
 
         mutations = [
+            ("candidate-conflict", contradict_candidate_exit, "candidate.reported_exit_code"),
+            ("baseline-conflict", contradict_baseline_exit, "baseline.reported_exit_code"),
             ("remove-candidate", remove_candidate, "'projects[0].candidate'"),
             ("remove-baseline", remove_baseline, "'projects[0].baseline'"),
             (

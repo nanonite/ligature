@@ -604,6 +604,12 @@ def _validate_observation(index: int, label: str, project: Mapping) -> None:
                 f"release_diff report field '{path}.{field}' must be an integer, got "
                 f"{_json_type_name(value)}"
             )
+    if observation["reported_exit_code"] != observation["exit_code"]:
+        raise CorpusError(
+            f"release_diff report field '{path}.reported_exit_code' "
+            f"({observation['reported_exit_code']}) disagrees with "
+            f"'{path}.exit_code' ({observation['exit_code']})"
+        )
     conditions = _require_report_key(observation, "conditions", f"{path}.conditions")
     if not isinstance(conditions, list):
         raise CorpusError(

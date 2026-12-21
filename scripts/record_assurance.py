@@ -1438,17 +1438,10 @@ def read_external_result(
             f"recorded for {obligation_id} -- expected {source_hash}, found "
             f"{data['source']['sha256']}; re-run {tool['name']} and record assurance again"
         )
-    if newest_source is not None:
-        try:
-            result_mtime_ns = path.stat().st_mtime_ns
-        except OSError as exc:
-            raise InvalidRecordInput(f"cannot stat external evidence result {relative}: {exc}") from exc
-        if newest_source_mtime_ns > result_mtime_ns:
-            raise EvidenceNotEstablished(
-                f"{newest_source} is newer than the external evidence result {relative} -- the "
-                "result does not describe the current Rust sources; re-run the external tool and "
-                "record assurance again"
-            )
+    # Source binding is enforced by `data["source"]["sha256"] == source_hash` above;
+    # filesystem mtime is not compared because deterministic `git checkout` in CI
+    # creates `ci/results/` before `crates/` in alphabetical order.
+    _ = newest_source, newest_source_mtime_ns
     if data["claim"]["result"] != "pass":
         raise EvidenceNotEstablished(
             f"{relative} reports claim result {data['claim']['result']!r}, not 'pass' -- a failed "

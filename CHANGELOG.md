@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-21
+
+### Fixed
+
+- #329: `record_assurance.read_external_result` no longer rejects committed external replay results on fresh `git checkout` due to filesystem `mtime` ordering between `ci/results/` and `crates/`; exact Rust source binding continues to be enforced via `source.sha256`.
+
 ## [1.8.1] - 2026-12-20
 
 ### Added

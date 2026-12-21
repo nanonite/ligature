@@ -1,17 +1,17 @@
 {
   "allowlist": {
-    "path": "/home/goya/agent-workspace/ligature-workspace/release-diff-corpus-allowlist.json",
+    "path": "release-diff-corpus-allowlist.json",
     "sha256": "sha256:fff69941faccb2ce438f1c81c319d13b9ccde9c4a67fe54270b9624767262263"
   },
   "baseline": {
-    "bundle": "/home/goya/agent-workspace/ligature-workspace/releases/v1.8.0/ligature.pyz",
+    "bundle": "releases/v1.8.0/ligature.pyz",
     "content_hash": "sha256:549265db7608186ad0a80b070711abb8cada87f9024d855affc9afb773218b7c",
     "no_revalidate_supported": true,
     "sha256": "sha256:2a4362e2e5f97a435d3305174b665bae85a6d07ff33e2bf8a47e1c6b9081e5db",
     "version": "1.8.0"
   },
   "candidate": {
-    "bundle": "/home/goya/agent-workspace/ligature-workspace/dist/ligature.pyz",
+    "bundle": "releases/v1.8.1/ligature.pyz",
     "content_hash": "sha256:bdd66ddc5ac3629707977e4d46033d7a9de8f841e5bc80fbcd7ab22e7307080f",
     "no_revalidate_supported": true,
     "sha256": "sha256:15723cb88d52ed7493a02d142d97c27d4ca6727168740ceb7eb2ec3172dd63c2",

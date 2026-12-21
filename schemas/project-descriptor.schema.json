@@ -129,14 +129,14 @@
       "additionalProperties": false,
       "properties": {
         "default": {
-          "$ref": "#/$defs/verifier",
-          "description": "The verifier for every cluster not listed under 'clusters'. Required: without it no cluster has an owner."
+          "$ref": "#/$defs/verifier_owner",
+          "description": "The verifier for every cluster not listed under 'clusters', or 'none' for a verifier-free partial/tested cluster backed by replay/external evidence and an accepted degradation record. Required: without it no cluster has an owner."
         },
         "clusters": {
           "type": "object",
-          "description": "Per-cluster verifier overrides, keyed by cluster name -- the documented home for what used to be arbitrary sibling keys of 'default' (chainlink #104). A cluster not listed here uses 'default'; a key that names no cluster in the workspace is simply never read, which is why the key pattern below is enforced rather than left to convention. Optional and absent by default: a single-verifier project declares only 'default'.",
+          "description": "Per-cluster verifier overrides, keyed by cluster name -- the documented home for what used to be arbitrary sibling keys of 'default' (chainlink #104). A cluster not listed here uses 'default'; a key that names no cluster in the workspace is simply never read, which is why the key pattern below is enforced rather than left to convention. Optional and absent by default: a single-verifier project declares only 'default'. Values use the verifier_owner vocabulary, including 'none' for a verifier-free partial/tested cluster.",
           "additionalProperties": {
-            "$ref": "#/$defs/verifier"
+            "$ref": "#/$defs/verifier_owner"
           },
           "propertyNames": {
             "$ref": "#/$defs/cluster_name"
@@ -465,10 +465,11 @@
             "type": "string",
             "enum": [
               "timing-independence",
-              "side-channel-resistance"
+              "side-channel-resistance",
+              "behavioural-parity"
             ]
           },
-          "description": "Non-functional claims this tool is allowed to establish. The vocabulary is disjoint from callee-precondition-established/postcondition-holds, so external evidence cannot satisfy a deductive requirement even if a requirement accidentally lists the external evidence kind."
+          "description": "Non-functional claims this tool is allowed to establish. The vocabulary is disjoint from callee-precondition-established/postcondition-holds, so external evidence cannot satisfy a deductive requirement even if a requirement accidentally lists the external evidence kind. 'behavioural-parity' is the observational replay claim a verifier-free partial/tested cluster requires."
         },
         "closure_ceiling": {
           "type": "string",
@@ -488,6 +489,16 @@
         "verus"
       ],
       "description": "The verifier systems this pipeline dispatches to: 'creusot' (deductive verification for Rust), 'verus' (deductive verification for Rust), 'kani' (model checking for Rust). Case-sensitive, exact match -- no composition ('verus+kani' is not a value; declare a second verifier under verifier_policy.supporting), no whitespace tolerance."
+    },
+    "verifier_owner": {
+      "type": "string",
+      "enum": [
+        "kani",
+        "creusot",
+        "verus",
+        "none"
+      ],
+      "description": "The verifier owner of a cluster: one of the real verifier systems, or 'none' for a verifier-free partial/tested cluster backed by external replay evidence and an accepted degradation record. 'none' is not a dispatchable verifier, so supporting verifiers and toolchains keep the real-verifier enum."
     },
     "review": {
       "type": "object",

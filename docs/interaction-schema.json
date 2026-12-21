@@ -127,7 +127,8 @@
               "callee-precondition-established",
               "postcondition-holds",
               "timing-independence",
-              "side-channel-resistance"
+              "side-channel-resistance",
+              "behavioural-parity"
             ]
           },
           "description": "Claims the provider must establish. The non-functional claims (chainlink #171) are disjoint from the two deductive claims, so external evidence can never satisfy a postcondition-holds requirement by accident, and a deductive record can never satisfy a timing-independent requirement."

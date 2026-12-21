@@ -1,0 +1,30 @@
+Ligature licensing terms
+
+Required Notice: Copyright (c) 2026 Roger
+
+Software
+--------
+Ligature's original software, including source code, executable bundles,
+scripts, tests, schemas and software templates, is licensed under the
+PolyForm Noncommercial License 1.0.0.
+See LICENSES/PolyForm-Noncommercial-1.0.0.txt.
+
+Documentation and content
+-------------------------
+Ligature's original documentation, prose, prompts, illustrations and
+datasets, to the extent protected by copyright or database rights, are
+licensed under Creative Commons Attribution-NonCommercial 4.0 International
+(CC BY-NC 4.0). Code examples follow the software license above.
+See LICENSES/CC-BY-NC-4.0.txt or https://creativecommons.org/licenses/by-nc/4.0/.
+
+For attribution, credit Roger and Ligature, link to
+https://github.com/nanonite/ligature and the applicable license, and
+identify any changes.
+
+Scope
+-----
+These terms apply to the project owner's material in this distribution.
+Third-party materials, including vendor/concept-to-code, retain their own
+terms. Licenses already granted for earlier distributions remain in effect.
+
+For uses outside these grants, see COMMERCIAL-LICENSING.md.

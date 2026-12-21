@@ -305,7 +305,8 @@
         "callee-precondition-established",
         "postcondition-holds",
         "timing-independence",
-        "side-channel-resistance"
+        "side-channel-resistance",
+        "behavioural-parity"
       ]
     },
     "evidence_kind": {

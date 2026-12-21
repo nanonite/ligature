@@ -54,7 +54,7 @@
     "ceiling": {
       "type": "string",
       "enum": ["documented", "tested", "harness-tested", "assumed", "per-instantiation", "human-risk-acceptance"],
-      "description": "The strongest thing this cluster may claim while degraded, from plan.md §3's Ceiling column and §8.1's vocabulary. CG1 (cross-verifier composition) is `harness-tested`; CG3 (generics under Kani) is `per-instantiation`; CG5 (non-falsifiable assumptions) is `human-risk-acceptance`. These are not synonyms: `per-instantiation` is CG3's explicit type-quantification limit and a CG3 record must use it; `harness-tested` is CG1's evidence-method ceiling and does not name that limit. Never a verification-method value -- a ceiling is a limit on the claim, not a claim to have run something."
+      "description": "The strongest thing this cluster may claim while degraded, from plan.md §3's Ceiling column and §8.1's vocabulary. CG1 (cross-verifier composition) is `harness-tested`; CG3 (generics under Kani) is `per-instantiation`; CG5 (non-falsifiable assumptions) is `human-risk-acceptance`. These are not synonyms: `per-instantiation` is CG3's explicit type-quantification limit and a CG3 record must use it; `harness-tested` is CG1's evidence-method ceiling and does not name that limit. A verifier-free record names `owning_verifier` and uses only `tested`, `documented`, or `assumed`; it may never claim `harness-tested`, `per-instantiation`, or `human-risk-acceptance`. Never a verification-method value -- a ceiling is a limit on the claim, not a claim to have run something."
     },
     "capability_gap": {
       "type": "string",

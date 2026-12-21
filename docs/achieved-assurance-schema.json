@@ -22,7 +22,8 @@
             "callee-precondition-established",
             "postcondition-holds",
             "timing-independence",
-            "side-channel-resistance"
+            "side-channel-resistance",
+            "behavioural-parity"
           ],
           "description": "Claim category. The non-functional claims (chainlink #171) are disjoint from the deductive claims: satisfies() compares this value exactly against required_profile.required_claims, so external timing/side-channel evidence can never stand in for a postcondition-holds claim."
         },

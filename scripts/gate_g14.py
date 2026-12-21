@@ -196,6 +196,10 @@ from validate_closure import (
 from validate_work_package import (
     load_validator as load_work_package_validator,  # noqa: E402
 )
+from verifier_policy import (  # noqa: E402
+    VERIFIER_FREE_CLAIM,
+    VERIFIER_FREE_OWNER,
+)
 
 DOCS = resources.resource_path("docs")
 ASSURANCE_REPORT_SCHEMA_PATH = DOCS / "assurance-report-schema.json"
@@ -2996,6 +3000,8 @@ def recompute_conditions(
     }
     if len(verifiers) == 1:
         computed["owning_verifier"] = next(iter(verifiers))
+    elif not verifiers and kinds:
+        computed["owning_verifier"] = VERIFIER_FREE_OWNER
     if unresolved_at_or_above_medium_count is not None:
         computed["unresolved_indirect_calls_at_or_above_medium"] = unresolved_at_or_above_medium_count
     verifiable, reason = generic_callees_verification(closure, reports, manifests, workspace)
@@ -3056,6 +3062,28 @@ def check_closure_kind(profile: dict, computed: dict) -> list[Finding]:
     kinds = set(computed.get("_evidence_kinds") or [])
     external_kinds = sorted(kind for kind in kinds if is_external_evidence_kind(kind))
     findings: list[Finding] = []
+    declared_owner = (profile.get("conditions") or {}).get("owning_verifier")
+    if declared_owner == VERIFIER_FREE_OWNER and profile["closure_kind"] != "partial":
+        findings.append(
+            Finding(
+                "G17", profile["cluster"],
+                f"conditions.owning_verifier is 'none' but closure_kind is "
+                f"{profile['closure_kind']!r} -- a verifier-free closure is only ever partial "
+                "(deductive/bounded require a verifier owner)",
+            )
+        )
+    non_external_kinds = sorted(
+        kind for kind in kinds if not is_external_evidence_kind(kind)
+    )
+    if declared_owner == VERIFIER_FREE_OWNER and non_external_kinds:
+        findings.append(
+            Finding(
+                "G17", profile["cluster"],
+                f"closure profile declares owning_verifier 'none' but the closure contains "
+                f"verifier evidence {non_external_kinds!r} -- a verifier-free profile cannot "
+                "rest on verifier-owned records",
+            )
+        )
     if external_kinds and profile["closure_kind"] in ("deductive", "bounded"):
         findings.append(
             Finding(
@@ -4138,6 +4166,38 @@ def gate_cluster(
     )
     findings.extend(check_declared_conditions(profile, computed))
     findings.extend(check_closure_kind(profile, computed))
+    if profile["conditions"].get("owning_verifier") == VERIFIER_FREE_OWNER:
+        for work_package in closure.work_packages:
+            report = reports.get(work_package)
+            if report is None:
+                continue
+            for bridge_entry in report["bridge_records"]:
+                bridge_id = bridge_entry.get("bridge_id") or "?"
+                findings.append(
+                    Finding(
+                        "G14", f"{work_package}:{bridge_id}",
+                        "verifier-free partial/tested closure cannot accept unverified "
+                        "bridge_records; external replay evidence must be bound through "
+                        "obligation_records",
+                    )
+                )
+            for entry in report["obligation_records"]:
+                label = entry.get("obligation_id") or "?"
+                record = entry.get("record")
+                claim = (
+                    ((record.get("claim") or {}).get("kind"))
+                    if isinstance(record, dict)
+                    else None
+                )
+                if claim != VERIFIER_FREE_CLAIM:
+                    findings.append(
+                        Finding(
+                            "G14", f"{work_package}:{label}",
+                            f"claimed {claim!r}, but a verifier-free partial/tested closure "
+                            f"requires {VERIFIER_FREE_CLAIM!r} replay evidence; deductive, "
+                            "timing or other claims cannot stand in for tested behavioural parity",
+                        )
+                    )
 
     # The conditions the gate could not compute, and the ones that
     # compute to a failing value, become their own findings -- tagged, so
@@ -4197,7 +4257,40 @@ def gate_cluster(
     # only this gate can see that, because profile and record alone can
     # never tell an unverifiable declaration from a verified one.
     generic_declared = profile["conditions"][GENERIC_CALLEES_CONDITION]
-    if GENERIC_CALLEES_CONDITION in computed:
+    verifier_free = profile["conditions"].get("owning_verifier") == VERIFIER_FREE_OWNER
+    if verifier_free:
+        # Verifier-free partial closure: ownership is the tracked gap. The
+        # closure makes no CG3 claim, so the CG3 verification/requirement
+        # block is skipped entirely and a degradation record naming CG3
+        # beside this profile is stale.
+        if not computed.get("_evidence_kinds"):
+            findings.append(
+                Finding(
+                    "G14", cluster,
+                    "verifier-free closure has no recorded replay/external evidence -- a tested "
+                    "partial profile requires evidence records whose results G14 can re-read",
+                )
+            )
+        if degradation_record is not None and GENERIC_CALLEES_CONDITION in degradation_record["failed_conditions"]:
+            findings.append(
+                Finding(
+                    "G14", cluster,
+                    "a verifier-free closure makes no CG3 claim, but its degradation record "
+                    f"names {GENERIC_CALLEES_CONDITION!r} in failed_conditions -- remove the "
+                    "stale CG3 condition and re-ratify the record",
+                )
+            )
+        findings.append(
+            Finding(
+                "G14", cluster,
+                "the closure has no owning verifier (owning_verifier='none') -- a verifier-free "
+                "partial closure may claim only replay/external tested evidence, never deductive "
+                "or bounded closure, and is released only under an accepted degradation record "
+                "whose ceiling is tested, documented or assumed",
+                condition="owning_verifier",
+            )
+        )
+    elif GENERIC_CALLEES_CONDITION in computed:
         if generic_declared is True:
             findings.append(
                 Finding(

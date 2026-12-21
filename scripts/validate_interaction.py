@@ -91,8 +91,11 @@ from scan_summary import pass_line  # noqa: E402
 from validate_evidence import valid_evidence_ids  # noqa: E402
 from verifier_policy import (  # noqa: E402
     VERIFIER_EVIDENCE_KIND,
+    VERIFIER_FREE_CLAIM,
+    VERIFIER_FREE_OWNER,
     assurance_policy_mismatches,
     policy_for_cluster,
+    unsupported_assurance_claims,
     verifier_is_declared,
 )
 
@@ -441,11 +444,18 @@ def check_verifier_policy(
             unsupported, owner_missing = assurance_policy_mismatches(assurance, callee_policy)
             obligation = reliance.get("obligation_id", "(unknown obligation)")
             allowed_verifiers = sorted({callee_policy["owning"], *callee_policy["supporting"]})
-            allowed_kinds = sorted({
-                VERIFIER_EVIDENCE_KIND[verifier]
-                for verifier in allowed_verifiers
-                if verifier in VERIFIER_EVIDENCE_KIND
-            } | set(callee_policy.get("external_kinds") or ()))
+            if callee_policy["owning"] == VERIFIER_FREE_OWNER:
+                allowed_kinds = sorted({
+                    kind
+                    for kind, claims in (callee_policy.get("external_claims") or {}).items()
+                    if VERIFIER_FREE_CLAIM in claims
+                })
+            else:
+                allowed_kinds = sorted({
+                    VERIFIER_EVIDENCE_KIND[verifier]
+                    for verifier in allowed_verifiers
+                    if verifier in VERIFIER_EVIDENCE_KIND
+                } | set(callee_policy.get("external_kinds") or ()))
             accepted = sorted(set(assurance.get("accepted_evidence_kinds") or ()))
             if unsupported:
                 findings.append(Finding(
@@ -458,12 +468,29 @@ def check_verifier_policy(
                 ))
             owner_kind = VERIFIER_EVIDENCE_KIND.get(callee_policy["owning"])
             if owner_missing:
-                findings.append(Finding(
-                    "G2-policy", path,
-                    f"reliance {obligation!r} accepts {accepted!r} but omits owning verifier evidence "
-                    f"kind {owner_kind!r} for callee cluster {callee_policy['owning']!r}; a supporting "
-                    "verifier is additional evidence and cannot replace the declared owner",
-                ))
+                if callee_policy["owning"] == VERIFIER_FREE_OWNER:
+                    unsupported_claims = unsupported_assurance_claims(
+                        assurance, callee_policy
+                    )
+                    findings.append(Finding(
+                        "G2-policy", path,
+                        f"reliance {obligation!r} is for a verifier-free cluster "
+                        f"(owning_verifier='none') and must require "
+                        f"{VERIFIER_FREE_CLAIM!r} replay evidence only; found required_claims "
+                        f"{list(assurance.get('required_claims') or ())!r}"
+                        + (
+                            f" with unsupported claims {unsupported_claims!r}"
+                            if unsupported_claims
+                            else ""
+                        ),
+                    ))
+                else:
+                    findings.append(Finding(
+                        "G2-policy", path,
+                        f"reliance {obligation!r} accepts {accepted!r} but omits owning verifier evidence "
+                        f"kind {owner_kind!r} for callee cluster {callee_policy['owning']!r}; a supporting "
+                        "verifier is additional evidence and cannot replace the declared owner",
+                    ))
 
     caller_pair = resolved.get("caller")
     callee_pair = resolved.get("callee")

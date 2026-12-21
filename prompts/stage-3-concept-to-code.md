@@ -21,7 +21,7 @@ an empty spec.
   "kind": "struct | trait | enum",
   "cluster": "<kebab-case cluster name>",
   "english_description": "<restricted-English description, min 20 chars>",
-  "verifier": "kani | creusot | verus",
+  "verifier": "kani | creusot | verus | none",
   "queries": [
     {
       "english": "<restricted-English question, min 10 chars>",
@@ -83,7 +83,7 @@ attaches it, after a human reviewer signs off.
 - `{{concept}}` — the PascalCase concept name.
 - `{{cluster}}` — the kebab-case domain cluster that groups related
   concepts (e.g. `parsing`, `data-model`, `numeric-kernel`).
-- `{{verifier}}` — the verifier target: `kani`, `creusot`, or `verus`.
+- `{{verifier}}` — the verifier target: `kani`, `creusot`, `verus`, or `none` (verifier-free partial/tested cluster).
 - `{{source_material}}` — the code, comment, test, requirement doc, or
   observed-behavior trace this concept is drawn from.
 - Re-entry only (plan.md §6 diagram: change requests/drift findings route
@@ -107,9 +107,10 @@ Given the source material, draft the concept specification for
 
 ### 2. `verifier`
 
-One of `kani`, `creusot`, or `verus` — the verifier target used when
-generated stubs are checked. Every concept in a cluster must declare the
-same verifier.
+One of `kani`, `creusot`, `verus`, or `none` — the verifier target used when
+generated stubs are checked (`none` is only for verifier-free partial/tested
+clusters backed by external replay evidence). Every concept in a cluster must
+declare the same verifier.
 
 ### 3. `queries` and `commands`
 

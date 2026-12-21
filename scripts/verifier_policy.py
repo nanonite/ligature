@@ -14,7 +14,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from external_evidence import DEDUCTIVE_CLAIM_KINDS, external_kinds
+from external_evidence import (
+    DEDUCTIVE_CLAIM_KINDS,
+    declarations_by_kind,
+    external_kinds,
+)
 
 VERIFIER_EVIDENCE_KIND = {
     "kani": "kani-bounded-model-check",
@@ -22,11 +26,16 @@ VERIFIER_EVIDENCE_KIND = {
     "verus": "verus-deductive-check",
 }
 
+VERIFIER_FREE_OWNER = "none"
+VERIFIER_FREE_CLAIM = "behavioural-parity"
+VERIFIER_FREE_CEILINGS = frozenset({"tested", "documented", "assumed"})
+
 
 def policy_for_cluster(descriptor: Mapping, cluster: str) -> dict:
     policy = descriptor.get("verifier_policy") or {}
     owning = (policy.get("clusters") or {}).get(cluster, policy.get("default"))
     supporting = tuple(policy.get("supporting") or ())
+    declarations = declarations_by_kind(descriptor)
     return {
         "owning": owning,
         "supporting": supporting,
@@ -34,7 +43,29 @@ def policy_for_cluster(descriptor: Mapping, cluster: str) -> dict:
         # tool that establishes a timing property may support any cluster
         # that explicitly names its kind in a reliance.
         "external_kinds": tuple(sorted(external_kinds(descriptor))),
+        "external_claims": {
+            kind: tuple(declaration.get("claims") or ())
+            for kind, declaration in declarations.items()
+        },
     }
+
+
+def unsupported_assurance_claims(assurance: Mapping, policy: Mapping) -> list[str]:
+    """Claims a verifier-free owner can never establish (fail closed).
+
+    Real verifier owners carry the existing deductive claim vocabulary;
+    only a verifier-free cluster restricts required_claims to the
+    observational behavioural-parity reply category.
+    """
+    if policy.get("owning") != VERIFIER_FREE_OWNER:
+        return []
+    return sorted(
+        {
+            claim
+            for claim in (assurance.get("required_claims") or ())
+            if claim != VERIFIER_FREE_CLAIM
+        }
+    )
 
 
 def assurance_policy_mismatches(assurance: Mapping, policy: Mapping) -> tuple[list[str], bool]:
@@ -50,19 +81,37 @@ def assurance_policy_mismatches(assurance: Mapping, policy: Mapping) -> tuple[li
     presence check therefore applies only to requirements whose claim
     vocabulary is deductive. A purely non-functional requirement (for
     example timing-independence) may intentionally accept only its external
-    kind.
+    kind. A verifier-free owner (`none`) is special: it never requires a
+    built-in owner evidence kind, but it admits only declared external
+    evidence and the behavioural-parity claim; deductive or any other claim
+    fails closed as missing owner evidence.
     """
-    allowed_verifiers = {policy.get("owning"), *(policy.get("supporting") or ())}
-    allowed_kinds = {
-        VERIFIER_EVIDENCE_KIND[verifier]
-        for verifier in allowed_verifiers
-        if verifier in VERIFIER_EVIDENCE_KIND
-    }
-    allowed_kinds.update(policy.get("external_kinds") or ())
+    owning = str(policy.get("owning"))
+    if owning == VERIFIER_FREE_OWNER:
+        allowed_kinds = {
+            kind
+            for kind, claims in (policy.get("external_claims") or {}).items()
+            if VERIFIER_FREE_CLAIM in claims
+        }
+    else:
+        allowed_verifiers = {policy.get("owning"), *(policy.get("supporting") or ())}
+        allowed_kinds = {
+            VERIFIER_EVIDENCE_KIND[verifier]
+            for verifier in allowed_verifiers
+            if verifier in VERIFIER_EVIDENCE_KIND
+        }
+        allowed_kinds.update(policy.get("external_kinds") or ())
     kinds = list(assurance.get("accepted_evidence_kinds") or ())
     unexpected = sorted({kind for kind in kinds if kind not in allowed_kinds})
-    owning_kind = VERIFIER_EVIDENCE_KIND.get(str(policy.get("owning")))
     required_claims = list(assurance.get("required_claims") or ())
+    if owning == VERIFIER_FREE_OWNER:
+        owner_missing = (
+            not required_claims
+            or VERIFIER_FREE_CLAIM not in required_claims
+            or bool(unsupported_assurance_claims(assurance, policy))
+        )
+        return unexpected, owner_missing
+    owning_kind = VERIFIER_EVIDENCE_KIND.get(owning)
     claims_require_owner = (
         not required_claims
         or any(claim in DEDUCTIVE_CLAIM_KINDS for claim in required_claims)
@@ -76,4 +125,8 @@ def assurance_policy_mismatches(assurance: Mapping, policy: Mapping) -> tuple[li
 
 
 def verifier_is_declared(verifier: str, policy: Mapping) -> bool:
+    if verifier == VERIFIER_FREE_OWNER:
+        return policy.get("owning") == VERIFIER_FREE_OWNER
+    if policy.get("owning") == VERIFIER_FREE_OWNER:
+        return False
     return verifier in {policy.get("owning"), *(policy.get("supporting") or ())}

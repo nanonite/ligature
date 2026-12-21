@@ -86,8 +86,9 @@ in `evidence.scope`.
 
 The closure consequence is explicit:
 
-- an external record has a non-functional claim (`timing-independence` or
-  `side-channel-resistance`) that is disjoint from `postcondition-holds` and
+- an external record has a non-functional/observational claim
+  (`timing-independence`, `side-channel-resistance`, or `behavioural-parity`)
+  that is disjoint from `postcondition-holds` and
   `callee-precondition-established`; `satisfies()` compares claim kinds
   exactly, so an external observation can never satisfy a deductive
   requirement by accident;
@@ -96,6 +97,13 @@ The closure consequence is explicit:
   `closure_kind: deductive` or `closure_kind: bounded`; G14 blocks those and
   points at `closure_kind: partial`, the honest declaration of a partially
   verified cluster.
+- A verifier-free partial/tested cluster (`owning_verifier: none`) requires
+  every achieved record to be external evidence with claim kind
+  `behavioural-parity`, plus an accepted, human-ratified degradation record
+  naming `owning_verifier` under ceiling `tested`, `documented`, or
+  `assumed`. G14 reports such a cluster as `degraded`, never `closes`;
+  deductive/bounded declarations, built-in verifier evidence, and timing or
+  side-channel records are refused.
 
 The extension point can therefore add a tool without widening the first-class
 vocabulary or weakening what a deductive kind means. Promoting a tool to

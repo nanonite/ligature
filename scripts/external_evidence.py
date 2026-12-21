@@ -24,13 +24,15 @@ This module is the shared, deliberately small extension point:
   against.
 
 The claim vocabulary is disjoint from the deductive claims on purpose.  A
-``timing-independence`` or ``side-channel-resistance`` claim can never
-satisfy a requirement that asks for ``postcondition-holds`` because
-``satisfies()`` compares the claim kind exactly and the two vocabularies do
-not overlap.  External evidence is likewise never promoted to a deductive or
-bounded closure kind: G14 refuses those declared kinds when any external
-evidence participates in the closure and points at the honest ``partial``
-kind instead.
+``timing-independence``, ``side-channel-resistance`` or
+``behavioural-parity`` claim can never satisfy a requirement that asks for
+``postcondition-holds`` because ``satisfies()`` compares the claim kind
+exactly and the two vocabularies do not overlap.  External evidence is
+likewise never promoted to a deductive or bounded closure kind: G14 refuses
+those declared kinds when any external evidence participates in the closure
+and points at the honest ``partial`` kind instead.  A verifier-free
+partial/tested cluster uses the observational ``behavioural-parity`` replay
+claim together with an accepted degradation record naming the absent owner.
 
 This module owns declarations and the result schema only.  Reading a result
 belongs to ``record_assurance`` / ``gate_g14`` because those readers already
@@ -52,11 +54,13 @@ EXTERNAL_KIND_PATTERN = r"^external-[a-z0-9]+(?:-[a-z0-9]+)*$"
 EXTERNAL_KIND_RE = re.compile(EXTERNAL_KIND_PATTERN)
 
 #: Claims a project may attach to an external evidence declaration.  These
-#: are non-functional properties, deliberately disjoint from the deductive
-#: claims below.
+#: are non-functional/observational properties, deliberately disjoint from
+#: the deductive claims below; behavioural-parity is the replay observation a
+#: verifier-free partial/tested cluster requires.
 EXTERNAL_CLAIM_KINDS = (
     "timing-independence",
     "side-channel-resistance",
+    "behavioural-parity",
 )
 
 #: The claims a first-class verifier establishes.  Kept here so policy code
@@ -122,6 +126,17 @@ def external_kinds(descriptor: object) -> set[str]:
 
 def declaration_for(descriptor: object, kind: str) -> dict | None:
     return declarations_by_kind(descriptor).get(kind)
+
+
+def external_kinds_for_claim(descriptor: object, claim: str) -> tuple[str, ...]:
+    """Declared external kinds whose descriptor entry permits ``claim``."""
+    return tuple(
+        sorted(
+            kind
+            for kind, declaration in declarations_by_kind(descriptor).items()
+            if claim in (declaration.get("claims") or ())
+        )
+    )
 
 
 def declaration_diagnostics(descriptor: object) -> list[str]:

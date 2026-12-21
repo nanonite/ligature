@@ -1401,6 +1401,11 @@
       "disposition": "test-only"
     },
     {
+      "path": "tests/test_g14_ownership.py",
+      "kind": "unit",
+      "disposition": "test-only"
+    },
+    {
       "path": "tests/test_gate_g18.py",
       "kind": "unit",
       "disposition": "test-only"
@@ -1927,11 +1932,11 @@
       "excluded": 3,
       "documentation": 18,
       "installed-template": 4,
-      "test-only": 99,
+      "test-only": 100,
       "vendored-runtime": 1
     },
-    "total_entries": 261,
-    "test_count": 82,
+    "total_entries": 262,
+    "test_count": 83,
     "registered_cli_command_count": 69
   },
   "documentation_and_templates": [

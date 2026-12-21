@@ -1,0 +1,562 @@
+{
+  "artifact": "ligature.pyz",
+  "artifact_sha256": "sha256:a7087689f3e069f8ce1572c7f1c10f64433b42f19961b00d7ea44ef147842826",
+  "build_command": "python3 scripts/build_zipapp.py --out <dir>",
+  "bundle_file_count": 175,
+  "bundle_manifest_derivation": "docs/implementation-inventory.json dispositions runtime-required, installed-template, and required_at_runtime vendored assets; python modules flagged installed_by_init also ship a second copy under ligature_data/<path> for `init` to copy into a target repo",
+  "bundled_schemas": {
+    "docs/acceptance-approval-schema.json": "1.0",
+    "docs/acceptance-policy-schema.json": "1.0",
+    "docs/achieved-assurance-schema.json": "1.0",
+    "docs/agent-registration-schema.json": "1.0",
+    "docs/assumption-registry-schema.json": "1.0",
+    "docs/assurance-report-schema.json": "1.0",
+    "docs/boundary-contract-schema.json": "1.0",
+    "docs/bridge-check-schema.json": "1.0",
+    "docs/bridge-schema.json": "1.0",
+    "docs/callsite-schema.json": "unknown",
+    "docs/cargo-profile-audit-schema.json": "1.0",
+    "docs/cargo-verus-profile-audit-schema.json": "1.0",
+    "docs/closure-profile-schema.json": "1.0",
+    "docs/concept-to-code-constraint-id-schema.json": "unknown",
+    "docs/concept-to-code-free-function-operations-schema.json": "unknown",
+    "docs/concept-to-code-witness-required-schema.json": "unknown",
+    "docs/conflict-resolution-schema.json": "1.0",
+    "docs/crate-profile-audit-schema.json": "1.0",
+    "docs/degradation-record-schema.json": "1.0",
+    "docs/evidence-schema.json": "1.0",
+    "docs/exemption-schema.json": "1.0",
+    "docs/external-evidence-result-schema.json": "unknown",
+    "docs/feature-ledger-schema.json": "1.0",
+    "docs/g14-report-schema.json": "unknown",
+    "docs/gold-set-measurement-schema.json": "1.0",
+    "docs/gold-set-schema.json": "1.0",
+    "docs/interaction-schema.json": "1.0",
+    "docs/promotion-receipt-schema.json": "unknown",
+    "docs/protocol-debt-schema.json": "1.0",
+    "docs/r1-g16-report-schema.json": "unknown",
+    "docs/scaffold-receipt-schema.json": "1.0",
+    "docs/scope-reduction-schema.json": "unknown",
+    "docs/scope-result-schema.json": "1.0",
+    "docs/stage-check-schema.json": "1.0",
+    "docs/stage-manifest-schema.json": "1.0",
+    "docs/verification-record-schema.json": "1.0",
+    "docs/verifier-compatibility-matrix-schema.json": "unknown",
+    "docs/verifier-run-export-schema.json": "unknown",
+    "docs/verifier-run-schema.json": "1.0",
+    "docs/witness-result-schema.json": "1.0",
+    "docs/witness-spec-schema.json": "1.0",
+    "docs/work-package-generation-audit-schema.json": "1.0",
+    "docs/work-package-manifest-schema.json": "unknown",
+    "docs/write-grant-schema.json": "1.0",
+    "schemas/consolidated-check.schema.json": "1.0",
+    "schemas/project-descriptor.schema.json": "1.0",
+    "schemas/project-state.schema.json": "1.1",
+    "vendor/concept-to-code/schemas/spec.schema.json": "1.0"
+  },
+  "content_hash": "sha256:873f3d61c412f418cf3759ff0ec4be70520909047433490adb4204b21a110473",
+  "product_name": "ligature",
+  "product_version": "1.8.2",
+  "provenance_version": "1.0",
+  "required_python": "3.10",
+  "runtime_contract": "zipapp targeting a system Python interpreter",
+  "source_commit": "3ba0b0c9c50ffd1684570dbbcc5f2eebf17ec428",
+  "source_dirty": false,
+  "third_party_notices": "THIRD_PARTY_NOTICES.txt",
+  "verifier_compatibility_matrix": {
+    "entries": [
+      {
+        "binary_sha256": null,
+        "compatibility": {
+          "detail": "cargo-creusot 0.16.0 and creusot-std 0.16.0 are the exact pair measured together in the retained 0.16.0 probe.",
+          "state": "compatible"
+        },
+        "coverage": {
+          "intake": true,
+          "project_level": false,
+          "synthetic": true
+        },
+        "evidence": [
+          {
+            "id": "creusot-0.16-synthetic-probe",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/prove.log",
+            "result_class": "synthetic",
+            "sha256": "sha256:0ea7066efcde4174cd7f95091e45339f67d77297c4fc556cd3bdf2c689926065"
+          },
+          {
+            "id": "creusot-0.16-probe-record",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/probe-result.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:8d3de018e57c0d87b5d9e5083d933d490cc80101654cd6311b638b14958f39d3"
+          },
+          {
+            "id": "creusot-0.16-negative-probe",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/negative-prove.log",
+            "result_class": "synthetic",
+            "sha256": "sha256:73414428f4b5736245949326024c42edf5f0762bfff4705bb03230a6247aea52"
+          },
+          {
+            "id": "creusot-0.16-negative-record",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/negative-probe-result.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:fc6b72c7a27872591e6555007625b8617df70ed58afff2b0abc5590cd6fc6922"
+          },
+          {
+            "id": "creusot-0.16-version",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/creusot-version.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:5e338ade850a4c85e081347da42ae5ada69afb36f5d1f7b56eb83d68274b6865"
+          },
+          {
+            "id": "creusot-0.16-nix-identity",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/nix-path-info.json",
+            "result_class": "intake-only",
+            "sha256": "sha256:2c9db6dacc704ccbedff082e5843045c939048215b4c242a57c9e6ea1542bf0e"
+          },
+          {
+            "id": "creusot-0.16-probe-readme",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/README.md",
+            "result_class": "intake-only",
+            "sha256": "sha256:8622da0c05ca2b55eeff72a8221cb68967c605eec0f45800a8a8dc9fa7176be0"
+          },
+          {
+            "id": "creusot-0.16-reproduce",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/commands.sh",
+            "result_class": "intake-only",
+            "sha256": "sha256:8e348d53b1551e4deb1ed9329c146aeeda39fa4294722b45818a3ddad64bc6c0"
+          },
+          {
+            "id": "creusot-0.16-ligature-e2e",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-end-to-end.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:bacca727a2ce96f012905dc6205b73c8c8e45b95644c748b75796cb4d71fb568"
+          },
+          {
+            "id": "creusot-0.16-ligature-positive-run",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-run-verifier-positive.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:09c323efbbab1677290c90611b3d591a7523ada5422a6a918223e56d97873534"
+          },
+          {
+            "id": "creusot-0.16-ligature-negative-run",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-run-verifier-negative.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:6c1d698506e8ca850ac0dc6267df02d0e9e75557111af1d21ad460e01b75342e"
+          },
+          {
+            "id": "creusot-0.16-ligature-export-check",
+            "path": "docs/verifier-compatibility-evidence/creusot-0.16-probe/ligature-export-check.json",
+            "result_class": "intake-only",
+            "sha256": "sha256:60635c94e837b366c729d0a4363d9d6811e95eef92598e2934f7dfcaf54b08e5"
+          }
+        ],
+        "exclusions": [
+          "The synthetic obligation is not production source proof coverage.",
+          "The retained Nix identity is a local store/source NAR plus the tag's locked flake inputs, not a downstream binary release.",
+          "cvc5 1.4.1 is recorded from its own --version output; the 0.16.0 creusot-setup detector prints a cosmetic \"bad CVC5 version\" banner but the proof still runs."
+        ],
+        "flake_inputs": {
+          "crane": {
+            "locked": {
+              "lastModified": 1794962885,
+              "narHash": "sha256-zrweT2tXbcWiJMACOhOr2eYFJKVa6g59ouRaZ3BS5Do=",
+              "owner": "ipetkov",
+              "repo": "crane",
+              "rev": "95e62def851e9d650f0eab63cb4f59a3306e20bd",
+              "type": "github"
+            },
+            "url": "github:ipetkov/crane"
+          },
+          "flake-parts": {
+            "locked": {
+              "lastModified": 1793576659,
+              "narHash": "sha256-V1h85lUaJBQoHFrB2vpXZOE0Ju1MYSnIpsehoVZYlDo=",
+              "owner": "hercules-ci",
+              "repo": "flake-parts",
+              "rev": "ea2630b7470978622c7689a1ff75d2b389175399",
+              "type": "github"
+            },
+            "url": "github:hercules-ci/flake-parts"
+          },
+          "nixpkgs": {
+            "locked": {
+              "lastModified": 1796009367,
+              "narHash": "sha256-X5tKguttU9qbILXpjtv+DNvmGy9mBEdeSDeMj+dCvcA=",
+              "rev": "8ffbc60b79e394393670d18a3c9a6b3d72aac6eb",
+              "type": "tarball",
+              "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11beta598.8ffbc60b79e3/nixexprs.tar.zst"
+            },
+            "url": "https://releases.nixos.org/nixos/26.11/nixos-26.11beta598.8ffbc60b79e3/nixexprs.tar.zst"
+          },
+          "rust-overlay": {
+            "locked": {
+              "lastModified": 1796037704,
+              "narHash": "sha256-RPXxaeH+QYru3gHcECgrhECLiFpFBjnzrg+/bXbpNQQ=",
+              "owner": "oxalica",
+              "repo": "rust-overlay",
+              "rev": "b444040d9bdb292abbd223922d24d57f7ee8b7cd",
+              "type": "github"
+            },
+            "url": "github:oxalica/rust-overlay"
+          }
+        },
+        "id": "creusot-0.16.0-nightly-2026-10-26-x86_64-linux",
+        "lock_id": "sha256:abbe39a3ff4ae0b4e332f6f16d8fc3432003237816d385ea34c478bda485f07e",
+        "platform": {
+          "architecture": "x86_64",
+          "os": "linux",
+          "target": "x86_64-unknown-linux-gnu"
+        },
+        "primary": {
+          "name": "cargo-creusot",
+          "version": "0.16.0"
+        },
+        "rust": {
+          "commit": "76456a688",
+          "rustc": "1.101.0-nightly",
+          "toolchain": "nightly-2026-10-26"
+        },
+        "selectable": true,
+        "source_identity": "sha256:fd6beafa2e58bd45a37acb8aaf8fd1a01b1df2b87d7a5faac37dcdafc58961ff",
+        "status": "tested",
+        "store": {
+          "creusot_source": {
+            "ca": "fixed:r:sha256:0ymvdi9cfz4fsd667ahbz9rnprdwq3j3ybc5nfxg6hrzmcdyc3ac",
+            "nar_hash": "sha256-TA3mG6s/Q/O6s4UtP+TAvOVrc/oLqmNM0458x1Jsu3o=",
+            "path": "/nix/store/4xs01z9hjc4kxgbn74sxpvgcjzyjvs4v-creusot-source"
+          },
+          "wrapper": {
+            "deriver": "/nix/store/jf80l3w81yj1vw3w27sb9fvls00xjs2c-creusot-wrapped.drv",
+            "nar_hash": "sha256-mism3q3W9keGgmu6H4vaZLylX32WgsOaFrOT7XDDplM=",
+            "path": "/nix/store/3hc4m7904xyyljk1kzgxgciar7mcflv3-creusot-wrapped"
+          }
+        },
+        "supporting_tools": [
+          {
+            "name": "creusot-std",
+            "role": "verifier-std",
+            "version": "0.16.0"
+          },
+          {
+            "name": "why3find",
+            "role": "support",
+            "version": "1.3.0+dev"
+          },
+          {
+            "name": "Alt-Ergo",
+            "role": "solver",
+            "version": "2.6.4"
+          },
+          {
+            "name": "Z3",
+            "role": "solver",
+            "version": "5.3.2"
+          },
+          {
+            "name": "cvc4",
+            "role": "solver",
+            "version": "1.8"
+          },
+          {
+            "name": "cvc5",
+            "role": "solver",
+            "version": "1.4.1"
+          },
+          {
+            "name": "Colibri2",
+            "role": "solver",
+            "version": "0.7.1"
+          }
+        ],
+        "verifier": "creusot"
+      },
+      {
+        "binary_sha256": null,
+        "compatibility": null,
+        "coverage": {
+          "intake": true,
+          "project_level": false,
+          "synthetic": true
+        },
+        "evidence": [
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-positive-json",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stdout.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:3a98ebe0f620279e7efe1b14923c4fd25abe56dfc12bfb3148cf0e382ff27cab"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-negative-json",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stdout.json",
+            "result_class": "synthetic",
+            "sha256": "sha256:eed1f6a902423f4f7731ce42a5208b886bba7a77f42d9a8cf27aee37758f6920"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-negative-stderr",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/negative.stderr.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:0802702f75750a991cdbed30c7ea8b39158ddb55cd7b4cf63ef9852d9a695020"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-versions",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/versions.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:3f2666124c222e41521d28166916a9ad6c708518f85fcaaf81e3f2d5a9513c0c"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-upstream-pins",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/upstream-pins.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:fda548b59ff17aedd8efa09e649e9636f4ecf69f5cc13ab63469331265f919a3"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-readme",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/README.md",
+            "result_class": "intake-only",
+            "sha256": "sha256:718b84c7ce9bbb267618373b7978e9ba05f6cb6e9fd00279657ee88ef4bb52ec"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-probe-source",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/probe.rs",
+            "result_class": "synthetic",
+            "sha256": "sha256:5d2e59a602212578724a01874108dadf8ba1b69a153f2cf753634e2e1ae35778"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-positive-stderr",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/positive.stderr.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:d26d1152d81a5c0784aa2cefce1d39c8999e4e68ebad1aeef81ea6e23c0bbddc"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-ligature-e2e",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-end-to-end.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:ef8d8470efc2a52b6d00902a791d496c29f8a36cbe20870789c110eff4fd7d2e"
+          },
+          {
+            "id": "verus-0.2026.12.06.d8ac11a-ligature-surfaces",
+            "path": "docs/verifier-compatibility-evidence/verus-0.2026.12.06.d8ac11a-probe/ligature-surfaces.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:87ef5d2c0fc5fb6a9b5d518e3c7dab7bcb78357d4591a83e2c982ac5c6825394"
+          }
+        ],
+        "exclusions": [
+          "Synthetic and intake-path evidence only; no production source proof.",
+          "The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.",
+          "The stable release has no prose release-notes body; CLI and output changes were reviewed from the tag comparison and source, not from publisher notes.",
+          "The positive probe is a synthetic proof function; the negative control demonstrates failure detection, not coverage."
+        ],
+        "flake_inputs": {
+          "nixpkgs": {
+            "locked": {
+              "lastModified": 1779467186,
+              "narHash": "sha256-nOesoDCiXcUftqbRBMz9tt4blI5PvljMWbm3kuCA+0s=",
+              "owner": "NixOS",
+              "repo": "nixpkgs",
+              "rev": "b77b3de8775677f84492abe84635f87b0e153f0f",
+              "type": "github"
+            },
+            "url": "github:NixOS/nixpkgs?rev=b77b3de8775677f84492abe84635f87b0e153f0f"
+          }
+        },
+        "id": "verus-0.2026.12.06.d8ac11a-rust-1.100.1-x86_64-linux",
+        "lock_id": "sha256:87fbdee2d13f20a224aa8794e39cbe32d2545e360908c1bc9cdc1d6973f23c91",
+        "platform": {
+          "architecture": "x86_64",
+          "os": "linux",
+          "target": "x86_64-unknown-linux-gnu"
+        },
+        "primary": {
+          "name": "verus",
+          "version": "0.2026.12.06.d8ac11a"
+        },
+        "rust": {
+          "commit": "20ddd0171",
+          "rustc": "1.100.1",
+          "toolchain": "1.100.1"
+        },
+        "selectable": true,
+        "source_identity": "sha256:d683060a55aa490a1b008eebea73423f53be9c30e541e438e0c4647f23f2b1ca",
+        "status": "tested",
+        "store": null,
+        "supporting_tools": [],
+        "verifier": "verus"
+      },
+      {
+        "binary_sha256": null,
+        "compatibility": null,
+        "coverage": {
+          "intake": true,
+          "project_level": false,
+          "synthetic": true
+        },
+        "evidence": [
+          {
+            "id": "kani-0.68-positive-result-txt",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/positive.result.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:696048613e738e160b4f9b071add1dee3b0538e48d78c2e5ace2423a7193aae5"
+          },
+          {
+            "id": "kani-0.68-positive-stdout-txt",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/positive.stdout.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:a9123036b67490c6e70539b22c0330cc16a2d2946f61774645c40a5dd2e3a787"
+          },
+          {
+            "id": "kani-0.68-negative-stdout-txt",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/negative.stdout.txt",
+            "result_class": "synthetic",
+            "sha256": "sha256:6a1f253e8b4f89267f2bb13ef5c1d89284d9131bdccc6cb65091a44d8c7bdd60"
+          },
+          {
+            "id": "kani-0.68-versions-txt",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/versions.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:012d0283073493c59d4e26c575e406acf4597bb2b1bf5ecab721b4cc0f898444"
+          },
+          {
+            "id": "kani-0.68-upstream-pins-txt",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/upstream-pins.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:16c90d484d93866eae8a69c4d9cd7d399ac59ff175de4d76cbac24a1058175ef"
+          },
+          {
+            "id": "kani-0.68-readme-md",
+            "path": "docs/verifier-compatibility-evidence/kani-0.68-probe/README.md",
+            "result_class": "intake-only",
+            "sha256": "sha256:051486879d9572e0b7121db8ef7ab8bc1a6bed08c33c42199047b23f1ea71f4d"
+          }
+        ],
+        "exclusions": [
+          "Bounded harness evidence only; not deductive coverage or production source proof.",
+          "No portable Nix lock is published for the cargo-kani/CBMC/Kissat combination in this matrix revision.",
+          "The measurement was made with a Ligature 1.6.9 source checkout, not an attested release artifact.",
+          "The positive probe is a synthetic harness; the negative control demonstrates failure detection, not coverage."
+        ],
+        "flake_inputs": null,
+        "id": "kani-0.68.0-cbmc-6.11.0-rust-nightly-2026-08-21-x86_64-linux",
+        "lock_id": null,
+        "platform": {
+          "architecture": "x86_64",
+          "os": "linux",
+          "target": "x86_64-unknown-linux-gnu"
+        },
+        "primary": {
+          "name": "cargo-kani",
+          "version": "0.68.0"
+        },
+        "rust": {
+          "commit": "8925ea358",
+          "rustc": "1.100.0-nightly",
+          "toolchain": "nightly-2026-08-21"
+        },
+        "selectable": true,
+        "source_identity": "sha256:76307adad0604b165721103c14393017331d3d732222e5ed34df82d607dbb16b",
+        "status": "tested",
+        "store": null,
+        "supporting_tools": [
+          {
+            "name": "CBMC",
+            "role": "model-checker",
+            "version": "6.11.0"
+          }
+        ],
+        "verifier": "kani"
+      },
+      {
+        "binary_sha256": null,
+        "compatibility": {
+          "detail": "The declared shell resolves cargo-creusot 0.14.0-dev with creusot-std 0.14.0. The versions are not an exact tested pair and no proof evidence validates this shell.",
+          "state": "mismatch"
+        },
+        "coverage": {
+          "intake": false,
+          "project_level": false,
+          "synthetic": false
+        },
+        "evidence": [
+          {
+            "id": "creusot-declared-shell",
+            "path": "docs/verifier-compatibility-evidence/declared-shell-creusot.txt",
+            "result_class": "intake-only",
+            "sha256": "sha256:bce5e68fcac1b9f100ca0d61a822ede21d842a24f1114438e4d3e20cb27cef62"
+          },
+          {
+            "id": "creusot-pilot-mismatch",
+            "path": "docs/verifier-compatibility-evidence/LIGATURE-VERIFIER-COMPATIBILITY.md",
+            "result_class": "intake-only",
+            "sha256": "sha256:323806b989889d33f862ba10b364203595b14b7cbd92422638483331e96cbaca"
+          }
+        ],
+        "exclusions": [
+          "No synthetic or production proof coverage: the shell was observed to launch only.",
+          "Creates no Cargo file, flake, lock, descriptor selection or acceptance.",
+          "Does not resolve epic #2 or approve any 0.14 toolchain.",
+          "Not selectable: cargo-creusot 0.14.0-dev and creusot-std 0.14.0 are not an exact tested pair.",
+          "Historical only: superseded by the tested creusot 0.16.0 release entry."
+        ],
+        "flake_inputs": null,
+        "id": "creusot-0.14.0-dev-declared-shell-x86_64-linux",
+        "lock_id": null,
+        "platform": {
+          "architecture": "x86_64",
+          "os": "linux",
+          "target": "x86_64-unknown-linux-gnu"
+        },
+        "primary": {
+          "name": "cargo-creusot",
+          "version": "0.14.0-dev"
+        },
+        "rust": {
+          "commit": "11177f223",
+          "rustc": "1.99.0-nightly",
+          "toolchain": "nightly-2026-08-03"
+        },
+        "selectable": false,
+        "source_identity": "sha256:c97222a3ef4685ca609b9a25e093a382fb94fcd300d88f8f5a7e2fb522056f1b",
+        "status": "unverified",
+        "store": null,
+        "supporting_tools": [
+          {
+            "name": "creusot-std",
+            "role": "verifier-std",
+            "version": "0.14.0"
+          },
+          {
+            "name": "Alt-Ergo",
+            "role": "solver",
+            "version": "2.6.2"
+          },
+          {
+            "name": "Z3",
+            "role": "solver",
+            "version": "5.1.0"
+          },
+          {
+            "name": "cvc4",
+            "role": "solver",
+            "version": "1.8"
+          },
+          {
+            "name": "cvc5",
+            "role": "solver",
+            "version": "1.4.1"
+          }
+        ],
+        "verifier": "creusot"
+      }
+    ],
+    "entry_count": 4,
+    "format": "ligature.verifier-compatibility-matrix.v1",
+    "matrix_version": "1.1",
+    "published_by": {
+      "product_name": "ligature",
+      "product_version": "1.8.2"
+    },
+    "sha256": "sha256:5c66a8bfb3b5f13e85a8b1bd2af0a083f89426233ae82e040f446f2da7f29c7b",
+    "tested_entry_count": 3,
+    "updated_at": "2026-12-20"
+  },
+  "working_tree_diff_hash": null
+}

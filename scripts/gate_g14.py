@@ -4171,8 +4171,18 @@ def gate_cluster(
             report = reports.get(work_package)
             if report is None:
                 continue
-            for entry in report["obligation_records"] + report["bridge_records"]:
-                label = entry.get("obligation_id") or entry.get("bridge_id") or "?"
+            for bridge_entry in report["bridge_records"]:
+                bridge_id = bridge_entry.get("bridge_id") or "?"
+                findings.append(
+                    Finding(
+                        "G14", f"{work_package}:{bridge_id}",
+                        "verifier-free partial/tested closure cannot accept unverified "
+                        "bridge_records; external replay evidence must be bound through "
+                        "obligation_records",
+                    )
+                )
+            for entry in report["obligation_records"]:
+                label = entry.get("obligation_id") or "?"
                 record = entry.get("record")
                 claim = (
                     ((record.get("claim") or {}).get("kind"))

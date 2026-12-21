@@ -1975,6 +1975,16 @@ def _derive_required_guarantees(
             f"required guarantee {obligation_id!r}",
             require_owner=False,
         )
+        if policy.get("owning") == VERIFIER_FREE_OWNER:
+            unsupported_claims = unsupported_assurance_claims(assurance, policy)
+            if unsupported_claims or VERIFIER_FREE_CLAIM not in (
+                assurance.get("required_claims") or ()
+            ):
+                raise ManifestDerivationError(
+                    "contradictory-source",
+                    f"required guarantee {obligation_id!r} cannot require non-replay "
+                    f"assurance for verifier-free cluster {policy['owning']!r}",
+                )
         required.append(
             {
                 "obligation_id": obligation_id,

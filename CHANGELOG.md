@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-20
+
+### Added
+
+- #329: adds explicit verifier-free partial/tested G14 ownership (`conditions.owning_verifier: "none"`) backed by hash-bound external replay evidence (`claim.kind: "behavioural-parity"`). `owning_verifier: "none"` is accepted only with `closure_kind: "partial"` and `generic_callees_type_universal_or_creusot_owned: false`, and requires an accepted, human-ratified degradation record naming `owning_verifier` under ceiling `tested`, `documented`, or `assumed`. Deductive and bounded declarations, built-in verifier evidence, unverified `bridge_records`, non-`behavioural-parity` claims, `per-instantiation` / `harness-tested` / `human-risk-acceptance` ceilings, and stale degradation records fail closed. G14 reports verifier-free clusters as `degraded`, never `closes`.
+
 ## [1.8.0] - 2026-12-17
 
 ### Changed (behavior)

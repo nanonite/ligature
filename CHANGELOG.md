@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- #320: `record-assurance --proof` and G14 record re-opening now accept Creusot 0.16's native `why3find.proofs/*.json` certificates (including `.ok.json` source items, without special-casing the item name) alongside the legacy `<dir>/proof.json` layout. Native certificates are concept-anchored by dotted filename segment, paired with their `verif/**/*.coma` program for staleness checks, and refused when passed as the `why3find.proofs/` directory, placed outside it, or naming another concept.
+
 ## [1.8.2] - 2026-12-21
 
 ### Fixed

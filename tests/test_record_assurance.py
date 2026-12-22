@@ -129,6 +129,19 @@ def manifest(provided: list[dict], *, emit: str = EMIT, bridges: list[str] = ())
     }
 
 
+def _write_certificate_json(certificate: Path, *, proved: int, stuck: int) -> None:
+    certificate.parent.mkdir(parents=True, exist_ok=True)
+    goals: dict = {f"vc_proved_{i}": {"prover": "z3", "time": 0.01} for i in range(proved)}
+    if stuck:
+        goals["vc_partial"] = {
+            "tactic": "split_vc",
+            "children": [{"prover": "alt-ergo", "time": 0.02}] + [None] * stuck,
+        }
+    certificate.write_text(
+        json.dumps({"profile": [], "proofs": {"Coma": goals}}, indent=2) + "\n"
+    )
+
+
 def write_certificate(
     root: Path,
     rel_dir: str,
@@ -143,21 +156,44 @@ def write_certificate(
     result, an incomplete one is a `null` leaf under its tactic tree."""
     directory = root / rel_dir
     directory.mkdir(parents=True, exist_ok=True)
-    goals: dict = {f"vc_proved_{i}": {"prover": "z3", "time": 0.01} for i in range(proved)}
-    if stuck:
-        goals["vc_partial"] = {
-            "tactic": "split_vc",
-            "children": [{"prover": "alt-ergo", "time": 0.02}] + [None] * stuck,
-        }
     certificate = directory / "proof.json"
-    certificate.write_text(
-        json.dumps({"profile": [], "proofs": {"Coma": goals}}, indent=2) + "\n"
-    )
+    _write_certificate_json(certificate, proved=proved, stuck=stuck)
     if coma:
         coma_path = directory.parent / (directory.name + ".coma")
         coma_path.write_text("(* a coma program *)\n")
         if coma_newer:
             # certificate older than the program it certifies
+            os.utime(certificate, (1_000_000, 1_000_000))
+            os.utime(coma_path, (2_000_000, 2_000_000))
+        else:
+            os.utime(coma_path, (1_000_000, 1_000_000))
+            os.utime(certificate, (2_000_000, 2_000_000))
+    return certificate
+
+
+def write_native_certificate(
+    root: Path,
+    rel_certificate: str,
+    *,
+    proved: int = 1,
+    stuck: int = 0,
+    coma: bool = False,
+    coma_newer: bool = False,
+) -> Path:
+    """A Creusot 0.16 native certificate at
+    `why3find.proofs/<dotted-source-path>.json`.
+
+    why3find names each certificate after its source path with `.` between
+    components; the paired Coma program sits at that path with `/`
+    separators and a `.coma` extension."""
+    certificate = root / rel_certificate
+    _write_certificate_json(certificate, proved=proved, stuck=stuck)
+    if coma:
+        stem = certificate.name[: -len(".json")]
+        coma_path = certificate.parent.parent / (stem.replace(".", "/") + ".coma")
+        coma_path.parent.mkdir(parents=True, exist_ok=True)
+        coma_path.write_text("(* a coma program *)\n")
+        if coma_newer:
             os.utime(certificate, (1_000_000, 1_000_000))
             os.utime(coma_path, (2_000_000, 2_000_000))
         else:
@@ -2057,6 +2093,84 @@ class TheIssuesBaselineTest(RecordAssuranceTestCase):
         self.assertTrue(satisfies(entry["required_assurance"], record))
 
 
+class CreusotNativeCertificateTest(RecordAssuranceTestCase):
+    """#320: Creusot 0.16 writes native why3find certificates under
+    `why3find.proofs/<dotted-source-path>.json` (the `.ok.json` suffix is
+    simply the final source item named `ok`), not the legacy `proof.json`."""
+
+    NATIVE = (
+        "rust/date-creusot-core/why3find.proofs/"
+        "verif.date_creusot_core_rlib.month.impl_Month.ok.json"
+    )
+
+    def test_ok_json_certificate_is_recorded_and_reopened_by_the_gate(self):
+        self.provided = [guarantee("Month.C001")]
+        self.write_manifest()
+        write_native_certificate(self.root, self.NATIVE, coma=True)
+        outcome = record_assurance(self.root, WORK_PACKAGE, [f"Month.C001={self.NATIVE}"])
+        self.assertEqual([e.obligation_id for e in outcome.recorded], ["Month.C001"])
+        record = self.report()["obligation_records"][0]["record"]
+        self.assertEqual(record["evidence"]["scope"]["proof_targets"], self.NATIVE)
+
+        manifests, closure, reports, findings = self.gate_view()
+        self.assertEqual(findings, [])
+        self.assertEqual(
+            gate_g14.check_record_certificates(self.root, closure, reports, manifests), []
+        )
+        self.assertEqual(
+            gate_g14.check_provided_guarantees(CLUSTER, PROFILE, closure, manifests, reports),
+            [],
+        )
+
+    def test_directory_why3find_proofs_is_refused_without_the_exact_file(self):
+        write_native_certificate(self.root, self.NATIVE, coma=True)
+        directory = "rust/date-creusot-core/why3find.proofs"
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(self.root, WORK_PACKAGE, [f"Weekday.C1={directory}"])
+        self.assertIn("pass the exact .json why3find certificate", str(caught.exception))
+
+    def test_native_certificate_under_another_concept_is_refused(self):
+        rel = (
+            "rust/date-creusot-core/why3find.proofs/"
+            "verif.date_creusot_core_rlib.year_month_day.impl_YearMonthDay.c_encoding.json"
+        )
+        write_native_certificate(self.root, rel)
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(self.root, WORK_PACKAGE, [f"Weekday.C1={rel}"])
+        self.assertIn("must sit under a directory named for its concept", str(caught.exception))
+
+    def test_json_outside_why3find_proofs_is_refused(self):
+        rel = "verif/weekday/not_native.json"
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"profile": [], "proofs": {"Coma": {"vc_x": {"prover": "z3"}}}}))
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(self.root, WORK_PACKAGE, [f"Weekday.C1={rel}"])
+        self.assertIn("not a why3find proof certificate", str(caught.exception))
+
+    def test_json_backup_in_why3find_proofs_is_refused(self):
+        certificate = write_native_certificate(self.root, self.NATIVE)
+        backup = certificate.with_name(certificate.name + ".bak")
+        backup.write_text(certificate.read_text())
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(
+                self.root, WORK_PACKAGE, [f"Weekday.C1={backup.relative_to(self.root).as_posix()}"]
+            )
+        self.assertIn("not a why3find proof certificate", str(caught.exception))
+
+    def test_native_certificate_without_a_proof_section_is_refused(self):
+        rel = (
+            "rust/date-creusot-core/why3find.proofs/"
+            "verif.date_creusot_core_rlib.weekday.impl_Weekday.json"
+        )
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"hello": "world"}))
+        with self.assertRaises(InvalidRecordInput) as caught:
+            record_assurance(self.root, WORK_PACKAGE, [f"Weekday.C1={rel}"])
+        self.assertIn("carries no `proofs`", str(caught.exception))
+
+
 class ConceptAnchorTest(unittest.TestCase):
     def test_concept_segment_is_the_snake_case_of_the_id(self):
         self.assertEqual(concept_segment("Weekday.C1"), "weekday")
@@ -2107,6 +2221,25 @@ class RefusalsExitOneTest(RecordAssuranceTestCase):
             ["Weekday.C1=verif/weekday/weekday_from_days_stale"],
             "is older than the Coma program it certifies",
         )
+
+    def test_a_native_certificate_older_than_its_coma_program_is_stale(self):
+        rel = (
+            "rust/date-creusot-core/why3find.proofs/"
+            "verif.date_creusot_core_rlib.weekday.weekday_from_days.ok.json"
+        )
+        write_native_certificate(self.root, rel, proved=1, coma=True, coma_newer=True)
+        self.assert_refused(
+            [f"Weekday.C1={rel}"],
+            "is older than the Coma program it certifies",
+        )
+
+    def test_a_native_certificate_with_a_stuck_subgoal_is_not_a_record(self):
+        rel = (
+            "rust/date-creusot-core/why3find.proofs/"
+            "verif.date_creusot_core_rlib.weekday.weekday_from_days.stuck.json"
+        )
+        write_native_certificate(self.root, rel, proved=1, stuck=1)
+        self.assert_refused([f"Weekday.C1={rel}"], "stuck/incomplete")
 
     def test_a_certificate_that_proves_nothing_refuses(self):
         directory = self.root / "verif/weekday/weekday_from_days_empty"

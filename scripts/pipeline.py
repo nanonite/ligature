@@ -8435,9 +8435,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "which proof certificate discharges which obligation -- repeatable, once per "
             "obligation; PATH is workspace-relative and is a directory holding why3find's "
-            "proof.json or that certificate itself (e.g. "
+            "proof.json, that certificate itself, or a native Creusot 0.16 "
+            "why3find.proofs/*.json certificate (e.g. "
             "--proof Weekday.C1=rust/date-creusot-core/verif/date_creusot_core_rlib/weekday/"
-            "weekday_from_days)"
+            "weekday_from_days, or --proof Month.C001=rust/date-creusot-core/why3find.proofs/"
+            "verif.date_creusot_core_rlib.month.impl_Month.ok.json)"
         ),
     )
     record_assurance_p.add_argument(

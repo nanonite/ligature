@@ -27,7 +27,9 @@ pipeline can know: WHICH certificate discharges WHICH obligation.
 What is derived, from where
 ---------------------------
   * `claim`, `evidence`, `support` -- read from verifier output. Creusot
-    uses why3find `proof.json`. Verus uses its official `--output-json`
+    uses why3find proof certificates -- either the legacy `proof.json`
+    layout or Creusot 0.16's native `why3find.proofs/*.json` files. Verus
+    uses its official `--output-json`
     result, with each guarantee bound to a named function by a
     `#![verifier::proof_note("ligature:<obligation>")]` inside its
     `ensures` clause. Verus must report
@@ -87,13 +89,16 @@ file; Kani uses
 
   * the obligation must be one this manifest actually provides (a record
     for anything else satisfies nothing and belongs to no report);
-  * the certificate must sit under a directory named for the
-    obligation's own concept (`Weekday.C1` -> a `weekday/` path segment,
-    the same snake_case the `<Concept>.C<n>` id grammar encodes), so the
-    mapping cannot point at an unrelated concept's proofs;
+  * the certificate must be anchored to the obligation's own concept
+    (`Weekday.C1` -> a `weekday/` path segment, or a component of a native
+    `why3find.proofs/<dotted-path>.json` certificate name, the same
+    snake_case the `<Concept>.C<n>` id grammar encodes), so the mapping
+    cannot point at an unrelated concept's proofs;
   * the certificate must not be older than the Coma program it
-    certifies (`<dir>.coma`), because a certificate written before the
-    program it claims to discharge says nothing about the file on disk.
+    certifies (`<dir>.coma` for the legacy layout, or the dotted
+    certificate path mapped back to `verif/**/<item>.coma` for a native
+    certificate), because a certificate written before the program it
+    claims to discharge says nothing about the file on disk.
   * Verus function names must exactly match a key in `func-details`, and
     the corresponding proof-note marker must be present as proved; G14
     hashes and re-reads the same JSON result. Rust sources in the manifest's
@@ -224,10 +229,12 @@ import verifier_pins  # noqa: E402
 from verus_binary import verus_binary_sha256  # noqa: E402
 
 PROOF_FILE_NAME = "proof.json"
+WHY3FIND_PROOFS_DIR_NAME = "why3find.proofs"
 COMA_SUFFIX = ".coma"
 
 # A verifier is supported only when this module has a reader for its actual
-# result. Creusot uses why3find proof.json; Verus uses official --output-json;
+# result. Creusot uses why3find proof certificates (legacy proof.json paths or
+# native Creusot 0.16 why3find.proofs/*.json); Verus uses official --output-json;
 # Kani 0.68 adds --export-json, but Ligature still reruns the exact harness and
 # consumes the complete regular-output verdict.
 SUPPORTED_HARNESSES = ("creusot", "verus", "kani")
@@ -541,7 +548,8 @@ def parse_proof_specs(specs: list[str]) -> dict[str, list[str]]:
         raise InvalidRecordInput(
             "no --proof given -- nothing to record. Pass "
             "`--proof <obligation>=<path-to-proof-certificate>` once per obligation "
-            "(a path may be a directory holding proof.json, or the certificate itself)"
+            "(a path may be a directory holding proof.json, the certificate itself, or a "
+            "native why3find.proofs/*.json certificate)"
         )
     mapping: dict[str, list[str]] = {}
     for spec in specs:
@@ -836,11 +844,56 @@ def kani_crate_root(workspace: Path, spec: str) -> Path:
     return path
 
 
+def _is_why3find_proofs_certificate(path: Path) -> bool:
+    """True for a Creusot 0.16 native why3find certificate path."""
+    return (
+        path.parent.name == WHY3FIND_PROOFS_DIR_NAME
+        and path.name.endswith(".json")
+        and path.name != ".json"
+    )
+
+
+def _certificate_anchor_parts(path: Path) -> set[str]:
+    """The path components that can anchor a certificate to its concept.
+
+    Legacy certificates are anchored by their parent directory names (for
+    example `verif/weekday/.../proof.json`). Native certificates are named
+    after the dotted source path (`why3find.proofs/verif.crate.weekday.json`),
+    so their filename segments carry the same anchor.
+    """
+    parts = set(path.parent.parts)
+    if path.parent.name == WHY3FIND_PROOFS_DIR_NAME:
+        parts.update(path.name[: -len(".json")].split("."))
+    return parts
+
+
+def _coma_path_for_certificate(path: Path) -> Path | None:
+    """The Coma program a certificate certifies, for either supported layout.
+
+    Legacy: `<root>/verif/<dir>/proof.json` -> `<root>/verif/<dir>.coma`.
+    Native: `<root>/why3find.proofs/verif.<crate>.<dir>.<item>.json` ->
+    `<root>/verif/<crate>/<dir>/<item>.coma`.
+    """
+    if path.parent.name == WHY3FIND_PROOFS_DIR_NAME:
+        if not path.name.endswith(".json"):
+            return None
+        stem = path.name[: -len(".json")]
+        if not stem:
+            return None
+        return path.parent.parent / (stem.replace(".", "/") + COMA_SUFFIX)
+    if path.name == PROOF_FILE_NAME:
+        return path.parent.parent / (path.parent.name + COMA_SUFFIX)
+    return None
+
+
 def certificate_path_for(workspace: Path, spec: str, obligation_id: str) -> Path:
-    """Resolve one `--proof` path to the proof.json that is the evidence,
-    refusing anything that is not one. The concept anchor is checked here:
-    `Weekday.C1`'s certificate must live under a directory named `weekday`,
-    so a mapping cannot point at an unrelated concept's proofs."""
+    """Resolve one `--proof` path to the why3find certificate that is the
+    evidence, refusing anything that is not one. Accepts both the legacy
+    `<concept>/proof.json` layout and Creusot 0.16's native
+    `why3find.proofs/<dotted-path>.json` certificates. The concept anchor is
+    checked here: `Weekday.C1`'s certificate must live under a directory named
+    `weekday` (or encode `weekday` in its dotted certificate path), so a
+    mapping cannot point at an unrelated concept's proofs."""
     raw = Path(spec)
     path = (raw if raw.is_absolute() else workspace / raw).resolve()
     if not _contains(workspace, path):
@@ -851,6 +904,11 @@ def certificate_path_for(workspace: Path, spec: str, obligation_id: str) -> Path
     if not path.exists():
         raise InvalidRecordInput(f"evidence path does not exist: {_relative(path, workspace)}")
     if path.is_dir():
+        if path.name == WHY3FIND_PROOFS_DIR_NAME:
+            raise InvalidRecordInput(
+                f"{_relative(path, workspace)} is a {WHY3FIND_PROOFS_DIR_NAME}/ directory; pass "
+                "the exact .json why3find certificate for this obligation"
+            )
         certificate = path / PROOF_FILE_NAME
         if not certificate.is_file():
             raise InvalidRecordInput(
@@ -858,16 +916,19 @@ def certificate_path_for(workspace: Path, spec: str, obligation_id: str) -> Path
                 "why3find proof certificates (the proof witness `cargo creusot` writes)"
             )
         path = certificate
-    if path.name != PROOF_FILE_NAME:
+    if not (_is_why3find_proofs_certificate(path) or path.name == PROOF_FILE_NAME):
         raise InvalidRecordInput(
             f"{_relative(path, workspace)} is not a why3find proof certificate (expected a "
-            f"directory holding {PROOF_FILE_NAME}, or the {PROOF_FILE_NAME} file itself)"
+            f"directory holding {PROOF_FILE_NAME}, the {PROOF_FILE_NAME} file itself, or a "
+            f".json certificate under a {WHY3FIND_PROOFS_DIR_NAME}/ directory)"
         )
-    if concept_segment(obligation_id) not in set(path.parent.parts):
+    concept = concept_segment(obligation_id)
+    if concept not in _certificate_anchor_parts(path):
         raise InvalidRecordInput(
             f"proof evidence for {obligation_id} must sit under a directory named for its "
-            f"concept ({concept_segment(obligation_id)!r}) -- {_relative(path, workspace)} does "
-            "not, so it cannot be shown to be about this obligation"
+            f"concept ({concept!r}) (or encode that concept in its {WHY3FIND_PROOFS_DIR_NAME}/ "
+            f"certificate name) -- {_relative(path, workspace)} does not, so it cannot be shown "
+            "to be about this obligation"
         )
     return path
 
@@ -2151,8 +2212,8 @@ def read_certificate(path: Path, workspace: Path, obligation_id: str) -> Certifi
     the obligation (a stuck subgoal, or no proved goal). Nothing here ever
     returns a partially-proved certificate as if it were a complete one."""
     relative = _relative(path, workspace)
-    coma = path.parent.parent / (path.parent.name + COMA_SUFFIX)
-    if coma.is_file() and coma.stat().st_mtime > path.stat().st_mtime:
+    coma = _coma_path_for_certificate(path)
+    if coma is not None and coma.is_file() and coma.stat().st_mtime > path.stat().st_mtime:
         raise EvidenceNotEstablished(
             f"{relative} is older than the Coma program it certifies "
             f"({_relative(coma, workspace)}) -- the certificate does not describe what is on "

@@ -164,10 +164,22 @@ _SEVERITY_MAP = {
 STAGE_7_GATE_ID = "stage-7"
 
 # Directories a verifier writes native proof/report output into. Creusot's
-# layout is `<crate>/verif/<crate>_rlib/.../proof.json`; the other names cover
-# the equivalent project-local output directories a Verus or Kani setup uses.
+# legacy layout is `<crate>/verif/<crate>_rlib/.../proof.json`, and Creusot
+# 0.16 writes native certificates under `<crate>/why3find.proofs/*.json`; the
+# other names cover the equivalent project-local output directories a Verus or
+# Kani setup uses.
 _VERIFIER_OUTPUT_DIR_NAMES = frozenset(
-    {"verif", "verification", "verify", "proof", "proofs", "creusot", "verus", "kani"}
+    {
+        "verif",
+        "verification",
+        "verify",
+        "proof",
+        "proofs",
+        "why3find.proofs",
+        "creusot",
+        "verus",
+        "kani",
+    }
 )
 
 # A JSON file outside a known verifier directory still counts as verifier

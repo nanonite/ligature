@@ -2307,6 +2307,73 @@ class RecordCertificateRecheckTest(GateTestCase):
                             for e in errors), errors)
         self.assertEqual(outcome.status, "blocked")
 
+    NATIVE_CERTIFICATE = (
+        "crates/scheduler/why3find.proofs/verif.scheduler_rlib.clock.impl_Clock.ok.json"
+    )
+
+    def write_native_certificate(self, *, coma_newer: bool = False) -> Path:
+        certificate = self.ws.root / self.NATIVE_CERTIFICATE
+        certificate.parent.mkdir(parents=True, exist_ok=True)
+        certificate.write_text(json.dumps({
+            "profile": [],
+            "proofs": {"Coma": {"vc_default": {"prover": "alt-ergo", "time": 0.01}}},
+        }))
+        self.ws.patch(
+            "ci/results/WP-C.json",
+            lambda d: d["obligation_records"][0]["record"]["evidence"]["scope"].update(
+                {"proof_targets": self.NATIVE_CERTIFICATE}
+            ),
+        )
+        stem = certificate.name[: -len(".json")]
+        coma = certificate.parent.parent / (stem.replace(".", "/") + ".coma")
+        coma.parent.mkdir(parents=True, exist_ok=True)
+        coma.write_text("(* a coma program *)\n")
+        if coma_newer:
+            os.utime(certificate, (1_000_000, 1_000_000))
+            os.utime(coma, (2_000_000, 2_000_000))
+        else:
+            os.utime(coma, (1_000_000, 1_000_000))
+            os.utime(certificate, (2_000_000, 2_000_000))
+        return certificate
+
+    def test_a_native_why3find_proofs_certificate_reopens(self):
+        self.write_native_certificate()
+        outcome, _ = self.ws.cluster()
+        self.assertEqual(self.errors(outcome), [])
+        self.assertEqual(outcome.status, "closes")
+
+    def test_a_native_certificate_older_than_its_coma_program_blocks(self):
+        self.write_native_certificate(coma_newer=True)
+        outcome, _ = self.ws.cluster()
+        errors = self.errors(outcome)
+        self.assertTrue(any("older than the Coma program" in e and "WP-C:Clock.C007" in e
+                            for e in errors), errors)
+        self.assertEqual(outcome.status, "blocked")
+
+    def test_a_native_certificate_for_another_concept_blocks(self):
+        self.write_native_certificate()
+        wrong = (
+            "crates/scheduler/why3find.proofs/"
+            "verif.scheduler_rlib.scheduler.C001.ok.json"
+        )
+        path = self.ws.root / wrong
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "profile": [],
+            "proofs": {"Coma": {"vc_default": {"prover": "alt-ergo", "time": 0.01}}},
+        }))
+        self.ws.patch(
+            "ci/results/WP-C.json",
+            lambda d: d["obligation_records"][0]["record"]["evidence"]["scope"].update(
+                {"proof_targets": wrong}
+            ),
+        )
+        outcome, _ = self.ws.cluster()
+        errors = self.errors(outcome)
+        self.assertTrue(any("must sit under a directory named for its concept" in e
+                            for e in errors), errors)
+        self.assertEqual(outcome.status, "blocked")
+
     def test_the_gate_reports_it_through_the_cli_without_a_traceback(self):
         self.nonexistent_proof_target()
         code, printed = self.ws.run()

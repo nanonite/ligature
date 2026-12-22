@@ -8,6 +8,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- #322: `configure-crate --profile cargo-verus` now migrates a pre-profile exact `vstd` pin (for example `=0.0.0-2026-05-24-0157`) to the active Verus toolchain pin on the initial audit event under the crate manifest's exact-path write grant, and supports refreshing `Cargo.lock` under an active exact-path lock write grant or `allowed_roots`, recorded with `cargo_lock_hashes.result="updated"` plus grant provenance and an optional top-level `lock_path`. The retained lock is still proved with `cargo check --locked --offline`; unpinned or conflicting post-profile pins, replayed one-shot lock grants, and unauthorized stale or missing locks still fail closed with rollback.
+
 - #321: `configure-crate --profile cargo-creusot` now migrates a legacy pre-profile unpinned `creusot-std` dependency (for example `creusot-std = "0.14.0-dev"`) to the descriptor-selected matrix pin (`=0.16.0`) on the initial audit event under the crate manifest's exact-path write grant, instead of refusing it for lacking a prior cargo-creusot event. Conflicting pinned versions and unpinned drift after a prior profile event still refuse.
 
 - #320: `record-assurance --proof` and G14 record re-opening now accept Creusot 0.16's native `why3find.proofs/*.json` certificates (including `.ok.json` source items, without special-casing the item name) alongside the legacy `<dir>/proof.json` layout. Native certificates are concept-anchored by dotted filename segment, paired with their `verif/**/*.coma` program for staleness checks, and refused when passed as the `why3find.proofs/` directory, placed outside it, or naming another concept.

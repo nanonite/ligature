@@ -596,18 +596,24 @@ def _candidate_manifest(
     previous_pin = "=" + previous_version if isinstance(previous_version, str) else None
 
     if current_version is not None:
+        if not current_version.startswith("="):
+            raise CrateProfileError("unpinned-vstd-version", "`vstd.version` must be an exact Cargo pin beginning with `=`")
         if current_version == exact_current:
             transition = "unchanged"
         elif prior_event and current_version == previous_pin:
             transition = "verus-toolchain-repin"
-        else:
+        elif prior_event:
             raise CrateProfileError(
                 "conflicting-vstd-version",
                 f"existing `vstd.version` is {current_version!r}; the active Verus toolchain requires {exact_current!r}, and no prior cargo-verus profile event authorizes that transition",
                 ["restore the last profile-pinned version or request a separately reviewed toolchain profile transition"],
             )
-        if not current_version.startswith("="):
-            raise CrateProfileError("unpinned-vstd-version", "`vstd.version` must be an exact Cargo pin beginning with `=`")
+        else:
+            # A pre-profile exact pin is migrated to the active Verus pin on
+            # the initial audit event.  The manifest's exact-path write grant
+            # is verified before this plan is written, so that reviewed
+            # authorization is what sanctions the May-to-December transition.
+            transition = "initial"
     else:
         if prior_event:
             raise CrateProfileError("profile-drift", "the prior cargo-verus profile event exists but the `vstd` dependency or version was removed")
@@ -1518,6 +1524,19 @@ def _event_build_files(row: dict[str, Any]):
             "result": row.get("result"),
             "grant_id": row.get("grant_id"),
         }
+        lock_rel = row.get("lock_path")
+        lock_hashes = row.get("cargo_lock_hashes")
+        if isinstance(lock_rel, str) and isinstance(lock_hashes, dict):
+            lock_item = {
+                "path": lock_rel,
+                "role": "cargo-lock",
+                "before_hash": lock_hashes.get("before_hash"),
+                "after_hash": lock_hashes.get("after_hash"),
+                "result": lock_hashes.get("result"),
+            }
+            if isinstance(lock_hashes.get("grant_id"), str):
+                lock_item["grant_id"] = lock_hashes["grant_id"]
+            yield lock_item
 
 
 def _build_file_changed(item: dict[str, Any]) -> bool:
@@ -1863,15 +1882,23 @@ def _lock_refusal_error(
 ) -> CrateProfileError:
     """Map Cargo's locked refusal to the profile's honest, actionable error."""
     if profile == PROFILE_VERUS:
+        required_inputs = (
+            [
+                f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>",
+                f"or move {lock_rel} under allowed_roots if the workspace does not treat it as protected",
+            ]
+            if protected or allowed
+            else [
+                f"declare {lock_rel} under allowed_roots or protected_roots in project-descriptor.json",
+                f"authorize-write --issue {issue} --path {lock_rel} --op write --issuer <name>",
+            ]
+        )
         return CrateProfileError(
             "cargo-lock-unvalidated",
-            f"{PROFILE_VERUS} preserves Cargo.lock, but the retained {lock_rel} does not "
-            f"satisfy `cargo check --locked --offline`; the profile change needs a lock update "
-            f"that this profile will not make ({cause})",
-            [
-                f"update {lock_rel} under the appropriate authorization, then rerun configure-crate",
-                f"or move {lock_rel} under allowed_roots if it is not a protected artifact",
-            ],
+            f"the retained {lock_rel} does not satisfy `cargo check --locked --offline` for "
+            f"{PROFILE_VERUS}; Cargo was run with --locked because no active exact write grant "
+            f"or allowed root authorizes updating it ({cause})",
+            required_inputs,
         )
     if not protected and not allowed:
         return CrateProfileError(
@@ -1966,6 +1993,14 @@ def _grant_already_used(events: list[dict[str, Any]], grant_id: str, path: str) 
                 and item.get("result") == "updated"
             ):
                 return True
+        lock_hashes = row.get("cargo_lock_hashes")
+        if (
+            row.get("lock_path") == path
+            and isinstance(lock_hashes, dict)
+            and lock_hashes.get("grant_id") == grant_id
+            and lock_hashes.get("result") == "updated"
+        ):
+            return True
     return False
 
 
@@ -2201,7 +2236,7 @@ def configure_crate_profile(
         allowed_roots, protected_roots = _write_set_roots(descriptor)
         allowed_lock = write_authorization.protecting_pattern(allowed_roots, lock_rel)
         protected_lock = write_authorization.protecting_pattern(protected_roots, lock_rel)
-        if profile != PROFILE_VERUS and allowed_lock is None and protected_lock is not None:
+        if allowed_lock is None and protected_lock is not None:
             lock_grant = _usable_grant(ledger, descriptor, lock_rel, issue, None, workspace)
             if lock_grant is not None and lock_grant.one_shot and _grant_already_used(events, lock_grant.grant_id, lock_rel):
                 # A spent one-shot grant must not authorize another write, but
@@ -2209,15 +2244,9 @@ def configure_crate_profile(
                 # either: run locked, and only refuse (as grant-replayed) if
                 # Cargo then proves the lock needs updating.
                 lock_grant_replayed = True
-        if profile == PROFILE_VERUS:
-            # Verus preserves the lock, so only an allowed root can authorize
-            # even a transient write.  A grant for a protected lock is never
-            # needed here because the profile refuses rather than updates it.
-            lock_writes_allowed = allowed_lock is not None
-        else:
-            lock_writes_allowed = allowed_lock is not None or (
-                lock_grant is not None and not lock_grant_replayed
-            )
+        lock_writes_allowed = allowed_lock is not None or (
+            lock_grant is not None and not lock_grant_replayed
+        )
 
         workspace_cargo = cargo_root / "Cargo.toml"
         try:
@@ -2460,18 +2489,7 @@ def configure_crate_profile(
             raise
 
         lock_after_validation = _read_lock_bytes(lock_path)
-        if profile == PROFILE_VERUS and lock_after_validation != lock_before:
-            # Verus keeps its original event/schema, where the lockfile result
-            # is always "preserved": restore a change (authorized only by an
-            # allowed root) and prove the retained bytes below.
-            _restore_lock(
-                lock_path,
-                lock_before,
-                authorized=lock_writes_allowed,
-                lock_rel=lock_rel,
-                issue=issue,
-            )
-        elif lock_after_validation != lock_before and not lock_writes_allowed:
+        if lock_after_validation != lock_before and not lock_writes_allowed:
             # Unreachable while every resolving command runs with --locked, but
             # fail closed rather than repairing a protected file by writing it.
             raise CrateProfileError(
@@ -2531,6 +2549,8 @@ def configure_crate_profile(
             "after_hash": _sha256(lock_after) if lock_after is not None else None,
             "result": lock_result,
         }
+        if profile == PROFILE_VERUS and lock_result == "updated" and lock_grant is not None:
+            cargo_lock_hashes["grant_id"] = lock_grant.grant_id
         crate_manifest_hashes = [
             {
                 "path": rel,
@@ -2598,6 +2618,7 @@ def configure_crate_profile(
         if profile == PROFILE_VERUS:
             record["verus_version"] = verifier_version
             record["vstd_version"] = dependency_version
+            record["lock_path"] = lock_rel
         else:
             record["verifier_version"] = verifier_version
             record["matrix_entry"] = entry["id"]

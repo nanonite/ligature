@@ -553,6 +553,189 @@ def test_existing_vstd_features_and_cfg_lints_are_preserved(workspace):
     assert parsed["dependencies"]["serde"] == {"version": "1", "optional": True}
 
 
+def _seed_may_vstd_pin(fixture, version="0.0.0-2026-05-24-0157"):
+    text = fixture.manifest.read_text()
+    fixture.manifest.write_text(
+        text.replace("[dependencies]\n", f'[dependencies]\nvstd = "={version}"\n', 1)
+    )
+
+
+def test_verus_pre_profile_may_pin_migrates_with_grant_authorized_lockfile(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    may_pin = "0.0.0-2026-05-24-0157"
+    _seed_may_vstd_pin(fixture, may_pin)
+    fixture.lock.write_bytes(b"# stale\nversion = 4\n")
+    manifest_before = fixture.manifest.read_bytes()
+    lock_before = fixture.lock.read_bytes()
+    manifest_grant = fixture.grant()
+    lock_grant = fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant)
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    schema = json.loads((ROOT / "docs/cargo-verus-profile-audit-schema.json").read_text())
+    assert not list(make_validator(schema).iter_errors(record))
+    parsed = tomllib.loads(fixture.manifest.read_text())
+    assert parsed["dependencies"]["vstd"] == f"={VSTD_VERSION}"
+    assert record["transition"] == "initial"
+    assert record["result"] == "updated"
+    assert record["vstd_version"] == VSTD_VERSION
+    assert record["before_hash"] == "sha256:" + hashlib.sha256(manifest_before).hexdigest()
+    assert record["after_hash"] == "sha256:" + hashlib.sha256(fixture.manifest.read_bytes()).hexdigest()
+    changed = {item["path"]: item for item in record["changed_fields"]}
+    assert changed["dependencies.vstd.version"] == {
+        "path": "dependencies.vstd.version",
+        "before": f"={may_pin}",
+        "after": f"={VSTD_VERSION}",
+    }
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["lock_path"] == f"{CRATE_DIR}/Cargo.lock"
+    assert record["cargo_lock_hashes"] == {
+        "before_hash": "sha256:" + hashlib.sha256(lock_before).hexdigest(),
+        "after_hash": "sha256:" + hashlib.sha256(fixture.lock.read_bytes()).hexdigest(),
+        "result": "updated",
+        "grant_id": lock_grant,
+    }
+    assert record["validation"]["cargo_lock_validated"] == "cargo check --locked --offline passed"
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_verus_consistent_manifest_updates_grant_authorized_stale_lock(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    initial_grant = fixture.grant()
+    code, output, err = fixture.configure("--grant-id", initial_grant)
+    assert code == 0, output + err
+    configured_manifest = fixture.manifest.read_bytes()
+    fixture.lock.write_bytes(b"# stale\nversion = 4\n")
+    stale_lock = fixture.lock.read_bytes()
+    manifest_grant = fixture.grant(ttl=1800)
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant)
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "cargo-lock-unvalidated"
+    assert fixture.manifest.read_bytes() == configured_manifest
+    assert fixture.lock.read_bytes() == stale_lock
+
+    lock_grant = fixture.grant(path=f"{CRATE_DIR}/Cargo.lock", ttl=1800)
+    code, output, err = fixture.configure("--grant-id", manifest_grant)
+    assert code == 0, output + err
+    record = json.loads(output)
+    schema = json.loads((ROOT / "docs/cargo-verus-profile-audit-schema.json").read_text())
+    assert not list(make_validator(schema).iter_errors(record))
+    assert record["result"] == "unchanged"
+    assert record["transition"] == "unchanged"
+    assert fixture.manifest.read_bytes() == configured_manifest
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert record["cargo_lock_hashes"]["grant_id"] == lock_grant
+    assert record["lock_path"] == f"{CRATE_DIR}/Cargo.lock"
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_verus_lock_update_under_allowed_roots_needs_no_lock_grant(standalone_workspace):
+    fixture = standalone_workspace
+    may_pin = "0.0.0-2026-05-24-0157"
+    _seed_may_vstd_pin(fixture, may_pin)
+    descriptor = json.loads(fixture.descriptor_path.read_text())
+    descriptor["write_set"]["allowed_roots"].append(f"{CRATE_DIR}/Cargo.lock")
+    fixture.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+    fixture.lock.write_bytes(b"# stale\nversion = 4\n")
+    manifest_grant = fixture.grant()
+
+    code, output, err = fixture.configure("--grant-id", manifest_grant)
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert fixture.lock.read_text() == "# changed by fake cargo\n"
+    assert record["cargo_lock_hashes"]["result"] == "updated"
+    assert "grant_id" not in record["cargo_lock_hashes"]
+    descriptor = load_project_descriptor(fixture.descriptor_path)
+    assert configure_crate_profile.profile_build_file_errors(fixture.workspace, descriptor) == []
+
+
+def test_verus_authorized_lock_update_rolls_back_when_validation_fails(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    may_pin = "0.0.0-2026-05-24-0157"
+    _seed_may_vstd_pin(fixture, may_pin)
+    fixture.lock.write_bytes(b"# stale\nversion = 4\n")
+    manifest_before = fixture.manifest.read_bytes()
+    lock_before = fixture.lock.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/Cargo.lock")
+    (fixture.crate / "FAIL_CHECK").write_text("fail\n")
+
+    code, output, _ = fixture.configure("--grant-id", manifest_grant)
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "validation-failed"
+    assert fixture.manifest.read_bytes() == manifest_before
+    assert fixture.lock.read_bytes() == lock_before
+    assert len(events(fixture.ledger)) == 2
+    assert all(row["event"] == "grant" for row in events(fixture.ledger))
+
+
+def test_verus_post_profile_conflicting_pin_still_refuses(workspace):
+    grant = workspace.grant()
+    code, output, err = workspace.configure("--grant-id", grant)
+    assert code == 0, output + err
+    conflicting_pin = "0.0.0-2026-05-24-0157"
+    text = workspace.manifest.read_text()
+    assert f"={VSTD_VERSION}" in text
+    workspace.manifest.write_text(text.replace(f"={VSTD_VERSION}", f"={conflicting_pin}"))
+    conflicting = workspace.manifest.read_bytes()
+    next_grant = workspace.grant(ttl=1800)
+
+    code, output, _ = workspace.configure("--grant-id", next_grant)
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "conflicting-vstd-version"
+    assert workspace.manifest.read_bytes() == conflicting
+
+
+def test_verus_unpinned_vstd_still_refuses_before_any_profile_event(workspace):
+    workspace.manifest.write_text(
+        workspace.manifest.read_text().replace(
+            "[dependencies]\n", '[dependencies]\nvstd = "0.0.0-2026-12-06-0432"\n', 1
+        )
+    )
+    original = workspace.manifest.read_bytes()
+    grant = workspace.grant()
+
+    code, output, _ = workspace.configure("--grant-id", grant)
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "unpinned-vstd-version"
+    assert workspace.manifest.read_bytes() == original
+
+
+def test_verus_one_shot_lock_grant_cannot_update_lock_twice(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    manifest_grant = fixture.grant()
+    code, out, err = fixture.run(
+        "authorize-write", "--issue", str(ISSUE), "--path", f"{CRATE_DIR}/Cargo.lock",
+        "--op", "write", "--issuer", "reviewer", "--ttl", "3600", "--one-shot", "--json",
+    )
+    assert code == 0, err
+    code, output, err = fixture.configure("--grant-id", manifest_grant)
+    assert code == 0, output + err
+    fixture.lock.write_bytes(b"# stale\nversion = 4\n")
+    stale_lock = fixture.lock.read_bytes()
+    next_manifest_grant = fixture.grant(ttl=1800)
+
+    code, output, _ = fixture.configure("--grant-id", next_manifest_grant)
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "grant-replayed"
+    assert fixture.lock.read_bytes() == stale_lock
+
+
 def test_verus_toolchain_repin_is_explicit_and_hash_audited(workspace):
     grant = workspace.grant()
     code, _initial, err = workspace.configure("--grant-id", grant)

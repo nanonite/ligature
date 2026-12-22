@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://ligature-workspace/docs/cargo-verus-profile-audit-schema.json",
   "title": "Cargo-Verus crate profile audit event — v1.0",
-  "description": "A successful configure-crate --profile cargo-verus event. It records the exact issue-scoped write authorization, crate and profile configuration, before/after hashes for the selected manifest, workspace manifest, declared crate manifests and Cargo.lock, plus passing validation commands. Git retains the reviewable diff, durable history, and rollback; the event does not duplicate them.",
+  "description": "A successful configure-crate --profile cargo-verus event. It records the exact issue-scoped write authorization, crate and profile configuration, before/after hashes for the selected manifest, workspace manifest, declared crate manifests and Cargo.lock (updated only under an active exact-path grant or allowed_roots), plus passing validation commands. Git retains the reviewable diff, durable history, and rollback; the event does not duplicate them.",
   "type": "object",
   "required": [
     "event",
@@ -43,6 +43,11 @@
     "crate": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$" },
     "crate_dir": { "type": "string", "minLength": 1 },
     "path": { "type": "string", "pattern": "^.+/Cargo\\.toml$" },
+    "lock_path": {
+      "type": "string",
+      "pattern": "^(?:.+/)?Cargo\\.lock$",
+      "description": "Workspace-relative Cargo.lock path; recorded so doctor can reconcile an authorized lock update. Optional for events written before chainlink #322."
+    },
     "verus_version": { "type": "string", "minLength": 1 },
     "rust_toolchain": { "type": "string", "minLength": 1 },
     "vstd_version": { "type": "string", "pattern": "^[0-9]+(?:\\.[0-9]+){2,3}(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$" },
@@ -71,7 +76,12 @@
       "properties": {
         "before_hash": { "oneOf": [{ "$ref": "#/$defs/hash" }, { "type": "null" }] },
         "after_hash": { "oneOf": [{ "$ref": "#/$defs/hash" }, { "type": "null" }] },
-        "result": { "const": "preserved" }
+        "result": { "enum": ["preserved", "updated"] },
+        "grant_id": {
+          "type": "string",
+          "pattern": "^GW-[0-9a-f]{12}$",
+          "description": "Exact-path write grant that authorized an updated Cargo.lock. Required when the lock update is outside allowed_roots."
+        }
       }
     },
     "changed_fields": {
@@ -122,7 +132,7 @@
         "cargo_lock_preserved": { "const": "passed" },
         "cargo_lock_validated": {
           "const": "cargo check --locked --offline passed",
-          "description": "The Cargo.lock preserved by the profile was proved with the locked/offline query a later consumer runs. Optional for events written before chainlink #215."
+          "description": "The Cargo.lock retained by the profile (preserved or grant-authorized updated) was proved with the locked/offline query a later consumer runs. Optional for events written before chainlink #215."
         }
       }
     },

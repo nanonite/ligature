@@ -150,7 +150,7 @@ rather than rewritten.
 | `check-stage` (#294) | **nothing** (read-only) | Replays the signed policy-pinned stage manifest, verification records, review log and approval ledger through the same validation logic as `verify-stage`/`approve-stage`, reporting per artifact `ready`/`blocked`/`pending-human`/`complete` with machine-readable reasons. An undeclared artifact is human-required; the manifest can only narrow policy authority, never widen it, and cannot delegate reserved human decisions |
 | `generate-work-package` (#122/#134) | one canonical `ci/manifest/<WP>.json` plus one successful-use audit row in `ci/results/protected-writes.jsonl` | a JSON/YAML plan, validated descriptor-backed sources, explicit toolchain/target/features, and an active exact-path `write` grant for the same issue; closure-profile input is optional for manifest-first scheduling, while an existing profile constrains membership; it cannot choose another path or edit conflicting existing bytes, and G14 checks final membership against manifests tied to the accepted cluster promotion receipt |
 | `scaffold-crate` (#115) | at most two files for a **declared** crate of a `mode: port` workspace: `<crate_dir>/Cargo.toml` (protected) and `<crate_dir>/src/lib.rs` (`allowed_roots`) — nothing else: no descriptor, no ledger line, no artifact, no artifact directory | **None of its own.** It records no capability, so it cannot widen its own authority: the protected manifest write requires an `authorize-write` record already active for exactly that path and issue, consumed through the same reader `write-set-check` uses, and the command refuses (exit 2, nothing written) when there is not one — naming the issuing command. The `src/lib.rs` write needs no record because `allowed_roots` already permits it, and is never overwritten once present. Both files are pure functions of the descriptor's declared `crate_dir` (there is no content flag and no target flag), so a caller can inject nothing and determinism is checkable by hash: identical bytes are `unchanged`, different bytes are refused rather than rewritten. It writes no implementation code and no normative policy or spec content — those belong to a work package through the ordinary worker/human path — and its `doctor` check is recorded rather than enforced beyond the descriptor gate, since it owns none of the files `migrate`/`accept-policy` do |
-| `configure-crate` (#125/#212) | one existing declared crate's build configuration under `mode: port`: its `Cargo.toml` plus, for `cargo-creusot`/`cargo-kani`, `rust-toolchain.toml`, an optional `.cargo/config.toml` creusot-std patch, and a grant-authorized `Cargo.lock` update | An active exact-path `write` grant for the same issue and manifest, and one for each changed non-manifest file unless `allowed_roots` already permits it. The command applies one typed `cargo-verus`, `cargo-creusot` or `cargo-kani` profile derived from the descriptor's tested `toolchains[]` selection, validates Cargo plus the profile's verifier, and records before/after SHA-256 hashes for every build file plus validation. It refuses missing crates or selections, conflicting dependency sources or patches, unapproved toolchain/channel repins, or validation failures; failed validation restores every original file that was written and, only when that lock write was authorized, `Cargo.lock`. An unauthorized protected lock is never written: the Cargo root is resolved first and every resolving Cargo command then runs with `--locked`, so an absent or stale lock is refused with the exact `authorize-write --path .../Cargo.lock` input instead of a transient write and restore. The lock actually retained is proved with `cargo check --locked --offline` (Verus, which never keeps a changed lock, refuses with `cargo-lock-unvalidated`). Other declared crate manifests are checked for byte preservation |
+| `configure-crate` (#125/#212/#322) | one existing declared crate's build configuration under `mode: port`: its `Cargo.toml` plus, for `cargo-creusot`/`cargo-kani`, `rust-toolchain.toml`, an optional `.cargo/config.toml` creusot-std patch, and for every profile a grant-authorized or `allowed_roots`-permitted `Cargo.lock` update (for `cargo-verus`, migrating a pre-profile exact `vstd` pin on the initial event under the manifest's exact-path grant) | An active exact-path `write` grant for the same issue and manifest, and one for each changed non-manifest file unless `allowed_roots` already permits it. The command applies one typed `cargo-verus`, `cargo-creusot` or `cargo-kani` profile derived from the descriptor's tested `toolchains[]` selection, validates Cargo plus the profile's verifier, and records before/after SHA-256 hashes for every build file plus validation. It refuses missing crates or selections, conflicting dependency sources or patches, unapproved toolchain/channel repins, or validation failures; failed validation restores every original file that was written and, only when that lock write was authorized, `Cargo.lock`. An unauthorized protected lock is never written: the Cargo root is resolved first and every resolving Cargo command then runs with `--locked`, so an absent or stale lock is refused with the exact `authorize-write --path .../Cargo.lock` input instead of a transient write and restore. The lock actually retained is proved with `cargo check --locked --offline`; for Verus an unauthorized stale lock still refuses with `cargo-lock-unvalidated`. Other declared crate manifests are checked for byte preservation |
 
 `report pilot-cluster` writes nothing (stdout only) and belongs in §4's
 read-only list in every respect except that it shares the `report` verb
@@ -306,8 +306,10 @@ validation fails, the command restores the original file before refusing.
 existing crate named by the port descriptor, and the grant must cover exactly
 that crate's `Cargo.toml` (plus one for each changed non-manifest build file
 unless `allowed_roots` already permits it). `cargo-verus` adds only the exact
-toolchain-matched `vstd` pin, `package.metadata.verus.verify = true`, and the
-`cfg(verus_only)` lint entry. `cargo-creusot` and `cargo-kani` resolve the
+toolchain-matched `vstd` pin (migrating an existing pre-profile exact `vstd`
+pin on the initial event under the crate manifest's exact-path grant, while
+unpinned values and conflicting post-profile pins refuse),
+`package.metadata.verus.verify = true`, and the `cfg(verus_only)` lint entry. `cargo-creusot` and `cargo-kani` resolve the
 descriptor's tested `toolchains[]` selection covering the crate: Creusot pins
 the pair's exact `creusot-std`, writes the selected Rust channel, optionally
 patches `creusot-std` to the matrix wrapper's `share/creusot-std`, and declares
@@ -316,12 +318,14 @@ channel, and declares `cfg(kani)`. Each audit records before/after hashes for
 the selected manifest, the workspace manifest, every other existing declared
 crate manifest, every profile build file, and `Cargo.lock`. It reports
 successful Cargo metadata/check/test, the profile's verifier query or Verus
-verify/build, and build-file preservation. An unauthorized lock change is
-restored; a grant-authorized one is kept. The retained lock is then proved with
-`cargo check --locked --offline`; a restored or absent lock that cannot satisfy
-it refuses with the exact `Cargo.lock` grant input rather than recording the
-transient lock as validated (`cargo-lock-unvalidated` for Verus, which preserves
-`Cargo.lock`). The printed diff and durable history remain in Git.
+verify/build, and build-file preservation. An unauthorized lock write is
+refused without repair; a grant-authorized or `allowed_roots`-permitted update
+is kept. The retained lock is then proved with
+`cargo check --locked --offline`; an unauthorized stale or absent lock that
+cannot satisfy it refuses with the exact `Cargo.lock` grant input rather than
+recording the transient lock as validated (`cargo-lock-unvalidated` for Verus,
+`cargo-lock-unauthorized-change` for the other profiles). The printed diff and
+durable history remain in Git.
 `doctor` reconciles the recorded build files by path across the workspace's
 authorized events: a root `Cargo.lock` or `rust-toolchain.toml` shared by two
 member crates is judged against the latest authorized update, not the first

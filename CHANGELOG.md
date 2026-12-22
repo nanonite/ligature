@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.8.3] - 2026-12-22
+
 ### Fixed
 
 - #322: `configure-crate --profile cargo-verus` now migrates a pre-profile exact `vstd` pin (for example `=0.0.0-2026-05-24-0157`) to the active Verus toolchain pin on the initial audit event under the crate manifest's exact-path write grant, and supports refreshing `Cargo.lock` under an active exact-path lock write grant or `allowed_roots`, recorded with `cargo_lock_hashes.result="updated"` plus grant provenance and an optional top-level `lock_path`. The retained lock is still proved with `cargo check --locked --offline`; unpinned or conflicting post-profile pins, replayed one-shot lock grants, and unauthorized stale or missing locks still fail closed with rollback.

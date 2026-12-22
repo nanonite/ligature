@@ -633,6 +633,69 @@ def test_creusot_profile_writes_dependency_toolchain_config_and_cfg(standalone_w
     assert len(events(fixture.ledger)) == 4
 
 
+def test_creusot_profile_migrates_legacy_unpinned_dependency_without_prior_event(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    std_dir = fixture.workspace / "creusot-std-source"
+    std_dir.mkdir()
+    fixture.manifest.write_text(
+        fixture.manifest.read_text().replace(
+            "[dependencies]\n",
+            '[dependencies]\ncreusot-std = "0.14.0-dev"\n',
+        )
+    )
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+    fixture.grant(path=f"{CRATE_DIR}/.cargo/config.toml")
+
+    code, output, err = fixture.configure(
+        "--grant-id", manifest_grant,
+        "--creusot-std-path", str(std_dir),
+        profile="cargo-creusot",
+    )
+
+    assert code == 0, output + err
+    record = json.loads(output)
+    assert not list(make_validator(_profile_schema()).iter_errors(record))
+    parsed = tomllib.loads(fixture.manifest.read_text())
+    assert parsed["dependencies"]["creusot-std"] == "=0.16.0"
+    assert record["transition"] == "initial"
+    assert record["result"] == "updated"
+    changed = {item["path"]: item for item in record["changed_fields"]}
+    assert changed["dependencies.creusot-std.version"] == {
+        "path": "dependencies.creusot-std.version",
+        "before": "0.14.0-dev",
+        "after": "=0.16.0",
+    }
+    assert _profile_events(fixture) == [record]
+
+
+def test_creusot_profile_still_refuses_a_conflicting_pinned_dependency_without_prior_event(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.protect_build_files()
+    fixture.declare_toolchain("creusot", CREUSOT_ENTRY)
+    fixture.manifest.write_text(
+        fixture.manifest.read_text().replace(
+            "[dependencies]\n",
+            '[dependencies]\ncreusot-std = "=0.15.0"\n',
+        )
+    )
+    before = fixture.manifest.read_bytes()
+    manifest_grant = fixture.grant()
+    fixture.grant(path=f"{CRATE_DIR}/rust-toolchain.toml")
+
+    code, output, _ = fixture.configure(
+        "--grant-id", manifest_grant,
+        profile="cargo-creusot",
+    )
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "conflicting-creusot-std-version"
+    assert fixture.manifest.read_bytes() == before
+    assert _profile_events(fixture) == []
+
+
 def test_kani_profile_adds_only_cfg_and_pinned_toolchain(standalone_workspace):
     fixture = standalone_workspace
     fixture.protect_build_files()

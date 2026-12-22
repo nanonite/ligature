@@ -764,8 +764,10 @@ def _candidate_dependency_manifest(
     """Apply one exact verifier dependency pin plus its cfg lint.
 
     This is the Creusot half of the profile family: the dependency and the
-    ``cfg(creusot)`` entry are the whole Cargo.toml write set, and an existing
-    version is only changed when the previous audit event pinned it.
+    ``cfg(creusot)`` entry are the whole Cargo.toml write set.  An existing
+    pinned version is only changed when the previous audit event pinned it; a
+    legacy pre-profile unpinned dependency may be migrated to the selected pin
+    by the initial event under the manifest's exact-path grant.
     """
     if _target_specific_dependency(original_data, dependency):
         raise CrateProfileError(
@@ -779,6 +781,16 @@ def _candidate_dependency_manifest(
     if current_version is not None:
         if current_version == exact_current:
             transition = "unchanged"
+        elif not current_version.startswith("="):
+            if prior_version is not None:
+                raise CrateProfileError(
+                    f"unpinned-{dependency}-version",
+                    f"`{dependency}.version` must be an exact Cargo pin beginning with `=`",
+                )
+            # Legacy pilots predating configure-crate may carry an unpinned
+            # dependency.  With no prior profile event, the exact-path grant
+            # for this manifest authorizes migrating it to the selected pin.
+            transition = "initial"
         elif prior_version is not None and current_version == previous_pin:
             transition = "toolchain-repin"
         else:
@@ -787,11 +799,6 @@ def _candidate_dependency_manifest(
                 f"existing `{dependency}.version` is {current_version!r}; the selected toolchain requires "
                 f"{exact_current!r}, and no prior {profile_label} event authorizes that transition",
                 ["restore the last profile-pinned version or request a separately reviewed toolchain profile transition"],
-            )
-        if not current_version.startswith("="):
-            raise CrateProfileError(
-                f"unpinned-{dependency}-version",
-                f"`{dependency}.version` must be an exact Cargo pin beginning with `=`",
             )
     else:
         if prior_version is not None:

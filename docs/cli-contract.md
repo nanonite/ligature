@@ -514,7 +514,9 @@ Verus toolchain, opts the crate into Verus verification, and declares
 `cfg(verus_only)` for Rust's cfg lint.
 `--profile cargo-creusot` and `--profile cargo-kani` resolve the descriptor's
 `toolchains[]` selection that covers the crate's `crate_dir`. `cargo-creusot`
-pins the selected pair's exact `creusot-std`, writes the selected Rust channel
+pins the selected pair's exact `creusot-std` (migrating an existing legacy
+unpinned dependency when there is no prior profile event; a conflicting pinned
+version still refuses), writes the selected Rust channel
 to `rust-toolchain.toml`, optionally adds a `[patch.crates-io]` `creusot-std`
 path to the selected matrix wrapper's `share/creusot-std` (override with
 `--creusot-std-path`), and declares `cfg(creusot)`. `cargo-kani` adds no
@@ -576,7 +578,9 @@ second real `cargo-creusot` is available, or
 version-mismatch rollback. Missing tools, toolchains, or cache prerequisites
 are reported as explicit skips, never as passing verifier validation.
 Toolchain version changes require an explicit transition from the last
-successful profile event. Verus version discovery accepts the CLI's version
+successful profile event; the one initial-event exception is migrating a
+legacy pre-profile unpinned `creusot-std` dependency to the selected exact pin
+under the crate manifest's exact-path grant. Verus version discovery accepts the CLI's version
 and toolchain fields either at the JSON top level or nested under `verus`.
 For package layouts that expose `verus` through a shell wrapper, discovery
 follows only a literal absolute `exec <verus-path> \"$@\"` target (including the

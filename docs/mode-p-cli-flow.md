@@ -445,7 +445,9 @@ an `allowed_roots` pattern, a `protected_roots` pattern, the ownership
 manifest (`ci/manifest/installation.json`), a declared crate's `specs/`
 tree, a canonical pipeline location (`ci/`, `evidence/`, workspace-level
 `specs/_<kind>/`, `docs/witnesses/` — places the pipeline writes, not the
-agent), or the pinned upstream checkout (`port_source.repository` when it
+agent), a Creusot 0.16 native certificate directly under a declared crate's
+`why3find.proofs/` (when a `creusot` toolchain selection covers that crate;
+#323), or the pinned upstream checkout (`port_source.repository` when it
 names a directory inside the workspace). Everything else is an out-of-set
 write. `ligature write-set-check [--json]` reports the violations and
 exits 0/1/2 per the exit-code contract; `status --json` carries the

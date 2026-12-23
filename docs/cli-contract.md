@@ -2090,7 +2090,11 @@ the ownership manifest, a declared user-owned document, a pipeline
 artifact, a declared crate's `specs/` tree, or a canonical pipeline
 location (`ci/results/`, `evidence/`, workspace-level `specs/_<kind>/`,
 `docs/witnesses/`) -- the date-creusot pilot's `rust/rogue/evil.rs`
-repro, which every v1.0 command reported nothing for. It also reports the
+repro, which every v1.0 command reported nothing for. Creusot 0.16 native
+certificates directly under a declared crate's `why3find.proofs/` directory are
+accounted for when a `creusot` toolchain selection covers that crate (#323); a
+certificate elsewhere, nested deeper, or for another verifier still reports. It
+also reports the
 files inside `protected_roots` that nothing vouches for (the
 protected-surface audit, non-blocking), and flags the vacuous
 declaration shapes the schema accepts -- an `allowed_roots` pattern

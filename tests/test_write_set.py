@@ -286,6 +286,85 @@ class WriteSetViolationTest(WriteSetFixture):
         self.assertEqual(doc["write_set"]["state"], "clean")
 
 
+class NativeCreusotCertificateTest(WriteSetFixture):
+    """chainlink #323: Creusot 0.16 writes native certificates to
+    `<crate>/why3find.proofs/*.json` when cargo-creusot succeeds. For a
+    declared crate that a `creusot` toolchain selection covers, that
+    directory is the verifier's own output, so its direct `*.json` children
+    are not out-of-set writes -- without hand-editing allowed_roots. Anything
+    else still violates."""
+
+    CREUSOT_ENTRY = "creusot-0.16.0-nightly-2026-10-26-x86_64-linux"
+    CRATE = "rust/date-creusot-core"
+
+    def declare_toolchain(self, verifier, project_root="rust"):
+        descriptor = json.loads(self.descriptor_path.read_text())
+        descriptor["toolchains"] = [
+            {"project_root": project_root, "verifier": verifier, "matrix_entry": self.CREUSOT_ENTRY}
+        ]
+        self.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+
+    def test_native_certificates_are_not_out_of_set(self):
+        self.init_workspace()
+        self.declare_toolchain("creusot")
+        self.write(f"{self.CRATE}/why3find.proofs/verif.date_creusot_core_rlib.weekday.json", "{}")
+        self.write(f"{self.CRATE}/why3find.proofs/verif.date_creusot_core_rlib.weekday.ok.json", "{}")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 0)
+        self.assertEqual(doc["write_set"]["state"], "clean")
+        self.assertEqual(doc["write_set"]["violations"], [])
+
+    def test_a_certificate_outside_why3find_proofs_is_still_out_of_set(self):
+        self.init_workspace()
+        self.declare_toolchain("creusot")
+        self.write(f"{self.CRATE}/why3find.proofs/verif.date_creusot_core_rlib.weekday.json", "{}")
+        self.write(f"{self.CRATE}/proofs-copy/verif.date_creusot_core_rlib.weekday.json", "{}")
+        self.write(f"{self.CRATE}/why3find.proofs/nested/verif.x.json", "{}")
+        self.write(f"{self.CRATE}/why3find.proofs/notes.txt")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            sorted(v["path"] for v in doc["write_set"]["violations"]),
+            [
+                f"{self.CRATE}/proofs-copy/verif.date_creusot_core_rlib.weekday.json",
+                f"{self.CRATE}/why3find.proofs/nested/verif.x.json",
+                f"{self.CRATE}/why3find.proofs/notes.txt",
+            ],
+        )
+
+    def test_certificates_need_a_creusot_selection_covering_their_crate(self):
+        self.init_workspace()
+        self.write(f"{self.CRATE}/why3find.proofs/verif.x.json", "{}")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            [v["path"] for v in doc["write_set"]["violations"]],
+            [f"{self.CRATE}/why3find.proofs/verif.x.json"],
+        )
+
+    def test_a_selection_for_another_verifier_grants_nothing(self):
+        self.init_workspace()
+        self.declare_toolchain("kani")
+        self.write(f"{self.CRATE}/why3find.proofs/verif.x.json", "{}")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            [v["path"] for v in doc["write_set"]["violations"]],
+            [f"{self.CRATE}/why3find.proofs/verif.x.json"],
+        )
+
+    def test_an_undeclared_crate_gets_no_certificate_exemption(self):
+        self.init_workspace()
+        self.declare_toolchain("creusot")
+        self.write("rust/rogue/why3find.proofs/verif.x.json", "{}")
+        code, doc = self.write_set_check()
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            [v["path"] for v in doc["write_set"]["violations"]],
+            ["rust/rogue/why3find.proofs/verif.x.json"],
+        )
+
+
 class GitignoredBuildOutputTest(WriteSetFixture):
     """chainlink #176: build/runtime state is not agent output.
 

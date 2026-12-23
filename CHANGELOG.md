@@ -19,6 +19,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A reference separate-OS-user Linux deployment, covering `os-user` and
   `registered-agent` modes, in `docs/acceptance-policy.md` (#303).
 
+### Fixed
+
+- #323: `write-set-check` no longer reports Creusot 0.16 native certificates
+  (`<crate>/why3find.proofs/*.json`) as out-of-set writes when a `creusot`
+  toolchain selection covers the declared crate. The exemption covers only the
+  direct children of that directory, so a certificate elsewhere still violates,
+  and no `allowed_roots` edit is needed.
+
 ## [1.8.3] - 2026-12-22
 
 ### Fixed

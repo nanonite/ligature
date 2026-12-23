@@ -161,6 +161,15 @@ and `generate-work-package` use the same grant reader for their own writes:
     category: a canonical pipeline location never excuses a declared
     protected root.
 
+**Creusot 0.16 certificates are verifier output (chainlink #323).** When a
+`creusot` toolchain selection covers a declared crate, that crate's
+`why3find.proofs/` directory is where Creusot 0.16 writes its native
+certificates, so the direct `*.json` children of it are accounted for without an
+`allowed_roots` edit. Only direct children count: a certificate nested deeper,
+a certificate for an undeclared crate or another verifier, and any other file
+there still violate. Like the canonical locations above, this never excuses a
+declared protected root.
+
 **Build and runtime state is not agent output (chainlink #176).** The
 question above is "is every file in the workspace accounted for by a
 declaration the workspace itself makes?", and a `target/` tree produced by
@@ -208,6 +217,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import write_authorization  # noqa: E402
 from review_checkpoint import DRAFT_SUFFIX as _DRAFT_SUFFIX  # noqa: E402
 from validate_work_package import _pattern_covers_path  # noqa: E402
+import toolchain as toolchain_selection  # noqa: E402
 
 # Directories pruned from the walk: VCS internals and build/tool state are
 # not agent-written content. `.git/` alone would otherwise dominate every
@@ -626,6 +636,46 @@ def _is_staged_draft(rel: str, artifact_dirs: set[str]) -> bool:
     if not staged.endswith((".json", ".yaml", ".yml")):
         return False
     return _parent_dir(staged) in artifact_dirs
+
+
+def _creusot_certificate_dirs(descriptor: dict) -> set[str]:
+    """`<crate_dir>/why3find.proofs` for each declared crate that a `creusot`
+    toolchain selection covers -- a selection's `project_root` is the crate's
+    directory or an ancestor, the same coverage configure-crate resolves.
+
+    Creusot 0.16 writes its native certificates there when cargo-creusot
+    succeeds, so the directory is the verifier's own output location (chainlink
+    #323). Undeclared crates and other verifiers get no such directory.
+    """
+    creusot_roots: list[str] = []
+    for selection in toolchain_selection.selections(descriptor):
+        if not isinstance(selection, dict) or selection.get("verifier") != "creusot":
+            continue
+        root = selection.get("project_root")
+        if isinstance(root, str):
+            normalized = root.strip("/")
+            creusot_roots.append("" if normalized == "." else normalized)
+    dirs: set[str] = set()
+    for crate in descriptor.get("crates", []):
+        crate_dir = crate.get("crate_dir") if isinstance(crate, dict) else None
+        if not isinstance(crate_dir, str) or not crate_dir.strip("/"):
+            continue
+        crate_dir = crate_dir.strip("/")
+        if any(
+            root == "" or crate_dir == root or crate_dir.startswith(root + "/")
+            for root in creusot_roots
+        ):
+            dirs.add(f"{crate_dir}/why3find.proofs")
+    return dirs
+
+
+def _is_creusot_certificate(rel: str, certificate_dirs: set[str]) -> bool:
+    """Whether `rel` is a native Creusot 0.16 certificate: a `*.json` file
+    directly inside one of `_creusot_certificate_dirs`. Only direct children
+    count, so a certificate nested deeper, or beside the directory, is still
+    out of set.
+    """
+    return rel.endswith(".json") and _parent_dir(rel) in certificate_dirs
 
 
 def _pipeline_artifacts(workspace: Path, descriptor: dict | None) -> tuple[set[str], set[str]]:
@@ -1118,6 +1168,7 @@ def check_write_set(
     managed = _managed_paths(workspace)
     user_owned = _user_owned_paths(workspace, descriptor, descriptor_path)
     spec_trees = _spec_tree_prefixes(descriptor)
+    certificate_dirs = _creusot_certificate_dirs(descriptor)
     port_prefix = _port_source_prefix(workspace, descriptor)
     pipeline_artifact_paths, pipeline_artifact_dirs = _pipeline_artifacts(workspace, descriptor)
     # chainlink #114: the write-grant ledger, read once. `active` is empty
@@ -1215,6 +1266,7 @@ def check_write_set(
             vouched
             or any(_under_prefix(rel, prefix) for prefix in spec_trees)
             or _is_canonical(rel)
+            or _is_creusot_certificate(rel, certificate_dirs)
         ):
             continue
         out_of_set.append(
@@ -1223,8 +1275,9 @@ def check_write_set(
                 reason=(
                     "outside every allowed_roots pattern and not accounted for by "
                     "the ownership manifest, a declared user-owned document, a "
-                    "pipeline artifact, a declared crate's specs/ tree, or a "
-                    "canonical pipeline location"
+                    "pipeline artifact, a declared crate's specs/ tree, a "
+                    "canonical pipeline location, or a Creusot native certificate "
+                    "under a declared crate's why3find.proofs/"
                 ),
             kind=CLASS_OUT_OF_SET,
             )
@@ -1265,7 +1318,8 @@ def check_write_set(
     details = (
         "write set is clean -- every file is accounted for by allowed_roots, the ownership "
         "manifest, a declared user-owned document, a pipeline artifact, an active write grant "
-        "(chainlink #114), a declared crate's specs/ tree, or a canonical pipeline location"
+        "(chainlink #114), a declared crate's specs/ tree, a canonical pipeline location, or "
+        "a Creusot native certificate (chainlink #323)"
     )
     details += surface_details
     details += grant_details

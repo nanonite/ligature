@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.8.4] - 2026-12-23
+
 ### Added
 
 - `ligature doctor acceptance --role author|verifier|owner` (#303) checks the

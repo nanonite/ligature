@@ -237,10 +237,13 @@ paths it must write, and the paths it must not write, own, or be able to
 replace (a rename or unlink through a writable parent). It also reports an
 inherited socket, a readable policy signing key, root (uid 0), and, in
 `registered-agent` mode with the lane active, a missing author or verifier
-registration. Without `--role` the report is unchanged. `--role` without the
-`acceptance` section is a usage error (exit 2). The text and JSON reports state
-that doctor cannot prove host integrity: it reads only what the running account
-can see. The reference Linux deployment is in `docs/acceptance-policy.md`.
+registration, a pair of registrations that share an identity or run id, or an
+undeclared signing key. In `registered-agent` mode the author and verifier
+profiles do not check the OS write set. Without `--role` the report is
+unchanged. `--role` without the `acceptance` section is a usage error (exit 2).
+The text and JSON reports state that doctor cannot prove host integrity: it
+reads only what the running account can see. The reference Linux deployment is
+in `docs/acceptance-policy.md`.
 
 **Revoke, spot-check and audit (#291).** `revoke-acceptance-policy` is a
 human-only signed withdrawal of one policy pin: it appends a signed

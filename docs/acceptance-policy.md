@@ -430,23 +430,37 @@ unchanged. Each profile names the paths the role must write and the paths it
 must not write, own, or be able to replace:
 
 * `owner` (the human) must write the policy, descriptor, policy and spot-check
-  ledgers and the allowed-signers file. Those files must be owned by the
-  owner's uid, must not be group- or world-writable, and must have no named
-  write ACL. Each directory above them must be owned by root or the owner and
-  must not be group- or world-writable, unless it has the sticky bit.
+  ledgers, the allowed-signers file and each ledger's `.lock` file. Those files
+  must be owned by the owner's uid, must not be group- or world-writable, and
+  must have no named write ACL. Each directory above them must be owned by root
+  or the owner and must not be group- or world-writable, unless it has the
+  sticky bit.
 * `verifier` (only when the verifier lane is active) must write the approval,
-  sampling and grant ledgers and the verification records. It must not write
-  or own the owner paths or the draft root, and must not be able to rename or
-  unlink the owner paths through a parent directory.
+  sampling and grant ledgers, their `.lock` files and the verification records.
+  It must not write or own the owner paths or the draft root, and must not be
+  able to rename or unlink the owner paths through a parent directory.
 * `author` must write the draft root (the crates' `specs_search_root`) and must
   not write the owner or verifier paths.
 
-For `verifier` and `author`, doctor also reports an inherited socket and a
-readable policy signing key (`POLICY_SIGNING_KEY`). Root (uid 0) is reported as
-`role-root`, because root reads and writes every path, so no separation holds
-for that account. Role findings use the `role-` code prefix, plus
-`inherited-socket` and `signing-key-reachable`; `--strict` exits 1 on any
+Generic `writable` findings (the rule without `--role`) are still reported under
+a role for every path that role does not have to write, so the owner profile
+reports a verifier ledger that the owner account can write. The exception is
+`registered-agent` mode, where all roles share one account: the role profile
+does not report `writable` findings there, and plain `doctor acceptance` keeps
+reporting them.
+
+In `os-user` mode, doctor also reports, for `verifier` and `author`, an inherited
+socket and a readable policy signing key (`POLICY_SIGNING_KEY`). Root (uid 0) is
+reported as `role-root`, because root reads and writes every path, so no
+separation holds for that account. Role findings use the `role-` code prefix,
+plus `inherited-socket` and `signing-key-reachable`; `--strict` exits 1 on any
 finding.
+
+Access is decided by the account's own access check (`os.access`), which follows
+the account's group memberships and ACL entries. Each row records `group_gid` as
+evidence, but doctor does not list group members separately. Doctor also does not
+check where the `ligature` executable lives or who owns it. Both are out of scope
+and are host-integrity matters.
 
 **Host integrity is not proven.** Doctor reads only the permissions and paths
 visible to the account that runs it. It cannot show that no kernel, root or
@@ -470,13 +484,40 @@ and `lig-verify`, with a shared group `lig-shared`.
 4. Keep the owner ledgers in `ci/results`, owned by `lig-owner`, with mode
    `1775`, group `lig-shared` and the sticky bit set
    (`chown lig-owner:lig-shared ci/results && chmod 1775 ci/results`).
-   `lig-verify` is in `lig-shared`, so it can create its own approval,
-   sampling and grant files and the verification records. The sticky bit stops
-   `lig-verify` from unlinking or renaming files that `lig-owner` owns, which is
-   what the `role-replaceable-ancestor` rule checks.
+   The sticky bit stops `lig-verify` from unlinking or renaming files that
+   `lig-owner` owns, which is what the `role-replaceable-ancestor` rule checks.
+   Create the owner's files before the first run, as `lig-owner`: the policy
+   ledger, the spot-check ledger and their `.lock` siblings, mode `0644`. A
+   missing file in `ci/results` is creatable by every account that can write the
+   directory, so `lig-verify` would otherwise be flagged with
+   `role-write-forbidden` for the owner paths:
+
+   ```
+   OWNER_FILES="ci/results/acceptance_policy.jsonl ci/results/acceptance_policy.jsonl.lock ci/results/acceptance_spot_checks.jsonl ci/results/acceptance_spot_checks.jsonl.lock"
+   sudo -u lig-owner touch $OWNER_FILES
+   sudo chown lig-owner:lig-shared $OWNER_FILES
+   sudo chmod 0644 $OWNER_FILES
+   ```
+
+   `lig-verify` creates its own files the same way, mode `0664` and group
+   `lig-shared`, plus the verification-records directory: the approval, sampling
+   and grant ledgers (`ci/results/protected-writes.jsonl` for grants) and their
+   `.lock` siblings. `lig-owner` and `lig-author` must not be members of
+   `lig-shared`, or they can write the verifier's files through the group.
+
+   ```
+   VERIFIER_FILES="ci/results/acceptance_approvals.jsonl ci/results/acceptance_approvals.jsonl.lock ci/results/acceptance_sampling.jsonl ci/results/acceptance_sampling.jsonl.lock ci/results/protected-writes.jsonl ci/results/protected-writes.jsonl.lock"
+   sudo -u lig-verify touch $VERIFIER_FILES
+   sudo chown lig-verify:lig-shared $VERIFIER_FILES
+   sudo chmod 0664 $VERIFIER_FILES
+   sudo -u lig-verify mkdir -p ci/results/verifications
+   sudo chown lig-verify:lig-shared ci/results/verifications
+   sudo chmod 0775 ci/results/verifications
+   ```
 5. Run the verifier agent as `lig-verify` with a clean environment (`env -i`, no
    `SSH_AUTH_SOCK`), with the `ligature` executable installed outside the
-   checkout and owned by root.
+   checkout and owned by root. Doctor does not check where the executable lives
+   or who owns it.
 
 Check each account after setup:
 
@@ -488,8 +529,19 @@ ligature doctor acceptance --role owner --strict
 
 A clean report means the paths and modes above hold for the account that ran
 the command. It is not a certificate of host integrity. `registered-agent` mode
-is a single-account setup: the OS-level must-not checks are expected to fail
-for the author and verifier roles, and the registrations are self-declared.
+is a single-account setup, so the OS write-set rows do not apply to the author
+and verifier roles. Their profile (`checks: registered-agent`) instead checks:
+
+* both agent roles are registered (`role-registration-missing`);
+* the author and verifier registrations share no identity and no run id
+  (`role-registration-not-distinct`);
+* `POLICY_SIGNING_KEY` is declared (`role-signing-key-undeclared`) and the role
+  cannot read it (`signing-key-reachable`);
+* no inherited socket is held, and the role does not run as root.
+
+The owner profile keeps its OS checks in this mode. The registrations are
+self-declared, and doctor cannot show that the two roles run under different
+accounts; §5.2 and §9 state that limit.
 
 Without `--strict` the command prints the report and exits 0; `--strict`
 exits 1 when there is any finding. Run it as the verifier account, in the

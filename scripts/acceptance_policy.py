@@ -2427,6 +2427,10 @@ def policy_ledger_path(workspace: Path) -> Path:
 _HELD_LEDGER_LOCKS = threading.local()
 
 
+def ledger_lock_path(path: Path) -> Path:
+    return path.with_name(path.name + ".lock")
+
+
 @contextlib.contextmanager
 def _jsonl_ledger_lock(path: Path):
     """Serialize read-validate-append cycles on one append-only JSONL ledger.
@@ -2451,7 +2455,7 @@ def _jsonl_ledger_lock(path: Path):
         yield
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
+    lock_path = ledger_lock_path(path)
     with lock_path.open("a") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         held.add(key)
@@ -6618,8 +6622,19 @@ ROLE_NAMES = (ROLE_AUTHOR, ROLE_VERIFIER, ROLE_OWNER)
 DRAFT_ROLE_KEY = "draft-root"
 POLICY_ALLOWED_SIGNERS_ENV = "POLICY_ALLOWED_SIGNERS"
 POLICY_SIGNING_KEY_ENV = "POLICY_SIGNING_KEY"
-OWNER_KEYS = ("policy", "descriptor", "policy-ledger", "spot-check-ledger", "signers")
-VERIFIER_KEYS = ("approval-ledger", "sampling-ledger", "grant-ledger", "verification-records")
+
+
+def _with_lock_siblings(keys: tuple[str, ...]) -> tuple[str, ...]:
+    """Each ledger's `.lock` sibling is protected like the ledger it guards."""
+    return keys + tuple(f"{key}-lock" for key in keys if key.endswith("-ledger"))
+
+
+OWNER_KEYS = _with_lock_siblings(
+    ("policy", "descriptor", "signers", "policy-ledger", "spot-check-ledger")
+)
+VERIFIER_KEYS = _with_lock_siblings(
+    ("approval-ledger", "sampling-ledger", "grant-ledger", "verification-records")
+)
 ROLE_PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
     ROLE_OWNER: {"must_write": OWNER_KEYS, "must_not_write": ()},
     ROLE_VERIFIER: {
@@ -6767,7 +6782,11 @@ def _role_profile(
             f"the {role} role runs as root (uid 0); root reads and writes every path, so no "
             "role separation holds for this account",
         )
-    for requirement in ("must_write", "must_not_write"):
+    # Registered-agent author and verifier share the account that runs the doctor, so
+    # the OS write set is not separable there; their profile checks the registrations,
+    # the signing key and the inherited fds instead.
+    os_level = role == ROLE_OWNER or separation_mode == SEPARATION_OS_USER
+    for requirement in (("must_write", "must_not_write") if os_level else ()):
         if requirement == "must_write" and role == ROLE_VERIFIER and not lane_active:
             continue
         for key in profile[requirement]:
@@ -6820,6 +6839,12 @@ def _role_profile(
                 fd=sock["fd"],
                 target=sock["target"],
             )
+        if signing_key is None and separation_mode == SEPARATION_REGISTERED_AGENT:
+            flag(
+                "role-signing-key-undeclared",
+                f"{POLICY_SIGNING_KEY_ENV} is unset, so doctor cannot show that the {role} role "
+                "cannot read the policy signing key; declare the key path",
+            )
         if signing_key is not None and signing_key.exists() and _access(signing_key, os.R_OK):
             flag(
                 "signing-key-reachable",
@@ -6828,20 +6853,35 @@ def _role_profile(
                 path=str(signing_key),
             )
     if lane_active and separation_mode == SEPARATION_REGISTERED_AGENT:
+        by_role = {
+            agent_role: [row for row in registrations if row.get("role") == agent_role]
+            for agent_role in AGENT_ROLES
+        }
         for agent_role in AGENT_ROLES:
-            if not any(row.get("role") == agent_role for row in registrations):
+            if not by_role[agent_role]:
                 flag(
                     "role-registration-missing",
                     f"no {agent_role} is registered in {AGENT_REGISTRATIONS_REL}; the "
                     "registered-agent lane needs a registration for each agent role",
                     agent_role=agent_role,
                 )
+        for author_row in by_role[ROLE_AUTHOR]:
+            for verifier_row in by_role[ROLE_VERIFIER]:
+                if author_row.get("identity") == verifier_row.get("identity") or (
+                    author_row.get("run_id") == verifier_row.get("run_id")
+                ):
+                    flag(
+                        "role-registration-not-distinct",
+                        "the author and verifier registrations share an identity or run id; "
+                        "one agent cannot hold both roles",
+                    )
 
     findings.extend(role_findings)
     return {
         "name": role,
         "separation_mode": separation_mode,
         "lane": "verifier-agent" if lane_active else "human-required",
+        "checks": "os-accounts" if os_level else "registered-agent",
         "effective_uid": uid,
         "must_write": rows["must_write"],
         "must_not_write": rows["must_not_write"],
@@ -6955,6 +6995,9 @@ def acceptance_doctor(
     files: list[dict] = []
     findings: list[dict] = []
     targets: dict[str, list[Path]] = {key: [path] for key, _description, path in entries}
+    for key, _description, path in entries:
+        if key.endswith("-ledger"):
+            targets[f"{key}-lock"] = [ledger_lock_path(path)]
     for key, description, path in entries:
         state = _writable_state(path)
         try:
@@ -6964,7 +7007,7 @@ def acceptance_doctor(
         files.append(
             {"role": key, "description": description, "path": rel, "state": state}
         )
-        if role is None and (state == "writable" or (key != "policy" and state == "creatable")):
+        if state == "writable" or (key != "policy" and state == "creatable"):
             findings.append(
                 {
                     "code": "writable",
@@ -7283,6 +7326,17 @@ def acceptance_doctor(
             signing_key=Path(os.path.abspath(signing_key_env)) if signing_key_env else None,
             findings=findings,
         )
+        # The generic `writable` rule still reports every ledger this account can
+        # write unless this role is the one required to write it. In registered-agent
+        # mode all roles share one account, so the OS write set is not separable and
+        # the role profile replaces the rule there (documented in acceptance-policy.md).
+        required = {row["key"] for row in role_block["must_write"]}
+        registered = separation_mode == SEPARATION_REGISTERED_AGENT
+        findings[:] = [
+            finding
+            for finding in findings
+            if finding["code"] != "writable" or not (registered or finding["role"] in required)
+        ]
 
     report = {
         "kind": "ligature.acceptance-doctor",

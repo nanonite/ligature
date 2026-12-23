@@ -2796,6 +2796,20 @@ class Acceptance303RoleProfileTest(AcceptanceFixture):
         self.assertIn(code, (0, 1), out + err)
         return code, json.loads(out)
 
+    def writable_keys(self, report):
+        return {finding["role"] for finding in report["findings"] if finding["code"] == "writable"}
+
+    def write_registered_policy(self):
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(separation="registered-agent", spot_check_rate=1.0),
+        )
+        self.assertEqual(self.sign()[0], 0)
+
+    def register_both(self):
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
+
     def profile_codes(self, report):
         return {
             finding["code"]
@@ -2808,6 +2822,22 @@ class Acceptance303RoleProfileTest(AcceptanceFixture):
             os.chmod(dirpath, 0o755)
             for name in filenames:
                 os.chmod(os.path.join(dirpath, name), 0o644)
+        # The verifier's outputs exist and are read-only to the owner, as the
+        # reference layout in acceptance-policy.md sets them up.
+        ledgers = [
+            self.workspace / acceptance_policy.APPROVAL_LEDGER_REL,
+            self.workspace / acceptance_policy.SAMPLING_LEDGER_REL,
+            self.workspace / write_authorization.GRANT_LEDGER_REL,
+        ]
+        for ledger in ledgers:
+            ledger.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(ledger.parent, 0o755)
+            for path in (ledger, acceptance_policy.ledger_lock_path(ledger)):
+                path.touch()
+                os.chmod(path, 0o444)
+        records = self.workspace / acceptance_policy.VERIFICATION_DIR_REL
+        records.mkdir(parents=True, exist_ok=True)
+        os.chmod(records, 0o555)
         code, report = self.role_report("owner", "--strict", sockets=[])
         self.assertEqual(self.profile_codes(report), set(), report["findings"])
         self.assertEqual(report["role"]["name"], "owner")
@@ -2902,11 +2932,12 @@ class Acceptance303RoleProfileTest(AcceptanceFixture):
 
     def test_verifier_profile_is_clean_when_only_its_outputs_are_writable(self):
         self.assertEqual(self.sign()[0], 0)
-        outputs = {
+        ledgers = {
             self.workspace / acceptance_policy.APPROVAL_LEDGER_REL,
             self.workspace / acceptance_policy.SAMPLING_LEDGER_REL,
             self.workspace / write_authorization.GRANT_LEDGER_REL,
         }
+        outputs = ledgers | {acceptance_policy.ledger_lock_path(path) for path in ledgers}
         for path in outputs:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.touch()
@@ -2933,17 +2964,97 @@ class Acceptance303RoleProfileTest(AcceptanceFixture):
         self.assertNotIn("role-must-write-missing", self.profile_codes(report))
 
     def test_registered_agent_mode_requires_both_roles_to_be_registered(self):
-        self.write_json(
-            self.workspace / POLICY_REL,
-            _policy_document(separation="registered-agent", spot_check_rate=1.0),
-        )
-        self.assertEqual(self.sign()[0], 0)
-        _, report = self.role_report("author", sockets=[], access=lambda path, mode: False)
+        self.write_registered_policy()
+        _, report = self.role_report("author", sockets=[])
         self.assertIn("role-registration-missing", self.profile_codes(report))
+        self.assertIn("role-signing-key-undeclared", self.profile_codes(report))
         self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
         self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
-        _, report = self.role_report("author", sockets=[], access=lambda path, mode: False)
+        _, report = self.role_report("author", sockets=[])
         self.assertNotIn("role-registration-missing", self.profile_codes(report))
+
+    def test_registered_agent_profiles_are_clean_without_os_account_checks(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads every path, so an unreadable signing key cannot be built")
+        self.write_registered_policy()
+        self.register_both()
+        key = self.workspace / "policy-signing-key"
+        key.write_text("PRIVATE KEY\n")
+        os.chmod(key, 0)
+        for role in ("author", "verifier"):
+            _, report = self.role_report(
+                role, "--strict", sockets=[], env={"POLICY_SIGNING_KEY": str(key)}
+            )
+            self.assertEqual(report["separation_mode"], "registered-agent")
+            self.assertEqual(report["role"]["checks"], "registered-agent")
+            self.assertEqual(report["role"]["must_write"], [])
+            self.assertEqual(self.profile_codes(report), set(), report["findings"])
+            self.assertTrue(report["role"]["ok"])
+
+    def test_registered_agent_flags_an_agent_readable_signing_key(self):
+        self.write_registered_policy()
+        self.register_both()
+        key = self.workspace / "policy-signing-key"
+        key.write_text("PRIVATE KEY\n")
+        _, report = self.role_report("verifier", sockets=[], env={"POLICY_SIGNING_KEY": str(key)})
+        self.assertIn("signing-key-reachable", self.profile_codes(report))
+
+    def test_registered_agent_registrations_must_be_role_distinct(self):
+        def codes_for(registrations):
+            findings: list[dict] = []
+            with mock.patch.object(acceptance_policy, "_inherited_sockets", return_value=[]):
+                acceptance_policy._role_profile(
+                    "author",
+                    workspace=self.workspace,
+                    targets={},
+                    lane_active=True,
+                    separation_mode=acceptance_policy.SEPARATION_REGISTERED_AGENT,
+                    registrations=registrations,
+                    signing_key=None,
+                    findings=findings,
+                )
+            return {finding["code"] for finding in findings}
+
+        def row(role, identity, run_id):
+            return {"role": role, "identity": identity, "run_id": run_id}
+
+        self.assertNotIn(
+            "role-registration-not-distinct",
+            codes_for([row("author", AUTHOR, "run-a"), row("verifier", VERIFIER, "run-v")]),
+        )
+        self.assertIn(
+            "role-registration-not-distinct",
+            codes_for([row("author", AUTHOR, "run-a"), row("verifier", AUTHOR, "run-v")]),
+        )
+        self.assertIn(
+            "role-registration-not-distinct",
+            codes_for([row("author", AUTHOR, "run-a"), row("verifier", VERIFIER, "run-a")]),
+        )
+
+    def test_os_user_role_keeps_generic_writable_findings_for_keys_it_does_not_write(self):
+        self.assertEqual(self.sign()[0], 0)
+        _, verifier_report = self.role_report("verifier", sockets=[])
+        _, owner_report = self.role_report("owner", sockets=[])
+        self.assertIn("policy", self.writable_keys(verifier_report))
+        self.assertNotIn("policy", self.writable_keys(owner_report))
+
+    def test_registered_agent_role_drops_generic_writable_but_plain_doctor_keeps_it(self):
+        self.write_registered_policy()
+        self.register_both()
+        _, report = self.role_report("author", sockets=[])
+        self.assertEqual(self.writable_keys(report), set())
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertIn("policy", self.writable_keys(json.loads(out)), out + err)
+
+    def test_ledger_lock_files_follow_their_ledgers_into_the_role_profiles(self):
+        self.assertEqual(self.sign()[0], 0)
+        _, owner = self.role_report("owner", sockets=[])
+        _, verifier = self.role_report("verifier", sockets=[])
+        owner_writes = {row["key"] for row in owner["role"]["must_write"]}
+        self.assertIn("policy-ledger-lock", owner_writes)
+        self.assertIn("spot-check-ledger-lock", owner_writes)
+        self.assertIn("approval-ledger-lock", {row["key"] for row in verifier["role"]["must_write"]})
+        self.assertIn("policy-ledger-lock", {row["key"] for row in verifier["role"]["must_not_write"]})
 
     def test_role_requires_the_acceptance_section(self):
         code, out, err = self.run_cli("doctor", "--role", "owner")

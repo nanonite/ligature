@@ -21,13 +21,15 @@ import json
 import os
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -2760,6 +2762,203 @@ class AcceptanceDoctorTest(AcceptanceFixture):
         with mock.patch.object(acceptance_policy, "ssh_keygen_path", return_value=None):
             code, out, err = self.run_cli("doctor", "acceptance", "--strict")
         self.assertEqual(code, 1, out + err)
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required to sign a policy")
+class Acceptance303RoleProfileTest(AcceptanceFixture):
+    """Chainlink #303: `doctor acceptance --role` profiles and their findings."""
+
+    PROFILE_CODES = {"writable", "inherited-socket", "signing-key-reachable"}
+
+    def role_report(self, role, *flags, sockets=None, env=None, uid=None, access=None):
+        """Run `doctor acceptance --role ROLE --json` under the given overrides.
+
+        `sockets` pins the inherited-fd scan; `uid` and `access` replace the
+        effective identity and the access check, so a separated author or
+        verifier can be simulated inside one test account."""
+        base = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in ("SSH_AUTH_SOCK", "POLICY_SIGNING_KEY", "POLICY_ALLOWED_SIGNERS")
+        }
+        base.update(env or {})
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, base, clear=True))
+            if sockets is not None:
+                stack.enter_context(
+                    mock.patch.object(acceptance_policy, "_inherited_sockets", return_value=list(sockets))
+                )
+            if uid is not None:
+                stack.enter_context(mock.patch.object(acceptance_policy, "_effective_uid", return_value=uid))
+            if access is not None:
+                stack.enter_context(mock.patch.object(acceptance_policy, "_access", side_effect=access))
+            code, out, err = self.run_cli("doctor", "acceptance", "--role", role, "--json", *flags)
+        self.assertIn(code, (0, 1), out + err)
+        return code, json.loads(out)
+
+    def profile_codes(self, report):
+        return {
+            finding["code"]
+            for finding in report["findings"]
+            if finding["code"].startswith("role-") or finding["code"] in self.PROFILE_CODES
+        }
+
+    def test_owner_profile_is_clean_when_the_owner_owns_the_protected_files(self):
+        for dirpath, dirnames, filenames in os.walk(self.workspace):
+            os.chmod(dirpath, 0o755)
+            for name in filenames:
+                os.chmod(os.path.join(dirpath, name), 0o644)
+        code, report = self.role_report("owner", "--strict", sockets=[])
+        self.assertEqual(self.profile_codes(report), set(), report["findings"])
+        self.assertEqual(report["role"]["name"], "owner")
+        self.assertTrue(report["role"]["ok"])
+
+    def test_owner_profile_flags_group_writable_protected_files(self):
+        os.chmod(self.workspace / POLICY_REL, 0o664)
+        code, report = self.role_report("owner", "--strict", sockets=[])
+        self.assertEqual(code, 1, report["findings"])
+        self.assertIn("role-protected-mode", self.profile_codes(report))
+
+    def test_owner_profile_flags_a_named_user_acl_write_grant(self):
+        entries = [(0x01, 6, 0xFFFFFFFF), (0x02, 2, 1001), (0x04, 4, 0xFFFFFFFF), (0x10, 6, 0xFFFFFFFF), (0x20, 4, 0xFFFFFFFF)]
+        blob = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        policy = self.workspace / POLICY_REL
+
+        def acl(path):
+            return blob if Path(path) == policy else None
+
+        with mock.patch.object(acceptance_policy, "_read_acl_xattr", side_effect=acl):
+            code, report = self.role_report("owner", "--strict", sockets=[])
+        self.assertEqual(code, 1, report["findings"])
+        self.assertIn("role-protected-mode", self.profile_codes(report))
+
+    def test_verifier_owning_the_policy_is_flagged(self):
+        self.assertEqual(self.sign()[0], 0)
+        code, report = self.role_report("verifier", "--strict", sockets=[])
+        self.assertEqual(code, 1, report["findings"])
+        codes = self.profile_codes(report)
+        self.assertIn("role-owns-protected", codes)
+        self.assertIn("role-write-forbidden", codes)
+
+    def test_author_able_to_write_verifier_records_is_flagged_as_forgery(self):
+        records = self.workspace / acceptance_policy.VERIFICATION_DIR_REL
+        records.mkdir(parents=True)
+        code, report = self.role_report(
+            "author",
+            "--strict",
+            sockets=[],
+            access=lambda path, mode: Path(path) == records,
+        )
+        self.assertEqual(code, 1, report["findings"])
+        forged = [
+            finding
+            for finding in report["findings"]
+            if finding["code"] == "role-write-forbidden"
+            and finding["path"] == acceptance_policy.VERIFICATION_DIR_REL
+        ]
+        self.assertTrue(forged, report["findings"])
+
+    def test_verifier_able_to_replace_the_policy_through_its_directory_is_flagged(self):
+        self.assertEqual(self.sign()[0], 0)
+        code, report = self.role_report(
+            "verifier",
+            "--strict",
+            sockets=[],
+            uid=4242,
+            access=lambda path, mode: Path(path).is_dir(),
+        )
+        self.assertEqual(code, 1, report["findings"])
+        replaced = [
+            finding
+            for finding in report["findings"]
+            if finding["code"] == "role-replaceable-ancestor" and finding["path"] == POLICY_REL
+        ]
+        self.assertTrue(replaced, report["findings"])
+        self.assertFalse(
+            any(
+                finding["code"] == "role-write-forbidden" and finding["path"] == POLICY_REL
+                for finding in report["findings"]
+            )
+        )
+
+    def test_inherited_socket_is_flagged_for_an_agent_role_only(self):
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        _, report = self.role_report("verifier", sockets=None)
+        self.assertIn("inherited-socket", self.profile_codes(report))
+        _, report = self.role_report("owner", sockets=None)
+        self.assertNotIn("inherited-socket", self.profile_codes(report))
+
+    def test_role_running_as_root_is_flagged(self):
+        _, report = self.role_report("author", sockets=[], uid=0)
+        self.assertIn("role-root", self.profile_codes(report))
+
+    def test_author_able_to_read_the_signing_key_is_flagged(self):
+        key = self.workspace / "agent-readable-key"
+        key.write_text("PRIVATE KEY\n")
+        _, report = self.role_report("author", sockets=[], env={"POLICY_SIGNING_KEY": str(key)})
+        self.assertIn("signing-key-reachable", self.profile_codes(report))
+
+    def test_verifier_profile_is_clean_when_only_its_outputs_are_writable(self):
+        self.assertEqual(self.sign()[0], 0)
+        outputs = {
+            self.workspace / acceptance_policy.APPROVAL_LEDGER_REL,
+            self.workspace / acceptance_policy.SAMPLING_LEDGER_REL,
+            self.workspace / write_authorization.GRANT_LEDGER_REL,
+        }
+        for path in outputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        records = self.workspace / acceptance_policy.VERIFICATION_DIR_REL
+        records.mkdir(parents=True, exist_ok=True)
+        spot_check = self.workspace / acceptance_policy.SPOT_CHECK_LEDGER_REL
+        spot_check.parent.mkdir(parents=True, exist_ok=True)
+        spot_check.touch()
+        writable = outputs | {records}
+        _, report = self.role_report(
+            "verifier",
+            "--strict",
+            sockets=[],
+            uid=4242,
+            access=lambda path, mode: Path(path) in writable,
+        )
+        self.assertEqual(report["role"]["lane"], "verifier-agent")
+        self.assertEqual(self.profile_codes(report), set(), report["findings"])
+
+    def test_unsigned_policy_keeps_the_verifier_outputs_out_of_the_required_set(self):
+        _, report = self.role_report("verifier", sockets=[], access=lambda path, mode: False)
+        self.assertEqual(report["role"]["lane"], "human-required")
+        self.assertIsNone(report["policy_state"])
+        self.assertNotIn("role-must-write-missing", self.profile_codes(report))
+
+    def test_registered_agent_mode_requires_both_roles_to_be_registered(self):
+        self.write_json(
+            self.workspace / POLICY_REL,
+            _policy_document(separation="registered-agent", spot_check_rate=1.0),
+        )
+        self.assertEqual(self.sign()[0], 0)
+        _, report = self.role_report("author", sockets=[], access=lambda path, mode: False)
+        self.assertIn("role-registration-missing", self.profile_codes(report))
+        self.assertEqual(self.register("author", AUTHOR, "run-author")[0], 0)
+        self.assertEqual(self.register("verifier", VERIFIER, "run-verifier")[0], 0)
+        _, report = self.role_report("author", sockets=[], access=lambda path, mode: False)
+        self.assertNotIn("role-registration-missing", self.profile_codes(report))
+
+    def test_role_requires_the_acceptance_section(self):
+        code, out, err = self.run_cli("doctor", "--role", "owner")
+        self.assertEqual(code, 2, out + err)
+        self.assertIn("--role", err)
+
+    def test_text_report_says_doctor_cannot_prove_host_integrity(self):
+        code, out, err = self.run_cli("doctor", "acceptance", "--role", "owner")
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("cannot prove host integrity", out)
+
+    def test_report_has_no_role_block_without_a_role(self):
+        code, out, err = self.run_cli("doctor", "acceptance", "--json")
+        self.assertEqual(code, 0, out + err)
+        self.assertNotIn("role", json.loads(out))
 
 
 @unittest.skipUnless(SSH_KEYGEN, "ssh-keygen is required for policy revocation/spot-check tests")

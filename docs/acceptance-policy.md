@@ -423,6 +423,74 @@ preconditions:
   pinned signer-list hash (`missing-signers-anchor`,
   `malformed-signers-anchor`, `mismatched-signers-anchor`).
 
+**Role profiles and reference Linux deployment (#303).**
+`ligature doctor acceptance --role author|verifier|owner` runs the role's own
+profile instead of the generic writable report. Without `--role` the report is
+unchanged. Each profile names the paths the role must write and the paths it
+must not write, own, or be able to replace:
+
+* `owner` (the human) must write the policy, descriptor, policy and spot-check
+  ledgers and the allowed-signers file. Those files must be owned by the
+  owner's uid, must not be group- or world-writable, and must have no named
+  write ACL. Each directory above them must be owned by root or the owner and
+  must not be group- or world-writable, unless it has the sticky bit.
+* `verifier` (only when the verifier lane is active) must write the approval,
+  sampling and grant ledgers and the verification records. It must not write
+  or own the owner paths or the draft root, and must not be able to rename or
+  unlink the owner paths through a parent directory.
+* `author` must write the draft root (the crates' `specs_search_root`) and must
+  not write the owner or verifier paths.
+
+For `verifier` and `author`, doctor also reports an inherited socket and a
+readable policy signing key (`POLICY_SIGNING_KEY`). Root (uid 0) is reported as
+`role-root`, because root reads and writes every path, so no separation holds
+for that account. Role findings use the `role-` code prefix, plus
+`inherited-socket` and `signing-key-reachable`; `--strict` exits 1 on any
+finding.
+
+**Host integrity is not proven.** Doctor reads only the permissions and paths
+visible to the account that runs it. It cannot show that no kernel, root or
+other process can reach a profile's files, or that no other process runs as a
+profile's user. The JSON (`role.host_integrity.proven` is `false`) and the text
+report both say so. Treat the report as evidence for a human reviewer, not as a
+certificate.
+
+**Reference Linux layout (`os-user` mode).** Three accounts: `lig-owner` (the
+human's account, which signs policy and runs the human steps), `lig-author`,
+and `lig-verify`, with a shared group `lig-shared`.
+
+1. Keep the checkout owned by `lig-owner`, with directories `0755` and files
+   `0644`. Only the owner can change the policy, the descriptor, the signing
+   key or the allowed-signers file.
+2. Keep the policy signing key and the allowed-signers file owner-only (`0600`,
+   owned by `lig-owner`), outside any path `lig-author` or `lig-verify` can
+   read.
+3. Let `lig-author` write only the draft roots: the `specs_search_root`
+   directories, owned by `lig-author`.
+4. Keep the owner ledgers in `ci/results`, owned by `lig-owner`, with mode
+   `1775`, group `lig-shared` and the sticky bit set
+   (`chown lig-owner:lig-shared ci/results && chmod 1775 ci/results`).
+   `lig-verify` is in `lig-shared`, so it can create its own approval,
+   sampling and grant files and the verification records. The sticky bit stops
+   `lig-verify` from unlinking or renaming files that `lig-owner` owns, which is
+   what the `role-replaceable-ancestor` rule checks.
+5. Run the verifier agent as `lig-verify` with a clean environment (`env -i`, no
+   `SSH_AUTH_SOCK`), with the `ligature` executable installed outside the
+   checkout and owned by root.
+
+Check each account after setup:
+
+```
+sudo -u lig-verify ligature doctor acceptance --role verifier --strict
+sudo -u lig-author ligature doctor acceptance --role author --strict
+ligature doctor acceptance --role owner --strict
+```
+
+A clean report means the paths and modes above hold for the account that ran
+the command. It is not a certificate of host integrity. `registered-agent` mode
+is a single-account setup: the OS-level must-not checks are expected to fail
+for the author and verifier roles, and the registrations are self-declared.
+
 Without `--strict` the command prints the report and exits 0; `--strict`
 exits 1 when there is any finding. Run it as the verifier account, in the
 environment the verifier agent will use.

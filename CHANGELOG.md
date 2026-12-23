@@ -6,6 +6,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `ligature doctor acceptance --role author|verifier|owner` (#303) checks the
+  permissions each role has against the role's profile: the paths it must
+  write, the paths it must not write, own or replace, owner-protected modes and
+  parents, inherited sockets, signing-key reachability, root, and registered-
+  agent registrations. The report states that doctor cannot prove host
+  integrity. Without `--role` the report is unchanged.
+- A reference separate-OS-user Linux deployment, covering `os-user` and
+  `registered-agent` modes, in `docs/acceptance-policy.md` (#303).
+
 ## [1.8.3] - 2026-12-22
 
 ### Fixed

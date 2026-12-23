@@ -83,6 +83,7 @@ import re
 import shlex
 import shutil
 import stat
+import struct
 import subprocess
 import tempfile
 from collections.abc import Callable, Iterable, Sequence
@@ -6578,26 +6579,312 @@ def acceptance_audit(
 # ---------------------------------------------------------------------------
 # Deployment doctor (chainlink #285)
 # ---------------------------------------------------------------------------
+def _access(path: Path, mode: int) -> bool:
+    """Whether the effective identity (the account running Ligature) has `mode`."""
+    try:
+        return os.access(path, mode, effective_ids=True)
+    except TypeError:  # pragma: no cover -- platform without effective_ids
+        return os.access(path, mode)
+
+
+def _effective_uid() -> int:
+    return os.geteuid()
+
+
 def _writable_state(path: Path) -> str:
     """`writable`, `not-writable`, `creatable` or `absent` for one path."""
-    exists = path.exists()
-    if exists:
-        flags = os.W_OK
-        try:
-            writable = os.access(path, flags, effective_ids=True)
-        except TypeError:  # pragma: no cover -- platform without effective_ids
-            writable = os.access(path, flags)
-        return "writable" if writable else "not-writable"
+    if path.exists():
+        return "writable" if _access(path, os.W_OK) else "not-writable"
     parent = path.parent
     while not parent.exists() and parent != parent.parent:
         parent = parent.parent
     if parent.exists():
-        try:
-            creatable = os.access(parent, os.W_OK, effective_ids=True)
-        except TypeError:  # pragma: no cover
-            creatable = os.access(parent, os.W_OK)
-        return "creatable" if creatable else "absent"
+        return "creatable" if _access(parent, os.W_OK) else "absent"
     return "absent"
+
+
+# ---------------------------------------------------------------------------
+# Role profiles (chainlink #303)
+#
+# `doctor acceptance --role` checks the permissions one role actually has.
+# Each role must write its own outputs and must not write, own, or be able to
+# replace the paths that belong to another role. The check reads what the
+# account running the doctor can see; it cannot prove the host is intact.
+# ---------------------------------------------------------------------------
+ROLE_AUTHOR = "author"
+ROLE_VERIFIER = "verifier"
+ROLE_OWNER = "owner"
+ROLE_NAMES = (ROLE_AUTHOR, ROLE_VERIFIER, ROLE_OWNER)
+DRAFT_ROLE_KEY = "draft-root"
+POLICY_ALLOWED_SIGNERS_ENV = "POLICY_ALLOWED_SIGNERS"
+POLICY_SIGNING_KEY_ENV = "POLICY_SIGNING_KEY"
+OWNER_KEYS = ("policy", "descriptor", "policy-ledger", "spot-check-ledger", "signers")
+VERIFIER_KEYS = ("approval-ledger", "sampling-ledger", "grant-ledger", "verification-records")
+ROLE_PROFILES: dict[str, dict[str, tuple[str, ...]]] = {
+    ROLE_OWNER: {"must_write": OWNER_KEYS, "must_not_write": ()},
+    ROLE_VERIFIER: {
+        "must_write": VERIFIER_KEYS,
+        "must_not_write": OWNER_KEYS + (DRAFT_ROLE_KEY,),
+    },
+    ROLE_AUTHOR: {
+        "must_write": (DRAFT_ROLE_KEY,),
+        "must_not_write": OWNER_KEYS + VERIFIER_KEYS,
+    },
+}
+HOST_INTEGRITY_NOTE = (
+    "doctor cannot prove host integrity. It reads the permissions visible to this process and "
+    "the paths it can see; it does not show that no kernel, root or other process can reach a "
+    "profile's files. Treat the report as evidence for a human reviewer, not as a certificate."
+)
+_PROTECTED_WRITE_BITS = stat.S_IWGRP | stat.S_IWOTH
+_POSIX_ACL_ACCESS_XATTR = "system.posix_acl_access"
+_ACL_USER = 0x02
+_ACL_GROUP = 0x08
+_ACL_WRITE = 0x02
+
+
+def _read_acl_xattr(path: Path) -> bytes | None:
+    try:
+        return os.getxattr(path, _POSIX_ACL_ACCESS_XATTR)
+    except OSError:  # no ACL, or no xattr support on this filesystem
+        return None
+
+
+def _acl_write_grants(path: Path) -> list[str]:
+    """Named users and groups with a write entry in the path's access ACL."""
+    blob = _read_acl_xattr(path)
+    if blob is None:
+        return []
+    # Linux ACL xattr: a 4-byte version header, then 8-byte (tag, perm, id) entries.
+    body = blob[4:]
+    if len(body) % 8:
+        return ["unparseable access ACL"]
+    grants: list[str] = []
+    for tag, perm, ident in struct.iter_unpack("<HHI", body):
+        if perm & _ACL_WRITE and tag in (_ACL_USER, _ACL_GROUP):
+            grants.append(f"{'user' if tag == _ACL_USER else 'group'}:{ident}")
+    return grants
+
+
+def _inherited_sockets() -> list[dict]:
+    """Sockets open in this process, read from /proc/self/fd."""
+    found: list[dict] = []
+    try:
+        entries = list(Path("/proc/self/fd").iterdir())
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            target = os.readlink(entry)
+        except OSError:
+            continue
+        if target.startswith("socket:"):
+            found.append({"fd": int(entry.name), "target": target})
+    return found
+
+
+def _ancestor_chain(path: Path) -> list[tuple[Path, Path]]:
+    """(directory, child) pairs from the path's parent up to the filesystem root."""
+    pairs: list[tuple[Path, Path]] = []
+    child, parent = path, path.parent
+    while True:
+        if parent.is_dir():
+            pairs.append((parent, child))
+        if parent == parent.parent:
+            return pairs
+        child, parent = parent, parent.parent
+
+
+def _can_replace_entry(directory: Path, child: Path, uid: int) -> bool:
+    """Whether `uid` can unlink or rename `child` out of `directory`."""
+    if not child.exists() or not _access(directory, os.W_OK | os.X_OK):
+        return False
+    dir_stat = directory.stat()
+    if not dir_stat.st_mode & stat.S_ISVTX:
+        return True
+    return uid in (dir_stat.st_uid, child.stat().st_uid)
+
+
+def _protected_parent_problem(directory: Path, uid: int) -> str | None:
+    """Why a directory above an owner-protected path is not owner-safe, if it is not."""
+    dir_stat = directory.stat()
+    if dir_stat.st_uid not in (0, uid):
+        return f"owned by uid {dir_stat.st_uid}"
+    if dir_stat.st_mode & _PROTECTED_WRITE_BITS and not dir_stat.st_mode & stat.S_ISVTX:
+        return (
+            "group- or world-writable without the sticky bit "
+            f"(mode {stat.S_IMODE(dir_stat.st_mode):04o})"
+        )
+    return None
+
+
+def _role_path_row(key: str, requirement: str, path: Path, workspace: Path) -> dict:
+    try:
+        rel = _rel(path, workspace)
+    except AcceptanceError:
+        rel = str(path)
+    row: dict = {
+        "key": key,
+        "requirement": requirement,
+        "path": rel,
+        "state": _writable_state(path),
+    }
+    if path.exists():
+        st = path.stat()
+        row.update(
+            owner_uid=st.st_uid,
+            group_gid=st.st_gid,
+            mode=f"{stat.S_IMODE(st.st_mode):04o}",
+            acl_write=_acl_write_grants(path),
+        )
+    return row
+
+
+def _role_profile(
+    role: str,
+    *,
+    workspace: Path,
+    targets: dict[str, list[Path]],
+    lane_active: bool,
+    separation_mode: str,
+    registrations: list[dict],
+    signing_key: Path | None,
+    findings: list[dict],
+) -> dict:
+    """Evaluate one role's profile; its findings are appended to `findings`."""
+    uid = _effective_uid()
+    profile = ROLE_PROFILES[role]
+    role_findings: list[dict] = []
+    rows: dict[str, list[dict]] = {"must_write": [], "must_not_write": []}
+    owner_dirs_checked: set[Path] = set()
+
+    def flag(code: str, message: str, **detail) -> None:
+        role_findings.append({"code": code, "role": role, "message": message, **detail})
+
+    if uid == 0:
+        flag(
+            "role-root",
+            f"the {role} role runs as root (uid 0); root reads and writes every path, so no "
+            "role separation holds for this account",
+        )
+    for requirement in ("must_write", "must_not_write"):
+        if requirement == "must_write" and role == ROLE_VERIFIER and not lane_active:
+            continue
+        for key in profile[requirement]:
+            for path in targets.get(key, []):
+                row = _role_path_row(key, requirement, path, workspace)
+                rows[requirement].append(row)
+                rel = row["path"]
+                if requirement == "must_write":
+                    if row["state"] in ("not-writable", "absent"):
+                        flag(
+                            "role-must-write-missing",
+                            f"the {role} role cannot write {rel} ({key}), which its profile "
+                            "requires; fix ownership or the write set before relying on this role",
+                            path=rel,
+                        )
+                    if role == ROLE_OWNER:
+                        _owner_checks(row, path, uid, flag, owner_dirs_checked)
+                    continue
+                if row["state"] in ("writable", "creatable"):
+                    flag(
+                        "role-write-forbidden",
+                        f"the {role} role can write {rel} ({key}); that path belongs to another "
+                        "role and must not be writable by it",
+                        path=rel,
+                    )
+                if row.get("owner_uid") == uid:
+                    flag(
+                        "role-owns-protected",
+                        f"{rel} ({key}) is owned by the {role} role's uid {uid}, so the role can "
+                        "change its mode and contents",
+                        path=rel,
+                    )
+                for directory, child in _ancestor_chain(path):
+                    if _can_replace_entry(directory, child, uid):
+                        flag(
+                            "role-replaceable-ancestor",
+                            f"the {role} role can rename or unlink {rel} ({key}) through "
+                            f"{directory}, so it can replace the file without writing it",
+                            path=rel,
+                            directory=str(directory),
+                        )
+
+    if role != ROLE_OWNER:
+        for sock in _inherited_sockets():
+            flag(
+                "inherited-socket",
+                f"the {role} role holds fd {sock['fd']} open ({sock['target']}); a socket it can "
+                "use may reach the human's ssh-agent or a signing service. Close it before the "
+                "agent starts",
+                fd=sock["fd"],
+                target=sock["target"],
+            )
+        if signing_key is not None and signing_key.exists() and _access(signing_key, os.R_OK):
+            flag(
+                "signing-key-reachable",
+                f"the policy signing key {signing_key} is readable by the {role} role; an agent "
+                "holding it can sign its own policy",
+                path=str(signing_key),
+            )
+    if lane_active and separation_mode == SEPARATION_REGISTERED_AGENT:
+        for agent_role in AGENT_ROLES:
+            if not any(row.get("role") == agent_role for row in registrations):
+                flag(
+                    "role-registration-missing",
+                    f"no {agent_role} is registered in {AGENT_REGISTRATIONS_REL}; the "
+                    "registered-agent lane needs a registration for each agent role",
+                    agent_role=agent_role,
+                )
+
+    findings.extend(role_findings)
+    return {
+        "name": role,
+        "separation_mode": separation_mode,
+        "lane": "verifier-agent" if lane_active else "human-required",
+        "effective_uid": uid,
+        "must_write": rows["must_write"],
+        "must_not_write": rows["must_not_write"],
+        "host_integrity": {"proven": False, "note": HOST_INTEGRITY_NOTE},
+        "ok": not role_findings,
+    }
+
+
+def _owner_checks(row: dict, path: Path, uid: int, flag, owner_dirs_checked: set[Path]) -> None:
+    """The owner profile: owner-owned files and their parents must not be shared."""
+    rel = row["path"]
+    if "owner_uid" in row:
+        if row["owner_uid"] != uid:
+            flag(
+                "role-owner-mismatch",
+                f"{rel} ({row['key']}) is owned by uid {row['owner_uid']}, not by the owner's uid "
+                f"{uid}; the owner cannot vouch for a file another account owns",
+                path=rel,
+            )
+        if int(row["mode"], 8) & _PROTECTED_WRITE_BITS:
+            flag(
+                "role-protected-mode",
+                f"{rel} ({row['key']}) is group- or world-writable (mode {row['mode']})",
+                path=rel,
+            )
+        if row["acl_write"]:
+            flag(
+                "role-protected-mode",
+                f"{rel} ({row['key']}) has a named write ACL entry: {', '.join(row['acl_write'])}",
+                path=rel,
+            )
+    for directory, _child in _ancestor_chain(path):
+        if directory in owner_dirs_checked:
+            continue
+        owner_dirs_checked.add(directory)
+        problem = _protected_parent_problem(directory, uid)
+        if problem is not None:
+            flag(
+                "role-protected-parent",
+                f"{directory} above {rel} is {problem}; another account can replace the owner's "
+                "files through it",
+                path=str(directory),
+            )
 
 
 def acceptance_doctor(
@@ -6607,6 +6894,7 @@ def acceptance_doctor(
     *,
     policy_path: Path | None = None,
     strict: bool = False,
+    role: str | None = None,
 ) -> dict:
     """Report the OS-separation preconditions for agent-run acceptance.
 
@@ -6623,6 +6911,11 @@ def acceptance_doctor(
 
     The report is data; `strict` only decides the caller's exit code. A
     workspace with no policy is reported as the safe human-required default.
+
+    `role` (author, verifier or owner) adds the Chainlink #303 role profile:
+    the paths that role must write, the paths it must not write, own, or be
+    able to replace, and the process-level exposures it can see. In role mode
+    the generic `writable` findings are replaced by the role findings.
     """
     policy = policy_path or (workspace / DEFAULT_POLICY_REL)
     entries: list[tuple[str, str, Path]] = [
@@ -6661,20 +6954,21 @@ def acceptance_doctor(
     ]
     files: list[dict] = []
     findings: list[dict] = []
-    for role, description, path in entries:
+    targets: dict[str, list[Path]] = {key: [path] for key, _description, path in entries}
+    for key, description, path in entries:
         state = _writable_state(path)
         try:
             rel = _rel(path, workspace)
         except AcceptanceError:
             rel = str(path)
         files.append(
-            {"role": role, "description": description, "path": rel, "state": state}
+            {"role": key, "description": description, "path": rel, "state": state}
         )
-        if state == "writable" or (role != "policy" and state == "creatable"):
+        if role is None and (state == "writable" or (key != "policy" and state == "creatable")):
             findings.append(
                 {
                     "code": "writable",
-                    "role": role,
+                    "role": key,
                     "path": rel,
                     "message": (
                         f"{description} at {rel} is {state} by the account running "
@@ -6966,7 +7260,31 @@ def acceptance_doctor(
                 }
             )
 
-    return {
+    role_block: dict | None = None
+    if role is not None:
+        signers_env = os.environ.get(POLICY_ALLOWED_SIGNERS_ENV)
+        if signers_env:
+            targets["signers"] = [Path(os.path.abspath(signers_env))]
+        targets[DRAFT_ROLE_KEY] = [
+            workspace / crate["specs_search_root"]
+            for crate in descriptor.get("crates", [])
+            if isinstance(crate, dict) and isinstance(crate.get("specs_search_root"), str)
+        ]
+        signing_key_env = os.environ.get(POLICY_SIGNING_KEY_ENV)
+        role_block = _role_profile(
+            role,
+            workspace=workspace,
+            targets=targets,
+            lane_active=(
+                loaded_policy is not None and loaded_policy.signed and not loaded_policy.revoked
+            ),
+            separation_mode=separation_mode,
+            registrations=registrations,
+            signing_key=Path(os.path.abspath(signing_key_env)) if signing_key_env else None,
+            findings=findings,
+        )
+
+    report = {
         "kind": "ligature.acceptance-doctor",
         "schema_version": SCHEMA_VERSION,
         "strict": strict,
@@ -7028,6 +7346,9 @@ def acceptance_doctor(
         "findings": findings,
         "ok": not findings,
     }
+    if role_block is not None:
+        report["role"] = role_block
+    return report
 
 
 # ---------------------------------------------------------------------------

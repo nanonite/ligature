@@ -26,7 +26,7 @@ Two levels: `ligature <top-level-verb> [<argument>] [flags...]`.
 ```
 ligature init [--mode greenfield|port]      # #58
 ligature doctor                              # #57/#58
-ligature doctor acceptance [--strict] [--policy PATH] [--json]  # #285/#306 -- OS-separation deployment check: separation-mode (os-user|registered-agent), writable policy/descriptor/ledgers, same-user verifier runs or unregistered/role-mismatched/identity-conflicted registrations, registrations without activity, SSH_AUTH_SOCK signing-key exposure, ssh-keygen, and the missing/malformed/mismatched allowed-signers anchor (#288)
+ligature doctor acceptance [--strict] [--policy PATH] [--json] [--role author|verifier|owner]  # #285/#306/#303 -- OS-separation deployment check: separation-mode (os-user|registered-agent), writable policy/descriptor/ledgers, same-user verifier runs or unregistered/role-mismatched/identity-conflicted registrations, registrations without activity, SSH_AUTH_SOCK signing-key exposure, ssh-keygen, and the missing/malformed/mismatched allowed-signers anchor (#288); `--role` checks one role's profile instead (#303)
 ligature version [--verify]                  # #57
 ligature toolchain list|show|plan|lock|check [--json]  # #174 -- tested verifier matrix + per-root reproducible Nix toolchains
 ligature schema list [--json]                # #157 -- inspect schemas packaged with this binary
@@ -230,6 +230,17 @@ without activity and `SSH_AUTH_SOCK` signing-key exposure. The hard boundary rem
 key (policy signature, spot-check confirm, revocation): protect it with a
 passphrase, `ssh-agent` confirmation or hardware token and keep
 `SSH_AUTH_SOCK` out of agent environments.
+
+**Role profiles (#303).** `doctor acceptance --role author|verifier|owner`
+checks the permissions that one role has against that role's profile: the
+paths it must write, and the paths it must not write, own, or be able to
+replace (a rename or unlink through a writable parent). It also reports an
+inherited socket, a readable policy signing key, root (uid 0), and, in
+`registered-agent` mode with the lane active, a missing author or verifier
+registration. Without `--role` the report is unchanged. `--role` without the
+`acceptance` section is a usage error (exit 2). The text and JSON reports state
+that doctor cannot prove host integrity: it reads only what the running account
+can see. The reference Linux deployment is in `docs/acceptance-policy.md`.
 
 **Revoke, spot-check and audit (#291).** `revoke-acceptance-policy` is a
 human-only signed withdrawal of one policy pin: it appends a signed

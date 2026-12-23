@@ -7048,6 +7048,7 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         descriptor_path,
         policy_path=policy_path,
         strict=args.strict,
+        role=args.role,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
@@ -7084,6 +7085,16 @@ def cmd_doctor_acceptance(args: argparse.Namespace) -> int:
         )
     for problem in verification["problems"]:
         print(f"    - unusable: {problem}")
+    role_report = report.get("role")
+    if role_report is not None:
+        print(
+            f"  role: {role_report['name']} (effective uid {role_report['effective_uid']}, "
+            f"lane {role_report['lane']}, separation-mode {role_report['separation_mode']})"
+        )
+        for requirement, label in (("must_write", "must write"), ("must_not_write", "must not write")):
+            for row in role_report[requirement]:
+                print(f"    - {label}: {row['path']} ({row['key']}, {row['state']})")
+        print(f"  host integrity: NOT PROVEN -- {role_report['host_integrity']['note']}")
     registrations = report.get("registrations") or {}
     print(
         f"  agent registrations: {registrations.get('checked', 0)} readable"
@@ -7132,6 +7143,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     under the bare `status` name."""
     if getattr(args, "section", None) == "acceptance":
         return cmd_doctor_acceptance(args)
+    if getattr(args, "role", None) is not None:
+        print("error: --role applies to `ligature doctor acceptance` only", file=sys.stderr)
+        return 2
     print(
         "Implemented: draft (Stage 0/3), approve (checkpoint), "
         "approve-pair (transactional interaction + protocol-debt checkpoint), "
@@ -8889,6 +8903,10 @@ def build_parser() -> argparse.ArgumentParser:
     doctor_p.add_argument(
         "--json", action="store_true",
         help="with `doctor acceptance`, emit the report as JSON",
+    )
+    doctor_p.add_argument(
+        "--role", choices=list(acceptance_policy.ROLE_NAMES), default=None,
+        help="with `doctor acceptance`, check the author, verifier or owner role profile (chainlink #303)",
     )
     doctor_p.set_defaults(func=cmd_doctor)
 

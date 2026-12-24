@@ -130,6 +130,24 @@ def schema_version_of(data: dict) -> str:
     return "unknown"
 
 
+def bundled_schema_paths(inventory: dict) -> list[str]:
+    """Return the schema resource paths eligible for the installed bundle."""
+    paths = [
+        entry["path"]
+        for entry in inventory.get("schemas", [])
+        if entry.get("disposition") in {"runtime-required", "installed-template"}
+        and isinstance(entry.get("path"), str)
+    ]
+    paths.extend(
+        entry["path"]
+        for entry in inventory.get("vendored_runtime_assets", [])
+        if entry.get("required_at_runtime") is True
+        and isinstance(entry.get("path"), str)
+        and entry["path"].endswith(".schema.json")
+    )
+    return paths
+
+
 def discover_schema_versions(root: Path) -> dict[str, str]:
     inventory_path = root / "docs" / "implementation-inventory.json"
     try:
@@ -137,21 +155,9 @@ def discover_schema_versions(root: Path) -> dict[str, str]:
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
 
-    resource_paths = {
-        entry["path"]
-        for entry in inventory.get("schemas", [])
-        if entry.get("disposition") in {"runtime-required", "installed-template"}
-        and isinstance(entry.get("path"), str)
-    }
-    resource_paths.update(
-        entry["path"]
-        for entry in inventory.get("vendored_runtime_assets", [])
-        if entry.get("required_at_runtime") is True
-        and isinstance(entry.get("path"), str)
-        and entry["path"].endswith(".schema.json")
-    )
+    resource_paths = bundled_schema_paths(inventory)
     found: dict[str, str] = {}
-    for relative_path in sorted(resource_paths):
+    for relative_path in sorted(set(resource_paths)):
         path = root / relative_path
         if not path.is_file():
             continue

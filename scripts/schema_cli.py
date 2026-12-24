@@ -17,7 +17,6 @@ import adjudicator
 import resources
 
 INVENTORY_PATH = "docs/implementation-inventory.json"
-_BUNDLE_DISPOSITIONS = frozenset({"runtime-required", "installed-template"})
 _RELATED_SCHEMAS = {
     "closure-profile": ("degradation-record",),
     "degradation-record": ("closure-profile",),
@@ -64,18 +63,7 @@ def schema_catalog() -> dict[str, dict]:
         raise SchemaError(f"cannot read bundled schema inventory {INVENTORY_PATH}: {exc}") from exc
 
     catalog: dict[str, dict] = {}
-    resource_paths = [
-        entry["path"]
-        for entry in inventory.get("schemas", [])
-        if entry.get("disposition") in _BUNDLE_DISPOSITIONS
-        and isinstance(entry.get("path"), str)
-    ]
-    resource_paths.extend(
-        entry["path"]
-        for entry in inventory.get("vendored_runtime_assets", [])
-        if entry.get("required_at_runtime") is True
-        and entry.get("path", "").endswith(".schema.json")
-    )
+    resource_paths = adjudicator.bundled_schema_paths(inventory)
 
     for relative_path in resource_paths:
         path = resources.resource_path(*Path(relative_path).parts)

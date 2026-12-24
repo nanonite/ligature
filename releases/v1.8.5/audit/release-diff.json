@@ -1,0 +1,230 @@
+{
+  "baseline": {
+    "bundle": "releases/v1.8.4/ligature.pyz",
+    "content_hash": "sha256:b1a1f0c51a9338bc20c91e6970e94fc5be19ee9629216ddeaa3fa6298815e64b",
+    "no_revalidate_supported": true,
+    "sha256": "sha256:d0b961dcabfc2c13bc4276730b854ccee5adce82a61228098d8f403d7bd1796c",
+    "version": "1.8.4"
+  },
+  "candidate": {
+    "bundle": "dist/ligature.pyz",
+    "content_hash": "sha256:77d2d53d3ad5c47de783337e094e837d3bbaea9fa3f896b41bad7b8473fb9d13",
+    "no_revalidate_supported": true,
+    "sha256": "sha256:4d7b7b45572a7471d70a4abadc357642b438f4b5413c98d615c95de43e409d88",
+    "version": "1.8.5"
+  },
+  "ok": true,
+  "projects": [
+    {
+      "baseline": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [],
+        "reported_exit_code": 0
+      },
+      "candidate": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [],
+        "reported_exit_code": 0
+      },
+      "commit": "abeedff9b34fcd95b2b920f9c11314d13f86e7b7",
+      "descriptor": "project-descriptor.json",
+      "differences": [],
+      "name": "clean",
+      "status": "unchanged",
+      "unmapped_differences": 0
+    },
+    {
+      "baseline": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "8b6451284b8db11f111d101f3d508ab3",
+            "gate_id": "write-set",
+            "severity": "high",
+            "subject": "ci/manifest/PROBE.json"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "candidate": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "8b6451284b8db11f111d101f3d508ab3",
+            "gate_id": "write-set",
+            "severity": "high",
+            "subject": "ci/manifest/PROBE.json"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "commit": "1cfbc7fdde649aa92f390fa182417453e45485e9",
+      "descriptor": "project-descriptor.json",
+      "differences": [],
+      "name": "blocking-protected-write",
+      "status": "unchanged",
+      "unmapped_differences": 0
+    },
+    {
+      "baseline": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [
+          {
+            "dedup_key": "162bdea62a21e33cec7fd91d00def9e9",
+            "gate_id": "G5",
+            "severity": "medium",
+            "subject": "specs/_interactions/I-ALPHA-001.json"
+          }
+        ],
+        "reported_exit_code": 0
+      },
+      "candidate": {
+        "conditions": [],
+        "exit_code": 0,
+        "findings": [
+          {
+            "dedup_key": "162bdea62a21e33cec7fd91d00def9e9",
+            "gate_id": "G5",
+            "severity": "medium",
+            "subject": "specs/_interactions/I-ALPHA-001.json"
+          }
+        ],
+        "reported_exit_code": 0
+      },
+      "commit": "41dfb84f1cc667c1180f0512711da7abb8c271b6",
+      "descriptor": "project-descriptor.json",
+      "differences": [],
+      "name": "warning",
+      "status": "unchanged",
+      "unmapped_differences": 0
+    },
+    {
+      "baseline": {
+        "conditions": [
+          "blocking_findings",
+          "gate_integrity_failed",
+          "invalid_input"
+        ],
+        "exit_code": 5,
+        "findings": [
+          {
+            "dedup_key": "64131ee808e3397244ac912d70313d6b",
+            "gate_id": "P0",
+            "severity": "high",
+            "subject": "project-descriptor.json"
+          },
+          {
+            "dedup_key": "85e96db1364c8612c76c8f39127da3d4",
+            "gate_id": "gate-integrity",
+            "severity": "high",
+            "subject": "(workspace)"
+          }
+        ],
+        "reported_exit_code": 5
+      },
+      "candidate": {
+        "conditions": [
+          "blocking_findings",
+          "gate_integrity_failed",
+          "invalid_input"
+        ],
+        "exit_code": 5,
+        "findings": [
+          {
+            "dedup_key": "64131ee808e3397244ac912d70313d6b",
+            "gate_id": "P0",
+            "severity": "high",
+            "subject": "project-descriptor.json"
+          },
+          {
+            "dedup_key": "85e96db1364c8612c76c8f39127da3d4",
+            "gate_id": "gate-integrity",
+            "severity": "high",
+            "subject": "(workspace)"
+          }
+        ],
+        "reported_exit_code": 5
+      },
+      "commit": "b9c07330d4901e95f0552d8291cdbf33df2b6c1a",
+      "descriptor": "project-descriptor.json",
+      "differences": [],
+      "name": "invalid-descriptor",
+      "status": "unchanged",
+      "unmapped_differences": 0
+    },
+    {
+      "baseline": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "34b0ae8da6a74cf35b1c542662f19647",
+            "gate_id": "promotion-integrity",
+            "severity": "high",
+            "subject": "crates/alpha-core/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json"
+          },
+          {
+            "dedup_key": "cc3512cfe830e74c619664a12e316742",
+            "gate_id": "stage-7",
+            "severity": "medium",
+            "subject": "ci/manifest"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "candidate": {
+        "conditions": [
+          "blocking_findings"
+        ],
+        "exit_code": 1,
+        "findings": [
+          {
+            "dedup_key": "34b0ae8da6a74cf35b1c542662f19647",
+            "gate_id": "promotion-integrity",
+            "severity": "high",
+            "subject": "crates/alpha-core/specs/_boundaries/scheduler_dispatch__to__task_queue_pop_ready.json"
+          },
+          {
+            "dedup_key": "cc3512cfe830e74c619664a12e316742",
+            "gate_id": "stage-7",
+            "severity": "medium",
+            "subject": "ci/manifest"
+          }
+        ],
+        "reported_exit_code": 1
+      },
+      "commit": "5fcb0b676df6d8831f1e4f6391bd20bf00f0e907",
+      "descriptor": "project-descriptor.json",
+      "differences": [],
+      "name": "stale-evidence",
+      "status": "unchanged",
+      "unmapped_differences": 0
+    }
+  ],
+  "revalidation": false,
+  "schema_version": "1.0",
+  "summary": {
+    "differences": 0,
+    "errors": 0,
+    "mapped": 0,
+    "projects": 5,
+    "unchanged": 5,
+    "unevaluated_allowlist_entries": 0,
+    "unmapped": 0,
+    "unmapped_differences": 0,
+    "unused_allowlist_entries": 0
+  },
+  "unevaluated_allowlist_entries": [],
+  "unused_allowlist_entries": []
+}

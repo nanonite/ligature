@@ -305,6 +305,8 @@ class ExternalEvidenceStalenessTest(ExternalEvidenceWorkspace):
         archived.parent.mkdir(parents=True)
         archived.write_text("pub fn archived_fixture() {}\n")
 
+        self.assertEqual(self.gate_findings(), [])
+
     def test_explicitly_declared_analysis_source_remains_bound(self):
         self.manifest_data["write_policy"]["allowed_write_set"] = [
             "crates/scheduler/src/",
@@ -315,13 +317,9 @@ class ExternalEvidenceStalenessTest(ExternalEvidenceWorkspace):
         archived.write_text("pub fn archived_fixture() {}\n")
         initial_hash = self.source_hash()
 
-        archived.write_text("pub fn archived_fixture() { /* changed */ }\\n")
+        archived.write_text("pub fn archived_fixture() { /* changed */ }\n")
 
         self.assertNotEqual(self.source_hash(), initial_hash)
-
-    def test_changed_source_after_recording_is_refused_by_g14(self):
-        self.write_result()
-        self.assertEqual(self.gate_findings(), [])
 
     def test_changed_source_after_recording_is_refused_by_g14(self):
         self.write_result()

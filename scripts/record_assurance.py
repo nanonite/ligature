@@ -1492,7 +1492,7 @@ def read_external_result(
             f"{relative} declares closure ceiling {closure_ceiling!r}, not the recorded "
             f"{expected_closure_ceiling!r}"
         )
-    source_hash, newest_source_mtime_ns, newest_source = source_snapshot
+    source_hash = source_snapshot[0]
     if data["source"]["sha256"] != source_hash:
         raise EvidenceNotEstablished(
             f"Rust source files covered by the manifest changed after external evidence was "
@@ -1502,7 +1502,6 @@ def read_external_result(
     # Source binding is enforced by `data["source"]["sha256"] == source_hash` above;
     # filesystem mtime is not compared because deterministic `git checkout` in CI
     # creates `ci/results/` before `crates/` in alphabetical order.
-    _ = newest_source, newest_source_mtime_ns
     if data["claim"]["result"] != "pass":
         raise EvidenceNotEstablished(
             f"{relative} reports claim result {data['claim']['result']!r}, not 'pass' -- a failed "

@@ -292,6 +292,16 @@ class ExternalEvidenceStalenessTest(ExternalEvidenceWorkspace):
             [finding.reason for finding in findings],
         )
 
+    def test_result_with_mismatched_source_hash_is_refused_at_intake(self):
+        self.write_result()
+        source = self.root / SOURCE_REL
+        source.write_text("pub fn chacha20() { /* changed */ }\n")
+
+        with self.assertRaises(EvidenceNotEstablished):
+            self.record()
+
+        self.assertFalse((self.root / EMIT).exists())
+
     def test_result_older_than_the_source_it_observes_is_refused_at_intake(self):
         result = self.write_result()
         source = self.root / SOURCE_REL
@@ -427,6 +437,21 @@ class ExternalEvidenceCliTest(ExternalEvidenceWorkspace):
         self.assertIn("recorded assurance: " + EMIT, out)
         self.assertIn(f"{OBLIGATION}: {EXTERNAL_KIND} supported -- external observation", out)
         self.assertNotIn("Traceback", out + err)
+
+    def test_cli_stale_result_with_mismatched_source_hash_exits_1_without_writing(self):
+        self.write_result()
+        source = self.root / SOURCE_REL
+        source.write_text("pub fn chacha20() { /* changed */ }\n")
+
+        code, out, err = self._run(
+            "record-assurance",
+            WORK_PACKAGE,
+            "--external-result",
+            f"{OBLIGATION}={RESULT_REL}",
+        )
+
+        self.assertEqual(code, 1, out + err)
+        self.assertFalse((self.root / EMIT).exists())
 
     def test_cli_stale_result_exits_1_without_writing(self):
         result = self.write_result()

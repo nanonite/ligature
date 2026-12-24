@@ -192,6 +192,30 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
         self.assertTrue(all(site["call_class"] == "possible-dispatch" for site in report["callsites"]))
 
+    def test_loop_closure_and_if_let_binders_shadow_std_receiver(self):
+        sources = (
+            "pub struct Worker; pub struct UserMap; "
+            "impl UserMap { pub fn insert(&self) {} } "
+            "impl Worker { pub fn run(&self, map: &mut std::collections::BTreeMap<u8,u8>, "
+            "user_maps: Vec<UserMap>) { for map in user_maps { map.insert(1); } } }",
+            "pub struct Worker; pub struct UserMap; "
+            "impl UserMap { pub fn insert(&self) {} } "
+            "impl Worker { pub fn run(&self, map: &mut std::collections::BTreeMap<u8,u8>) { "
+            "let _ = |map| map.insert(1); } }",
+            "pub struct Worker; pub struct UserMap; "
+            "impl UserMap { pub fn insert(&self) {} } "
+            "impl Worker { pub fn run(&self, map: &mut std::collections::BTreeMap<u8,u8>, "
+            "maybe: Option<UserMap>) { if let Some(map) = maybe { map.insert(1); } } }",
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                report = extract_fixture(source=source)
+                self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
+                self.assertTrue(report["callsites"])
+                self.assertTrue(all(
+                    site["call_class"] == "possible-dispatch" for site in report["callsites"]
+                ))
+
     def test_unresolved_user_trait_receiver_stays_possible_dispatch(self):
         report = extract_fixture(source=(
             "trait Render { fn render(&self); } pub struct Worker; "

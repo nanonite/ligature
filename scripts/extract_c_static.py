@@ -1758,6 +1758,49 @@ def _expression_text(tokens: list[Token], j: int, call: int) -> str:
     return (rendered + "...)") if rendered else "<call>"
 
 
+def _receiver_is_shadowed_pattern(
+    tokens: list[Token], index: int, call_index: int, span: MethodSpan
+) -> bool:
+    """Conservatively recognize non-simple binders that can shadow a receiver."""
+    before = tokens[span.sig_start:index]
+    after = tokens[index + 1 : call_index]
+
+    # `for map in ...`, including destructuring loop patterns.
+    if any(token.text == "for" for token in before) and any(
+        token.text == "in" for token in after
+    ):
+        loop_start = max(
+            (i for i in range(span.sig_start, index) if tokens[i].text == "for"),
+            default=-1,
+        )
+        if loop_start >= 0 and not any(
+            token.text == "in" for token in tokens[loop_start + 1 : index]
+        ):
+            return True
+
+    # Closure parameters lie between a pair of bars. A receiver in the body
+    # is after the closing bar and therefore does not match this condition.
+    pipe_before = [i for i in range(span.sig_start, index) if tokens[i].text == "|"]
+    pipe_after = [i for i in range(index + 1, call_index) if tokens[i].text == "|"]
+    if pipe_before and pipe_after:
+        return True
+
+    # Nested patterns in `if let`, `while let`, and tuple/struct `let`
+    # bindings: the identifier is a binder when it precedes the pattern's `=`.
+    latest_let = max(
+        (i for i in range(span.sig_start, index) if tokens[i].text == "let"),
+        default=-1,
+    )
+    if latest_let >= 0 and not any(
+        token.text == "=" for token in tokens[latest_let + 1 : index]
+    ):
+        return True
+
+    # A match-arm pattern binds before `=>`; ordinary arm-body uses occur
+    # after the arrow.
+    return any(token.text == "=>" for token in after)
+
+
 def _known_std_leaf_reason(
     tokens: list[Token],
     span: MethodSpan,
@@ -1796,6 +1839,8 @@ def _known_std_leaf_reason(
             previous == "mut" and index > span.sig_start and tokens[index - 2].text == "let"
         )
         if not is_parameter and not is_let:
+            if _receiver_is_shadowed_pattern(tokens, index, call_index, span):
+                receiver_type = None
             continue
         if index + 1 >= span.end or tokens[index + 1].text != ":":
             receiver_type = None

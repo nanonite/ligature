@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import pipeline  # noqa: E402
 import validate_work_package  # noqa: E402
+import verifier_run  # noqa: E402
 from validate_work_package import validate_data, validate_file, load_validator  # noqa: E402
 
 FIXTURE_ROOT = ROOT / "tests" / "fixtures" / "work_packages" / "valid"
@@ -145,6 +146,54 @@ class ToolchainCompatibilityTest(unittest.TestCase):
 
     def test_matching_manifest_toolchain_passes(self):
         self.assertEqual(self._run_with_channel("nightly-2026-05-01"), [])
+    def test_second_crates_mismatched_toolchain_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            shutil.copytree(FIXTURE_ROOT, workspace)
+            (workspace / "crates/other").mkdir(parents=True)
+            (workspace / "crates/other/rust-toolchain.toml").write_text(
+                '[toolchain]\nchannel = "nightly-2026-10-26"\n'
+            )
+            data = load_valid()
+            data["functions"].append("other::run")
+            descriptor = {"crates": [{"crate_dir": "crates/scheduler"}, {"crate_dir": "crates/other"}]}
+            findings = validate_data(
+                workspace / "ci/manifest/WP-SCHED-001.json",
+                data,
+                load_validator(),
+                workspace,
+                workspace / "crates/scheduler/specs",
+                descriptor=descriptor,
+            )
+            errors = errors_of(findings)
+            self.assertEqual(len(errors), 1, [str(finding) for finding in errors])
+            self.assertIn("crates/other/rust-toolchain.toml", errors[0].reason)
+
+    def test_per_crate_toolchain_takes_precedence_over_workspace_toolchain(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            shutil.copytree(FIXTURE_ROOT, workspace)
+            (workspace / "rust-toolchain.toml").write_text(
+                '[toolchain]\nchannel = "nightly-2026-10-26"\n'
+            )
+            crate_toolchain = workspace / "crates/scheduler/rust-toolchain.toml"
+            crate_toolchain.write_text('[toolchain]\nchannel = "nightly-2026-05-01"\n')
+            descriptor = {"crates": [{"crate_dir": "crates/scheduler"}]}
+            findings = validate_data(
+                workspace / "ci/manifest/WP-SCHED-001.json",
+                load_valid(),
+                load_validator(),
+                workspace,
+                workspace / "crates/scheduler/specs",
+                descriptor=descriptor,
+            )
+            self.assertEqual(errors_of(findings), [], [str(f) for f in errors_of(findings)])
+
+    def test_toolchain_suffix_pattern_stays_in_sync_with_run_verifier(self):
+        self.assertEqual(
+            validate_work_package._TARGET_TRIPLE_SUFFIX.pattern,
+            verifier_run._TARGET_TRIPLE_SUFFIX.pattern,
+        )
 
 
 class G1aFailureTest(unittest.TestCase):

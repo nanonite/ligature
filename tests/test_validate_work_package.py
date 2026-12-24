@@ -119,6 +119,34 @@ class ValidWorkPackageTest(unittest.TestCase):
         self.assertEqual(errors_of(findings), [], [str(f) for f in errors_of(findings)])
 
 
+class ToolchainCompatibilityTest(unittest.TestCase):
+    def _run_with_channel(self, channel: str):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            workspace = Path(temp_dir) / "workspace"
+            shutil.copytree(FIXTURE_ROOT, workspace)
+            (workspace / "rust-toolchain.toml").write_text(
+                f'[toolchain]\nchannel = "{channel}"\n'
+            )
+            findings = validate_data(
+                workspace / "ci/manifest/WP-SCHED-001.json",
+                load_valid(),
+                load_validator(),
+                workspace,
+                workspace / "crates/scheduler/specs",
+            )
+            return errors_of(findings)
+
+    def test_mismatched_manifest_toolchain_is_rejected_with_regeneration_guidance(self):
+        errors = self._run_with_channel("nightly-2026-10-26")
+        self.assertEqual(len(errors), 1, [str(finding) for finding in errors])
+        self.assertIn("toolchain 'nightly-2026-05-01'", errors[0].reason)
+        self.assertIn("channel 'nightly-2026-10-26'", errors[0].reason)
+        self.assertIn("generate-work-package --regenerate", errors[0].reason)
+
+    def test_matching_manifest_toolchain_passes(self):
+        self.assertEqual(self._run_with_channel("nightly-2026-05-01"), [])
+
+
 class G1aFailureTest(unittest.TestCase):
     def test_missing_required_field_is_rejected(self):
         data = load_valid()

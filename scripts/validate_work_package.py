@@ -115,6 +115,7 @@ import hashlib
 import json
 import re
 import sys
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -787,16 +788,7 @@ def check_write_set_coverage_of_functions(path: Path, data: dict) -> list[Findin
 def check_function_crate_identifiers(
     path: Path, data: dict, descriptor: dict | None
 ) -> list[Finding]:
-    """Every ``functions[]`` entry must name a descriptor crate directory.
-
-    ``run-verifier`` resolves the first path segment against each
-    ``crates[].crate_dir`` basename with Cargo's ``-`` -> ``_`` normalisation.
-    A manifest written from concept/type names (the swisstable-verus
-    ``ControlBytes::is_empty`` case, chainlink #222) cannot be run at all, so
-    the manifest check reports it with the exact fix instead of leaving it to
-    be discovered at Stage 8. A single root crate (``crate_dir`` ``"."``) is
-    exempt because its identifiers name the package/target.
-    """
+    """Every ``functions[]`` entry must name a descriptor crate directory."""
     if descriptor is None:
         return []
     unresolved = unresolved_manifest_crate_identifiers(data, descriptor)
@@ -820,6 +812,67 @@ def check_function_crate_identifiers(
             )
         )
     return findings
+
+
+def check_toolchain_compatibility(
+    path: Path, data: dict, workspace_root: Path, descriptor: dict | None
+) -> list[Finding]:
+    """Reject a manifest toolchain that run-verifier cannot execute.
+
+    run-verifier uses the selected crate's rust-toolchain.toml, falling back
+    to the workspace root. Keep the same channel normalization and mismatch
+    wording here so invalid provenance is caught before Stage 8.
+    """
+    provenance = data.get("provenance") or {}
+    toolchain = provenance.get("toolchain")
+    if not isinstance(toolchain, str) or not toolchain:
+        return []
+
+    candidates: list[Path] = []
+    if descriptor is not None:
+        crate_dirs = crate_directories_by_identifier(descriptor)
+        for function in data.get("functions") or []:
+            identifier = function.split("::", 1)[0] if isinstance(function, str) else ""
+            crate_dirs_for_identifier = crate_dirs.get(identifier)
+            if crate_dirs_for_identifier:
+                candidates.append(
+                    workspace_root / crate_dirs_for_identifier[0] / "rust-toolchain.toml"
+                )
+                break
+    candidates.append(workspace_root / "rust-toolchain.toml")
+    toolchain_file = next((candidate for candidate in candidates if candidate.is_file()), None)
+    if toolchain_file is None:
+        return []
+    try:
+        toolchain_data = tomllib.loads(toolchain_file.read_text())
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        return [
+            Finding(
+                "10.1", path,
+                f"{toolchain_file} is not a readable rust-toolchain.toml: {exc}",
+            )
+        ]
+    entry = toolchain_data.get("toolchain")
+    channel = entry.get("channel") if isinstance(entry, dict) else None
+    if not isinstance(channel, str) or not channel:
+        return []
+    # Host-target suffixes do not identify a different Rust pin; match the
+    # verifier's channel normalization without importing its module (which
+    # imports this validator).
+    suffix = re.compile(
+        r"-(?:x86_64|aarch64|i686|armv7|riscv64|powerpc64|s390x|wasm32|loongarch64)-.+$"
+    )
+    if suffix.sub("", toolchain.strip()) == suffix.sub("", channel.strip()):
+        return []
+    return [
+        Finding(
+            "10.1",
+            path,
+            f"manifest provenance pins toolchain {toolchain!r}, but {toolchain_file} "
+            f"names channel {channel!r}; regenerate via "
+            "`generate-work-package --regenerate` to align the manifest with the crate toolchain",
+        )
+    ]
 
 
 def check_external_evidence_declarations(
@@ -1042,6 +1095,7 @@ def validate_data(
     findings.extend(check_promotion_reference(path, data))
     findings.extend(check_write_set_coverage_of_functions(path, data))
     findings.extend(check_function_crate_identifiers(path, data, descriptor))
+    findings.extend(check_toolchain_compatibility(path, data, workspace_root, descriptor))
     findings.extend(check_external_evidence_declarations(path, data, descriptor, workspace_root))
     return findings
 

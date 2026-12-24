@@ -131,15 +131,35 @@ def schema_version_of(data: dict) -> str:
 
 
 def discover_schema_versions(root: Path) -> dict[str, str]:
+    inventory_path = root / "docs" / "implementation-inventory.json"
+    try:
+        inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return {}
+
+    resource_paths = {
+        entry["path"]
+        for entry in inventory.get("schemas", [])
+        if entry.get("disposition") in {"runtime-required", "installed-template"}
+        and isinstance(entry.get("path"), str)
+    }
+    resource_paths.update(
+        entry["path"]
+        for entry in inventory.get("vendored_runtime_assets", [])
+        if entry.get("required_at_runtime") is True
+        and isinstance(entry.get("path"), str)
+        and entry["path"].endswith(".schema.json")
+    )
     found: dict[str, str] = {}
-    for path in sorted(root.rglob("*.json")):
-        if "schema" not in path.name:
+    for relative_path in sorted(resource_paths):
+        path = root / relative_path
+        if not path.is_file():
             continue
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(data, dict):
+        if isinstance(data, dict) and isinstance(data.get("$schema"), str):
             found[path.relative_to(root).as_posix()] = schema_version_of(data)
     return found
 

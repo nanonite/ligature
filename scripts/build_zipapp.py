@@ -251,7 +251,7 @@ def _bundled_schemas(staging: Path, manifest: dict[str, str]) -> dict[str, str]:
         if "schema" not in Path(arcname).name:
             continue
         data = json.loads((staging / arcname).read_text())
-        if isinstance(data, dict):
+        if isinstance(data, dict) and isinstance(data.get("$schema"), str):
             schemas[arcname[len(prefix):]] = adjudicator.schema_version_of(data)
     return schemas
 

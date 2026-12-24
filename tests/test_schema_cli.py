@@ -50,6 +50,30 @@ class SchemaCliTest(unittest.TestCase):
     def test_unknown_name_fails_closed_with_catalog_guidance(self):
         with self.assertRaisesRegex(schema_cli.SchemaError, "run `ligature schema list`"):
             schema_cli.render_schema("not-a-schema", as_json=True)
+    def test_doctor_count_matches_catalog_and_every_listed_schema_is_showable_and_exportable(self):
+        catalog = schema_cli.schema_catalog()
+        listed = json.loads(schema_cli.render_schema_list(as_json=True))["schemas"]
+        doctor = schema_cli.adjudicator.current_identity()
+        self.assertEqual(len(doctor["bundled_schemas"]), len(listed))
+        self.assertIn("spec", catalog)
+        self.assertEqual(
+            catalog["spec"]["path"],
+            "vendor/concept-to-code/schemas/spec.schema.json",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for row in listed:
+                name = row["name"]
+                shown = json.loads(schema_cli.render_schema(name, as_json=True))
+                self.assertEqual(shown["schema"]["name"], name)
+                target = Path(tmp) / f"{name}.export.json"
+                schema_cli.export_schema(name, target)
+                exported = json.loads(target.read_text(encoding="utf-8"))
+                self.assertEqual(exported, shown)
+
+    def test_unknown_name_fails_closed_with_catalog_guidance(self):
+        with self.assertRaisesRegex(schema_cli.SchemaError, "run `ligature schema list`"):
+            schema_cli.render_schema("not-a-schema", as_json=True)
 
 
 if __name__ == "__main__":

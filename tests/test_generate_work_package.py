@@ -766,6 +766,33 @@ def test_legacy_function_upgrade_refuses_grant_replay_and_preserves_bytes(worksp
     assert workspace.manifest.read_bytes() == replay_bytes
 
 
+def test_legacy_function_upgrade_supports_single_crate_at_workspace_root(workspace):
+    descriptor = json.loads(workspace.descriptor_path.read_text())
+    descriptor["crates"][0]["crate_dir"] = "."
+    descriptor["crates"][0]["specs_search_root"] = "crates/scheduler/specs"
+    descriptor["write_set"]["allowed_roots"] = ["src/"]
+    workspace.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+    (workspace.root / "Cargo.toml").write_text(
+        '[package]\nname = "scheduler"\nversion = "0.1.0"\nedition = "2021"\n'
+    )
+    grant = workspace.authorize()
+    candidate = generate_work_package.work_package_manifest.derive_manifest(
+        generate_work_package._load_plan(workspace.plan_path), workspace.state
+    )
+    candidate["functions"] = ["pop_ready"]
+    workspace.manifest.write_text(json.dumps(candidate, indent=2) + "\n")
+
+    result = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122",
+        "--grant-id", grant, "--json",
+    )
+    assert result[0] == 0, result[2] + result[1]
+    migrated = json.loads(workspace.manifest.read_text())
+    assert migrated["functions"] == ["scheduler::pop_ready"]
+    validated = workspace.run("validate-work-package", str(workspace.manifest))
+    assert validated[0] == 0, validated[1] + validated[2]
+
+
 def test_legacy_bare_function_manifest_upgrades_under_grant_without_changing_obligations(workspace):
     """Legacy function names are qualified, while all obligation/proof data stays byte-for-byte equivalent."""
     grant = workspace.authorize()

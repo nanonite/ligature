@@ -16,6 +16,10 @@ import os
 import stat
 import subprocess
 import sys
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef]
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1321,19 +1325,40 @@ def upgrade_legacy_functions(
 
     allowed = ((original.get("write_policy") or {}).get("allowed_write_set") or [])
     crates = descriptor.get("crates", [])
+    def crate_identifier(crate_dir: str) -> str:
+        if crate_dir != ".":
+            return Path(crate_dir).name.replace("-", "_")
+        try:
+            cargo_data = tomllib.loads(
+                (workspace / "Cargo.toml").read_text(encoding="utf-8")
+            )
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+            return ""
+        package_name = (cargo_data.get("package") or {}).get("name")
+        return package_name.replace("-", "_") if isinstance(package_name, str) else ""
+
     candidates = []
     for crate in crates:
         crate_dir = crate.get("crate_dir")
-        if not isinstance(crate_dir, str) or crate_dir == ".":
+        if not isinstance(crate_dir, str):
             continue
-        if any(
-            isinstance(pattern, str)
-            and (pattern == crate_dir or pattern.startswith(crate_dir.rstrip("/") + "/"))
-            for pattern in allowed
-        ):
-            candidates.append(Path(crate_dir).name.replace("-", "_"))
+        crate_name = crate_identifier(crate_dir)
+        if crate_dir == ".":
+            matches_allowed_root = any(
+                isinstance(pattern, str) and pattern and not pattern.startswith("../")
+                for pattern in allowed
+            )
+        else:
+            matches_allowed_root = any(
+                isinstance(pattern, str)
+                and (pattern == crate_dir or pattern.startswith(crate_dir.rstrip("/") + "/"))
+                for pattern in allowed
+            )
+        if matches_allowed_root and crate_name:
+            candidates.append(crate_name)
     if not candidates and len(crates) == 1 and isinstance(crates[0].get("crate_dir"), str):
-        candidates = [Path(crates[0]["crate_dir"]).name.replace("-", "_")]
+        crate_name = crate_identifier(crates[0]["crate_dir"])
+        candidates = [crate_name] if crate_name else []
     candidates = sorted(set(candidates))
     if len(candidates) != 1:
         raise GenerationError(

@@ -1794,12 +1794,29 @@ def _known_std_leaf_reason(
         if method == "get" and type_tokens and type_tokens[0] == "[":
             return f"known std method {method} on explicitly typed slice"
         # Resolve only the outermost named type, not a coincidental std type
-        # nested inside a user-defined generic.
+        # nested inside a user-defined generic. Short names for named types
+        # are ambiguous in Rust (they may be user types or aliases), so only
+        # accept their fully qualified std paths. `str` and slices are
+        # language types and need no qualification.
         outer = type_tokens
         if "<" in outer:
             outer = outer[:outer.index("<")]
         type_name = next((part for part in reversed(outer) if part not in {"::"}), "")
-        if type_name in types:
+        if type_name == "str" and type_name in types:
+            return f"known std method {method} on explicitly typed {type_name}"
+        if method == "get" and type_tokens and type_tokens[0] == "[":
+            return f"known std method {method} on explicitly typed slice"
+        path = "".join(outer)
+        std_paths = {
+            "String": {"std::string::String", "alloc::string::String"},
+            "Vec": {"std::vec::Vec", "alloc::vec::Vec"},
+            "VecDeque": {"std::collections::VecDeque", "alloc::collections::VecDeque"},
+            "BTreeMap": {"std::collections::BTreeMap", "alloc::collections::BTreeMap"},
+            "HashMap": {"std::collections::HashMap"},
+            "BTreeSet": {"std::collections::BTreeSet", "alloc::collections::BTreeSet"},
+            "HashSet": {"std::collections::HashSet"},
+        }
+        if path in std_paths.get(type_name, set()) and type_name in types:
             return f"known std method {method} on explicitly typed {type_name}"
     return None
 

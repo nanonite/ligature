@@ -172,6 +172,15 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(len(leaves), 4)
         self.assertTrue(all("known std method" in leaf["reason"] for leaf in leaves))
 
+    def test_unqualified_user_type_with_std_method_name_is_not_a_std_leaf(self):
+        report = extract_fixture(source=(
+            "pub struct BTreeMap; pub struct Worker; "
+            "impl BTreeMap { pub fn insert(&self) {} } "
+            "impl Worker { pub fn run(&self, map: BTreeMap) { map.insert(); } }"
+        ))
+        self.assertEqual(report["callsites"][0]["call_class"], "possible-dispatch")
+        self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
+
     def test_unresolved_user_trait_receiver_stays_possible_dispatch(self):
         report = extract_fixture(source=(
             "trait Render { fn render(&self); } pub struct Worker; "

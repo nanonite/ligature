@@ -1,8 +1,8 @@
 {
   "baseline": {
-    "content_hash": "sha256:b1a1f0c51a9338bc20c91e6970e94fc5be19ee9629216ddeaa3fa6298815e64b",
-    "sha256": "sha256:d0b961dcabfc2c13bc4276730b854ccee5adce82a61228098d8f403d7bd1796c",
-    "version": "1.8.4"
+    "content_hash": "sha256:77d2d53d3ad5c47de783337e094e837d3bbaea9fa3f896b41bad7b8473fb9d13",
+    "sha256": "sha256:4d7b7b45572a7471d70a4abadc357642b438f4b5413c98d615c95de43e409d88",
+    "version": "1.8.5"
   },
   "cases": {
     "blocking-protected-write": {

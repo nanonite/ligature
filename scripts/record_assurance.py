@@ -1417,10 +1417,11 @@ def read_external_result(
     Every field that matters is CHECKED against the current workspace, never
     taken from the result's own prose: the format version, the declared
     kind, the pinned tool name/version/hash, the claim vocabulary, the
-    closure ceiling, the obligation, and the exact source snapshot.  A
-    result written before the Rust sources it observes, or after anything in
-    the binding changed, is refused.  G14 calls this same reader against its
-    own fresh source snapshot.
+    closure ceiling, the obligation, and the exact source snapshot. A result
+    whose source hash differs from the current Rust sources, or whose other
+    bindings changed, is refused. Filesystem timestamps are not used because
+    checkouts may assign different mtimes to results and sources. G14 calls
+    this same reader against its own fresh source snapshot.
     """
     relative = _relative(path, workspace)
     try:

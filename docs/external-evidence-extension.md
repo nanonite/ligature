@@ -68,7 +68,9 @@ The tool (or a small wrapper) emits a
 `record-assurance --external-result <obligation>=<path>` is the intake. It
 re-reads the result, checks the format version, obligation, evidence kind,
 pinned tool identity, claim vocabulary, closure ceiling, and current source
-snapshot, and refuses a result older than the sources it observes. The written
+snapshot, and refuses a result whose recorded source hash differs from the current
+sources it observes. Filesystem timestamps are not used for freshness because
+checkouts may assign different mtimes to results and sources. The written
 achieved record carries all of those bindings in `evidence.scope`
 (`external_result_sha256`, `external_tool`, `external_tool_version`,
 `external_tool_sha256`, `external_source_sha256`, `external_claim`,

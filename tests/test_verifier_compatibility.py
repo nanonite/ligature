@@ -353,7 +353,13 @@ class DescriptorSelectionTest(unittest.TestCase):
 
     def test_removed_matrix_entry_reports_supported_replacements_without_rewriting_descriptor(self):
         removed = "creusot-0.12.0-nightly-2026-05-01-x86_64-linux"
-        self.write_descriptor([self.selection(matrix_entry=removed)])
+        self.write_descriptor([
+            self.selection(
+                matrix_entry=removed,
+                lock_id="sha256:" + "b" * 64,
+                nix={"lockfile": "flake.lock"},
+            )
+        ])
         code, stdout, stderr = run_cli(
             "--workspace", str(self.workspace), "toolchain", "check", "--json"
         )
@@ -362,7 +368,13 @@ class DescriptorSelectionTest(unittest.TestCase):
         error = next(item for item in payload["errors"] if "not in the bundled compatibility matrix" in item)
         self.assertIn(CREUSOT_ENTRY, error)
         self.assertIn("supported replacement entries for creusot", error)
+        self.assertIn(self.creusot["nix"]["lock_id"], error)
+        self.assertIn("toolchains[0].matrix_entry", error)
+        self.assertIn("toolchains[0].lock_id", error)
+        self.assertIn("toolchains[0].nix.lockfile", error)
         self.assertIn("$EDITOR project-descriptor.json", error)
+        self.assertEqual(payload["next_action"]["kind"], "human-decision")
+        self.assertIn(CREUSOT_ENTRY, payload["next_action"]["missing"])
         self.assertEqual(
             json.loads(self.descriptor_path.read_text())["toolchains"][0]["matrix_entry"],
             removed,
@@ -376,6 +388,21 @@ class DescriptorSelectionTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, stdout + stderr)
         self.assertEqual(json.loads(stdout)["state"], "ok")
+
+    def test_doctor_surfaces_removed_entry_guidance_and_reports_repaired_selection(self):
+        removed = "creusot-0.12.0-nightly-2026-05-01-x86_64-linux"
+        self.write_descriptor([
+            self.selection(matrix_entry=removed, lock_id="sha256:" + "b" * 64)
+        ])
+        code, stdout, stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertNotEqual(code, 0, stdout + stderr)
+        self.assertIn(self.creusot["nix"]["lock_id"], stdout)
+        self.assertIn("toolchains[0].lock_id", stdout)
+
+        self.write_descriptor([self.selection(matrix_entry=CREUSOT_ENTRY)])
+        code, stdout, stderr = run_cli("--workspace", str(self.workspace), "doctor")
+        self.assertIn("Toolchain selections:", stdout)
+        self.assertIn("toolchains: ok", stdout)
 
     def test_wrong_lock_id_is_refused(self):
         self.write_descriptor([self.selection(lock_id="sha256:" + "b" * 64)])

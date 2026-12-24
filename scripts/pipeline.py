@@ -6905,6 +6905,20 @@ def cmd_toolchain(args: argparse.Namespace) -> int:
             errors.extend(verifier_matrix.evidence_errors(matrix))
             declared = toolchain.selections(descriptor)
             if args.json:
+                replacement_error = next(
+                    (error for error in errors if "supported replacement entries for " in error),
+                    None,
+                )
+                action = (
+                    next_action.make_next_action(
+                        kind="human-decision",
+                        description="Review and update the protected toolchain selection using one of the supported matrix entries.",
+                        missing=replacement_error,
+                        supplied_by="human",
+                    )
+                    if replacement_error
+                    else None
+                )
                 payload = {
                     "format": "ligature.toolchain-check.v1",
                     "matrix": verifier_matrix.matrix_summary(matrix),
@@ -6912,6 +6926,7 @@ def cmd_toolchain(args: argparse.Namespace) -> int:
                     "selection_count": len(declared),
                     "selections": declared,
                     "errors": errors,
+                    "next_action": action,
                 }
                 sys.stdout.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
             else:

@@ -712,6 +712,60 @@ def test_legacy_function_upgrade_refuses_without_grant_and_preserves_bytes(works
     assert workspace.manifest.read_bytes() == original
 
 
+def test_legacy_function_upgrade_refuses_ambiguous_crate_mapping(workspace):
+    descriptor = json.loads(workspace.descriptor_path.read_text())
+    other = json.loads(json.dumps(descriptor["crates"][0]))
+    other["crate_dir"] = "crates/other"
+    descriptor["crates"].append(other)
+    workspace.descriptor_path.write_text(json.dumps(descriptor, indent=2) + "\n")
+
+    candidate = generate_work_package.work_package_manifest.derive_manifest(
+        generate_work_package._load_plan(workspace.plan_path), workspace.state
+    )
+    candidate["functions"] = ["pop_ready"]
+    candidate["write_policy"]["allowed_write_set"].append("crates/other/src/")
+    workspace.manifest.write_text(json.dumps(candidate, indent=2) + "\n")
+    original = workspace.manifest.read_bytes()
+    workspace.authorize()
+
+    code, output, _error = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122", "--json",
+    )
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "function-crate-ambiguous"
+    assert workspace.manifest.read_bytes() == original
+    assert not any(
+        json.loads(line).get("result") == "upgraded"
+        for line in workspace.ledger.read_text().splitlines()
+    )
+
+
+def test_legacy_function_upgrade_refuses_grant_replay_and_preserves_bytes(workspace):
+    grant = workspace.authorize()
+    candidate = generate_work_package.work_package_manifest.derive_manifest(
+        generate_work_package._load_plan(workspace.plan_path), workspace.state
+    )
+    candidate["functions"] = ["pop_ready"]
+    workspace.manifest.write_text(json.dumps(candidate, indent=2) + "\n")
+    first = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122",
+        "--grant-id", grant, "--json",
+    )
+    assert first[0] == 0, first[2] + first[1]
+
+    migrated = json.loads(workspace.manifest.read_text())
+    migrated["functions"] = ["pop_ready"]
+    workspace.manifest.write_text(json.dumps(migrated, indent=2) + "\n")
+    replay_bytes = workspace.manifest.read_bytes()
+    replay = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122",
+        "--grant-id", grant, "--json",
+    )
+    assert replay[0] == 2
+    assert json.loads(replay[1])["error"]["code"] == "grant-replayed"
+    assert workspace.manifest.read_bytes() == replay_bytes
+
+
 def test_legacy_bare_function_manifest_upgrades_under_grant_without_changing_obligations(workspace):
     """Legacy function names are qualified, while all obligation/proof data stays byte-for-byte equivalent."""
     grant = workspace.authorize()

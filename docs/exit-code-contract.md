@@ -125,6 +125,7 @@ generic envelope.
 
 | command(s) | current handler outcome | `--json` |
 |---|---|---|
+| `migrate-work-package` | 0 upgraded and audit event appended; 2 invalid issue/manifest, ambiguous crate mapping, missing/invalid/replayed grant, invalid upgraded candidate, or write/audit refusal. Refusal paths preserve manifest bytes. | yes |
 | `check` | Returns `result.exit_code`: 0 clean/non-blocking, 1 blocking finding, 2 invalid input, 3 pending human decision, 4 backend unavailable, or 5 gate-integrity failure, with the shared precedence above. `--no-revalidate` reads recorded Kani evidence without rerunning it (chainlink #227); the default still revalidates. | yes |
 | `status` | 0 when the version 1.1 project-state report is produced. State findings are data, not an exit threshold. Default status checks recorded Kani source/harness freshness without rerunning Kani; `--revalidate` opts into G14 reruns. | yes |
 | `write-set-check` | 0 clean; 1 conformance violations; 2 when a valid write-set cannot be evaluated. | yes |

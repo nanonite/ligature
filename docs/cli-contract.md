@@ -2528,25 +2528,11 @@ fully validated candidate, under a fresh exact-path grant. It never rewrites
 the manifest and cannot bless an arbitrary edit or replace existing
 provenance. The adoption grant cannot authorize a subsequent change.
 
-### Legacy bare-function migration (chainlink #328)
-
-`ligature migrate-work-package --upgrade --issue N [--grant-id GW-ID] [--json]`
-upgrades the unique `ci/manifest/WP-*.json` whose `issue` is `chainlink:N`.
-Each bare `functions[]` name receives the crate identifier selected by that
-manifest's `write_policy.allowed_write_set` and the project descriptor. If
-the allowed roots do not identify exactly one declared crate, the migration
-refuses without writing. Already-qualified names are retained.
-
-The command requires an active exact-path `write` grant for the manifest,
-validates the fully upgraded candidate with `validate-work-package`, writes
-atomically, and appends a `work-package-generation` audit event with
-`result: upgraded` and `command: migrate-work-package`. It changes only
-`functions[]`; obligations, requirements, assurances, and all other manifest
-fields are carried through unchanged. Run `authorize-write` for the manifest
-path before invoking the migration.
 The ledger is trusted workspace audit state, not a cryptographically signed
 history; simultaneous forgery of both the ledger and the manifest is outside
 this hash-consistency check's trust boundary.
+
+
 
 The grant id, issue, path,
 before/after hashes and successful command result are appended as a strict
@@ -2582,6 +2568,25 @@ their own gate results and fail-closed exit codes.
 This is plan-driven generation only. Ligature has no automatic generator
 that infers a plan or package scope from promoted interactions and other I/O;
 `doctor` reports that separate capability gap explicitly.
+
+### Legacy bare-function migration (chainlink #328)
+
+`ligature migrate-work-package --upgrade --issue N [--grant-id GW-ID] [--json]`
+upgrades the unique `ci/manifest/WP-*.json` whose `issue` is `chainlink:N`.
+Each bare `functions[]` name receives the crate identifier selected by that
+manifest's `write_policy.allowed_write_set` and the project descriptor. If
+the allowed roots do not identify exactly one declared crate, the migration
+refuses without writing. Already-qualified names are retained.
+
+The command requires an active exact-path `write` grant for the manifest,
+validates the fully upgraded candidate with `validate-work-package`, writes
+atomically, and appends a `work-package-generation` audit event with
+`result: upgraded` and `command: migrate-work-package`. It changes only
+`functions[]`; obligations, requirements, assurances, and all other manifest
+fields are carried through unchanged. Run `authorize-write` for the manifest
+path before invoking the migration. A prior write grant cannot be replayed,
+and all refusal paths leave manifest bytes and the audit ledger unchanged.
+
 
 #### Mixed-verifier projects: one package per verifier (chainlink #209)
 
@@ -2845,7 +2850,7 @@ gate, §5 approve, §6 report). An alias:
 resolution, which reserves the bare name for project state from the
 first release rather than treating it as an alias with a removal floor.
 
-## 10. Legacy command → disposition (complete, 69/69)
+## 10. Legacy command → disposition (complete, 70/70)
 
 Every command `scripts/pipeline.py:build_parser()` registers today,
 mapped to exactly one disposition. `tests/test_cli_contract.py` asserts
@@ -2854,6 +2859,7 @@ set of names matches `pipeline.registered_commands()` exactly.
 
 | legacy command | disposition |
 |---|---|
+| `migrate-work-package` | stable (#328); upgrades bare `functions[]` entries in the unique manifest for `--issue N` to the sole crate selected by `write_policy.allowed_write_set` and the descriptor. Requires an active exact-path `write` grant, validates before an atomic write, and appends a hashed `upgraded` audit event. Refuses without changing bytes when the issue has no unique manifest, crate mapping is ambiguous, the candidate is invalid, or the grant is absent/replayed. |
 | `write-set-check` | stable; read-only write-set conformance report -- files outside `allowed_roots` (`out-of-set`) and files inside `protected_roots` that no declaration vouches for (`protected-write`), relative to the project descriptor, with the verdict also carried as `status --json`'s `write_set.state` and as high-severity `write-set` findings in `check --json`. The protected surface is reported per declared pattern, including patterns matching no file (#77, #103, §8). `--issue N` scopes the write grants it consumes to one issue; with no `--issue`, no grant is consulted. `authorized_writes[]` reports what a grant covered (including a `--one-shot` grant's `spent` attribution) and `grants[]` carries the whole ledger with each record's status, so the audit is a machine-readable surface rather than a claim (#114, §8) |
 | `authorize-write` | stable; records ONE issue-scoped capability authorizing a single sanctioned write into a declared `protected_roots` path, as an append-only entry in `ci/results/protected-writes.jsonl` -- the third route out of the dead end #103's enforcement left (widen `allowed_roots`, hand-edit outside every tool, or record a bound grant; §8, #114). The record binds the exact path or an explicitly bounded pattern, the operation (`write`|`delete`), the issue, `issued_at`/`expires_at`, the one-shot flag, the named issuer, the grant id (a hash of that binding, recomputed on read) and audit metadata. Refused, writing nothing, for a path no `protected_roots` pattern covers, one `allowed_roots` already permits, an absolute/escaping/vacuous/directory path, an undeclared `--issuer-kind supervisor`, a TTL outside `[1, 86400]`, an `--issued-at` in the future, `--one-shot` on a pattern, a replayed grant id, or a ledger that itself sits inside a protected root. A human checkpoint in the `human` lane; the `supervisor` lane needs the identity declared in `write_set.authorized_supervisors`. Exits 0/2 per docs/exit-code-contract.md |
 | `scaffold-crate` | stable; writes a MISSING crate's `Cargo.toml` and canonical `src/lib.rs`, deterministically and from the project descriptor alone, in a Mode P (`port`) workspace -- the generator half of `authorize-write`'s capability record (§8, #115). Exactly two files: the manifest, which is a protected-root write and requires an active issue-scoped `write` grant at exactly that path (read through the same `write_authorization` reader `write-set-check` consumes), and the skeleton, which is inside `allowed_roots`, needs no capability record, and is never overwritten once it exists. There is no flag for manifest content and no flag naming a target: both files are pure functions of the descriptor's declared `crate_dir`, and the command accepts only a descriptor-declared crate name. Refused, writing nothing, for a crate no `crates[]` declares (or one two of them declare alike), an absolute/escaping/glob name, a non-`port` mode, a target inside a canonical pipeline artifact location, a declared crate's `specs/` tree or the pinned upstream checkout, a manifest no `protected_roots` pattern covers or `allowed_roots` already permits, no active grant (with the status that stopped each nearby record named), a `--grant-id` mismatch, or an existing manifest whose bytes differ. Idempotent by hash: identical bytes are `unchanged` and nothing is written. Emits a versioned receipt (`docs/scaffold-receipt-schema.json`) recording the issue, the grant consumed, both generated paths with before/after hashes, and the result of every named check -- including offline Cargo workspace membership and `write_set.check_write_set`'s OWN verdict on the write just made. Exits 0/1/2 per docs/exit-code-contract.md |

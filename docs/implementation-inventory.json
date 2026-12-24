@@ -465,6 +465,11 @@
       "stable_mapping": "chainlink #122/#134: plan-driven Stage 7 manifest generation from an explicit JSON/YAML plan and validated descriptor-backed promotion, boundary, interaction and bridge sources; this does not infer plans or package scope from promoted I/O. Closure profile is optional for manifest-first scheduling and constrains membership when present. Derives and validates one canonical ci/manifest/<WP>.json under a same-issue exact-path write grant. Writes atomically, refuses conflicting content, records issue/grant/path/before-after hashes/result in the protected-writes ledger, permits identical no-op reruns, and prevents grant replay after deletion. chainlink #239: verifies ci/results/scope_reductions.jsonl, subtracts the active unverifiable regions for this cluster/work package from functions/obligations/provided guarantees, and records the reduction ids in provenance.scope_reductions and the audit event; no active reduction is a byte-identical no-op, and a malformed ledger refuses without writing. G14 checks final profile membership against manifests tied to the accepted cluster promotion receipt. --json returns the audit event or a structured refusal."
     },
     {
+      "name": "migrate-work-package",
+      "func": "cmd_migrate_work_package",
+      "stable_mapping": "chainlink #328: grant-aware Stage 7 migration that upgrades bare functions[] names in the unique issue-selected manifest to a descriptor-qualified path, validates before an atomic write, preserves obligation/assurance fields, and appends an upgraded work-package-generation event. An ambiguous crate mapping, invalid candidate, missing or replayed exact-path grant refuses without changing manifest bytes."
+    },
+    {
       "name": "doctor",
       "func": "cmd_doctor",
       "stable_mapping": "stable capability manifest; lists `generate-work-package` as the plan-driven Stage 7 generator and separately reports that automatic promoted-I/O plan synthesis is not implemented (#155); owns the text `status` used to print (docs/cli-contract.md \u00a78); its descriptor gate follows the global `--descriptor` flag (chainlink #109)"

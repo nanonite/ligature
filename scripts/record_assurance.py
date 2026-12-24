@@ -990,7 +990,15 @@ def _verus_source_paths(workspace: Path, manifest: dict) -> list[tuple[str, Path
         ) from error
 
     for directory, dirnames, filenames in os.walk(workspace, onerror=fail_on_walk_error):
-        dirnames[:] = sorted(name for name in dirnames if name not in _VERUS_SOURCE_SKIP_DIRS)
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if name not in _VERUS_SOURCE_SKIP_DIRS
+            and not (
+                Path(directory).relative_to(workspace) == Path(".")
+                and name == "analysis"
+            )
+        )
         for filename in filenames:
             if not filename.endswith(".rs"):
                 continue

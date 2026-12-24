@@ -6,6 +6,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [1.8.5] - 2026-12-24
+
 ### Added
 
 - #328: `migrate-work-package --upgrade --issue N` upgrades legacy bare
@@ -14,6 +16,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   without changing obligations or assurance fields.
 
 ### Fixed
+
+- #329: `doctor` and `schema list|show|export` now take their schema set from
+  one selector that includes the vendored `spec.schema.json`, so the doctor
+  count matches the catalog and every listed schema can be shown and exported,
+  in a source checkout and in the packaged bundle.
+
+- #326: `validate-work-package` rejects a `provenance.toolchain` that disagrees
+  with the `rust-toolchain.toml` that `run-verifier` checks for each selected
+  crate, so the mismatch surfaces at validation instead of at run time.
 
 - #331: C-static extraction records calls to explicitly typed, fully qualified
   std/alloc methods as non-dispatch leaves with a reason, while ambiguous or

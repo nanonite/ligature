@@ -185,7 +185,6 @@ class ExternalEvidenceWorkspace(unittest.TestCase):
             json.dumps(self.descriptor, indent=2) + "\n"
         )
         self.manifest_data = manifest()
-        self.manifest_data["write_policy"]["allowed_write_set"] = ["**"]
         (self.root / "ci" / "manifest").mkdir(parents=True)
         (self.root / "ci" / "manifest" / f"{WORK_PACKAGE}.json").write_text(
             json.dumps(self.manifest_data, indent=2) + "\n"
@@ -195,10 +194,11 @@ class ExternalEvidenceWorkspace(unittest.TestCase):
         return rust_source_snapshot(self.root, self.manifest_data)[0]
 
     def test_external_source_binding_ignores_archived_analysis_but_tracks_crate_source(self):
+        self.manifest_data["write_policy"]["allowed_write_set"] = ["**"]
         initial_hash = self.source_hash()
         analysis_source = self.root / "analysis" / "archived.rs"
         analysis_source.parent.mkdir(parents=True)
-        analysis_source.write_text("pub fn archived_fixture() {}\\n")
+        analysis_source.write_text("pub fn archived_fixture() {}\n")
         self.assertEqual(self.source_hash(), initial_hash)
 
         self.write_result()
@@ -206,7 +206,7 @@ class ExternalEvidenceWorkspace(unittest.TestCase):
         self.assertEqual(self.gate_findings(), [])
 
         crate_source = self.root / SOURCE_REL
-        crate_source.write_text("pub fn chacha20() { /* changed */ }\\n")
+        crate_source.write_text("pub fn chacha20() { /* changed */ }\n")
         self.assertNotEqual(self.source_hash(), initial_hash)
 
     def write_result(self, document: dict | None = None, *, path: str = RESULT_REL) -> Path:
@@ -298,12 +298,29 @@ class ExternalEvidenceIntakeTest(ExternalEvidenceWorkspace):
 
 class ExternalEvidenceStalenessTest(ExternalEvidenceWorkspace):
     def test_analysis_source_after_recording_does_not_make_result_stale(self):
+        self.manifest_data["write_policy"]["allowed_write_set"] = ["**"]
         self.write_result()
         self.record()
         archived = self.root / "analysis" / "archived.rs"
         archived.parent.mkdir(parents=True)
-        archived.write_text("pub fn archived_fixture() {}\\n")
+        archived.write_text("pub fn archived_fixture() {}\n")
 
+    def test_explicitly_declared_analysis_source_remains_bound(self):
+        self.manifest_data["write_policy"]["allowed_write_set"] = [
+            "crates/scheduler/src/",
+            "analysis/",
+        ]
+        archived = self.root / "analysis" / "archived.rs"
+        archived.parent.mkdir(parents=True)
+        archived.write_text("pub fn archived_fixture() {}\n")
+        initial_hash = self.source_hash()
+
+        archived.write_text("pub fn archived_fixture() { /* changed */ }\\n")
+
+        self.assertNotEqual(self.source_hash(), initial_hash)
+
+    def test_changed_source_after_recording_is_refused_by_g14(self):
+        self.write_result()
         self.assertEqual(self.gate_findings(), [])
 
     def test_changed_source_after_recording_is_refused_by_g14(self):

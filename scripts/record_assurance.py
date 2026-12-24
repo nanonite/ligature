@@ -981,6 +981,10 @@ def _verus_source_paths(workspace: Path, manifest: dict) -> list[tuple[str, Path
             if candidate.is_dir():
                 normalized += "/**"
         normalized_patterns.append(normalized)
+    analysis_is_declared = any(
+        pattern == "analysis" or pattern.startswith("analysis/")
+        for pattern in normalized_patterns
+    )
 
     sources: list[tuple[str, Path]] = []
 
@@ -995,7 +999,8 @@ def _verus_source_paths(workspace: Path, manifest: dict) -> list[tuple[str, Path
             for name in dirnames
             if name not in _VERUS_SOURCE_SKIP_DIRS
             and not (
-                Path(directory).relative_to(workspace) == Path(".")
+                not analysis_is_declared
+                and Path(directory).relative_to(workspace) == Path(".")
                 and name == "analysis"
             )
         )

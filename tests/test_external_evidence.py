@@ -302,14 +302,17 @@ class ExternalEvidenceStalenessTest(ExternalEvidenceWorkspace):
 
         self.assertFalse((self.root / EMIT).exists())
 
-    def test_result_older_than_the_source_it_observes_is_refused_at_intake(self):
+    def test_result_timestamp_older_than_source_is_accepted_when_hash_matches(self):
         result = self.write_result()
         source = self.root / SOURCE_REL
         os.utime(result, (1_000_000, 1_000_000))
         os.utime(source, (2_000_000, 2_000_000))
-        with self.assertRaises(EvidenceNotEstablished):
-            self.record()
-        self.assertFalse((self.root / EMIT).exists())
+
+        self.record()
+
+        self.assertTrue((self.root / EMIT).is_file())
+        record = self.report()["obligation_records"][0]["record"]
+        self.assertEqual(record["evidence"]["scope"]["external_source_sha256"], self.source_hash())
 
     def test_changed_result_bytes_after_recording_are_refused_by_g14(self):
         result = self.write_result()
@@ -453,7 +456,7 @@ class ExternalEvidenceCliTest(ExternalEvidenceWorkspace):
         self.assertEqual(code, 1, out + err)
         self.assertFalse((self.root / EMIT).exists())
 
-    def test_cli_stale_result_exits_1_without_writing(self):
+    def test_cli_accepts_older_result_timestamp_when_source_hash_matches(self):
         result = self.write_result()
         os.utime(result, (1_000_000, 1_000_000))
         os.utime(self.root / SOURCE_REL, (2_000_000, 2_000_000))
@@ -463,10 +466,10 @@ class ExternalEvidenceCliTest(ExternalEvidenceWorkspace):
             "--external-result",
             f"{OBLIGATION}={RESULT_REL}",
         )
-        self.assertEqual(code, 1)
-        self.assertIn("error: ", err)
+        self.assertEqual(code, 0, err)
+        self.assertIn("recorded assurance: " + EMIT, out)
         self.assertNotIn("Traceback", out + err)
-        self.assertFalse((self.root / EMIT).exists())
+        self.assertTrue((self.root / EMIT).is_file())
 
 
 class ExternalEvidenceDeclarationTest(unittest.TestCase):

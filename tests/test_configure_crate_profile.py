@@ -347,6 +347,35 @@ def test_standalone_declared_crate_accepts_nested_verus_version_json(standalone_
         "version": f"={VSTD_VERSION}"
     }
 
+def test_verus_toolchain_ignores_rustup_diagnostic_suffix(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.install_fake_toolchain()
+    version_info = {"version": VERUS_VERSION, "toolchain": f"{TOOLCHAIN} (overridden by environment variable RUSTUP_TOOLCHAIN)"}
+    fixture.set_version_output("verus", json.dumps(version_info))
+    grant = fixture.grant()
+
+    code, output, err = fixture.configure("--grant-id", grant)
+
+    assert code == 0, output + err
+    assert json.loads(output)["rust_toolchain"] == TOOLCHAIN
+    assert tomllib.loads(fixture.manifest.read_text())["dependencies"]["vstd"] == {
+        "version": f"={VSTD_VERSION}"
+    }
+
+def test_verus_toolchain_suffix_does_not_hide_a_mismatch(standalone_workspace):
+    fixture = standalone_workspace
+    fixture.install_fake_toolchain(rust_release="1.87.0")
+    version_info = {"version": VERUS_VERSION, "toolchain": f"{TOOLCHAIN} (overridden by environment variable RUSTUP_TOOLCHAIN)"}
+    fixture.set_version_output("verus", json.dumps(version_info))
+    manifest_before = fixture.manifest.read_bytes()
+    grant = fixture.grant()
+
+    code, output, _ = fixture.configure("--grant-id", grant)
+
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "verifier-version-mismatch"
+    assert fixture.manifest.read_bytes() == manifest_before
+
 
 def test_nix_verus_wrapper_resolves_vstd_from_wrapped_distribution(standalone_workspace):
     wrapper = standalone_workspace.bin_dir / "verus"

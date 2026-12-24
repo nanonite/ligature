@@ -982,6 +982,9 @@ def _read_toolchain(verus_binary: Path, workspace: Path) -> tuple[str, str, str]
                 toolchain = value.strip()
     if not isinstance(version, str) or not version or not isinstance(toolchain, str) or not toolchain:
         raise CrateProfileError("verus-version-unavailable", "`verus --version --output-json` did not report both Verus version and Rust toolchain")
+    # Some wrappers append rustup's environment-override diagnostic to the
+    # reported toolchain. It is not part of the channel/version to compare.
+    toolchain = toolchain.partition(" (")[0]
 
     try:
         rustc = subprocess.run(

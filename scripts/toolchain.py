@@ -151,7 +151,25 @@ def selection_errors(descriptor: dict, workspace: Path, matrix: dict | None = No
 
         entry = by_id.get(entry_id)
         if entry is None:
-            errors.append(f"{prefix}.matrix_entry {entry_id!r} is not in the bundled compatibility matrix")
+            candidates = sorted(
+                candidate["id"]
+                for candidate in document.get("entries", [])
+                if candidate.get("verifier") == verifier
+                and candidate.get("status") == "tested"
+                and candidate.get("selectable")
+                and (
+                    verifier != "creusot"
+                    or verifier_matrix.creusot_pair_state(candidate)[0] == "compatible"
+                )
+            )
+            error = f"{prefix}.matrix_entry {entry_id!r} is not in the bundled compatibility matrix"
+            if candidates:
+                error += (
+                    f"; supported replacement entries for {verifier}: {', '.join(candidates)}. "
+                    f"Review and update this protected field in project-descriptor.json, then run "
+                    f"`ligature toolchain check` (open it with `$EDITOR project-descriptor.json`)."
+                )
+            errors.append(error)
             continue
         if entry["verifier"] != verifier:
             errors.append(

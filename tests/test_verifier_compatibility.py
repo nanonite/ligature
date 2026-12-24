@@ -351,6 +351,32 @@ class DescriptorSelectionTest(unittest.TestCase):
         self.assertEqual(payload["state"], "ok")
         self.assertEqual(payload["selection_count"], 0)
 
+    def test_removed_matrix_entry_reports_supported_replacements_without_rewriting_descriptor(self):
+        removed = "creusot-0.12.0-nightly-2026-05-01-x86_64-linux"
+        self.write_descriptor([self.selection(matrix_entry=removed)])
+        code, stdout, stderr = run_cli(
+            "--workspace", str(self.workspace), "toolchain", "check", "--json"
+        )
+        self.assertEqual(code, 1, stdout + stderr)
+        payload = json.loads(stdout)
+        error = next(item for item in payload["errors"] if "not in the bundled compatibility matrix" in item)
+        self.assertIn(CREUSOT_ENTRY, error)
+        self.assertIn("supported replacement entries for creusot", error)
+        self.assertIn("$EDITOR project-descriptor.json", error)
+        self.assertEqual(
+            json.loads(self.descriptor_path.read_text())["toolchains"][0]["matrix_entry"],
+            removed,
+        )
+
+        # Applying the reviewed replacement (including its matching lock pin)
+        # restores a valid selection without the CLI mutating the descriptor.
+        self.write_descriptor([self.selection(matrix_entry=CREUSOT_ENTRY)])
+        code, stdout, stderr = run_cli(
+            "--workspace", str(self.workspace), "toolchain", "check", "--json"
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertEqual(json.loads(stdout)["state"], "ok")
+
     def test_wrong_lock_id_is_refused(self):
         self.write_descriptor([self.selection(lock_id="sha256:" + "b" * 64)])
         code, stdout, stderr = run_cli(

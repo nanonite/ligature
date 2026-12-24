@@ -242,17 +242,13 @@ def _bundle_manifest(staging: Path, attestation_arcname: str) -> dict[str, str]:
     return manifest
 
 
-def _bundled_schemas(staging: Path, manifest: dict[str, str]) -> dict[str, str]:
+def _bundled_schemas(staging: Path, inventory: dict) -> dict[str, str]:
     schemas: dict[str, str] = {}
-    prefix = "ligature_data/"
-    for arcname in manifest:
-        if not (arcname.startswith(prefix) and arcname.endswith(".json")):
-            continue
-        if "schema" not in Path(arcname).name:
-            continue
-        data = json.loads((staging / arcname).read_text())
+    for relative_path in adjudicator.bundled_schema_paths(inventory):
+        path = staging / "ligature_data" / relative_path
+        data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("$schema"), str):
-            schemas[arcname[len(prefix):]] = adjudicator.schema_version_of(data)
+            schemas[relative_path] = adjudicator.schema_version_of(data)
     return schemas
 
 
@@ -347,7 +343,7 @@ def build(out_dir: Path, *, source_root: Path = ROOT) -> dict:
             "source_dirty": git_state["dirty"],
             "working_tree_diff_hash": git_state["diff_hash"],
             "bundle_file_count": len(manifest),
-            "bundled_schemas": _bundled_schemas(staging, manifest),
+            "bundled_schemas": _bundled_schemas(staging, inventory),
             "verifier_compatibility_matrix": matrix_summary,
             "content_hash": content_hash,
             "bundle_manifest": manifest,

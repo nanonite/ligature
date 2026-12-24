@@ -639,6 +639,14 @@ class ZipappOutOfCheckoutTest(unittest.TestCase):
         self.assertEqual(catalog["format"], "ligature.schema-list.v1")
         self.assertTrue(catalog["adjudicator"]["verified"])
         self.assertTrue(catalog["product_version"])
+        self.assertIn("spec", {row["name"] for row in catalog["schemas"]})
+        self.assertTrue(any(
+            row["path"] == "vendor/concept-to-code/schemas/spec.schema.json"
+            for row in catalog["schemas"]
+        ))
+        doctor = self.run_artifact("doctor")
+        self.assertIn(f"bundled schemas: {len(catalog['schemas'])}", doctor.stdout)
+
         rows = {row["name"]: row for row in catalog["schemas"]}
         self.assertEqual(rows["closure-profile"]["related_schema_names"], ["degradation-record"])
         self.assertEqual(rows["degradation-record"]["related_schema_names"], ["closure-profile"])
@@ -651,6 +659,18 @@ class ZipappOutOfCheckoutTest(unittest.TestCase):
         self.assertEqual(payload["schema"]["name"], "closure-profile")
         self.assertIn("$schema", payload["schema"]["document"])
         self.assertEqual([item["name"] for item in payload["related_schemas"]], ["degradation-record"])
+
+        for row in catalog["schemas"]:
+            name = row["name"]
+            shown = self.run_artifact("schema", "show", name, "--json")
+            self.assertEqual(shown.returncode, 0, shown.stdout + shown.stderr)
+            self.assertEqual(json.loads(shown.stdout)["schema"]["name"], name)
+            target = self.outside / f"{name}.all-schema-export.json"
+            exported_all = self.run_artifact(
+                "schema", "export", name, "--output", str(target)
+            )
+            self.assertEqual(exported_all.returncode, 0, exported_all.stdout + exported_all.stderr)
+            self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["schema"]["name"], name)
 
         output = self.outside / "degradation-record.export.json"
         exported = self.run_artifact(

@@ -8,6 +8,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- #330: When a descriptor pins a removed verifier matrix entry, `doctor` and
+  `toolchain check` now list supported replacement entries and their `lock_id`s,
+  and explain which protected descriptor fields must be reviewed. The verifier
+  version is never changed silently. `toolchain check --json` includes a
+  human-decision `next_action` for this repair.
+
 - #325: `configure-crate --profile cargo-verus` now ignores the diagnostic suffix
   appended to Verus's JSON Rust toolchain by wrappers when comparing it with
   workspace `rustc`; genuinely mismatched Rust toolchains still refuse.

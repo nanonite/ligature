@@ -87,7 +87,7 @@ except ModuleNotFoundError:  # pragma: no cover - Python 3.10
     import tomli as tomllib  # type: ignore[no-redef]
 
 EXTRACTOR_NAME = "coarse-syntactic-callgraph"
-EXTRACTOR_VERSION = "0.4.11"
+EXTRACTOR_VERSION = "0.4.12"
 EXTRACTOR_BACKING = "syntactic"
 COMPLETENESS_CLAIM = "discovered-lower-bound"
 
@@ -1604,6 +1604,7 @@ class Counters:
     unattributed: int = 0
     out_of_scope: int = 0
     macros: int = 0
+    std_leaf_callsites: list[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -1757,6 +1758,52 @@ def _expression_text(tokens: list[Token], j: int, call: int) -> str:
     return (rendered + "...)") if rendered else "<call>"
 
 
+def _known_std_leaf_reason(
+    tokens: list[Token], span: MethodSpan, receiver: Token | None, method: str
+) -> str | None:
+    """Recognize only a small set of std methods on explicitly typed receivers.
+
+    Unannotated receivers and user-defined types remain possible dispatch.
+    """
+    if receiver is None or receiver.kind != "ident":
+        return None
+    accepted = {
+        "to_string": {"str", "String"},
+        "get": {"str", "String", "Vec", "VecDeque", "BTreeMap", "HashMap", "BTreeSet", "HashSet"},
+        "insert": {"BTreeMap", "HashMap", "BTreeSet", "HashSet"},
+        "remove": {"BTreeMap", "HashMap", "BTreeSet", "HashSet"},
+    }
+    types = accepted.get(method)
+    if types is None:
+        return None
+    # Only declarations inside this method's signature/body can establish the
+    # receiver type. Match `name: Type` (parameters) or `let name: Type`.
+    for index in range(span.sig_start, span.end):
+        if tokens[index].text != receiver.text:
+            continue
+        if index + 1 >= span.end or tokens[index + 1].text != ":":
+            continue
+        type_index = index + 2
+        while type_index < span.end and tokens[type_index].text in {"&", "mut", "'"}:
+            type_index += 1
+        type_end = type_index
+        type_tokens = []
+        while type_end < span.end and tokens[type_end].text not in {",", ")", ";", "="}:
+            type_tokens.append(tokens[type_end].text)
+            type_end += 1
+        if method == "get" and type_tokens and type_tokens[0] == "[":
+            return f"known std method {method} on explicitly typed slice"
+        # Resolve only the outermost named type, not a coincidental std type
+        # nested inside a user-defined generic.
+        outer = type_tokens
+        if "<" in outer:
+            outer = outer[:outer.index("<")]
+        type_name = next((part for part in reversed(outer) if part not in {"::"}), "")
+        if type_name in types:
+            return f"known std method {method} on explicitly typed {type_name}"
+    return None
+
+
 def classify_span(
     tokens: list[Token],
     span: MethodSpan,
@@ -1871,6 +1918,16 @@ def classify_span(
 
         if prev == ".":
             receiver = tokens[j - 2] if j >= 2 else None
+            std_reason = _known_std_leaf_reason(tokens, span, receiver, name)
+            if std_reason is not None:
+                counters.std_leaf_callsites.append({
+                    "caller": f"{span.concept}::{span.method}",
+                    "expression": expression,
+                    "line": head.line,
+                    "reason": std_reason,
+                    "source_path": rel_path,
+                })
+                continue
             if not METHOD_RE.match(name):
                 counters.out_of_scope += 1
                 continue
@@ -2081,6 +2138,7 @@ def extract_crate(
             "local_concepts": sorted(facts.concepts | bound_concepts),
             "unattributed_call_sites": counters.unattributed,
             "out_of_scope_call_sites": counters.out_of_scope,
+            "std_leaf_call_sites": counters.std_leaf_callsites,
             "macro_invocations": counters.macros,
             **(
                 {"skipped_concept_operations": sorted(set(skipped_operations))}

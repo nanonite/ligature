@@ -159,6 +159,35 @@ class ClassificationTest(unittest.TestCase):
         callees = [c.get("callee") for c in report["callsites"]]
         self.assertIn({"concept": "B", "method": "make"}, callees)
 
+    def test_known_std_methods_on_typed_receivers_are_recorded_as_leaves(self):
+        report = extract_fixture(source=(
+            "pub struct Worker; "
+            "impl Worker { pub fn run(&self, text: &str, values: &[u8], "
+            "map: &mut std::collections::BTreeMap<u8, u8>) { "
+            "let _ = text.to_string(); let _ = values.get(0); "
+            "map.insert(1, 2); map.remove(&1); } }"
+        ))
+        self.assertEqual(report["callsites"], [])
+        leaves = report["attribution_scope"]["std_leaf_call_sites"]
+        self.assertEqual(len(leaves), 4)
+        self.assertTrue(all("known std method" in leaf["reason"] for leaf in leaves))
+
+    def test_unresolved_user_trait_receiver_stays_possible_dispatch(self):
+        report = extract_fixture(source=(
+            "trait Render { fn render(&self); } pub struct Worker; "
+            "impl Worker { pub fn render(&self) {} "
+            "pub fn run<T: Render>(&self, value: T) { value.render(); } }"
+        ))
+        self.assertEqual(report["callsites"][0]["call_class"], "possible-dispatch")
+
+    def test_to_string_on_generic_user_trait_receiver_is_not_std_leaf(self):
+        report = extract_fixture(source=(
+            "pub struct Worker; impl Worker { pub fn to_string(&self) {} "
+            "pub fn run<T: ToString>(&self, value: T) { value.to_string(); } }"
+        ))
+        self.assertEqual(report["callsites"][0]["call_class"], "possible-dispatch")
+        self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
+
     def test_calls_to_non_local_types_are_out_of_scope_not_unresolved(self):
         # HashMap::new() is a resolved call that simply is not an edge
         # between local concept methods -- tiering it `medium` would bury

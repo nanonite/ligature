@@ -157,6 +157,22 @@
           "minimum": 0,
           "description": "Call sites inside a scanned method whose callee cannot be any local concept operation (see local_concepts) -- calls into std, other crates, or a free function that does not resolve to this owner's declared operation. Out of C's domain by construction, not unresolved edges."
         },
+        "std_leaf_call_sites": {
+          "type": "array",
+          "description": "Calls resolved by a conservative std-method table and an explicit receiver type; each entry records the non-dispatch rationale.",
+          "items": {
+            "type": "object",
+            "required": ["caller", "expression", "line", "reason", "source_path"],
+            "additionalProperties": false,
+            "properties": {
+              "caller": {"type": "string", "minLength": 1},
+              "expression": {"type": "string", "minLength": 1},
+              "line": {"type": "integer", "minimum": 1},
+              "reason": {"type": "string", "minLength": 1},
+              "source_path": {"type": "string", "minLength": 1}
+            }
+          }
+        },
         "macro_invocations": {
           "type": "integer",
           "minimum": 0,

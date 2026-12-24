@@ -865,7 +865,7 @@ class FreeFunctionReworkRoundTwoTest(unittest.TestCase):
                 "pub struct A;\nimpl A { pub fn f(&self) -> u32 { 1 } }\n",
             )
             report = self._extract(crate, workspace)
-            self.assertEqual(EXTRACTOR_VERSION, "0.4.11")
+            self.assertEqual(EXTRACTOR_VERSION, "0.4.12")
             report["coverage_scope"]["extractor_version"] = "0.4.1"
 
             found = check_source_binding(workspace / "report.json", report, workspace)

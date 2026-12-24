@@ -181,6 +181,17 @@ class ClassificationTest(unittest.TestCase):
         self.assertEqual(report["callsites"][0]["call_class"], "possible-dispatch")
         self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
 
+    def test_field_receiver_and_shadowed_binding_are_not_std_leaves(self):
+        report = extract_fixture(source=(
+            "pub struct Worker; "
+            "impl Worker { pub fn run(&self, map: &mut std::collections::BTreeMap<u8, u8>, "
+            "x: Holder) { x.map.insert(1, 2); let map: UserMap; map.insert(1, 2); } } "
+            "pub struct Holder { pub map: std::collections::BTreeMap<u8, u8> } "
+            "pub struct UserMap; impl UserMap { pub fn insert(&self) {} }"
+        ))
+        self.assertEqual(report["attribution_scope"]["std_leaf_call_sites"], [])
+        self.assertTrue(all(site["call_class"] == "possible-dispatch" for site in report["callsites"]))
+
     def test_unresolved_user_trait_receiver_stays_possible_dispatch(self):
         report = extract_fixture(source=(
             "trait Render { fn render(&self); } pub struct Worker; "

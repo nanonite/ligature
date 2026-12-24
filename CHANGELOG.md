@@ -15,6 +15,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- #331: C-static extraction records calls to explicitly typed, fully qualified
+  std/alloc methods as non-dispatch leaves with a reason, while ambiguous or
+  potentially user-trait receivers remain possible-dispatch.
+
 - #330: When a descriptor pins a removed verifier matrix entry, `doctor` and
   `toolchain check` now list supported replacement entries and their `lock_id`s,
   and explain which protected descriptor fields must be reviewed. The verifier

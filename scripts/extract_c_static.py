@@ -1759,13 +1759,20 @@ def _expression_text(tokens: list[Token], j: int, call: int) -> str:
 
 
 def _known_std_leaf_reason(
-    tokens: list[Token], span: MethodSpan, receiver: Token | None, method: str
+    tokens: list[Token],
+    span: MethodSpan,
+    receiver: Token | None,
+    receiver_index: int,
+    call_index: int,
+    method: str,
 ) -> str | None:
-    """Recognize only a small set of std methods on explicitly typed receivers.
-
-    Unannotated receivers and user-defined types remain possible dispatch.
-    """
-    if receiver is None or receiver.kind != "ident":
+    """Recognize known std methods only on unshadowed, typed local receivers."""
+    if (
+        receiver is None
+        or receiver.kind != "ident"
+        or receiver_index == 0
+        or tokens[receiver_index - 1].text in {".", "::"}
+    ):
         return None
     accepted = {
         "to_string": {"str", "String"},
@@ -1776,48 +1783,53 @@ def _known_std_leaf_reason(
     types = accepted.get(method)
     if types is None:
         return None
-    # Only declarations inside this method's signature/body can establish the
-    # receiver type. Match `name: Type` (parameters) or `let name: Type`.
-    for index in range(span.sig_start, span.end):
+
+    # Track the latest binding before this call. An untyped later `let`
+    # shadows an earlier typed binding and must not inherit its std type.
+    receiver_type = None
+    for index in range(span.sig_start, min(call_index, span.end)):
         if tokens[index].text != receiver.text:
             continue
+        is_parameter = index < span.start and index + 1 < span.start and tokens[index + 1].text == ":"
+        previous = tokens[index - 1].text if index > span.sig_start else ""
+        is_let = previous == "let" or (
+            previous == "mut" and index > span.sig_start and tokens[index - 2].text == "let"
+        )
+        if not is_parameter and not is_let:
+            continue
         if index + 1 >= span.end or tokens[index + 1].text != ":":
+            receiver_type = None
             continue
         type_index = index + 2
         while type_index < span.end and tokens[type_index].text in {"&", "mut", "'"}:
             type_index += 1
         type_end = type_index
-        type_tokens = []
         while type_end < span.end and tokens[type_end].text not in {",", ")", ";", "="}:
-            type_tokens.append(tokens[type_end].text)
             type_end += 1
-        if method == "get" and type_tokens and type_tokens[0] == "[":
-            return f"known std method {method} on explicitly typed slice"
-        # Resolve only the outermost named type, not a coincidental std type
-        # nested inside a user-defined generic. Short names for named types
-        # are ambiguous in Rust (they may be user types or aliases), so only
-        # accept their fully qualified std paths. `str` and slices are
-        # language types and need no qualification.
-        outer = type_tokens
-        if "<" in outer:
-            outer = outer[:outer.index("<")]
-        type_name = next((part for part in reversed(outer) if part not in {"::"}), "")
-        if type_name == "str" and type_name in types:
-            return f"known std method {method} on explicitly typed {type_name}"
-        if method == "get" and type_tokens and type_tokens[0] == "[":
-            return f"known std method {method} on explicitly typed slice"
-        path = "".join(outer)
-        std_paths = {
-            "String": {"std::string::String", "alloc::string::String"},
-            "Vec": {"std::vec::Vec", "alloc::vec::Vec"},
-            "VecDeque": {"std::collections::VecDeque", "alloc::collections::VecDeque"},
-            "BTreeMap": {"std::collections::BTreeMap", "alloc::collections::BTreeMap"},
-            "HashMap": {"std::collections::HashMap"},
-            "BTreeSet": {"std::collections::BTreeSet", "alloc::collections::BTreeSet"},
-            "HashSet": {"std::collections::HashSet"},
-        }
-        if path in std_paths.get(type_name, set()) and type_name in types:
-            return f"known std method {method} on explicitly typed {type_name}"
+        receiver_type = [token.text for token in tokens[type_index:type_end]]
+
+    if not receiver_type:
+        return None
+    if method == "get" and receiver_type[0] == "[":
+        return f"known std method {method} on explicitly typed slice"
+
+    # Resolve only the outermost named type, never a nested std type.
+    outer = receiver_type[:receiver_type.index("<")] if "<" in receiver_type else receiver_type
+    type_name = next((part for part in reversed(outer) if part != "::"), "")
+    if type_name == "str" and type_name in types:
+        return f"known std method {method} on explicitly typed {type_name}"
+    path = "".join(outer)
+    std_paths = {
+        "String": {"std::string::String", "alloc::string::String"},
+        "Vec": {"std::vec::Vec", "alloc::vec::Vec"},
+        "VecDeque": {"std::collections::VecDeque", "alloc::collections::VecDeque"},
+        "BTreeMap": {"std::collections::BTreeMap", "alloc::collections::BTreeMap"},
+        "HashMap": {"std::collections::HashMap"},
+        "BTreeSet": {"std::collections::BTreeSet", "alloc::collections::BTreeSet"},
+        "HashSet": {"std::collections::HashSet"},
+    }
+    if path in std_paths.get(type_name, set()) and type_name in types:
+        return f"known std method {method} on explicitly typed {type_name}"
     return None
 
 
@@ -1934,8 +1946,9 @@ def classify_span(
             continue
 
         if prev == ".":
-            receiver = tokens[j - 2] if j >= 2 else None
-            std_reason = _known_std_leaf_reason(tokens, span, receiver, name)
+            receiver_index = j - 2
+            receiver = tokens[receiver_index] if receiver_index >= 0 else None
+            std_reason = _known_std_leaf_reason(tokens, span, receiver, receiver_index, j, name)
             if std_reason is not None:
                 counters.std_leaf_callsites.append({
                     "caller": f"{span.concept}::{span.method}",

@@ -697,6 +697,49 @@ def test_packaged_regeneration_is_grant_bound_and_preserves_on_refusal(packaged_
     assert project.manifest.read_bytes() == edited
 
 
+def test_legacy_function_upgrade_refuses_without_grant_and_preserves_bytes(workspace):
+    candidate = generate_work_package.work_package_manifest.derive_manifest(
+        generate_work_package._load_plan(workspace.plan_path), workspace.state
+    )
+    candidate["functions"] = ["pop_ready"]
+    workspace.manifest.write_text(json.dumps(candidate, indent=2) + "\n")
+    original = workspace.manifest.read_bytes()
+    code, output, _error = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122", "--json",
+    )
+    assert code == 2
+    assert json.loads(output)["error"]["code"] == "missing-or-invalid-grant"
+    assert workspace.manifest.read_bytes() == original
+
+
+def test_legacy_bare_function_manifest_upgrades_under_grant_without_changing_obligations(workspace):
+    """Legacy function names are qualified, while all obligation/proof data stays byte-for-byte equivalent."""
+    grant = workspace.authorize()
+    candidate = generate_work_package.work_package_manifest.derive_manifest(
+        generate_work_package._load_plan(workspace.plan_path), workspace.state
+    )
+    candidate["functions"] = ["pop_ready"]
+    workspace.manifest.write_text(json.dumps(candidate, indent=2) + "\n")
+    before = json.loads(workspace.manifest.read_text())
+    result = workspace.run(
+        "migrate-work-package", "--upgrade", "--issue", "122",
+        "--grant-id", grant, "--json",
+    )
+    assert result[0] == 0, result[2] + result[1]
+    record = json.loads(result[1])
+    after = json.loads(workspace.manifest.read_text())
+    assert after["functions"] == ["scheduler::pop_ready"]
+    assert after["obligations"] == before["obligations"]
+    assert after["definition_of_done"] == before["definition_of_done"]
+    assert record["result"] == "upgraded"
+    audit = [json.loads(line) for line in workspace.ledger.read_text().splitlines()]
+    migration = [row for row in audit if row.get("result") == "upgraded"]
+    assert len(migration) == 1
+    assert migration[0]["grant_id"] == grant
+    validated = workspace.run("validate-work-package", str(workspace.manifest))
+    assert validated[0] == 0, validated[1] + validated[2]
+
+
 def test_missing_promotion_receipt_refusal_carries_structured_next_action(workspace):
     """chainlink #236 (parent #234 defect 2): the missing receipt names the
     human accept-promotion checkpoint and the approved Stage 3 artifacts it

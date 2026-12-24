@@ -43,6 +43,7 @@ ligature configure-crate --issue N --crate <name> --profile cargo-creusot # #212
 ligature configure-crate --issue N --crate <name> --profile cargo-kani    # #212 -- Kani build profile from the descriptor's tested selection
 ligature configure-cargo-profile --issue N --profile <name> [typed settings...]  # merge authorized Cargo profile settings into the workspace-root manifest
 ligature generate-work-package --plan <path> --issue N --toolchain <value> --target <triple> [--feature <name> ...] [--regenerate] [--adopt-existing]  # #122/#164 -- derive and authorize ci/manifest/WP-*.json from validated workspace authority; --regenerate atomically updates this package's own existing generated manifest
+ligature migrate-work-package --upgrade --issue N [--grant-id GW-ID] [--json]  # #328 -- grant-bound upgrade of legacy bare functions in the issue's uniquely identified manifest
 ligature accept-policy --reviewer <name> [--version <name>@<major>.<minor>]  # #78, #113 -- record a reviewed governance change
 ligature sign-acceptance-policy --reviewer <name> --allowed-signers <file> (--signing-key <key>|--signature <file>|--print-signing-payload) [--signer <id>] [--policy <path>] [--reviewed-at YYYY-MM-DD]  # #283/#285/#287/#288 -- human-sign one stage acceptance policy with ssh-keygen (namespace ligature-policy), anchor the allowed_signers hash in the descriptor, and record the signed row. File arguments resolve against the invoking directory. Print mode names the pinned --reviewed-at on stderr and refuses --signing-key/--signature
 ligature revoke-acceptance-policy --reviewer <name> --reason <text> --allowed-signers <file> (--signing-key <key>|--signature <file>|--print-signing-payload) [--signer <id>] [--policy <path>] [--revoked-at YYYY-MM-DD]  # #291 -- human-sign a revocation of one policy pin; the path fails closed to human-required until a fresh signature re-activates it. An automation identity cannot run it
@@ -2526,6 +2527,23 @@ records an `adopted` event only when the existing bytes exactly equal the
 fully validated candidate, under a fresh exact-path grant. It never rewrites
 the manifest and cannot bless an arbitrary edit or replace existing
 provenance. The adoption grant cannot authorize a subsequent change.
+
+### Legacy bare-function migration (chainlink #328)
+
+`ligature migrate-work-package --upgrade --issue N [--grant-id GW-ID] [--json]`
+upgrades the unique `ci/manifest/WP-*.json` whose `issue` is `chainlink:N`.
+Each bare `functions[]` name receives the crate identifier selected by that
+manifest's `write_policy.allowed_write_set` and the project descriptor. If
+the allowed roots do not identify exactly one declared crate, the migration
+refuses without writing. Already-qualified names are retained.
+
+The command requires an active exact-path `write` grant for the manifest,
+validates the fully upgraded candidate with `validate-work-package`, writes
+atomically, and appends a `work-package-generation` audit event with
+`result: upgraded` and `command: migrate-work-package`. It changes only
+`functions[]`; obligations, requirements, assurances, and all other manifest
+fields are carried through unchanged. Run `authorize-write` for the manifest
+path before invoking the migration.
 The ledger is trusted workspace audit state, not a cryptographically signed
 history; simultaneous forgery of both the ledger and the manifest is outside
 this hash-consistency check's trust boundary.

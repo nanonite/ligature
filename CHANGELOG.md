@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- #328: `migrate-work-package --upgrade --issue N` upgrades legacy bare
+  manifest function names to descriptor-qualified paths under an exact-path
+  protected-write grant, validates the result, and records an audit event
+  without changing obligations or assurance fields.
+
 ### Fixed
 
 - #330: When a descriptor pins a removed verifier matrix entry, `doctor` and

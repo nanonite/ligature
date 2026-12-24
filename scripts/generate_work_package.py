@@ -37,6 +37,7 @@ import validate_exemption
 import validate_interaction
 import validate_promotion_receipt
 import validate_protocol_debt
+import validate_work_package
 import work_package_manifest
 import write_authorization
 from atomic_write import write_atomically
@@ -655,6 +656,14 @@ def _read_ledger(
 
 
 def _validate_audit_row(row: dict[str, Any], line: int) -> None:
+    if row.get("event") == AUDIT_EVENT and (
+        (row.get("result") == "upgraded" and row.get("command") != "migrate-work-package")
+        or (row.get("result") != "upgraded" and row.get("command") != "generate-work-package")
+    ):
+        raise GenerationError(
+            "ledger-invalid",
+            f"protected-write ledger line {line} has a command/result mismatch",
+        )
     if row.get("event") != AUDIT_EVENT:
         return
     schema = json.loads(
@@ -864,7 +873,7 @@ def _prior_generation(
         row
         for row in history
         if row["path"] == rel
-        and row["result"] in {"created", "regenerated", "adopted"}
+        and row["result"] in {"created", "regenerated", "adopted", "upgraded"}
     ]
     if not writes:
         return None
@@ -1267,6 +1276,133 @@ def generate(
             fcntl.flock(ledger_fd, fcntl.LOCK_UN)
         finally:
             os.close(ledger_fd)
+
+
+def upgrade_legacy_functions(
+    *, workspace: Path, descriptor_path: Path, issue: int,
+    grant_id: str | None = None,
+) -> GenerationResult:
+    """Qualify legacy bare functions under an exact-path grant.
+
+    The crate is inferred only when the manifest's allowed write roots select
+    one descriptor crate (or the descriptor has one crate). Any ambiguity
+    refuses. No obligation, assurance or requires/ensures field is derived or
+    edited; the candidate is validated before the atomic write and audit.
+    """
+    workspace = workspace.resolve()
+    if issue < 1:
+        raise GenerationError("invalid-issue", "--issue must be a positive integer")
+    descriptor = load_project_descriptor(descriptor_path)
+    manifest_dir = workspace / MANIFEST_DIR
+    if manifest_dir.is_symlink() or manifest_dir.resolve() != manifest_dir:
+        raise GenerationError("unsafe-target", "manifest directory has symlinked components")
+    matches = []
+    for path in sorted(manifest_dir.glob("WP-*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("issue") == f"chainlink:{issue}":
+            matches.append((path, data))
+    if len(matches) != 1:
+        raise GenerationError(
+            "manifest-ambiguous",
+            f"issue {issue} must identify exactly one WP manifest; found {len(matches)}",
+        )
+    path, original = matches[0]
+    rel = path.relative_to(workspace).as_posix()
+    if original.get("schema") != work_package_manifest.SCHEMA_ID:
+        raise GenerationError("invalid-manifest", "unsupported work-package manifest schema")
+    functions = original.get("functions")
+    if not isinstance(functions, list) or any(not isinstance(name, str) for name in functions):
+        raise GenerationError("invalid-manifest", "functions must be an array of strings")
+    if not any("::" not in name for name in functions):
+        raise GenerationError("no-legacy-functions", "manifest has no bare function names")
+
+    allowed = ((original.get("write_policy") or {}).get("allowed_write_set") or [])
+    crates = descriptor.get("crates", [])
+    candidates = []
+    for crate in crates:
+        crate_dir = crate.get("crate_dir")
+        if not isinstance(crate_dir, str) or crate_dir == ".":
+            continue
+        if any(
+            isinstance(pattern, str)
+            and (pattern == crate_dir or pattern.startswith(crate_dir.rstrip("/") + "/"))
+            for pattern in allowed
+        ):
+            candidates.append(Path(crate_dir).name.replace("-", "_"))
+    if not candidates and len(crates) == 1 and isinstance(crates[0].get("crate_dir"), str):
+        candidates = [Path(crates[0]["crate_dir"]).name.replace("-", "_")]
+    candidates = sorted(set(candidates))
+    if len(candidates) != 1:
+        raise GenerationError(
+            "function-crate-ambiguous",
+            "allowed_write_set does not identify one crate for legacy functions: "
+            + (", ".join(candidates) or "none"),
+        )
+    crate_id = candidates[0]
+    candidate = json.loads(json.dumps(original))
+    candidate["functions"] = [
+        f"{crate_id}::{name}" if "::" not in name else name for name in functions
+    ]
+    if len(candidate["functions"]) != len(set(candidate["functions"])):
+        raise GenerationError("duplicate-function", "upgrade creates duplicate functions")
+    for field in ("obligations", "definition_of_done", "trusted_assumptions"):
+        if candidate.get(field) != original.get(field):
+            raise GenerationError("migration-scope-changed", f"upgrade changed {field}")
+
+    findings = validate_work_package.validate_data(
+        path, candidate, validate_work_package.load_validator(), workspace,
+        specs_search_root=workspace,
+        allowed_boundary_dirs=boundary_dirs_for_descriptor(descriptor, workspace),
+        descriptor=descriptor,
+    )
+    errors = [finding for finding in findings if _is_error(finding)]
+    if errors:
+        raise GenerationError("upgraded-manifest-invalid", _finding_text(errors))
+
+    ledger_path = _ledger_path(workspace)
+    try:
+        fd = os.open(ledger_path, os.O_RDWR | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError as exc:
+        raise GenerationError(
+            "missing-or-invalid-grant",
+            f"no protected-write ledger exists, so no grant can authorize {rel}",
+            [f"authorize-write --issue {issue} --path {rel} --op write --issuer <name>"],
+        ) from exc
+    except OSError as exc:
+        raise GenerationError("ledger-unreadable", f"cannot open protected-write ledger: {exc}") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        rows, ledger = _read_ledger(fd, ledger_path)
+        grant = _grant_for_generation(ledger, descriptor, issue, rel, grant_id, rows, workspace)
+        if any(entry["grant_id"] == grant.grant_id for entry in _generation_history(rows)):
+            raise GenerationError("grant-replayed", f"grant {grant.grant_id} already authorized a manifest write")
+        prior = path.read_bytes()
+        rendered = work_package_manifest.render_manifest(candidate)
+        record = {
+            "event": AUDIT_EVENT, "schema_version": AUDIT_SCHEMA_VERSION,
+            "issue": issue, "work_package": original["work_package"],
+            "grant_id": grant.grant_id, "path": rel, "before_hash": _hash(prior),
+            "after_hash": _hash(rendered), "result": "upgraded",
+            "command": "migrate-work-package", "command_result": 0,
+            "recorded_at": datetime.now(timezone.utc).replace(microsecond=0)
+                .isoformat().replace("+00:00", "Z"),
+        }
+        _validate_audit_row(record, 0)
+        write_atomically(path, rendered.decode("utf-8"))
+        try:
+            if path.read_bytes() != rendered:
+                raise GenerationError("write-verification-failed", "upgraded bytes differ from candidate")
+            _append_audit(fd, record)
+        except Exception:
+            _restore_manifest(path, prior)
+            raise
+        return GenerationResult(record=record, manifest=candidate, findings=findings)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
 
 
 def error_document(error: GenerationError) -> dict[str, Any]:

@@ -1388,6 +1388,38 @@ def cmd_generate_work_package(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_migrate_work_package(args: argparse.Namespace) -> int:
+    """Upgrade legacy bare functions under an exact issue/path write grant."""
+    if not args.upgrade or args.issue is None:
+        error = generate_work_package.GenerationError(
+            "missing-input", "--upgrade and --issue N are required",
+            ["--upgrade", "--issue N"],
+        )
+        if args.json:
+            print(canonical_json(generate_work_package.error_document(error)))
+        else:
+            print(f"error: {error}", file=sys.stderr)
+        return 2
+    try:
+        result = generate_work_package.upgrade_legacy_functions(
+            workspace=args.workspace, descriptor_path=args.descriptor,
+            issue=args.issue, grant_id=args.grant_id,
+        )
+    except generate_work_package.GenerationError as error:
+        if args.json:
+            print(canonical_json(generate_work_package.error_document(error)))
+        else:
+            print(f"error: {error}", file=sys.stderr)
+        return 2
+    if args.json:
+        print(canonical_json(result.record))
+    else:
+        print(f"manifest: {result.record['path']} (upgraded)")
+        print(f"grant: {result.record['grant_id']}")
+        print(f"audit: {write_authorization.GRANT_LEDGER_REL}")
+    return 0
+
+
 def _require_crate_root_exists(crate: dict, workspace: Path) -> Path:
     diagnostics = crate_root_scope_diagnostics(workspace, {"crates": [crate]})
     if diagnostics:
@@ -9465,6 +9497,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     generate_wp_p.add_argument("--json", action="store_true", help="emit the protected-write audit result or a structured refusal")
     generate_wp_p.set_defaults(func=cmd_generate_work_package)
+
+    migrate_wp_p = sub.add_parser(
+        "migrate-work-package",
+        help="grant-aware upgrade of legacy bare work-package function names",
+        description=(
+            "Qualify bare functions in the unique WP manifest for --issue using the crate "
+            "selected by allowed_write_set; preserve all obligation and assurance data. "
+            "Requires an exact-path protected-write grant and appends an audit event."
+        ),
+    )
+    migrate_wp_p.add_argument("--upgrade", action="store_true", help="qualify legacy bare function names")
+    migrate_wp_p.add_argument("--issue", type=int, required=True, metavar="N", help="issue declared by the target manifest")
+    migrate_wp_p.add_argument("--grant-id", default=None, metavar="GW-ID", help="require this exact active grant")
+    migrate_wp_p.add_argument("--json", action="store_true", help="emit the audit result or refusal")
+    migrate_wp_p.set_defaults(func=cmd_migrate_work_package)
 
     gate_p = sub.add_parser(
         "gate",
